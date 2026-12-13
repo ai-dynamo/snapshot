@@ -342,6 +342,10 @@ CommandName(Request::CommandCase command)
       return "get_artifact_metadata";
     case Request::kFillNodeCache:
       return "fill_node_cache";
+    case Request::kDeleteNodeCacheCopy:
+      return "delete_node_cache_copy";
+    case Request::kCleanNodeCacheFills:
+      return "clean_node_cache_fills";
     default:
       return "invalid";
   }
@@ -373,6 +377,10 @@ ResultName(const Response& response)
       return "artifact_metadata";
     case Response::kFillNodeCacheComplete:
       return "node_cache_filled";
+    case Response::kDeleteNodeCacheCopyComplete:
+      return "node_cache_copy_deleted";
+    case Response::kCleanNodeCacheFillsComplete:
+      return "node_cache_fills_cleaned";
     case Response::kFailure:
       return "failed";
     default:

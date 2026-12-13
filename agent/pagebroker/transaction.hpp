@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -86,6 +87,12 @@ class Transaction {
       std::chrono::steady_clock::duration lifetime = kDefaultTransactionLifetime, std::string origin = {});
   // Records exclusive ownership after the capture directory has been created.
   void OwnDirectory(const Path& directory);
+  // Renames an owned directory and drops ownership of its former name.
+  void RenameStaging(const Path& directory, const Path& destination);
+
+  // The kind is fixed before the fill enters the registry of live fills.
+  void MarkNodeCacheFill() { node_cache_fill_.store(true); }
+  bool is_node_cache_fill() const { return node_cache_fill_.load(); }
 
   void Reserve(uintmax_t bytes);
   Cancellation cancellation() const { return cancellation_.WithDeadline(deadline_); }
@@ -117,5 +124,6 @@ class Transaction {
   std::optional<CheckpointPublication> publication_;
   Path transfer_directory_;
   bool transfer_expired_ = false;
+  std::atomic<bool> node_cache_fill_{false};
 };
 }  // namespace snapshot::pagebroker

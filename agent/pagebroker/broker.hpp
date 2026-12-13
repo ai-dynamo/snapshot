@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <system_error>
 #include <optional>
 #include <unordered_map>
@@ -60,6 +61,10 @@ class Broker {
   const TransferEngine& FilesystemArtifactEngine(const IOEngine* engine = nullptr) const;
   Response Metadata(const Request& request);
   Response FillNodeCache(const Request& request);
+  Response DeleteNodeCacheCopy(const Request& request);
+  Response CleanNodeCacheFills(const Request& request);
+  // Returns a reader when the restore source is a node cache copy, else null.
+  std::unique_ptr<NodeCacheReader> HoldNodeCacheReader(const StorageBackend& source) const;
   TransactionHandle CreateOrGetTransaction(const std::string& transaction_id);
   TransactionHandle FindTransaction(const std::string& transaction_id);
   // Acquires transactions_mutex_ and removes only the matching transaction instance.
@@ -83,7 +88,7 @@ class Broker {
   Response Restore(const Request& request);
   Response DirectRestore(const Request& request);
   Response StageRestore(const Request& request, const StorageBackend& source, const TransferEngine& engine,
-      const PublishedArtifact* artifact = nullptr);
+      const PublishedArtifact* artifact = nullptr, std::unique_ptr<NodeCacheReader> node_cache_reader = {});
   Response PrepareCheckpoint(const Request& request);
   Response StageCheckpoint(const Request& request, const StorageBackend& destination, const TransferEngine& engine,
       const PublishedArtifact* artifact = nullptr, std::string origin = {});
@@ -97,6 +102,9 @@ class Broker {
   std::chrono::seconds lifetime_;
   Path staging_root_;
   Path node_cache_root_;
+  std::shared_ptr<NodeCacheReaders> node_cache_readers_ = std::make_shared<NodeCacheReaders>();
+  // The cleanup sweep excludes fill admission and deletion until it finishes.
+  std::shared_mutex node_cache_maintenance_mutex_;
   Engines io_engines_;
   // True when the daemon started with an S3 store for requests that name no storage.
   bool startup_store_ = false;

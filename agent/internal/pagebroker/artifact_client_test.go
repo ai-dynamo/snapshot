@@ -190,6 +190,69 @@ func TestFillNodeCacheValidatesBeforeRequest(t *testing.T) {
 	}
 }
 
+func TestNodeCacheMaintenanceRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		want  isRequest_Command
+		reply isResponse_Result
+		call  func(Client, context.Context) error
+	}{
+		{
+			name:  "delete",
+			want:  &Request_DeleteNodeCacheCopy{DeleteNodeCacheCopy: &DeleteNodeCacheCopyRequest{ContentUid: "content-1"}},
+			reply: &Response_DeleteNodeCacheCopyComplete{DeleteNodeCacheCopyComplete: &DeleteNodeCacheCopyComplete{}},
+			call:  func(c Client, ctx context.Context) error { return c.DeleteNodeCacheCopy(ctx, "tx", "content-1") },
+		},
+		{
+			name:  "clean",
+			want:  &Request_CleanNodeCacheFills{CleanNodeCacheFills: &CleanNodeCacheFillsRequest{}},
+			reply: &Response_CleanNodeCacheFillsComplete{CleanNodeCacheFillsComplete: &CleanNodeCacheFillsComplete{}},
+			call:  func(c Client, ctx context.Context) error { return c.CleanNodeCacheFills(ctx, "tx") },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
+				want := &Request{RequestId: request.RequestId, TransactionId: proto.String("tx"), Command: tc.want}
+				if request.GetRequestId() == "" || !proto.Equal(request, want) {
+					return fmt.Errorf("unexpected cache maintenance request: %v", request)
+				}
+				return sendResponse(connection, replyFor(request, tc.reply))
+			})
+			if err := tc.call(client, t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestNodeCacheFailuresRemainTyped(t *testing.T) {
+	for _, tc := range []struct {
+		code Failure_Code
+		call func(Client, context.Context) error
+	}{
+		{Failure_NODE_CACHE_COPY_IN_USE, func(c Client, ctx context.Context) error {
+			return c.DeleteNodeCacheCopy(ctx, "tx", "content-1")
+		}},
+		{Failure_NODE_CACHE_SIZE_LIMIT, func(c Client, ctx context.Context) error {
+			sources := []*NodeCacheSource{{ContainerName: "main", Artifact: testPublication()}}
+			_, err := c.FillNodeCache(ctx, "tx", "content-1", sources, 0, 0)
+			return err
+		}},
+	} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
+				return sendResponse(connection, replyFor(request, &Response_Failure{
+					Failure: &Failure{Code: tc.code.Enum()},
+				}))
+			})
+			var failure *FailureError
+			if err := tc.call(client, t.Context()); !errors.As(err, &failure) || failure.Code() != tc.code {
+				t.Fatalf("node cache error = %v, want %v", err, tc.code)
+			}
+		})
+	}
+}
+
 func TestCheckpointCommitRetainsDescriptorAcrossLostReply(t *testing.T) {
 	artifact := testPublication()
 	var previousID string

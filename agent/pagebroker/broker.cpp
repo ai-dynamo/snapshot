@@ -31,7 +31,9 @@ namespace {
 
 constexpr char kRestoreStagingDirectory[] = "restore";
 constexpr char kCheckpointStagingDirectory[] = "checkpoint";
+// Holds fills in progress and copies that a delete detached.
 constexpr char kNodeCacheFillDirectory[] = ".fill";
+constexpr char kNodeCacheDeletedSuffix[] = ".deleted";
 
 constexpr auto kGpuAbortTimeout = std::chrono::seconds{30};
 constexpr auto kTerminalTransactionRetention = std::chrono::hours(1);
@@ -137,6 +139,17 @@ AvailableBytes(const Path& filesystem)
   return uintmax_t(stat.f_bavail) * stat.f_frsize;
 }
 
+bool
+NodeCacheDirectoryExists(const Path& directory)
+{
+  const auto status = fs::symlink_status(directory);
+  if (!fs::exists(status))
+    return false;
+  if (!fs::is_directory(status))
+    throw TransferError(Failure::STORAGE_ERROR, "node cache path must be a directory");
+  return true;
+}
+
 void
 EnsureNodeCacheDirectory(const Path& directory)
 {
@@ -145,8 +158,8 @@ EnsureNodeCacheDirectory(const Path& directory)
   const int error = errno;
   if (error != EEXIST)
     throw std::system_error(error, std::generic_category(), "create node cache directory");
-  if (!fs::is_directory(fs::symlink_status(directory)))
-    throw TransferError(Failure::STORAGE_ERROR, "node cache path must be a directory");
+  if (!NodeCacheDirectoryExists(directory))
+    throw TransferError(Failure::STORAGE_ERROR, "node cache directory disappeared during creation");
 }
 
 Failure::Code
@@ -155,6 +168,10 @@ NodeCacheFailureCode(const std::exception& error)
   const auto* system_error = dynamic_cast<const std::system_error*>(&error);
   if (system_error && system_error->code() == std::errc::no_space_on_device)
     return Failure::NODE_CACHE_SIZE_LIMIT;
+  // A cleanup, an Abort or a shutdown stopped the fill. The caller can retry it.
+  const auto* stopped = dynamic_cast<const CancellationError*>(&error);
+  if (stopped && stopped->reason != CancellationError::Reason::DEADLINE_EXCEEDED)
+    return Failure::UNAVAILABLE;
   return TransferFailureCode(error);
 }
 
@@ -626,6 +643,12 @@ Broker::HandleRequest(const Request& request)
       case Request::kFillNodeCache:
         response = FillNodeCache(request);
         break;
+      case Request::kDeleteNodeCacheCopy:
+        response = DeleteNodeCacheCopy(request);
+        break;
+      case Request::kCleanNodeCacheFills:
+        response = CleanNodeCacheFills(request);
+        break;
       case Request::kPrepareStagedCheckpoint:
         response = PrepareCheckpoint(request);
         break;
@@ -697,7 +720,7 @@ Broker::DirectRestore(const Request& request)
   }
   const auto& source = RequireFilesystemSource(input.source());
   const auto& engine = Engine(input.io_engine());
-  return StageRestore(request, source, engine);
+  return StageRestore(request, source, engine, nullptr, HoldNodeCacheReader(source));
 }
 
 std::shared_ptr<TransactionResources>
@@ -726,7 +749,20 @@ Broker::Restore(const Request& request)
   }
   const auto& source = RequireFilesystemSource(operation.source());
   const auto& engine = Engine(operation.io_engine());
-  return StageRestore(request, source, engine);
+  return StageRestore(request, source, engine, nullptr, HoldNodeCacheReader(source));
+}
+
+std::unique_ptr<NodeCacheReader>
+Broker::HoldNodeCacheReader(const StorageBackend& source) const
+{
+  if (node_cache_root_.empty())
+    return {};
+  const Path artifacts_root = node_cache_root_ / kArtifactsDirectory;
+  if (!filesystem_storage::IsWithinRoot(source, artifacts_root))
+    return {};
+  // The first component under the artifacts directory is the content UID.
+  const auto relative = Path(source.filesystem().directory()).lexically_relative(artifacts_root);
+  return std::make_unique<NodeCacheReader>(node_cache_readers_, relative.begin()->string());
 }
 
 Response
@@ -748,10 +784,16 @@ Broker::FillNodeCache(const Request& request)
 
   bool owned = false;
   try {
-    const auto artifacts_status = fs::symlink_status(artifacts_root);
-    if (fs::exists(artifacts_status) && !fs::is_directory(artifacts_status))
-      throw TransferError(Failure::STORAGE_ERROR, "node cache artifacts path must be a directory");
-    if (fs::exists(fs::symlink_status(final_directory)))
+    {
+      // Cleanup can wait for this transaction. Admission must never wait for cleanup.
+      // The try can also fail with no cleanup running. The caller retries UNAVAILABLE.
+      std::shared_lock maintenance_lock(node_cache_maintenance_mutex_, std::try_to_lock);
+      if (!maintenance_lock.owns_lock())
+        return RejectBeforeOwnership(request, transaction, Failure::UNAVAILABLE, "node cache cleanup is in progress");
+      transaction->MarkNodeCacheFill();
+    }
+
+    if (NodeCacheDirectoryExists(artifacts_root) && fs::exists(fs::symlink_status(final_directory)))
       return RejectBeforeOwnership(request, transaction, Failure::TRANSACTION_CONFLICT, "node cache copy already exists");
 
     const auto lifetime = fill.lifetime_seconds() == 0 ? lifetime_ : std::chrono::seconds(fill.lifetime_seconds());
@@ -797,8 +839,86 @@ Broker::FillNodeCache(const Request& request)
 }
 
 Response
+Broker::DeleteNodeCacheCopy(const Request& request)
+{
+  const auto& uid = request.delete_node_cache_copy().content_uid();
+  if (!IsSafePathComponent(uid))
+    throw std::invalid_argument("invalid node cache content UID");
+  if (node_cache_root_.empty())
+    throw std::invalid_argument("node cache root is required");
+
+  auto response = Reply(request);
+  response.mutable_delete_node_cache_copy_complete();
+  const Path artifacts_root = node_cache_root_ / kArtifactsDirectory;
+  const Path copy = artifacts_root / uid;
+  const Path fill_root = node_cache_root_ / kNodeCacheFillDirectory;
+  const Path deleted_copy = fill_root / (uid + "." + request.transaction_id() + kNodeCacheDeletedSuffix);
+  std::shared_lock maintenance_lock(node_cache_maintenance_mutex_);
+  if (!NodeCacheDirectoryExists(artifacts_root) || !fs::exists(fs::symlink_status(copy)))
+    return response;
+  EnsureNodeCacheDirectory(fill_root);
+  {
+    // A new reader takes this mutex, so only the check and the rename run under it.
+    std::lock_guard readers_lock(node_cache_readers_->mutex);
+    if (node_cache_readers_->counts.contains(uid))
+      return Fail(request, Failure::NODE_CACHE_COPY_IN_USE, "a restore is using the node cache copy");
+    try {
+      filesystem_storage::RenameNoReplace(copy, deleted_copy);
+    }
+    catch (const std::system_error& error) {
+      // Another delete detached the copy after the check above.
+      if (error.code() != std::errc::no_such_file_or_directory)
+        throw;
+      return response;
+    }
+  }
+  // A crash or failed removal leaves the detached copy for the cleanup sweep.
+  filesystem_storage::RemoveStaging(deleted_copy);
+  return response;
+}
+
+Response
+Broker::CleanNodeCacheFills(const Request& request)
+{
+  auto response = Reply(request);
+  response.mutable_clean_node_cache_fills_complete();
+  if (node_cache_root_.empty())
+    return response;
+
+  // No fill starts and no delete runs until the sweep ends.
+  std::unique_lock maintenance_lock(node_cache_maintenance_mutex_);
+  std::vector<std::pair<std::string, TransactionHandle>> fills;
+  for (auto& entry : TransactionSnapshot()) {
+    if (entry.second->is_node_cache_fill())
+      fills.push_back(std::move(entry));
+  }
+
+  // Signal every fill before waiting on any transaction lock.
+  for (const auto& [id, transaction] : fills)
+    transaction->CancelWork();
+  for (const auto& [id, transaction] : fills) {
+    std::unique_lock lock(transaction->mutex());
+    std::error_code error;
+    if (transaction->state() == Transaction::State::COMMITTED || transaction->state() == Transaction::State::ABORTED)
+      transaction->CleanupTransfer(error);
+    else
+      (void)TryAbortTransactionLocked(*transaction, lock, AbortWait::NoWait, error);
+    if (error)
+      return Fail(request, Failure::STORAGE_ERROR, "remove node cache fill: " + error.message());
+    EraseTransaction(id, transaction);
+  }
+
+  const Path fill_root = node_cache_root_ / kNodeCacheFillDirectory;
+  if (NodeCacheDirectoryExists(fill_root)) {
+    for (const auto& entry : fs::directory_iterator(fill_root))
+      filesystem_storage::RemoveStaging(entry.path());
+  }
+  return response;
+}
+
+Response
 Broker::StageRestore(const Request& request, const StorageBackend& source, const TransferEngine& engine,
-      const PublishedArtifact* artifact)
+      const PublishedArtifact* artifact, std::unique_ptr<NodeCacheReader> node_cache_reader)
 {
   const Path restore_root = staging_root_ / kRestoreStagingDirectory;
   const bool direct = request.has_direct_restore();
@@ -844,7 +964,8 @@ Broker::StageRestore(const Request& request, const StorageBackend& source, const
     if (staging_reserved)
       ReleaseStaging(bytes);
     staging_reserved = false;
-    transaction->set_descriptor(RestoreTransactionDescriptor(access.staging_directory, std::move(access.source)));
+    transaction->set_descriptor(RestoreTransactionDescriptor(access.staging_directory, std::move(access.source),
+        std::move(node_cache_reader)));
     transaction->set_state(Transaction::State::STAGED);
   }
   catch (const std::exception& error) {
@@ -1008,14 +1129,11 @@ Broker::Commit(const Request& request)
     try {
       EnsureNodeCacheDirectory(fill->final_directory().parent_path());
       transaction->cancellation().ThrowIfCancelled();
-      filesystem_storage::RenameNoReplace(fill->fill_directory(), fill->final_directory());
+      transaction->RenameStaging(fill->fill_directory(), fill->final_directory());
     }
     catch (const std::exception& error) {
       return Fail(request, NodeCacheFailureCode(error), error.what());
     }
-    // Publication already succeeded. The reaper retries any ownership cleanup.
-    std::error_code cleanup_error;
-    transaction->RemoveStaging(fill->fill_directory(), cleanup_error);
     (void)transaction->TryClearDescriptor();
     transaction->set_state(Transaction::State::COMMITTED);
     return CommitSucceeded(request);

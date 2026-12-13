@@ -172,6 +172,17 @@ message FillNodeCacheRequest
 }
 message FillNodeCacheComplete { uint64 size_bytes = 1; }
 
+// Removes a published copy. An absent copy is already deleted. The transaction
+// ID only names a temporary directory: PageBroker keeps no transaction.
+message DeleteNodeCacheCopyRequest { string content_uid = 1; }
+message DeleteNodeCacheCopyComplete {}
+
+// Cancels active fills and removes temporary node cache directories. PageBroker
+// forgets every fill, also a finished one, and keeps no transaction for the
+// request. A fill that arrives during the cleanup fails with UNAVAILABLE.
+message CleanNodeCacheFillsRequest {}
+message CleanNodeCacheFillsComplete {}
+
 // Captures into a temporary directory beside the destination, which Commit renames into place.
 message PrepareDirectCheckpointRequest
 {
@@ -230,6 +241,8 @@ message Request
     // Storage extensions use 20+; 12-19 are reserved for the CUDA workstream.
     GetArtifactMetadataRequest get_artifact_metadata = 20;
     FillNodeCacheRequest fill_node_cache = 21;
+    DeleteNodeCacheCopyRequest delete_node_cache_copy = 22;
+    CleanNodeCacheFillsRequest clean_node_cache_fills = 23;
   }
 }
 
@@ -299,6 +312,7 @@ message Failure
     // start. Unknown or reaped transactions return TRANSACTION_NOT_FOUND.
     TRANSACTION_EXPIRED = 27;
     NODE_CACHE_SIZE_LIMIT = 28; // The copy does not fit under the cache limit or on disk.
+    NODE_CACHE_COPY_IN_USE = 29; // A live restore reads the copy.
   }
   optional Code code = 1;
   optional string message = 2; // Storage-extension codes: at most 1024 UTF-8 bytes, no credentials or SDK bodies.
@@ -325,6 +339,8 @@ message Response
     Capabilities capabilities = 12;
     GetArtifactMetadataComplete get_artifact_metadata_complete = 20;
     FillNodeCacheComplete fill_node_cache_complete = 21;
+    DeleteNodeCacheCopyComplete delete_node_cache_copy_complete = 22;
+    CleanNodeCacheFillsComplete clean_node_cache_fills_complete = 23;
   }
 }
 
