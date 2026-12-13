@@ -24,6 +24,9 @@ struct DaemonOptions {
   std::filesystem::path model_streamer_config;
   // Node-local directory holding checkpoint copies under artifacts/. Empty: off.
   std::filesystem::path node_cache_root;
+  // Directory holding the filesystem stores served next to an S3 storage
+  // configuration. Empty: none.
+  std::filesystem::path filesystem_store_root;
 };
 
 DaemonOptions ParseDaemonOptions(std::span<const std::string_view> arguments);

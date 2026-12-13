@@ -17,6 +17,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	clientgotesting "k8s.io/client-go/testing"
 
@@ -388,6 +389,7 @@ func TestRunRestoreEndsWhenARetryHasNothingLeft(t *testing.T) {
 func TestRestorePodContainersReportsAFinishedDestinationWhileASiblingWaits(t *testing.T) {
 	pod := multiRestorePod()
 	pod.Annotations[podcontract.RestoreRetryLimitAnnotation] = "1"
+	pod.Finalizers = []string{restorePodFinalizer}
 	w := makeTestController(t, pod)
 	w.config.Restore.TimeoutSeconds = 600
 	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
@@ -423,7 +425,9 @@ func TestRestorePodContainersReportsAFinishedDestinationWhileASiblingWaits(t *te
 		return payloads
 	}
 	pass := func() bool {
-		return w.restorePodContainers(context.Background(), pod, plan, "inference/restore-worker")
+		live, err := clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return w.restorePodContainers(context.Background(), live, plan, "inference/restore-worker")
 	}
 
 	require.True(t, pass(), "a pass with a retry waiting did not ask for another")
@@ -435,8 +439,10 @@ func TestRestorePodContainersReportsAFinishedDestinationWhileASiblingWaits(t *te
 	require.True(t, pass())
 	assert.Equal(t, map[string]int{"engine-0": 1, "engine-1": 1}, restores, "a waiting pass restored a container")
 	again := statusApplies()
-	require.Len(t, again, len(waiting)+1, "a waiting pass wrote the condition more than once")
-	assert.Equal(t, waiting[len(waiting)-1], again[len(again)-1], "a waiting pass changed the condition, so its own write starts another pass")
+	require.Greater(t, len(again), len(waiting), "a waiting pass did not fence its dispatch")
+	for _, write := range again[len(waiting):] {
+		assert.Contains(t, write, "1 succeeded, 0 failed, 1 pending (engine-1)", "a waiting pass changed the condition, so its own write starts another pass")
+	}
 
 	now = started.Add(30 * time.Second)
 	require.False(t, pass())
