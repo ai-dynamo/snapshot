@@ -41,12 +41,15 @@ var ForwardedSignals = []os.Signal{
 // lost, so it is slow.
 const DefaultPollInterval = 5 * time.Second
 
+// ContainerIDArgPrefix is the argument NRI passes to a group proxy before --.
+const ContainerIDArgPrefix = "--container-id="
+
 // Config is what Run needs from the process around it.
 type Config struct {
 	// SentinelDir holds ColdStartFile, RestoreCompleteFile and
 	// RestoreFailedFile. Run creates it when it is missing.
 	SentinelDir string
-	// Args are the proxy's arguments: a "--", then the container's command.
+	// Args hold the optional group container ID, a "--", and the container's command.
 	Args []string
 	// ProcRoot is normally /proc. The restored PID is read relative to it.
 	ProcRoot string
@@ -73,6 +76,12 @@ var (
 // volume mounted at /tmp kept it from an earlier container.
 func Run(cfg Config) int {
 	log := cfg.Log
+	var containerID string
+	if len(cfg.Args) > 0 {
+		if id, ok := strings.CutPrefix(cfg.Args[0], ContainerIDArgPrefix); ok {
+			containerID, cfg.Args = id, cfg.Args[1:]
+		}
+	}
 	// Without the directory the inotify watch fails, and the restore is only
 	// seen at the next poll. The agent creates it if the proxy cannot.
 	if err := mkdirAllFn(cfg.SentinelDir, 0o755); err != nil {
@@ -129,6 +138,10 @@ func Run(cfg Config) int {
 	if err != nil {
 		log.Error(err, "Invalid restore-complete file")
 		return podcontract.RestoreProxyErrorExitCode
+	}
+	if complete.ContainerID != "" && complete.ContainerID != containerID {
+		log.Info("Restore completed for an earlier container; restores are not repeatable")
+		return podcontract.RestoreNotRepeatableExitCode
 	}
 	pid := complete.PID
 	log.Info("Restore complete", "pid", pid, "cmdline", readCmdline(cfg.ProcRoot, pid))
