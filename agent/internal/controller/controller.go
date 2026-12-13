@@ -48,6 +48,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	"github.com/ai-dynamo/snapshot/agent/internal/retrystatus"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 	"github.com/ai-dynamo/snapshot/agent/internal/targetstatus"
@@ -128,6 +129,27 @@ type NodeController struct {
 	// restore destination container the NRI plugin saw start, so a restore
 	// begins before kubelet publishes the container in the Pod status.
 	startedRestoreContainers sync.Map
+
+	// finishedRestoreDestinations holds, per restoreContainerKey, the result of
+	// a destination whose restore ended in an earlier pass, so a pass that
+	// waits on a sibling neither restores nor notifies it again.
+	finishedRestoreDestinations sync.Map
+
+	// runningAttempts holds, per container ID, the context.CancelCauseFunc of
+	// a restore attempt running in that container.
+	runningAttempts sync.Map
+
+	// restoreAttemptRecords holds, per restoreContainerKey, the
+	// types.ContainerRetryStatus that records the attempts of a
+	// destination whose restore allows retries, and attemptSeeds, per Pod UID,
+	// the *attemptSeed that copied the Pod's stored retry status in. A record
+	// goes with the Pod, so a new Pod starts a new restore.
+	restoreAttemptRecords sync.Map
+	attemptSeeds          sync.Map
+	// retryStatusQueue holds the Pods whose stored retry status lags their
+	// records, and retryStatusStore keeps that status.
+	retryStatusQueue workqueue.TypedRateLimitingInterface[retrystatus.PodRef]
+	retryStatusStore retryStatusStore
 
 	// stores reads the SnapshotStore informer initialized in Run.
 	stores  snapshotstore.Source
@@ -333,6 +355,8 @@ func newDefaultController(
 			captureLimiter,
 			workqueue.TypedRateLimitingQueueConfig[string]{Name: "capture-contents"},
 		),
+		retryStatusQueue: newRetryStatusQueue(retryStatusRetryDelay),
+		retryStatusStore: retrystatus.NewAnnotationStore(clientset, restoreStatusFieldManager),
 
 		restoreFn:                 executor.Restore,
 		writeRestoreSentinelFn:    snapshotruntime.WriteRestoreSentinel,
@@ -395,6 +419,7 @@ func (w *NodeController) Run(ctx context.Context) error {
 	defer cancel()
 	defer w.restoreQueue.ShutDown()
 	defer w.captureQueue.ShutDown()
+	defer w.retryStatusQueue.ShutDown()
 	// Seed the agent logger onto ctx so the capture path resolves it via log.FromContext.
 	ctx = logr.NewContext(ctx, w.log)
 	w.log.Info("Starting snapshot node controller",
@@ -523,10 +548,12 @@ func (w *NodeController) Run(ctx context.Context) error {
 
 	go w.runRestoreQueue(ctx)
 	go w.runCaptureQueue(ctx)
+	go w.runRetryStatusQueue(ctx)
 	w.log.Info("PodSnapshot node controller started and caches synced")
 	<-ctx.Done()
 	w.restoreQueue.ShutDown()
 	w.captureQueue.ShutDown()
+	w.retryStatusQueue.ShutDown()
 	return nil
 }
 
@@ -570,10 +597,19 @@ func (w *NodeController) forgetRestorePod(obj interface{}) {
 		w.groupRestore.forgetGroupTarget(pod.UID)
 	}
 	w.restoresWithoutStore.Delete(string(pod.UID))
-	prefix := string(pod.UID) + "/"
-	w.startedRestoreContainers.Range(func(key, _ any) bool {
+	forgetPodContainers(&w.startedRestoreContainers, pod.UID)
+	forgetPodContainers(&w.finishedRestoreDestinations, pod.UID)
+	forgetPodContainers(&w.restoreAttemptRecords, pod.UID)
+	w.attemptSeeds.Delete(pod.UID)
+	w.retryStatusStore.Forget(pod.UID)
+}
+
+// forgetPodContainers deletes every restoreContainerKey of one Pod.
+func forgetPodContainers(containers *sync.Map, uid ktypes.UID) {
+	prefix := string(uid) + "/"
+	containers.Range(func(key, _ any) bool {
 		if strings.HasPrefix(key.(string), prefix) {
-			w.startedRestoreContainers.Delete(key)
+			containers.Delete(key)
 		}
 		return true
 	})
@@ -592,9 +628,13 @@ func (w *NodeController) RestoreContainerStarted(pod ktypes.NamespacedName, uid 
 // RestoreContainerStopped forgets a reported destination container that has
 // stopped, unless a later container already replaced the report. A restore
 // into it would fail the Pod's restore instead of waiting for the container
-// kubelet starts next.
+// kubelet starts next. An attempt running in the container ends.
 func (w *NodeController) RestoreContainerStopped(uid ktypes.UID, container, containerID string) {
 	w.startedRestoreContainers.CompareAndDelete(restoreContainerKey(uid, container), containerID)
+	if cancel, ok := w.runningAttempts.Load(containerID); ok {
+		w.log.Info("Ending the restore attempt, since its container stopped", "container", container, "container_id", containerID)
+		cancel.(context.CancelCauseFunc)(errContainerStopped)
+	}
 }
 
 func restoreContainerKey(uid ktypes.UID, container string) string {
@@ -714,6 +754,7 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		// The skip request is the way back for a pod the gates turned down, so
 		// it has to clear the in-process marker as well as the condition below.
 		w.handledRestores.Delete(string(pod.UID))
+		forgetPodContainers(&w.finishedRestoreDestinations, pod.UID)
 	} else if w.restoreHandled(pod) {
 		requeue = w.removeRestoreFinalizerWithEvent(ctx, pod)
 		return
@@ -1002,11 +1043,18 @@ func restoreSourceMessage(artifact *restoreArtifact) string {
 // Pod status; they report one result each and this coordinator publishes the
 // aggregate outcome.
 func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.Pod, plan *restorePlan, podKey string) bool {
-	// Read the incoming state before persisting this pass. On agent restart,
-	// RestoreInProgress makes each worker check its completion sentinel before
+	// Read the incoming state before persisting this pass. RestoreInProgress
+	// means an earlier pass started the restore: the agent restarted during it,
+	// or a retry is due. Each worker then checks its completion sentinel before
 	// considering a CRIU replay.
-	recovering := restoreInProgress(pod)
+	restoreStarted := restoreInProgress(pod)
 	message := fmt.Sprintf("Restoring %d destination container(s) from PodSnapshot %s", len(plan.mappings), plan.artifact.SnapshotName)
+	// Every Pod update starts a pass, so a pass that only waits must leave the
+	// condition as the last one wrote it. Rewriting it unchanged still fences
+	// the dispatch below.
+	if restoreStarted {
+		message = findRestoredCondition(pod).Message
+	}
 	written, err := w.applyFencedRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress, message)
 	switch {
 	case apierrors.IsNotFound(err):
@@ -1024,7 +1072,7 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 		return true
 	}
 	pod = written
-	if !recovering {
+	if !restoreStarted {
 		warnControlVolumeOnDisk(ctx, w.clientset, w.log, pod)
 	}
 
@@ -1038,7 +1086,7 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 			results[i] = restoreResult{destination: destination, state: restoreResultFailed,
 				reason: "agent panicked restoring this container"}
 			defer recoverPanic(w.log, "restore destination", nil, "pod", podKey, "destination", destination)
-			results[i] = w.restoreDestination(ctx, pod, plan, destination, podKey, recovering)
+			results[i] = w.restoreDestination(ctx, pod, plan, destination, podKey, restoreStarted)
 		})
 	}
 	workers.Wait()
@@ -1205,12 +1253,31 @@ func (t restoreTally) progressMessage(snapshotName string) string {
 
 // restoreDestination resolves and restores one destination independently of
 // its siblings, returning only its worker-local outcome to the coordinator.
+// A destination that ended in an earlier pass reports the same outcome.
 func (w *NodeController) restoreDestination(
 	ctx context.Context,
 	pod *corev1.Pod,
 	plan *restorePlan,
 	destination, podKey string,
-	recovering bool,
+	restoreStarted bool,
+) restoreResult {
+	key := restoreContainerKey(pod.UID, destination)
+	if finished, ok := w.finishedRestoreDestinations.Load(key); ok {
+		return finished.(restoreResult)
+	}
+	result := w.restoreDestinationOnce(ctx, pod, plan, destination, podKey, restoreStarted)
+	if result.state != restoreResultPending {
+		w.finishedRestoreDestinations.Store(key, result)
+	}
+	return result
+}
+
+func (w *NodeController) restoreDestinationOnce(
+	ctx context.Context,
+	pod *corev1.Pod,
+	plan *restorePlan,
+	destination, podKey string,
+	restoreStarted bool,
 ) restoreResult {
 	artifact := plan.artifact
 	result := restoreResult{destination: destination, state: restoreResultPending}
@@ -1221,16 +1288,10 @@ func (w *NodeController) restoreDestination(
 
 	startedAt := time.Now()
 	log := w.log.WithValues("pod", podKey, "snapshot", artifact.SnapshotName, "destination", destination)
-	log.Info("Restore target detected, triggering external restore",
-		"content_uid", artifact.ContentUID,
-		"source_container", artifact.SourceContainerName,
-		"container_id", containerID,
-	)
-	emitPodEvent(ctx, w.clientset, log, pod, snapshotEventComponent, corev1.EventTypeNormal, restoreRequestedReason, fmt.Sprintf("Restore requested from PodSnapshot %s for destination %s", artifact.SnapshotName, destination))
 
-	if err := w.runRestore(ctx, pod, plan, destination, containerID, startedAt, recovering); err != nil {
-		if errors.Is(err, errRestoreInterrupted) {
-			// Not an outcome: the next agent resumes the post-restore action.
+	if err := w.runRestore(ctx, pod, plan, destination, containerID, startedAt, restoreStarted); err != nil {
+		if errors.Is(err, errRestoreInterrupted) || errors.Is(err, errRetryScheduled) {
+			// Not an outcome: a later pass, or the next agent, carries it on.
 			return result
 		}
 		var incompatible *compat.IncompatibleError
@@ -1318,13 +1379,13 @@ func (w *NodeController) resolveRestoreContainerID(ctx context.Context, pod *cor
 //     same deadline. The restore preflight already checked its settings;
 //     nothing checks its file before step 2, so the release is not delayed.
 //     A failure here also fails the restore and kills the container.
-func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *restorePlan, destination, containerID string, startedAt time.Time, recovering bool) (retErr error) {
+func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *restorePlan, destination, containerID string, startedAt time.Time, restoreStarted bool) (retErr error) {
 	op := w.newRestoreOperation(pod, plan, destination, containerID, startedAt)
 	// Without this the placeholder keeps waiting for a restore that panicked.
 	defer recoverPanic(op.log, "restore", func(err error) {
 		retErr = op.failRestore(ctx, err)
 	}, "destination", destination)
-	if recovering {
+	if restoreStarted {
 		completed, err := op.recoverCompletedRestore(ctx)
 		if err != nil {
 			return err
@@ -1334,32 +1395,46 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 		}
 	}
 
+	record, err := op.startAttempt(ctx)
+	if errors.Is(err, errRetryScheduled) {
+		return err
+	}
+	if err != nil {
+		return op.failRestore(ctx, err)
+	}
+	op.announceAttempt(ctx, record)
+
 	// Emitted only here, so a recovered restore that never reruns stays silent.
 	if source := restoreSourceMessage(plan.artifact); source != "" {
 		op.log.Info("Restore source selected", "source", source)
 		emitPodEvent(ctx, w.clientset, op.log, pod, snapshotEventComponent, corev1.EventTypeNormal, restoreSourceSelectedReason, source)
 	}
 
-	// One deadline covers the restore and its post-restore action.
+	// One deadline covers every attempt and the post-restore action.
 	restoreCtx := ctx
-	if timeout := w.config.Restore.RestoreTimeout(); timeout > 0 {
+	if !record.Deadline.IsZero() {
 		var cancel context.CancelFunc
-		restoreCtx, cancel = context.WithTimeout(ctx, timeout)
+		restoreCtx, cancel = context.WithDeadline(ctx, record.Deadline)
 		defer cancel()
 	}
 
-	restored, err := op.executeRestore(restoreCtx)
+	attemptCtx, endAttempt := op.watchContainer(restoreCtx, record)
+	restored, err := op.executeRestore(attemptCtx)
+	containerStopped := endAttempt()
 	if err != nil {
 		var incompatible *compat.IncompatibleError
 		if errors.As(err, &incompatible) {
 			// The placeholder is left running: killing it restarts the container
 			// straight back into the same refusal.
+			if record.RetryLimit > 0 {
+				op.forgetAttempts()
+			}
 			return incompatible
 		}
 
 		var cleanupErr *executor.RestoreCleanupError
 		if !errors.As(err, &cleanupErr) {
-			return op.failRestore(ctx, err)
+			return op.attemptFailed(ctx, restoreCtx, record, err, containerStopped)
 		}
 		logWithStep(op.log, err).Error(cleanupErr, "Restore completed with cleanup errors")
 		emitPodEvent(ctx, w.clientset, op.log, pod, snapshotEventComponent, corev1.EventTypeWarning, "RestoreCleanupFailed", cleanupErr.Error())
@@ -1472,23 +1547,11 @@ func (op *restoreOperation) failRestore(ctx context.Context, restoreErr error) e
 	placeholderHostPID, _, err := w.runtime.ResolveContainer(ctx, op.containerID)
 	if err != nil {
 		// Nothing can be killed, so the marker is the only way the container's
-		// proxy learns that no restore is coming. With no process in the
-		// container to write through, it goes through the node's path of the
-		// control volume. kubelet names that path after the Pod's UID on the
-		// node, which in a vCluster differs from this Pod's; the runtime knows
-		// it while the container exists.
-		podUID := string(op.pod.UID)
-		if nodeUID, uidErr := w.runtime.ResolveContainerPodUID(ctx, op.containerID); uidErr == nil {
-			podUID = nodeUID
-		} else {
-			op.log.V(1).Info("Cannot read the Pod's UID on the node; using its own", "error", uidErr.Error())
-		}
-		if markErr := w.writePodControlSentinelFn(podUID, op.destination, podcontract.RestoreFailedFile, restoreFailedSentinelContents); markErr != nil {
-			op.log.Error(markErr, "Failed to write restore-failed sentinel through the host path")
-		}
+		// proxy learns that no restore is coming.
+		op.markRestoreFailedThroughNode(ctx)
 		return errors.Join(restoreErr, fmt.Errorf("placeholder PID could not be resolved after restore failure: %w", err))
 	}
-	op.markRestoreFailed(placeholderHostPID)
+	op.markRestoreFailed(ctx, placeholderHostPID)
 	if err := op.killPlaceholder(placeholderHostPID, "restore failed"); err != nil {
 		return errors.Join(restoreErr, fmt.Errorf("placeholder could not be killed after restore failure: %w", err))
 	}
@@ -1503,7 +1566,7 @@ func (op *restoreOperation) completeRestore(ctx context.Context, restored execut
 	contents := podcontract.FormatRestoreComplete(podcontract.RestoreComplete{PID: restored.RestoredPID})
 	if err := w.writeRestoreSentinelFn(placeholderHostPID, podcontract.RestoreCompleteFile, contents); err != nil {
 		op.log.Error(err, "Failed to write restore-complete sentinel")
-		op.markRestoreFailed(placeholderHostPID)
+		op.markRestoreFailed(ctx, placeholderHostPID)
 		if killErr := op.killPlaceholder(placeholderHostPID, "restore sentinel failed"); killErr != nil {
 			return errors.Join(fmt.Errorf("failed to write restore-complete sentinel: %w", err), fmt.Errorf("placeholder could not be killed: %w", killErr))
 		}
@@ -1516,9 +1579,31 @@ func (op *restoreOperation) completeRestore(ctx context.Context, restored execut
 // the placeholder, so the restore proxy stops waiting for a restore that will
 // not come even when the kill does not land. It is best effort: the kill must
 // happen whether or not the marker was written.
-func (op *restoreOperation) markRestoreFailed(placeholderHostPID int) {
+//
+// A failed attempt may already have stopped the container, so the PID the
+// runtime just reported can be gone. The marker then goes through the node.
+func (op *restoreOperation) markRestoreFailed(ctx context.Context, placeholderHostPID int) {
 	if err := op.controller.writeRestoreSentinelFn(placeholderHostPID, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
-		op.log.Error(err, "Failed to write restore-failed sentinel")
+		op.log.Error(err, "Failed to write restore-failed sentinel through the container; trying the host path")
+		op.markRestoreFailedThroughNode(ctx)
+	}
+}
+
+// markRestoreFailedThroughNode writes the restore-failed sentinel for a
+// container with no process to write through, using the node's path of the
+// control volume. kubelet names that path after the Pod's UID on the node,
+// which in a vCluster differs from this Pod's; the runtime knows it while the
+// container exists.
+func (op *restoreOperation) markRestoreFailedThroughNode(ctx context.Context) {
+	w := op.controller
+	podUID := string(op.pod.UID)
+	if nodeUID, uidErr := w.runtime.ResolveContainerPodUID(ctx, op.containerID); uidErr == nil {
+		podUID = nodeUID
+	} else {
+		op.log.V(1).Info("Cannot read the Pod's UID on the node; using its own", "error", uidErr.Error())
+	}
+	if markErr := w.writePodControlSentinelFn(podUID, op.destination, podcontract.RestoreFailedFile, restoreFailedSentinelContents); markErr != nil {
+		op.log.Error(markErr, "Failed to write restore-failed sentinel through the host path")
 	}
 }
 
