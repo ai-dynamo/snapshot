@@ -934,6 +934,13 @@ MANIFEST = "manifest.yaml"
 REPAIRED_RETRY_LIMIT = 3
 
 
+def manifest_read_step(content: dict) -> str:
+    # PageBroker reads the manifest of a store-bound artifact while it resolves it.
+    if content["spec"].get("storage"):
+        return "resolving checkpoint artifact"
+    return "reading checkpoint manifest"
+
+
 @pytest.mark.snapshot_success
 @pytest.mark.gpu
 def test_restore_retries_in_place_once_the_checkpoint_is_repaired(
@@ -999,10 +1006,11 @@ def restore_retries_once_the_checkpoint_is_repaired(
 
         failed = restore_event_messages(config.namespace, run.restore_pod, "RestoreAttemptFailed")
         assert 1 <= len(failed) <= REPAIRED_RETRY_LIMIT, failed
+        step = manifest_read_step(content)
         for attempt, message in enumerate(failed, start=1):
             assert re.fullmatch(
                 f"Attempt {attempt} of {REPAIRED_RETRY_LIMIT + 1} for destination {snap.CONTAINER} "
-                r"failed: while reading checkpoint manifest: .+; retrying in place in \S+",
+                rf"failed: while {re.escape(step)}: .+; retrying in place in \S+",
                 message,
                 re.DOTALL,
             ), failed
@@ -1013,7 +1021,7 @@ def restore_retries_once_the_checkpoint_is_repaired(
             run.restore_pod,
             attempt=len(failed) + 1,
             retry_limit=REPAIRED_RETRY_LIMIT,
-            step="reading checkpoint manifest",
+            step=step,
         )
         reasons = restore_event_reasons(config.namespace, run.restore_pod)
         assert {"RestoreRequested", "RestoreSucceeded"} <= reasons
@@ -1063,7 +1071,7 @@ def test_restore_from_an_unreadable_manifest_ends_once_its_retries_run_out(
             run.restore_pod,
             attempt=2,
             retry_limit=1,
-            step="reading checkpoint manifest",
+            step=manifest_read_step(content),
         )
 
         # Running out of retries is still a failure of the pod, not of the
