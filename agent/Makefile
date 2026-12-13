@@ -6,7 +6,7 @@ include $(REPO_HACK_DIR)/tools.mk
 
 .DEFAULT_GOAL := build
 
-.PHONY: build go-build cuinterpose-build cuinterpose-test cuda-checkpoint-helper test test-go test-pagebroker tidy lint fmt pagebroker-generate pagebroker-check-generated
+.PHONY: build go-build cuinterpose-build cuinterpose-test cuda-checkpoint-helper test test-go test-integration test-pagebroker tidy lint fmt pagebroker-generate pagebroker-check-generated
 
 PROTOC_GEN_GO := $(TOOLS_BIN_DIR)/protoc-gen-go
 CUDA_ROOT ?= /usr/local/cuda
@@ -35,6 +35,16 @@ test: test-go
 
 test-go:
 	go test ./...
+
+# The status writer's API-server tests also run on macOS. The controller's
+# integration tests compile against the Linux container runtime.
+integration_packages := ./internal/targetstatus/...
+ifeq ($(shell uname -s),Linux)
+integration_packages += ./internal/controller/...
+endif
+test-integration: $(SETUP_ENVTEST)
+	KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) -p path)" \
+	  go test -tags=integration $(integration_packages)
 
 # Run the PageBroker CPU tests with the PageBroker image's build dependencies.
 test-pagebroker:

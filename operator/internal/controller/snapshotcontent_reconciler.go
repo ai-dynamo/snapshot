@@ -33,12 +33,17 @@ func reconcileSnapshotContent(ctx context.Context, kubeClient client.Client, que
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if content.DeletionTimestamp.IsZero() {
-		if controllerutil.ContainsFinalizer(content, maintenance.PodSnapshotContentArtifactCleanupFinalizer) {
-			return ctrl.Result{}, nil
+		if !controllerutil.ContainsFinalizer(content, maintenance.PodSnapshotContentArtifactCleanupFinalizer) {
+			before := content.DeepCopy()
+			controllerutil.AddFinalizer(content, maintenance.PodSnapshotContentArtifactCleanupFinalizer)
+			if err := kubeClient.Patch(ctx, content, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
-		before := content.DeepCopy()
-		controllerutil.AddFinalizer(content, maintenance.PodSnapshotContentArtifactCleanupFinalizer)
-		return ctrl.Result{}, kubeClient.Patch(ctx, content, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+		// The directory of the content gets its `.origin` before any publication,
+		// and content that was bound before this release gets it here.
+		queue.EnqueueEnsureOrigin(content.Name, content.UID)
+		return ctrl.Result{}, nil
 	}
 	if !controllerutil.ContainsFinalizer(content, maintenance.PodSnapshotContentArtifactCleanupFinalizer) {
 		return ctrl.Result{}, nil
