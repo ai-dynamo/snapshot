@@ -209,6 +209,11 @@ restored in, in the `nvidia.com/restore-container-ids` annotation. After an
 agent restart, the agent reads it to find the containers that started again.
 Do not set or change it.
 
+A restore again reads the same `PodSnapshot` and its `PodSnapshotContent`. If
+either was deleted, the restore fails and is not tried again. A destination
+container with a volume at `/tmp` is not restored again. Its next container
+finds the earlier result on the volume, and exits with code 112.
+
 ## Cold start
 
 The agent can ask the proxy to give up on the restore and run the container's

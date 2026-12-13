@@ -319,6 +319,9 @@ commit-level history for each release is on its
   `restartPolicy: Never`. A file `postRestore` action must write in the
   container's own filesystem, not on a volume. See
   [Restoring Again](docs/reference/restore-pod-contract.md#restoring-again).
+  When a container of a Pod restored before the upgrade starts again, the
+  restore fails with a message that says to delete the Pod. See
+  [Supported Upgrades](docs/operate/upgrade.md#supported-upgrades).
 
 ### Fixed
 
