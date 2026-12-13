@@ -43,7 +43,7 @@ jobs:
       - run: make -C agent cuinterpose-test TEST_IMAGE="$SNAPSHOT_CUINTERPOSE_TEST_IMAGE"
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
           cache: true
           cache-dependency-path: |
             **/go.sum
@@ -51,6 +51,16 @@ jobs:
       - name: Check generated installer against the image payload
         working-directory: operator
         run: go test ./internal/protocol -run '^TestCuInterposeInstallerImage' -count=1 -v
+      - name: Check group restore completion after a FABRIC import
+        env:
+          SNAPSHOT_CUINTERPOSE_TEST_DIR: ${{ runner.temp }}/cuinterpose-relay
+        shell: bash
+        run: |
+          mkdir -p "$SNAPSHOT_CUINTERPOSE_TEST_DIR"
+          docker run --rm --network=none "$SNAPSHOT_CUINTERPOSE_TEST_IMAGE" \
+            tar -C /cuinterpose/build -cf - cuinterpose-coordinator fabric_participant |
+            tar -C "$SNAPSHOT_CUINTERPOSE_TEST_DIR" -xf -
+          go test -count=1 -run '^(TestFabricImportControlsGroupRestoreCompletion|TestFabricImportControlsGroupWorkerRelease)$' ./agent/internal/controller
 
   test:
     runs-on: ubuntu-24.04
@@ -58,7 +68,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
           cache: true
           cache-dependency-path: |
             **/go.sum
@@ -78,7 +88,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
           cache: true
           cache-dependency-path: |
             **/go.sum
@@ -91,7 +101,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
           cache: true
           cache-dependency-path: |
             **/go.sum
@@ -136,6 +146,7 @@ jobs:
             e2e/tests/test_setup_chart_command.py \
             e2e/tests/test_setup_helm_overrides.py \
             e2e/tests/test_setup_image_digests.py \
+            e2e/tests/test_store_helpers.py \
             e2e/tests/test_upgrade_e2e_gate.py \
             e2e/tests/test_upgrade_harness.py \
             e2e/tests/test_workload_node_targeting.py \
