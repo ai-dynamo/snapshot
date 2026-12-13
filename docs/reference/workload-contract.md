@@ -201,7 +201,9 @@ A workload that uses them:
   application is never notified. A file on a volume, such as an `emptyDir`,
   stays there for the next restore. A container that starts again gets a new
   filesystem with no file, and the checkpoint leaves the file out of the
-  snapshot.
+  snapshot. A container whose file is on a volume is not restored again when it
+  starts again, and exits with code 112. See
+  [Restoring Again](restore-pod-contract.md#restoring-again).
 - **MUST** answer HTTP on all of the container's addresses, not only the source
   Pod's IP: requests go to the Pod IP, which changes on restore. A NetworkPolicy
   must let the node agent reach the port.

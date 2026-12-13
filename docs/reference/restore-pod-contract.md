@@ -214,6 +214,18 @@ either was deleted, the restore fails and is not tried again. A destination
 container with a volume at `/tmp` is not restored again. Its next container
 finds the earlier result on the volume, and exits with code 112.
 
+A destination container whose `lifecycle.postRestore` file is on a volume, such
+as an `emptyDir`, is not restored again. The volume keeps the file from the
+earlier restore, and the restored process would resume before its restore ends.
+The agent writes `restore-failed` in each new container of that destination,
+which then exits with code 112. The agent sets `nvidia.com/Restored` to `False`
+with a message that names the file. The reason is `RestoreFailed`, or
+`RestorePartiallySucceeded` when another destination is restored again. The
+agent compares the file's path with the container's volume mounts, and does not
+follow a link from the container's filesystem to a volume. To restore such a
+container again, put the file in the container's own filesystem. See
+[Lifecycle Hooks](workload-contract.md#lifecycle-hooks).
+
 ## Cold start
 
 The agent can ask the proxy to give up on the restore and run the container's
@@ -233,10 +245,11 @@ nothing.
 
 The proxy reserves these exit codes:
 
-- 112 (`RestoreNotRepeatableExitCode`): the restore failed, or the proxy found
-  a restore sentinel in `/tmp/snapshot-restore` when it started. A sentinel
-  is there at start only when a volume mounted at `/tmp` kept it from an
-  earlier container.
+- 112 (`RestoreNotRepeatableExitCode`): the restore failed, the agent did not
+  restore the container again ([Restoring Again](#restoring-again)), or the
+  proxy found a restore sentinel in `/tmp/snapshot-restore` when it started. A
+  sentinel is there at start only when a volume mounted at `/tmp` kept it from
+  an earlier container.
 - 113 (`RestoreProxyErrorExitCode`): the proxy could not follow the restored
   process. On a cold start: there was no command after the `--`, or the proxy
   could not remove the `cold-start` file.
