@@ -195,28 +195,30 @@ func TestFindWhiteoutFiles(t *testing.T) {
 		want  []string
 	}{
 		{
-			name: "top-level whiteout",
+			name: "top-level .wh. file is an ordinary file",
 			setup: func(t *testing.T, dir string) {
 				t.Helper()
 				if err := os.WriteFile(filepath.Join(dir, ".wh.somefile"), nil, 0644); err != nil {
-					t.Fatalf("write whiteout: %v", err)
+					t.Fatalf("write .wh. file: %v", err)
 				}
 			},
-			want: []string{"somefile"},
+			want: nil,
 		},
 		{
-			name: "nested whiteout returns relative path",
+			name: "bare .wh. file does not delete its directory",
 			setup: func(t *testing.T, dir string) {
 				t.Helper()
-				sub := filepath.Join(dir, "subdir")
-				if err := os.MkdirAll(sub, 0755); err != nil {
-					t.Fatalf("mkdir subdir: %v", err)
+				app := filepath.Join(dir, "app")
+				if err := os.MkdirAll(app, 0755); err != nil {
+					t.Fatalf("mkdir app: %v", err)
 				}
-				if err := os.WriteFile(filepath.Join(sub, ".wh.nested"), nil, 0644); err != nil {
-					t.Fatalf("write nested whiteout: %v", err)
+				for _, name := range []string{".wh.", "keep"} {
+					if err := os.WriteFile(filepath.Join(app, name), nil, 0644); err != nil {
+						t.Fatalf("write %s: %v", name, err)
+					}
 				}
 			},
-			want: []string{"subdir/nested"},
+			want: nil,
 		},
 		{
 			name: "no whiteouts returns empty",
@@ -573,31 +575,22 @@ func TestApplyRootfsDiff(t *testing.T) {
 }
 
 func TestCaptureDeletedFiles(t *testing.T) {
-	t.Run("dir with whiteouts writes JSON and returns true", func(t *testing.T) {
+	t.Run(".wh. file in the upperdir is not captured", func(t *testing.T) {
 		upperDir := t.TempDir()
 		checkpointDir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(upperDir, ".wh.removed"), nil, 0644); err != nil {
-			t.Fatalf("write whiteout: %v", err)
+			t.Fatalf("write .wh. file: %v", err)
 		}
 
 		found, err := CaptureDeletedFiles(upperDir, checkpointDir)
 		if err != nil {
 			t.Fatalf("CaptureDeletedFiles: %v", err)
 		}
-		if !found {
-			t.Fatal("expected found=true")
+		if found {
+			t.Fatal("expected found=false")
 		}
-
-		data, err := os.ReadFile(filepath.Join(checkpointDir, deletedFilesFilename))
-		if err != nil {
-			t.Fatalf("read deleted-files.json: %v", err)
-		}
-		var files []string
-		if err := json.Unmarshal(data, &files); err != nil {
-			t.Fatalf("unmarshal: %v", err)
-		}
-		if len(files) != 1 || files[0] != "removed" {
-			t.Errorf("got %v, want [removed]", files)
+		if _, err := os.Stat(filepath.Join(checkpointDir, deletedFilesFilename)); !os.IsNotExist(err) {
+			t.Error("deleted-files.json should not exist")
 		}
 	})
 
@@ -658,6 +651,59 @@ func TestApplyDeletedFiles(t *testing.T) {
 
 		if _, err := os.Stat(filepath.Join(targetRoot, "old-cache")); !os.IsNotExist(err) {
 			t.Error("old-cache should have been deleted")
+		}
+	})
+
+	t.Run("deletes listed files when the target root is /", func(t *testing.T) {
+		checkpointDir := t.TempDir()
+		dir := t.TempDir()
+
+		file := filepath.Join(dir, "stale.lock")
+		if err := os.WriteFile(file, []byte("data"), 0644); err != nil {
+			t.Fatalf("write target file: %v", err)
+		}
+
+		// Entries are relative to the target root, as nsrestore passes "/".
+		data, err := json.Marshal([]string{strings.TrimPrefix(file, "/")})
+		if err != nil {
+			t.Fatalf("marshal deleted files: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(checkpointDir, deletedFilesFilename), data, 0644); err != nil {
+			t.Fatalf("write deleted-files.json: %v", err)
+		}
+
+		if err := ApplyDeletedFiles(checkpointDir, "/", log); err != nil {
+			t.Fatalf("ApplyDeletedFiles: %v", err)
+		}
+
+		if _, err := os.Lstat(file); !os.IsNotExist(err) {
+			t.Error("stale.lock should have been deleted")
+		}
+	})
+
+	t.Run("deletes a listed symlink whose target is missing", func(t *testing.T) {
+		checkpointDir := t.TempDir()
+		targetRoot := t.TempDir()
+
+		link := filepath.Join(targetRoot, "current")
+		if err := os.Symlink(filepath.Join(targetRoot, "gone"), link); err != nil {
+			t.Fatalf("create symlink: %v", err)
+		}
+
+		data, err := json.Marshal([]string{"current"})
+		if err != nil {
+			t.Fatalf("marshal deleted files: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(checkpointDir, deletedFilesFilename), data, 0644); err != nil {
+			t.Fatalf("write deleted-files.json: %v", err)
+		}
+
+		if err := ApplyDeletedFiles(checkpointDir, targetRoot, log); err != nil {
+			t.Fatalf("ApplyDeletedFiles: %v", err)
+		}
+
+		if _, err := os.Lstat(link); !os.IsNotExist(err) {
+			t.Error("dangling symlink should have been deleted")
 		}
 	})
 

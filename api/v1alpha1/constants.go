@@ -15,6 +15,10 @@ const (
 	// object so the per-node agent's cache can label-select work for its node.
 	SnapshotNodeLabel = "nvidia.com/snapshot-node"
 
+	// SnapshotStoreLabel names the SnapshotStore a
+	// PodSnapshotContent was bound through. It is for queries only.
+	SnapshotStoreLabel = "nvidia.com/snapshot-store"
+
 	CheckpointVolumeName = "checkpoint-storage"
 
 	// MaxCheckpointRetryLimit bounds every way a retry limit is asked for: the
@@ -39,6 +43,10 @@ const (
 	// their attempts. Match spec.snapshotRef.uid to select one snapshot.
 	// The recorded Pod UIDs identify the exact Pods.
 	PodGroupSnapshotLabel = "nvidia.com/podgroupsnapshot"
+
+	// SnapshotSourceCleanupFinalizer keeps a member work order until the node
+	// agent settles its recorded source container.
+	SnapshotSourceCleanupFinalizer = "nvidia.com/snapshot-source-cleanup"
 
 	// PodGroupInUseFinalizer keeps a group resource, of either kind, while its
 	// own attempt runs, and a PodGroupSnapshot, with the snapshots of its
