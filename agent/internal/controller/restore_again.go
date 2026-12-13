@@ -83,7 +83,13 @@ func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev
 	}
 	record, _ := w.restoreRecord(pod)
 	message := fmt.Sprintf("Restoring again: container(s) %s started after the restore ended", strings.Join(restarted, ", "))
-	if err := w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress, message); err != nil {
+	_, err = w.applyFencedRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress, message)
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil
+	case isLostRestoreFence(err):
+		return err
+	case err != nil:
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
 		return err
 	}
