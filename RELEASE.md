@@ -82,7 +82,9 @@ has landed there since.
    release.
 2. On the release branch, run `make changelog VERSION=X.Y.Z`. It moves the
    [changelog entries](changelog.d/README.md) into a new `X.Y.Z` section of
-   `CHANGELOG.md`. Open a pull request with the result and merge it.
+   `CHANGELOG.md`. Open a pull request with the result and merge it. Merge no
+   other pull request into the release branch until it merges. If one merges
+   first, close the changelog pull request and do this step again.
 3. Publish a [GitHub Release](https://github.com/ai-dynamo/snapshot/releases/new)
    with a new tag `vX.Y.Z`, and write user-facing release notes (see below).
    Target the commit that merged the changelog pull request, not the tip of
