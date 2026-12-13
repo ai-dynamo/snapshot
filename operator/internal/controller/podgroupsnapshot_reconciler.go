@@ -576,7 +576,7 @@ func renderMemberPodSnapshot(
 	group *snapshotv1alpha1.PodGroupSnapshot, rank int, record *snapshotv1alpha1.PodGroupSnapshotContent, uid types.UID,
 ) *snapshotv1alpha1.PodSnapshot {
 	member := &group.Spec.Members[rank]
-	source := member.Source.PodRef
+	source := *member.Source.PodRef
 	source.UID = uid
 	var podLabels, annotations map[string]string
 	var containers []snapshotv1alpha1.ContainerSnapshotConfig
@@ -625,7 +625,8 @@ func checkpointMemberMatches(group *snapshotv1alpha1.PodGroupSnapshot, member *s
 ) bool {
 	return snap != nil && metav1.IsControlledBy(snap, group) && snap.Spec.PodGroup != nil &&
 		snap.Spec.PodGroup.ObjectIdentity == binding && snap.Spec.PodGroup.MemberID == member.ID &&
-		snapshotv1alpha1.PodGroupMemberSourceMatches(member.Source.PodRef, source, snap.Spec.Source.PodRef)
+		snap.Spec.Source.PodRef != nil &&
+		snapshotv1alpha1.PodGroupMemberSourceMatches(*member.Source.PodRef, source, *snap.Spec.Source.PodRef)
 }
 
 // groupContentName uses the request's UID so requests that share a name have

@@ -134,7 +134,7 @@ func checkpointGroup(t *testing.T, cl client.Client, name string) (*v1alpha1.Pod
 		pod := groupFlowPod(name + "-source-" + id)
 		require.NoError(t, cl.Create(t.Context(), pod))
 		group.Spec.Members = append(group.Spec.Members, v1alpha1.PodGroupSnapshotMember{
-			ID: id, Source: v1alpha1.PodSnapshotSource{PodRef: v1alpha1.PodReference{
+			ID: id, Source: v1alpha1.PodSnapshotSource{PodRef: &v1alpha1.PodReference{
 				Name: pod.Name, UID: pod.UID, Containers: []string{"main"},
 			}},
 		})
@@ -164,8 +164,8 @@ func checkpointGroup(t *testing.T, cl client.Client, name string) (*v1alpha1.Pod
 		content := &v1alpha1.PodSnapshotContent{
 			ObjectMeta: metav1.ObjectMeta{Name: group.Name + "-member-" + member.ID},
 			Spec: v1alpha1.PodSnapshotContentSpec{
-				PodSnapshotRef: v1alpha1.PodSnapshotReference{Namespace: snap.Namespace, Name: snap.Name, UID: snap.UID},
-				Source:         v1alpha1.PodSnapshotContentSource{PodRef: snap.Spec.Source.PodRef, NodeName: groupFlowNode},
+				PodSnapshotRef: &v1alpha1.PodSnapshotReference{Namespace: snap.Namespace, Name: snap.Name, UID: snap.UID},
+				Source:         &v1alpha1.PodSnapshotContentSource{PodRef: *snap.Spec.Source.PodRef, NodeName: groupFlowNode},
 				PodGroup:       snap.Spec.PodGroup,
 			},
 		}

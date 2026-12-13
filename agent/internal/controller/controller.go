@@ -900,6 +900,9 @@ func (w *NodeController) getPodSnapshotContentFromSnapshot(ctx context.Context, 
 		return nil, newRestorePendingError("ContentPending", fmt.Sprintf("Unable to read bound PodSnapshotContent %s; retrying", contentName))
 	}
 	ref := content.Spec.PodSnapshotRef
+	if ref == nil {
+		return nil, fmt.Errorf("PodSnapshotContent %s has no backlink to a PodSnapshot", content.Name)
+	}
 	if ref.Namespace != snapshot.Namespace || ref.Name != snapshot.Name || ref.UID == "" || ref.UID != snapshot.UID {
 		return nil, fmt.Errorf("PodSnapshotContent %s has a stale backlink to %s/%s uid %q", content.Name, ref.Namespace, ref.Name, ref.UID)
 	}
@@ -947,6 +950,9 @@ func (w *NodeController) RestoreDestinations(ctx context.Context, pod *corev1.Po
 		if err != nil {
 			return nil, err
 		}
+		if snapshot.Spec.Source.PodRef == nil {
+			return nil, fmt.Errorf("PodSnapshot %s/%s has no source.podRef", snapshot.Namespace, snapshot.Name)
+		}
 		if source, err = singleTargetContainer(snapshot.Spec.Source.PodRef.Containers); err != nil {
 			return nil, err
 		}
@@ -965,6 +971,9 @@ func (w *NodeController) RestoreDestinations(ctx context.Context, pod *corev1.Po
 // validateRestoreTarget resolves the captured source and validates every
 // requested destination against the restore Pod.
 func validateRestoreTarget(pod *corev1.Pod, snapshot *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) (*restoreTarget, []podcontract.ContainerMapping, error) {
+	if content.Spec.Source == nil {
+		return nil, nil, fmt.Errorf("PodSnapshotContent %s has no source", content.Name)
+	}
 	containerName, err := singleTargetContainer(content.Spec.Source.PodRef.Containers)
 	if err != nil {
 		return nil, nil, err
@@ -1952,7 +1961,7 @@ func (w *NodeController) enqueueContentUpdate(oldObj, newObj any) {
 	if oldOK && currentOK && old.UID == current.UID {
 		stoppedOwning := captureEligibleContent(old) && !captureEligibleContent(current)
 		settled := sourceCleanupRequired(old) && !sourceCleanupRequired(current)
-		if stoppedOwning || settled {
+		if (stoppedOwning || settled) && hasCaptureSource(current) {
 			w.enqueueCaptureForPod(current.Spec.PodSnapshotRef.Namespace, current.Spec.Source.PodRef.Name)
 		}
 	}
@@ -1961,7 +1970,7 @@ func (w *NodeController) enqueueContentUpdate(oldObj, newObj any) {
 // forgetContent releases an unstarted member's source and discards its
 // retained result. Cleanup uses the membership carried by the content.
 func (w *NodeController) forgetContent(obj any) {
-	if content, ok := contentFromInformerObj(obj); ok && content.Spec.PodGroup != nil {
+	if content, ok := contentFromInformerObj(obj); ok && content.Spec.PodGroup != nil && hasCaptureSource(content) {
 		w.checkpointGates.Delete(content.Name)
 		w.memberCapture.enqueueDeleted(content)
 		// Deletion may be the only event that wakes the next capture.

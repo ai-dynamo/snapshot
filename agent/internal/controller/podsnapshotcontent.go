@@ -352,8 +352,16 @@ func resolveCaptureArtifact(basePath string, content *snapshotv1alpha1.PodSnapsh
 	return captureArtifact{uid: contentUID, container: containerName, path: artifactPath}, "", nil
 }
 
-// cachedContent returns the PodSnapshotContent as last observed by the content informer, or nil
-// when the cache does not hold it.
+// hasCaptureSource reports whether the content names its source Pod and its
+// PodSnapshot. The two fields are set together. Content with neither, such as
+// imported content, is not a capture work order.
+func hasCaptureSource(content *snapshotv1alpha1.PodSnapshotContent) bool {
+	return content.Spec.Source != nil && content.Spec.PodSnapshotRef != nil
+}
+
+// cachedContent returns the capture work order as last observed by the content informer, or nil
+// when the cache does not hold it. Content with no capture source is not a work order, so it is
+// reported as absent. The capture path below can then read spec.source and spec.snapshotRef.
 func (w *NodeController) cachedContent(name string) (*snapshotv1alpha1.PodSnapshotContent, error) {
 	obj, exists, err := w.contentIndexer.GetByKey(name)
 	if err != nil {
@@ -365,6 +373,9 @@ func (w *NodeController) cachedContent(name string) (*snapshotv1alpha1.PodSnapsh
 	content, ok := contentFromInformerObj(obj)
 	if !ok {
 		return nil, fmt.Errorf("PodSnapshotContent %q in the informer cache has an unexpected type %T", name, obj)
+	}
+	if !hasCaptureSource(content) {
+		return nil, nil
 	}
 	return content, nil
 }
