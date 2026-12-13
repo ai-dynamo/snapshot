@@ -460,7 +460,7 @@ kubectl exec <restore-pod> -n <ns> -c <container> -- nvidia-smi -L
 
 ### restoring with CRIU
 
-nsrestore prepares the placeholder's mounts and sentinels for CRIU, runs the
+nsrestore prepares the placeholder's mounts for CRIU, runs the
 CRIU restore, and reads the restored process table. For a CRIU failure the
 cause is the last error CRIU logged and the agent log holds the key lines of
 `restore.log`. The other causes name the operation that failed, such as
