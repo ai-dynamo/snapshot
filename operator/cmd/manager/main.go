@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -48,6 +49,8 @@ func main() {
 	podGroups := bindPodGroupFlags(flag.CommandLine)
 	enableNodeCache := flag.Bool("enable-node-cache", false,
 		"Write the copies that SnapshotCachePolicy objects select into the SnapshotNodeCache of each node")
+	nodeCacheMaxStoreFills := flag.Int("node-cache-max-store-fills", 2,
+		"Number of nodes that fill a node cache copy from the snapshot store at the same time")
 	defaultSnapshotStore := flag.String("default-snapshot-store", "default",
 		"Name of the SnapshotStore that is reconciled while new contents are not bound to a store")
 	pageBrokerS3ConfigNamespace := flag.String("pagebroker-s3-config-namespace", "",
@@ -236,7 +239,13 @@ func main() {
 	}
 
 	if *enableNodeCache {
-		if err := (&controller.SnapshotNodeCacheReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
+		if *nodeCacheMaxStoreFills < 1 {
+			ctrl.Log.Error(nil, "--node-cache-max-store-fills must be 1 or more", "value", *nodeCacheMaxStoreFills)
+			os.Exit(1)
+		}
+		if err := (&controller.SnapshotNodeCacheReconciler{
+			Client: mgr.GetClient(), MaxStoreFills: *nodeCacheMaxStoreFills, Now: time.Now,
+		}).SetupWithManager(mgr); err != nil {
 			ctrl.Log.Error(err, "unable to set up SnapshotNodeCache controller")
 			os.Exit(1)
 		}

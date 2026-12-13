@@ -100,6 +100,7 @@ spec:
             {{- end }}
             {{- if (.Values.storage.nodeCache | default dict).enabled }}
             - --enable-node-cache=true
+            - --node-cache-max-store-fills={{ include "snapshot.nodeCacheMaxStoreFills" . }}
             {{- end }}
             {{- if (.Values.podGroups).enabled }}
             # Pod-group admission checks the node agent Pods of this release

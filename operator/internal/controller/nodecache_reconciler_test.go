@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,6 +32,13 @@ func nodeCacheClient(t *testing.T, objects ...client.Object) *ctrlfake.ClientBui
 		WithStatusSubresource(&snapshotv1alpha1.SnapshotNodeCache{})
 }
 
+// nodeCacheNow is the time of every pass in these tests.
+var nodeCacheNow = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+func nodeCacheReconciler(cl client.Client, maxStoreFills int) *SnapshotNodeCacheReconciler {
+	return &SnapshotNodeCacheReconciler{Client: cl, MaxStoreFills: maxStoreFills, Now: func() time.Time { return nodeCacheNow }}
+}
+
 func getNodeCache(t *testing.T, cl client.Client, name string) (*snapshotv1alpha1.SnapshotNodeCache, error) {
 	t.Helper()
 	cache := &snapshotv1alpha1.SnapshotNodeCache{}
@@ -44,7 +52,7 @@ func TestSnapshotNodeCacheReconcilerCreatesAndUpdatesTheList(t *testing.T) {
 	first := boundSnapshot("team-a", "first", "c1", nil)
 	c1, c2 := readyContent("c1"), readyContent("c2")
 	cl := nodeCacheClient(t, &node, &policy, &first, &c1, &c2).Build()
-	reconciler := &SnapshotNodeCacheReconciler{Client: cl}
+	reconciler := nodeCacheReconciler(cl, 2)
 
 	_, err := reconciler.Reconcile(t.Context(), nodeCachePass)
 	require.NoError(t, err)
@@ -55,6 +63,8 @@ func TestSnapshotNodeCacheReconcilerCreatesAndUpdatesTheList(t *testing.T) {
 	// A source that an entry already has stays when the list grows.
 	cache.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
 	require.NoError(t, cl.Update(t.Context(), cache))
+	cache.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow}
+	require.NoError(t, cl.Status().Update(t.Context(), cache))
 	second := boundSnapshot("team-a", "second", "c2", nil)
 	require.NoError(t, cl.Create(t.Context(), &second))
 	_, err = reconciler.Reconcile(t.Context(), nodeCachePass)
@@ -77,7 +87,7 @@ func TestSnapshotNodeCacheReconcilerKeepsTheObjectUntilTheNodeRemovedItsCopies(t
 		}},
 	}
 	cl := nodeCacheClient(t, &node, cache).Build()
-	reconciler := &SnapshotNodeCacheReconciler{Client: cl}
+	reconciler := nodeCacheReconciler(cl, 2)
 
 	// No policy selects the node: the list empties, and the object stays
 	// while the status still reports a copy.
@@ -104,7 +114,7 @@ func TestSnapshotNodeCacheReconcilerDeletesTheObjectOfADeletedNode(t *testing.T)
 	}
 	cl := nodeCacheClient(t, cache).Build()
 
-	_, err := (&SnapshotNodeCacheReconciler{Client: cl}).Reconcile(t.Context(), nodeCachePass)
+	_, err := nodeCacheReconciler(cl, 2).Reconcile(t.Context(), nodeCachePass)
 	require.NoError(t, err)
 	_, err = getNodeCache(t, cl, "gone")
 	assert.True(t, apierrors.IsNotFound(err), "got %v", err)
@@ -123,22 +133,25 @@ func TestSnapshotNodeCacheReconcilerChangesNothingWhenAListFails(t *testing.T) {
 		},
 	}).Build()
 
-	_, err := (&SnapshotNodeCacheReconciler{Client: cl}).Reconcile(t.Context(), nodeCachePass)
+	_, err := nodeCacheReconciler(cl, 2).Reconcile(t.Context(), nodeCachePass)
 	require.ErrorIs(t, err, listFailed)
 	_, err = getNodeCache(t, cl, "n1")
 	assert.NoError(t, err)
 }
 
-func TestNodeSelectionChangedPassesOnlyLabelChanges(t *testing.T) {
+func TestNodeSelectionChangedPassesLabelAndReadyChanges(t *testing.T) {
 	before := cacheNode("n1", map[string]string{"pool": "a"})
 	statusOnly := before.DeepCopy()
-	statusOnly.Status.Conditions[0].Status = corev1.ConditionFalse
+	statusOnly.Status.Conditions[0].LastHeartbeatTime = metav1.Time{Time: nodeCacheNow}
+	notReady := before.DeepCopy()
+	notReady.Status.Conditions[0].Status = corev1.ConditionFalse
 	relabeled := before.DeepCopy()
 	relabeled.Labels = map[string]string{"pool": "b"}
 
 	changed := nodeSelectionChanged()
 	assert.False(t, changed.Update(event.UpdateEvent{ObjectOld: &before, ObjectNew: statusOnly}))
 	assert.True(t, changed.Update(event.UpdateEvent{ObjectOld: &before, ObjectNew: relabeled}))
+	assert.True(t, changed.Update(event.UpdateEvent{ObjectOld: &before, ObjectNew: notReady}))
 	assert.True(t, changed.Create(event.CreateEvent{Object: &before}))
 	assert.True(t, changed.Delete(event.DeleteEvent{Object: &before}))
 }

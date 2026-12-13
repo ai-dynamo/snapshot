@@ -190,6 +190,28 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].args
           content: --enable-node-cache=true
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --node-cache-max-store-fills=2
+
+  - it: passes the store limit to the node cache controller
+    template: templates/operator-deployment.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxStoreFills: 5
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --node-cache-max-store-fills=5
+
+  - it: refuses a store limit below 1
+    template: templates/operator-deployment.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxStoreFills: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: "storage.nodeCache.maxStoreFills must be a whole number of 1 or more"
 
   - it: lets the operator read policies and Nodes and manage the node cache objects
     template: templates/operator-rbac.yaml
