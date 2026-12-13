@@ -440,8 +440,8 @@ def wait_for_restore_traffic_ready(
     namespace: str,
     pod_name: str,
     *,
-    ready_file: str,
-    error_file: str,
+    ready_file: str | None,
+    error_file: str | None,
     timeout: int,
     on_restore_succeeded: Callable[[], None] | None = None,
     on_traffic_ready: Callable[[], None] | None = None,
@@ -459,6 +459,9 @@ def wait_for_restore_traffic_ready(
     into the placeholder's PID namespace with its original PIDs, and an exec
     session in that namespace during the restore could occupy one of them.
     The poll interval bounds the delay this adds to the traffic boundary.
+
+    Without a ready_file, the restored Pod's readiness is the traffic signal
+    and the returned text is empty.
     """
     marker = "__snapshot_e2e_outcome__"
     restored_pod: client.V1Pod | None = None
@@ -490,7 +493,12 @@ def wait_for_restore_traffic_ready(
                     f"{namespace}/{pod_name}: {restored.reason}: {restored.message}"
                 )
 
-        if restored_pod is not None and ready_text is None:
+        if restored_pod is not None and ready_text is None and ready_file is None:
+            if k8s.pod_containers_ready(pod):
+                ready_text = ""
+                if on_traffic_ready is not None:
+                    on_traffic_ready()
+        elif restored_pod is not None and ready_text is None:
             try:
                 output = k8s.exec_command(
                     namespace,
@@ -1918,22 +1926,26 @@ def _dump_framework_pods(config: k8s.E2EConfig, run: TestRun) -> None:
             pod.status.container_statuses or []
         ):
             print(f"  container {cs.name} ready={cs.ready} restarts={cs.restart_count} state={cs.state}")
-        print(f"control dir: {snapshot_control_listing(config.namespace, name)}")
+        print(f"control dir: {snapshot_control_listing(config.namespace, name, CONTAINER)}")
         # The restored process tree is invisible in the container log; its
         # process list, listening sockets, and any error sentinel are the only
         # in-pod evidence of what it is doing.
         _dump_section(f"runtime state {name}", lambda name=name: _dump_pod_runtime_state(config, name))
-        _dump_section(f"logs {name}", lambda name=name: _dump_pod_logs(config, name))
+        for container in pod.spec.containers:
+            _dump_section(
+                f"logs {name}/{container.name}",
+                lambda name=name, container=container.name: _dump_pod_logs(config, name, container),
+            )
 
 
 def _dump_pod_runtime_state(config: k8s.E2EConfig, name: str) -> None:
     print(f"--- processes / sockets / error sentinels in {name} ---")
-    print(pod_runtime_state(config.namespace, name))
+    print(pod_runtime_state(config.namespace, name, CONTAINER))
 
 
-def _dump_pod_logs(config: k8s.E2EConfig, name: str) -> None:
-    print(f"--- logs {name} (tail 400) ---")
-    print(k8s.pod_logs(config.namespace, name, tail_lines=400))
+def _dump_pod_logs(config: k8s.E2EConfig, name: str, container: str) -> None:
+    print(f"--- logs {name}/{container} (tail 400) ---")
+    print(k8s.pod_logs(config.namespace, name, tail_lines=400, container=container))
 
 
 def _dump_agent_diagnostics(config: k8s.E2EConfig, run: TestRun, source_node: str) -> None:
@@ -2065,7 +2077,7 @@ def bound_content_uid(config: k8s.E2EConfig, snapshot_name: str) -> str | None:
         return None
 
 
-def pod_runtime_state(namespace: str, pod: str) -> str:
+def pod_runtime_state(namespace: str, pod: str, container: str | None = None) -> str:
     """Process list, listening TCP sockets, and control-dir error sentinels, best-effort."""
     command = (
         "ps -eo pid,ppid,stat,etime,rss,cmd --sort=pid 2>/dev/null | cut -c1-200 | head -60 "
@@ -2097,12 +2109,12 @@ def pod_runtime_state(namespace: str, pod: str) -> str:
         "done"
     )
     try:
-        return k8s.exec_command(namespace, pod, command).strip()
+        return k8s.exec_command(namespace, pod, command, container=container).strip()
     except Exception as exc:  # noqa: BLE001 - debug helper must never mask the real failure
         return f"<unavailable: {type(exc).__name__}: {exc}>"
 
 
-def snapshot_control_listing(namespace: str, pod: str) -> str:
+def snapshot_control_listing(namespace: str, pod: str, container: str | None = None) -> str:
     """Lists the control volume, best-effort.
 
     Shows whether ready-for-snapshot was written (the quiesce hinge for the
@@ -2110,7 +2122,9 @@ def snapshot_control_listing(namespace: str, pod: str) -> str:
     terminates the source process instead of releasing it.
     """
     try:
-        return k8s.exec_command(namespace, pod, f"ls -la {CONTROL_DIR} 2>&1").strip()
+        return k8s.exec_command(
+            namespace, pod, f"ls -la {CONTROL_DIR} 2>&1", container=container
+        ).strip()
     except Exception as exc:  # noqa: BLE001 - debug helper must never mask the real failure
         return f"<unavailable: {type(exc).__name__}: {exc}>"
 
