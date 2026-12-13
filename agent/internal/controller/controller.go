@@ -48,6 +48,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	"github.com/ai-dynamo/snapshot/agent/internal/retrystatus"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 	"github.com/ai-dynamo/snapshot/agent/internal/targetstatus"
@@ -130,9 +131,15 @@ type NodeController struct {
 
 	// restoreAttemptRecords holds, per restoreContainerKey, the
 	// types.ContainerRetryStatus that records the attempts of a
-	// destination whose restore allows retries. It goes with the Pod, so a new
-	// Pod starts a new restore.
+	// destination whose restore allows retries, and attemptSeeds, per Pod UID,
+	// the *attemptSeed that copied the Pod's stored retry status in. A record
+	// goes with the Pod, so a new Pod starts a new restore.
 	restoreAttemptRecords sync.Map
+	attemptSeeds          sync.Map
+	// retryStatusQueue holds the Pods whose stored retry status lags their
+	// records, and retryStatusStore keeps that status.
+	retryStatusQueue workqueue.TypedRateLimitingInterface[retrystatus.PodRef]
+	retryStatusStore retryStatusStore
 
 	// stores reads the SnapshotStore informer initialized in Run.
 	stores  snapshotstore.Source
@@ -338,6 +345,8 @@ func newDefaultController(
 			captureLimiter,
 			workqueue.TypedRateLimitingQueueConfig[string]{Name: "capture-contents"},
 		),
+		retryStatusQueue: newRetryStatusQueue(retryStatusRetryDelay),
+		retryStatusStore: retrystatus.NewAnnotationStore(clientset, restoreStatusFieldManager),
 
 		restoreFn:                 executor.Restore,
 		writeControlSentinelFn:    snapshotruntime.WriteControlSentinel,
@@ -399,6 +408,7 @@ func (w *NodeController) Run(ctx context.Context) error {
 	defer cancel()
 	defer w.restoreQueue.ShutDown()
 	defer w.captureQueue.ShutDown()
+	defer w.retryStatusQueue.ShutDown()
 	// Seed the agent logger onto ctx so the capture path resolves it via log.FromContext.
 	ctx = logr.NewContext(ctx, w.log)
 	w.log.Info("Starting snapshot node controller",
@@ -527,10 +537,12 @@ func (w *NodeController) Run(ctx context.Context) error {
 
 	go w.runRestoreQueue(ctx)
 	go w.runCaptureQueue(ctx)
+	go w.runRetryStatusQueue(ctx)
 	w.log.Info("PodSnapshot node controller started and caches synced")
 	<-ctx.Done()
 	w.restoreQueue.ShutDown()
 	w.captureQueue.ShutDown()
+	w.retryStatusQueue.ShutDown()
 	return nil
 }
 
@@ -583,6 +595,8 @@ func (w *NodeController) forgetRestorePod(obj interface{}) {
 			return true
 		})
 	}
+	w.attemptSeeds.Delete(pod.UID)
+	w.retryStatusStore.Forget(pod.UID)
 }
 
 // RestoreContainerStarted records a restore destination's container that the

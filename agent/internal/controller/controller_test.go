@@ -175,7 +175,8 @@ func TestNewDefaultControllerSetsDefaultOperations(t *testing.T) {
 		testr.New(t),
 	)
 	t.Cleanup(w.restoreQueue.ShutDown)
-	if w.checkpointFn == nil || w.restoreFn == nil || w.podVolumes == nil || w.restoreQueue == nil {
+	t.Cleanup(w.retryStatusQueue.ShutDown)
+	if w.checkpointFn == nil || w.restoreFn == nil || w.podVolumes == nil || w.restoreQueue == nil || w.retryStatusQueue == nil || w.retryStatusStore == nil {
 		t.Fatal("default controller operations must be initialized")
 	}
 	if w.writeControlSentinelFn == nil || w.writePodControlSentinelFn == nil ||
@@ -234,7 +235,10 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 	w.requeueCaptureFn = w.captureQueue.AddAfter
 	w.snapshotBoundFn = snapshotAlwaysBound
 	w.storage = storeAccess{}
+	w.retryStatusQueue.ShutDown()
+	w.retryStatusQueue = newRetryStatusQueue(time.Millisecond)
 	t.Cleanup(w.restoreQueue.ShutDown)
+	t.Cleanup(w.retryStatusQueue.ShutDown)
 	t.Cleanup(w.captureQueue.ShutDown)
 	w.memberCapture = w.newMemberCapture()
 	return w

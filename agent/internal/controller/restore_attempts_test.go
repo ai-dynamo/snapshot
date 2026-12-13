@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"syscall"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
+	"github.com/ai-dynamo/snapshot/agent/internal/retrystatus"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
@@ -38,6 +40,15 @@ func savedAttempts(w *NodeController, uid ktypes.UID, container string) *types.C
 	}
 	record := value.(types.ContainerRetryStatus)
 	return &record
+}
+
+// leaveRetryStatus sets the retry status annotation an earlier agent left on
+// the Pod.
+func leaveRetryStatus(t *testing.T, pod *corev1.Pod, status types.RestoreRetryStatus) {
+	t.Helper()
+	value, err := json.Marshal(status)
+	require.NoError(t, err)
+	pod.Annotations[retrystatus.Annotation] = string(value)
 }
 
 // attemptHarness runs one restore attempt of the Pod's "main" container.
@@ -109,12 +120,13 @@ func TestRunRestoreSavesTheFirstAttemptBeforeRunningIt(t *testing.T) {
 			require.NotNil(t, h.seen, "the record must be saved before the attempt runs")
 			assert.Equal(t, want, *h.seen)
 			assert.True(t, want.Deadline.Equal(h.deadline), "the attempt's context ends at %s, want the record's %s", h.deadline, want.Deadline)
+			assert.Equal(t, 1, h.w.retryStatusQueue.Len(), "the attempt did not queue the retry status")
 		})
 	}
 }
 
-// Without retries the restore keeps no record, and every pass gets a full
-// timeout.
+// Without retries the restore keeps no record: it reads no retry status,
+// writes none, and every pass gets a full timeout.
 func TestRunRestoreKeepsNoRecordWithoutRetries(t *testing.T) {
 	for name, tc := range map[string]struct {
 		annotation   string
@@ -128,7 +140,10 @@ func TestRunRestoreKeepsNoRecordWithoutRetries(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			annotations := map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"}
+			annotations := map[string]string{
+				podcontract.RestoreFromAnnotation: "snapshot-a",
+				retrystatus.Annotation:            "not the retry status",
+			}
 			if tc.annotation != "" {
 				annotations[podcontract.RestoreRetryLimitAnnotation] = tc.annotation
 			}
@@ -140,8 +155,41 @@ func TestRunRestoreKeepsNoRecordWithoutRetries(t *testing.T) {
 			assert.Equal(t, 1, h.restores)
 			assert.True(t, h.now.Add(time.Minute).Equal(h.deadline), "the attempt's context ends at %s, want a full timeout", h.deadline)
 			assert.Nil(t, savedAttempts(h.w, h.pod.UID, "main"))
+			assert.Zero(t, h.w.retryStatusQueue.Len())
 		})
 	}
+}
+
+// An agent that restarted during an attempt repeats it, as today, but the
+// retry status it left keeps the first attempt's limit and deadline.
+func TestRunRestoreRepeatsAnInterruptedAttemptWithinItsDeadline(t *testing.T) {
+	h, run := newAttemptHarness(t, retryLimit("5"), nil)
+	first := h.now.Add(-50 * time.Second).Add(time.Minute)
+	leaveRetryStatus(t, h.pod, types.RestoreRetryStatus{
+		"main": {Attempt: 1, RetryLimit: 2, Deadline: first, ContainerID: "ctr-abc", PodUID: h.pod.UID},
+	})
+
+	require.NoError(t, run())
+
+	require.Equal(t, 1, h.restores)
+	assert.True(t, first.Equal(h.deadline), "the attempt's context ends at %s, want the first attempt's %s", h.deadline, first)
+	assert.Equal(t, 2, h.seen.RetryLimit, "the limit is resolved once")
+	assert.Equal(t, 1, h.seen.Attempt)
+	assert.True(t, first.Equal(h.seen.Deadline))
+}
+
+// Annotations copied from another Pod, such as from a Pod manifest, carry
+// that Pod's attempts, not this one's.
+func TestRunRestoreIgnoresTheRetryStatusOfAnotherPod(t *testing.T) {
+	h, run := newAttemptHarness(t, retryLimit("2"), nil)
+	leaveRetryStatus(t, h.pod, types.RestoreRetryStatus{
+		"main": {Attempt: 3, RetryLimit: 2, Deadline: h.now.Add(-time.Hour), ContainerID: "ctr-abc", PodUID: "another-pod-uid"},
+	})
+
+	require.NoError(t, run())
+
+	require.Equal(t, 1, h.restores)
+	assert.Equal(t, types.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: h.now.Add(time.Minute), ContainerID: "ctr-abc", PodUID: h.pod.UID}, *h.seen)
 }
 
 func TestRunRestoreEndsWhenItsDeadlinePassedBeforeTheAttempt(t *testing.T) {
@@ -184,6 +232,34 @@ func TestRunRestoreStartsOverAfterARefusal(t *testing.T) {
 	assert.Equal(t, 2, h.restores)
 	assert.Equal(t, 1, h.seen.Attempt)
 	assert.True(t, h.now.Add(time.Minute).Equal(h.seen.Deadline), "the reopened restore kept the refused attempt's deadline")
+}
+
+// Anyone who can update the Pod can rewrite its retry status. One the agent
+// cannot count from ends the restore instead of granting attempts.
+func TestRunRestoreEndsOnARetryStatusItCannotUse(t *testing.T) {
+	for name, tc := range map[string]struct {
+		value string
+		want  string
+	}{
+		"not JSON":         {value: "attempt=1", want: "parse " + retrystatus.Annotation},
+		"attempt 0":        {value: `{"main":{"attempt":0,"retryLimit":2}}`, want: "has attempt 0"},
+		"a negative limit": {value: `{"main":{"attempt":1,"retryLimit":-5}}`, want: "retry limit -5"},
+		"no container ID": {
+			value: `{"main":{"attempt":1,"retryLimit":2,"podUID":"restore-pod-uid"}}`,
+			want:  `entry for container "main" has no container ID`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, run := newAttemptHarness(t, retryLimit("2"), nil)
+			h.pod.Annotations[retrystatus.Annotation] = tc.value
+
+			err := run()
+
+			require.ErrorContains(t, err, tc.want)
+			assert.Equal(t, 0, h.restores)
+			assert.Equal(t, []string{"write " + podcontract.RestoreFailedFile, "kill"}, h.calls)
+		})
+	}
 }
 
 func newAttemptOperation(t *testing.T, annotations map[string]string) *restoreOperation {
@@ -231,27 +307,58 @@ func TestRetryLimit(t *testing.T) {
 }
 
 func TestLoadAttempts(t *testing.T) {
-	inMemory := types.ContainerRetryStatus{RetryLimit: 2, Attempt: 2, ContainerID: "ctr-abc"}
+	inMemory := types.ContainerRetryStatus{RetryLimit: 2, Attempt: 2, ContainerID: "ctr-abc", PodUID: "restore-pod-uid"}
+	left := types.ContainerRetryStatus{Attempt: 1, RetryLimit: 3, ContainerID: "ctr-old", PodUID: "restore-pod-uid"}
 	for name, tc := range map[string]struct {
 		memory    *types.ContainerRetryStatus
+		status    types.RestoreRetryStatus
 		want      *types.ContainerRetryStatus
 		wantFound bool
 	}{
-		"no record":          {},
-		"a record in memory": {memory: &inMemory, want: &inMemory, wantFound: true},
+		"no record":                  {},
+		"a record in memory":         {memory: &inMemory, want: &inMemory, wantFound: true},
+		"a record the Pod carries":   {status: types.RestoreRetryStatus{"main": left}, want: &left, wantFound: true},
+		"memory over the Pod":        {memory: &inMemory, status: types.RestoreRetryStatus{"main": left}, want: &inMemory, wantFound: true},
+		"another container's record": {status: types.RestoreRetryStatus{"sidecar": left}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			op := newAttemptOperation(t, nil)
 			if tc.memory != nil {
 				putAttempts(op.controller, op.pod.UID, "main", *tc.memory)
 			}
+			if tc.status != nil {
+				leaveRetryStatus(t, op.pod, tc.status)
+			}
 
-			got, found := op.loadAttempts()
+			got, found, err := op.loadAttempts()
 
+			require.NoError(t, err)
 			assert.Equal(t, tc.wantFound, found)
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// The agent reads a Pod's retry status once, the first time it loads one of
+// the Pod's records, and copies every entry, so its own writes keep the
+// entries of destinations it has not restored since.
+func TestLoadAttemptsReadsThePodOnce(t *testing.T) {
+	op := newAttemptOperation(t, nil)
+	leaveRetryStatus(t, op.pod, types.RestoreRetryStatus{
+		"main":    {Attempt: 2, RetryLimit: 3, ContainerID: "ctr-main", PodUID: op.pod.UID},
+		"sidecar": {Attempt: 4, RetryLimit: 3, ContainerID: "ctr-sidecar", PodUID: op.pod.UID},
+	})
+
+	_, found, err := op.loadAttempts()
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, &types.ContainerRetryStatus{Attempt: 4, RetryLimit: 3, ContainerID: "ctr-sidecar", PodUID: op.pod.UID}, savedAttempts(op.controller, op.pod.UID, "sidecar"))
+
+	op.pod.Annotations[retrystatus.Annotation] = "not the retry status"
+	got, found, err := op.loadAttempts()
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, &types.ContainerRetryStatus{Attempt: 2, RetryLimit: 3, ContainerID: "ctr-main", PodUID: op.pod.UID}, got)
 }
 
 func TestStartAttempt(t *testing.T) {
@@ -308,12 +415,14 @@ func TestStartAttempt(t *testing.T) {
 
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
+				assert.Zero(t, op.controller.retryStatusQueue.Len(), "a refused attempt was saved")
 				assert.Equal(t, tc.record, savedAttempts(op.controller, op.pod.UID, "main"), "a refused attempt rewrote the record")
 				return
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, got)
 			assert.Equal(t, tc.want, savedAttempts(op.controller, op.pod.UID, "main"))
+			assert.Equal(t, 1, op.controller.retryStatusQueue.Len())
 		})
 	}
 }
@@ -327,6 +436,7 @@ func TestForgetAttempts(t *testing.T) {
 
 	assert.Nil(t, savedAttempts(op.controller, op.pod.UID, "main"))
 	assert.NotNil(t, savedAttempts(op.controller, op.pod.UID, "sidecar"), "another destination's record went too")
+	assert.Equal(t, 1, op.controller.retryStatusQueue.Len(), "the Pod's retry status still names the forgotten attempt")
 }
 
 func TestForgetRestorePodForgetsItsAttemptRecords(t *testing.T) {
