@@ -16,6 +16,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
@@ -109,6 +110,7 @@ func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev
 	}
 	w.handledRestores.Delete(string(pod.UID))
 	for _, container := range restarted {
+		w.finishedRestoreDestinations.Delete(restoreContainerKey(pod.UID, container))
 		w.log.Info("Restoring again", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "container", container,
 			"recorded_container_id", record[container], "running_container_id", restoreContainerIDFromStatus(pod, container))
 	}
@@ -176,6 +178,24 @@ func (w *NodeController) postRestoreFile(ctx context.Context, pod *corev1.Pod) (
 		return "", err
 	}
 	return postRestoreFilePath(postRestoreAction(content, source)), nil
+}
+
+// forgetEarlierAttempts drops the destination's attempts when they ran in a
+// container other than containerID, as those of its ended restore did. A
+// restore that allows retries counts its attempts against one deadline, which
+// that restore used up. The Pod's stored attempts are read in first, or the
+// restore would read them back.
+func (w *NodeController) forgetEarlierAttempts(pod *corev1.Pod, destination, containerID string) {
+	if err := w.seedAttempts(pod); err != nil {
+		return
+	}
+	key := restoreContainerKey(pod.UID, destination)
+	value, found := w.restoreAttemptRecords.Load(key)
+	if !found || value.(types.ContainerRetryStatus).ContainerID == containerID {
+		return
+	}
+	w.restoreAttemptRecords.Delete(key)
+	w.queueRetryStatus(pod)
 }
 
 // endDestinationNotRestoredAgain ends the destination's container in a
