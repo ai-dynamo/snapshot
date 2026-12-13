@@ -64,7 +64,6 @@ class FrameworkSpec:
     source_ready_timeout_seconds: int = SOURCE_READY_TIMEOUT_SECONDS
     checkpoint_timeout_seconds: int = CHECKPOINT_TIMEOUT_SECONDS
     recipe: str | None = None
-    workloads_dir: Path = FRAMEWORKS_DIR
 
     @property
     def case_name(self) -> str:
@@ -72,7 +71,7 @@ class FrameworkSpec:
 
     @property
     def manifest_dir(self) -> Path:
-        return self.workloads_dir / self.name
+        return FRAMEWORKS_DIR / self.name
 
     @property
     def deployment_manifest(self) -> Path:
