@@ -96,13 +96,14 @@ Transaction::~Transaction()
 
 void
 Transaction::PrepareTransfer(std::shared_ptr<TransactionResources> resources, uintmax_t initial_bytes,
-    const PublishedArtifact* artifact, std::chrono::steady_clock::duration lifetime)
+    const PublishedArtifact* artifact, std::chrono::steady_clock::duration lifetime, std::string origin)
 {
   deadline_ = Cancellation::Clock::now() + lifetime;
+  if (artifact)
+    publication_ = CheckpointPublication{
+        .artifact = *artifact, .pending_index = {}, .published = false, .origin = std::move(origin)};
   if (!resources)
     return;
-  if (artifact)
-    publication_ = CheckpointPublication{*artifact, {}, false};
   std::lock_guard lock(resources->mutex);
   if (resources->active >= resources->transaction_limit || resources->reserved >= resources->byte_limit ||
       initial_bytes > resources->byte_limit - resources->reserved)

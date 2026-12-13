@@ -1,0 +1,152 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: default snapshot store
+templates:
+  - templates/operator-deployment.yaml
+  - templates/daemonset.yaml
+  - templates/configmap.yaml
+release:
+  name: snapshot
+tests:
+  - it: names the default store for the operator
+    template: templates/operator-deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --default-snapshot-store=default
+
+  - it: passes a different default store name on
+    template: templates/operator-deployment.yaml
+    set:
+      storage.defaultStoreName: gold
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --default-snapshot-store=gold
+
+  - it: keeps the default store name out of everything that the agent reads
+    set:
+      storage.defaultStoreName: gold
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --default-snapshot-store=gold
+        template: templates/operator-deployment.yaml
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: gold
+        template: templates/configmap.yaml
+      - notMatchRegex:
+          path: data["storage.yaml"]
+          pattern: gold
+        template: templates/configmap.yaml
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "agent")].args
+          content: --default-snapshot-store=gold
+        template: templates/daemonset.yaml
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].args
+          content: --default-snapshot-store=gold
+        template: templates/daemonset.yaml
+
+  - it: refuses a default store name that is not a valid object name
+    template: templates/operator-deployment.yaml
+    set:
+      storage.defaultStoreName: Not_Valid
+    asserts:
+      - failedTemplate: {}
+
+  - it: refuses a default store name with an empty part between dots
+    template: templates/operator-deployment.yaml
+    set:
+      storage.defaultStoreName: a..b
+    asserts:
+      - failedTemplate: {}
+
+  - it: writes only the location of the S3 store to storage.yaml
+    template: templates/configmap.yaml
+    set:
+      storage.type: s3
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: region-1
+      storage.s3.bucket: snapshots
+      storage.s3.credentialsSecretRef: s3-credentials
+      storage.s3.caBundleConfigMapRef: s3-ca
+      storage.s3.addressing: path
+      operator.bindNewContents: true
+    asserts:
+      - matchRegex:
+          path: data["storage.yaml"]
+          pattern: '\ns3:\n  endpoint: "https://s3.example.com"\n  region: "region-1"\n  bucket: "snapshots"\n  prefix: ""\n$'
+
+  - it: writes empty access settings when none is given
+    template: templates/configmap.yaml
+    set:
+      storage.type: s3
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: region-1
+      storage.s3.bucket: snapshots
+      operator.bindNewContents: true
+    asserts:
+      - equal:
+          path: data["s3-access.yaml"]
+          value: "{}\n"
+
+  - it: writes the access settings of the S3 store to s3-access.yaml
+    template: templates/configmap.yaml
+    set:
+      storage.type: s3
+      storage.s3.endpoint: http://s3.example.com
+      storage.s3.region: region-1
+      storage.s3.bucket: snapshots
+      storage.s3.credentialsSecretRef: s3-credentials
+      storage.s3.credentialsSecretKey: creds
+      storage.s3.caBundleConfigMapRef: s3-ca
+      storage.s3.addressing: path
+      storage.s3.allowHttp: true
+      operator.bindNewContents: true
+    asserts:
+      - equal:
+          path: data["s3-access.yaml"]
+          value: |
+            addressing: path
+            allowHTTP: true
+            caBundleConfigMapRef:
+              key: ca.crt
+              name: s3-ca
+            credentialsSecretRef:
+              key: creds
+              name: s3-credentials
+      - notExists:
+          path: data["model-streamer.json"]
+
+  - it: hands the access settings file to the operator
+    template: templates/operator-deployment.yaml
+    set:
+      storage.type: s3
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: region-1
+      storage.s3.bucket: snapshots
+      operator.bindNewContents: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --snapshot-s3-access-settings=/etc/snapshot/s3-access.yaml
+      - contains:
+          path: spec.template.spec.volumes[?(@.name == "storage-config")].configMap.items
+          content:
+            key: s3-access.yaml
+            path: s3-access.yaml
+
+  - it: writes no access settings for a PVC store
+    set:
+      storage.type: pvc
+    asserts:
+      - notExists:
+          path: data["s3-access.yaml"]
+        template: templates/configmap.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --snapshot-s3-access-settings=/etc/snapshot/s3-access.yaml
+        template: templates/operator-deployment.yaml

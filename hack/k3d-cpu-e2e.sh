@@ -50,6 +50,15 @@ K3S_IMAGE="${SNAPSHOT_E2E_K3S_IMAGE:-docker.io/rancher/k3s:v1.34.12-k3s1}"
 # survive a node restart and can be inspected after a failed run.
 HOST_CHECKPOINTS="${SNAPSHOT_E2E_CHECKPOINT_HOST:-${RUNNER_TEMP:-/tmp}/snapshot-checkpoints}"
 NODE_CHECKPOINTS="${SNAPSHOT_E2E_CHECKPOINT_NODE:-/checkpoints-data}"
+# The second claim, listed in the chart for the tests that use more than one
+# snapshot store.
+HOST_CHECKPOINTS_EXTRA="${SNAPSHOT_E2E_CHECKPOINT_EXTRA_HOST:-${RUNNER_TEMP:-/tmp}/snapshot-checkpoints-extra}"
+NODE_CHECKPOINTS_EXTRA="${SNAPSHOT_E2E_CHECKPOINT_EXTRA_NODE:-/checkpoints-extra-data}"
+
+# The node cache directory (storage.nodeCache), bind-mounted from the host
+# like the checkpoints. The tests place and remove the copies.
+NODE_CACHE_HOST_DIR="${SNAPSHOT_E2E_NODE_CACHE_HOST:-${RUNNER_TEMP:-/tmp}/snapshot-node-cache}"
+NODE_CACHE_NODE_DIR="${SNAPSHOT_E2E_NODE_CACHE_NODE:-/node-cache-data}"
 
 # Deliberately not falling back to KUBECONFIG: this file is overwritten with the
 # new cluster's credentials, and a developer whose KUBECONFIG points at a real
@@ -82,7 +91,7 @@ environment:
   SNAPSHOT_E2E_K3D_REGISTRY       registry name (default: snapshot-registry)
   SNAPSHOT_E2E_K3D_REGISTRY_PORT  host port for it (default: 5000)
   SNAPSHOT_E2E_PVC_SIZE, SNAPSHOT_E2E_STORAGE_CLASS,
-  SNAPSHOT_E2E_CHECKPOINT_HOST
+  SNAPSHOT_E2E_CHECKPOINT_HOST, SNAPSHOT_E2E_NODE_CACHE_HOST
 EOF
   exit 2
 }
@@ -191,7 +200,7 @@ create_cluster() {
     )
     log "wiring cluster to registry ${REGISTRY_HOST}"
   else
-    log "no registry ${REGISTRY_HOST}; the cluster will only see preloaded images"
+    log "no registry ${REGISTRY_HOST}; the node pulls each image from the registry in its name"
   fi
 
   log "creating cluster ${CLUSTER_NAME} (${K3S_IMAGE})"
@@ -204,7 +213,9 @@ create_cluster() {
     --kubeconfig-switch-context=false \
     --k3s-arg '--disable=traefik@server:0' \
     ${registry_args[@]+"${registry_args[@]}"} \
-    --volume "${HOST_CHECKPOINTS}:${NODE_CHECKPOINTS}@server:0"
+    --volume "${HOST_CHECKPOINTS}:${NODE_CHECKPOINTS}@server:0" \
+    --volume "${HOST_CHECKPOINTS_EXTRA}:${NODE_CHECKPOINTS_EXTRA}@server:0" \
+    --volume "${NODE_CACHE_HOST_DIR}:${NODE_CACHE_NODE_DIR}@server:0"
 
   mkdir -p "$(dirname "${KUBECONFIG_OUT}")"
   k3d kubeconfig get "${CLUSTER_NAME}" >"${KUBECONFIG_OUT}"
@@ -228,13 +239,19 @@ EOF
 
 create_checkpoint_volume() {
   # The canonical installer requests RWO in explicit single-node CPU mode.
-  # No provisioner serves this class, so its claim binds to this hostPath PV.
-  log "creating RWO checkpoint volume (${NODE_CHECKPOINTS})"
+  # No provisioner serves this class, so its claims bind to these hostPath PVs.
+  create_hostpath_volume snapshot-e2e-checkpoints "${NODE_CHECKPOINTS}"
+  create_hostpath_volume snapshot-e2e-checkpoints-extra "${NODE_CHECKPOINTS_EXTRA}"
+}
+
+create_hostpath_volume() {
+  local name="$1" path="$2"
+  log "creating RWO checkpoint volume ${name} (${path})"
   kubectl apply -f - <<EOF
 apiVersion: v1
 kind: PersistentVolume
 metadata:
-  name: snapshot-e2e-checkpoints
+  name: ${name}
 spec:
   capacity:
     storage: ${PVC_SIZE}
@@ -243,12 +260,12 @@ spec:
   persistentVolumeReclaimPolicy: Retain
   storageClassName: ${STORAGE_CLASS}
   hostPath:
-    path: ${NODE_CHECKPOINTS}
+    path: ${path}
     type: DirectoryOrCreate
 EOF
 
   kubectl wait --for=jsonpath='{.status.phase}'=Available \
-    pv/snapshot-e2e-checkpoints --timeout=60s
+    "pv/${name}" --timeout=60s
 }
 
 # k3s keeps containerd somewhere other than the conventional paths, and the
@@ -256,7 +273,7 @@ EOF
 # cluster, not of the caller, so they live here rather than in CI.
 #
 # The chart sizes the agent and PageBroker for a GPU node. CPU-only tests
-# allocate no CUDA staging ring and must leave room for workloads on the runner.
+# allocate no CUDA staging buffers and must leave room for workloads on the runner.
 # If a component is OOMKilled mid-dump, its memory limit is the first thing to raise.
 print_helm_set() {
   cat <<EOF
@@ -271,6 +288,8 @@ pageBroker.resources.requests.cpu=200m
 pageBroker.resources.requests.memory=256Mi
 pageBroker.resources.limits.cpu=2
 pageBroker.resources.limits.memory=2Gi
+storage.nodeCache.enabled=true
+storage.nodeCache.path=${NODE_CACHE_NODE_DIR}
 EOF
 }
 
@@ -289,6 +308,9 @@ cluster_up() {
   # provisioner does for the volumes it hands out.
   mkdir -p "${HOST_CHECKPOINTS}"
   chmod 1777 "${HOST_CHECKPOINTS}"
+  mkdir -p "${HOST_CHECKPOINTS_EXTRA}"
+  chmod 1777 "${HOST_CHECKPOINTS_EXTRA}"
+  mkdir -p "${NODE_CACHE_HOST_DIR}"
   create_cluster
   export KUBECONFIG="${KUBECONFIG_OUT}"
 

@@ -64,8 +64,9 @@ func TestBuildShapesSingleDestination(t *testing.T) {
 	if shaped.Annotations["example.com/team"] != "inference" {
 		t.Fatal("unrelated annotation was not preserved")
 	}
-	if len(shaped.Spec.Volumes) != 1 || shaped.Spec.Volumes[0].EmptyDir == nil {
-		t.Fatalf("expected one snapshot control emptyDir, got %#v", shaped.Spec.Volumes)
+	if len(shaped.Spec.Volumes) != 1 || shaped.Spec.Volumes[0].EmptyDir == nil ||
+		shaped.Spec.Volumes[0].EmptyDir.Medium != corev1.StorageMediumMemory {
+		t.Fatalf("expected one snapshot control emptyDir in memory, got %#v", shaped.Spec.Volumes)
 	}
 
 	main := &shaped.Spec.Containers[0]
@@ -184,7 +185,7 @@ func TestBuildStartupGateIsOptIn(t *testing.T) {
 	if !reflect.DeepEqual(pod.Spec.Containers[0].StartupProbe, beforeStartup) {
 		t.Fatal("Build() mutated the input startup probe")
 	}
-	if !reflect.DeepEqual(main.StartupProbe, canonicalRestoreStartupProbe()) {
+	if !reflect.DeepEqual(main.StartupProbe, canonicalRestoreStartupProbe(1800)) {
 		t.Fatalf("unexpected restore startup gate: %#v", main.StartupProbe)
 	}
 }

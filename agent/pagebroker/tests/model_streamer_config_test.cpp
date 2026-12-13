@@ -11,6 +11,7 @@
 #include <fstream>
 #include <map>
 
+#include "tests/credential_environment.hpp"
 #include "tests/temporary_directory.hpp"
 #include "transfer/engine/model_streamer/model_streamer_transfer_engine.hpp"
 
@@ -25,8 +26,6 @@ class ModelStreamerConfigTest : public ::testing::Test {
         "S3_MAX_CONNECTIONS", "S3_MAX_INFLIGHT_MIB", "S3_MAX_RETRIES", "S3_TIMEOUT", "S3_REQUEST_TIMEOUT_MS",
         "S3_LOW_SPEED_LIMIT", "LOG_LEVEL", "LOG_TO_STDERR", "S3_USE_VIRTUAL_ADDRESSING"})
       SaveAndClear(std::string("RUNAI_STREAMER_") + suffix);
-    SaveAndClear("AWS_CA_BUNDLE");
-    SaveAndClear("AWS_EC2_METADATA_DISABLED");
   }
   void TearDown() override
   {
@@ -43,6 +42,7 @@ class ModelStreamerConfigTest : public ::testing::Test {
     previous_[name] = value ? std::optional<std::string>(value) : std::nullopt;
     unsetenv(name.c_str());
   }
+  test::CredentialEnvironment credentials_;
   std::map<std::string, std::optional<std::string>> previous_;
 };
 
@@ -60,6 +60,15 @@ TEST_F(ModelStreamerConfigTest, OmissionUsesLibraryAndPageBrokerDefaults)
   EXPECT_EQ(env.at("RUNAI_STREAMER_CHUNK_BYTESIZE"), "16777216");
   EXPECT_EQ(env.at("RUNAI_STREAMER_S3_MAX_CONNECTIONS"), "4");
   EXPECT_FALSE(env.contains("RUNAI_STREAMER_FS_QUEUE_DEPTH"));
+}
+
+TEST_F(ModelStreamerConfigTest, AFileWithOnlyLimitsSetsTheReaderDefaults)
+{
+  const auto limits = ParseS3Config(R"({"limits":{"uploadPartBytes":8388608,"requestSeconds":30}})");
+  const auto env = ResolveOptions({}, &limits).NativeEnvironment();
+  EXPECT_EQ(env.at("RUNAI_STREAMER_S3_MAX_RETRIES"), "3");
+  EXPECT_EQ(env.at("RUNAI_STREAMER_S3_REQUEST_TIMEOUT_MS"), "30000");
+  EXPECT_EQ(env.at("RUNAI_STREAMER_CHUNK_BYTESIZE"), "8388608");
 }
 
 TEST_F(ModelStreamerConfigTest, UploadTuningDoesNotChangeReaderMemoryOrConnections)
@@ -121,14 +130,115 @@ TEST_F(ModelStreamerConfigTest, AppliesAllNativeSettingsAndSharedConnection)
       {"PROCESS_GROUP_SIZE", "2"}, {"OBJ_CONCURRENCY", "2"}, {"S3_TARGET_GBPS", "10"},
       {"S3_MAX_CONNECTIONS", "8"}, {"S3_MAX_INFLIGHT_MIB", "64"}, {"S3_MAX_RETRIES", "0"},
       {"S3_TIMEOUT", "0"}, {"S3_REQUEST_TIMEOUT_MS", "2000"}, {"S3_LOW_SPEED_LIMIT", "1024"},
-      {"LOG_LEVEL", "DEBUG"}, {"LOG_TO_STDERR", "1"}, {"S3_USE_VIRTUAL_ADDRESSING", "0"}};
+      {"LOG_LEVEL", "DEBUG"}, {"LOG_TO_STDERR", "1"}};
   for (const auto& [suffix, value] : expected)
     EXPECT_STREQ(std::getenv(("RUNAI_STREAMER_" + suffix).c_str()), value.c_str()) << suffix;
+  // The addressing mode goes to each native session, not to the environment.
+  EXPECT_EQ(std::getenv("RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING"), nullptr);
   EXPECT_STREQ(std::getenv("AWS_CA_BUNDLE"), "/test/ca.pem");
   EXPECT_STREQ(std::getenv("AWS_EC2_METADATA_DISABLED"), "true");
   EXPECT_NO_THROW(options.ValidateEnvironment());
   setenv("RUNAI_STREAMER_OBJ_CONCURRENCY", "7", 1);
   EXPECT_THROW(options.ValidateEnvironment(), std::invalid_argument);
+}
+
+TEST_F(ModelStreamerConfigTest, DefaultCredentialChainKeepsOnlyWorkloadIdentityForTheNativeReader)
+{
+  setenv("AWS_ACCESS_KEY_ID", "fake-ambient-key", 1);
+  setenv("AWS_SECRET_ACCESS_KEY", "fake-ambient-secret", 1);
+  setenv("AWS_SESSION_TOKEN", "fake-ambient-token", 1);
+  setenv("AWS_PROFILE", "other", 1);
+  setenv("AWS_ENDPOINT_URL_STS", "https://sts.example.test", 1);
+  setenv("AWS_ROLE_ARN", "arn:aws:iam::000000000000:role/fake-role", 1);
+  setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/fake/web-identity-token", 1);
+  S3Config storage;
+  storage.transfer.connection.region = "us-west-2";
+  ConfigureEnvironment(Options{}, &storage);
+  for (const auto* name : {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE",
+                           "AWS_ENDPOINT_URL_STS"})
+    EXPECT_EQ(std::getenv(name), nullptr) << name;
+  EXPECT_STREQ(std::getenv("AWS_CONFIG_FILE"), "/dev/null");
+  EXPECT_STREQ(std::getenv("AWS_SHARED_CREDENTIALS_FILE"), "/dev/null");
+  EXPECT_STREQ(std::getenv("AWS_ROLE_ARN"), "arn:aws:iam::000000000000:role/fake-role");
+  EXPECT_STREQ(std::getenv("AWS_WEB_IDENTITY_TOKEN_FILE"), "/var/run/fake/web-identity-token");
+  EXPECT_STREQ(std::getenv("AWS_DEFAULT_REGION"), "us-west-2");
+  EXPECT_STREQ(std::getenv("AWS_REGION"), "us-west-2");
+
+  unsetenv("AWS_DEFAULT_REGION");
+  setenv("AWS_REGION", "eu-central-1", 1);
+  ConfigureEnvironment(Options{}, &storage);
+  EXPECT_STREQ(std::getenv("AWS_DEFAULT_REGION"), "eu-central-1");
+
+  setenv("AWS_DEFAULT_REGION", "ap-south-1", 1);
+  ConfigureEnvironment(Options{}, &storage);
+  EXPECT_STREQ(std::getenv("AWS_DEFAULT_REGION"), "eu-central-1");
+
+  unsetenv("AWS_REGION");
+  setenv("AWS_DEFAULT_REGION", "ap-south-1", 1);
+  ConfigureEnvironment(Options{}, &storage);
+  EXPECT_STREQ(std::getenv("AWS_DEFAULT_REGION"), "ap-south-1");
+}
+
+TEST_F(ModelStreamerConfigTest, WithoutAStartupStoreTheDefaultChainIgnoresAmbientCredentials)
+{
+  setenv("AWS_ACCESS_KEY_ID", "fake-ambient-key", 1);
+  setenv("AWS_SECRET_ACCESS_KEY", "fake-ambient-secret", 1);
+  setenv("AWS_PROFILE", "other", 1);
+  setenv("AWS_ROLE_ARN", "arn:aws:iam::000000000000:role/fake-role", 1);
+  setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/fake/web-identity-token", 1);
+  setenv("AWS_DEFAULT_REGION", "eu-central-1", 1);
+  ConfigureEnvironment(Options{}, nullptr);
+  // The configured token exchange region stays for a request with no credentials.
+  EXPECT_STREQ(std::getenv("AWS_DEFAULT_REGION"), "eu-central-1");
+  EXPECT_STREQ(std::getenv("AWS_REGION"), "eu-central-1");
+  for (const auto* name : {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_PROFILE"})
+    EXPECT_EQ(std::getenv(name), nullptr) << name;
+  EXPECT_STREQ(std::getenv("AWS_CONFIG_FILE"), "/dev/null");
+  EXPECT_STREQ(std::getenv("AWS_SHARED_CREDENTIALS_FILE"), "/dev/null");
+  EXPECT_STREQ(std::getenv("AWS_EC2_METADATA_DISABLED"), "true");
+  EXPECT_STREQ(std::getenv("AWS_ROLE_ARN"), "arn:aws:iam::000000000000:role/fake-role");
+  EXPECT_STREQ(std::getenv("AWS_WEB_IDENTITY_TOKEN_FILE"), "/var/run/fake/web-identity-token");
+}
+
+TEST_F(ModelStreamerConfigTest, WithoutAStartupStoreTheConfiguredCaBundleIsKept)
+{
+  SaveAndClear("AWS_CA_BUNDLE");
+  setenv("AWS_CA_BUNDLE", "/etc/snapshot/ca/ca.crt", 1);
+  ConfigureEnvironment(Options{}, nullptr);
+  EXPECT_STREQ(std::getenv("AWS_CA_BUNDLE"), "/etc/snapshot/ca/ca.crt");
+
+  unsetenv("AWS_CA_BUNDLE");
+  ConfigureEnvironment(Options{}, nullptr);
+  EXPECT_EQ(std::getenv("AWS_CA_BUNDLE"), nullptr) << "no bundle keeps the system roots";
+}
+
+TEST_F(ModelStreamerConfigTest, StaticCredentialsStillIsolateTheAmbientEnvironment)
+{
+  setenv("AWS_ACCESS_KEY_ID", "fake-ambient-key", 1);
+  setenv("AWS_SECRET_ACCESS_KEY", "fake-ambient-secret", 1);
+  setenv("AWS_PROFILE", "other", 1);
+  setenv("AWS_SHARED_CREDENTIALS_FILE", "/mounted/credentials", 1);
+  setenv("AWS_ROLE_ARN", "arn:aws:iam::000000000000:role/fake-role", 1);
+  setenv("AWS_REGION", "eu-central-1", 1);
+  S3Config storage;
+  storage.transfer.connection.region = "us-west-2";
+  storage.transfer.connection.access_key_id = "fake-key";
+  storage.transfer.connection.secret_access_key = "fake-secret";
+  ConfigureEnvironment(Options{}, &storage);
+  // A request for another store with no credentials uses the default chain in this process.
+  for (const auto* name : {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_PROFILE"})
+    EXPECT_EQ(std::getenv(name), nullptr) << name;
+  EXPECT_STREQ(std::getenv("AWS_SHARED_CREDENTIALS_FILE"), "/dev/null");
+  EXPECT_STREQ(std::getenv("AWS_CONFIG_FILE"), "/dev/null");
+  EXPECT_STREQ(std::getenv("AWS_EC2_METADATA_DISABLED"), "true");
+  EXPECT_STREQ(std::getenv("AWS_ROLE_ARN"), "arn:aws:iam::000000000000:role/fake-role");
+  // The configured token exchange region stays. The region of the static store is not used for it.
+  EXPECT_STREQ(std::getenv("AWS_DEFAULT_REGION"), "eu-central-1");
+  EXPECT_STREQ(std::getenv("AWS_REGION"), "eu-central-1");
+  unsetenv("AWS_REGION");
+  unsetenv("AWS_DEFAULT_REGION");
+  ConfigureEnvironment(Options{}, &storage);
+  EXPECT_EQ(std::getenv("AWS_DEFAULT_REGION"), nullptr);
 }
 
 TEST_F(ModelStreamerConfigTest, RestoreBatchBudgetIsLocalAndPreservedDuringResolution)
@@ -157,6 +267,20 @@ TEST_F(ModelStreamerConfigTest, RestorePreparationSlotsAreLocalAndBounded)
     invalid.restore_preparation_slots = slots;
     EXPECT_THROW(invalid.Validate(), std::invalid_argument);
   }
+}
+
+TEST_F(ModelStreamerConfigTest, RestorePreallocationIsLocalAndOptional)
+{
+  EXPECT_FALSE(ParseConfig("{}").restore_preallocate);
+  for (const bool value : {false, true}) {
+    const auto options = ResolveOptions(ParseConfig(std::string(R"({"restorePreallocate":)") +
+                                                    (value ? "true" : "false") + "}"));
+    EXPECT_EQ(options.restore_preallocate, value);
+    EXPECT_TRUE(options.NativeEnvironment().empty());
+    EXPECT_NO_THROW(options.ValidateEnvironment());
+  }
+  EXPECT_THROW(ParseConfig(R"({"restorePreallocate":1})"), std::invalid_argument);
+  EXPECT_THROW(ParseConfig(R"({"restorePreallocate":"false"})"), std::invalid_argument);
 }
 
 TEST_F(ModelStreamerConfigTest, RejectsMalformedConfigurationWithoutEchoingValues)
@@ -202,7 +326,6 @@ TEST_F(ModelStreamerConfigTest, InvalidEnvironmentFailsBeforeAnySettingsAreAppli
 
 TEST_F(ModelStreamerConfigTest, DaemonRejectsRelativeCaBeforeApplyingSettings)
 {
-  SaveAndClear("AWS_SHARED_CREDENTIALS_FILE");
   setenv("AWS_CA_BUNDLE", "relative/ca.pem", 1);
   test::TemporaryDirectory root;
   const auto credentials = root.path() / "credentials";

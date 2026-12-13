@@ -66,8 +66,8 @@ ARG MODEL_STREAMER_ARCH=aarch64
 # Docker and the SDK use different architecture names.
 FROM model-streamer-${TARGETARCH} AS model-streamer-install
 ARG TARGETARCH
-ARG MODEL_STREAMER_VERSION=0.17.0
-ARG MODEL_STREAMER_REF=dd9e5d34f966cc2667c9f0505262050b4bedc35a
+ARG MODEL_STREAMER_VERSION=0.18.1
+ARG MODEL_STREAMER_REF=8d1b8c0d74908117e6a53af98d50351a0f43a5ab
 WORKDIR /opt/model-streamer-sdk
 COPY model-streamer-sdk.${TARGETARCH}.sha256 /tmp/model-streamer-sdk.sha256
 ADD https://github.com/dsx-ai-factory/model-streamer/releases/download/${MODEL_STREAMER_VERSION}/runai-model-streamer-cpp-sdk-${MODEL_STREAMER_VERSION}-linux-${MODEL_STREAMER_ARCH}.tar.gz ./sdk.tar.gz
@@ -90,7 +90,7 @@ RUN sha256sum -c /tmp/model-streamer-sdk.sha256 \
 # I/O dependencies. These archives are attribution inputs, not build inputs.
 # Dependency versions and checksums follow Model Streamer's pinned build (see
 # legal/UPSTREAM.txt); changing these archives does not change the prebuilt SDK.
-ADD --checksum=sha256:c344e2ee677a3c3e4cb65fc7ab1e04918d85c2f7268e9d4465a895cea2082499 https://codeload.github.com/dsx-ai-factory/model-streamer/tar.gz/${MODEL_STREAMER_REF} /opt/model-streamer-sdk/legal/source/model-streamer.tar.gz
+ADD --checksum=sha256:7de5f6ee554c5dd2013ad255cab1dc7da7f0e8dad9e9fa9908902b840a70705d https://codeload.github.com/dsx-ai-factory/model-streamer/tar.gz/${MODEL_STREAMER_REF} /opt/model-streamer-sdk/legal/source/model-streamer.tar.gz
 ADD --checksum=sha256:2c44d1c5fd0d43752287c9ae1eb9c023f04ef848ea8d4aafa46e9aedb678200b https://deb.debian.org/debian/pool/main/liba/libaio/libaio_0.3.113.orig.tar.gz /opt/model-streamer-sdk/legal/source/libaio.tar.gz
 ADD --checksum=sha256:5f80964108981c6ad979c735f0b4877d5f49914c2a062f8e88282f26bf61de0c https://github.com/axboe/liburing/archive/refs/tags/liburing-2.14.tar.gz /opt/model-streamer-sdk/legal/source/liburing.tar.gz
 
@@ -168,6 +168,7 @@ ENV LD_LIBRARY_PATH=/usr/local/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
 ENV NIXL_PLUGIN_DIR=/usr/local/lib/plugins
 
 FROM build-dependencies AS build
+ARG BUILD_JOBS=4
 WORKDIR /src
 RUN useradd --create-home --user-group pagebroker-test \
     && chown pagebroker-test:pagebroker-test /src
@@ -176,9 +177,9 @@ USER pagebroker-test
 # Run unit tests unprivileged so directory permissions are enforced.
 # GPU tests are compiled here and run separately.
 RUN test "$(id -u)" -ne 0 \
-    && make test CUDA_ROOT=/opt/cuda NIXL_ROOT=/usr/local \
-    && make build/gpu-checkpoint-test build/gpu-transfer-test CUDA_ROOT=/opt/cuda CUDA_LIBRARY_DIR=/opt/cuda/lib64/stubs \
-    && make daemon CUDA_ROOT=/opt/cuda NIXL_ROOT=/usr/local
+    && make -j"${BUILD_JOBS}" test CUDA_ROOT=/opt/cuda NIXL_ROOT=/usr/local \
+    && make -j"${BUILD_JOBS}" build/gpu-checkpoint-test build/gpu-transfer-test CUDA_ROOT=/opt/cuda CUDA_LIBRARY_DIR=/opt/cuda/lib64/stubs \
+    && make -j"${BUILD_JOBS}" daemon CUDA_ROOT=/opt/cuda NIXL_ROOT=/usr/local
 
 # Packaging below needs root to collect libraries and corresponding sources.
 USER root

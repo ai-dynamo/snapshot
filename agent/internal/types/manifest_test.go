@@ -4,6 +4,7 @@
 package types
 
 import (
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,10 +13,38 @@ import (
 	"testing"
 
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/ai-dynamo/snapshot/api/compat"
 )
+
+func TestReadManifestRejectsAManifestThatIsNotARegularFile(t *testing.T) {
+	t.Run("symbolic link", func(t *testing.T) {
+		dir, targetDir := t.TempDir(), t.TempDir()
+		if err := WriteManifest(targetDir, &CheckpointManifest{
+			Artifact: ArtifactManifest{ContentUID: "content-uid", ContainerName: "main"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(targetDir, manifestFilename), filepath.Join(dir, manifestFilename)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadManifest(dir); err == nil {
+			t.Fatal("ReadManifest accepted a symbolic link")
+		}
+	})
+
+	t.Run("named pipe", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := unix.Mkfifo(filepath.Join(dir, manifestFilename), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadManifest(dir); err == nil {
+			t.Fatal("ReadManifest accepted a named pipe")
+		}
+	})
+}
 
 func TestManifestRoundTrip(t *testing.T) {
 	dir := t.TempDir()
@@ -119,6 +148,68 @@ func TestManifestRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(loaded.Host, wantHost) {
 		t.Errorf("Host = %#v, want %#v", loaded.Host, wantHost)
+	}
+	if loaded.PodGroup != nil {
+		t.Errorf("PodGroup = %#v for a Pod captured on its own, want nil", loaded.PodGroup)
+	}
+}
+
+func TestPodGroupManifestRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	original := NewCheckpointManifest("content-uid-123", "main", CRIUDumpManifest{}, SourcePodManifest{},
+		OverlayManifest{}, HostManifest{})
+	original.PodGroup = &PodGroupManifest{
+		Version:    PodGroupManifestVersion,
+		CaptureUID: "capture-uid",
+		MemberID:   "worker",
+		Members: []PodGroupManifestMember{
+			{ID: "leader", PodUID: "pod-uid-0", Containers: []string{"main"}, PodIP: netip.MustParseAddr("10.0.0.1")},
+			{ID: "worker", PodUID: "pod-uid-1", Containers: []string{"engine"}, PodIP: netip.MustParseAddr("10.0.0.2")},
+		},
+		FabricPeers:    []int{0},
+		MulticastPeers: []int{0},
+	}
+	if err := WriteManifest(dir, original); err != nil {
+		t.Fatalf("WriteManifest: %v", err)
+	}
+
+	content, err := os.ReadFile(filepath.Join(dir, manifestFilename))
+	if err != nil {
+		t.Fatalf("read the manifest: %v", err)
+	}
+	// SNEP-324 names the section and its fields.
+	want := `podGroup:
+    version: 1
+    captureUID: capture-uid
+    memberID: worker
+    members:
+        - id: leader
+          podUID: pod-uid-0
+          containers:
+            - main
+          podIP: 10.0.0.1
+        - id: worker
+          podUID: pod-uid-1
+          containers:
+            - engine
+          podIP: 10.0.0.2
+    fabricPeers:
+        - 0
+    multicastPeers:
+        - 0
+`
+	if !strings.HasSuffix(string(content), want) {
+		t.Errorf("manifest = %s, want it to end with %s", content, want)
+	}
+	loaded, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatalf("ReadManifest: %v", err)
+	}
+	if !reflect.DeepEqual(loaded.PodGroup, original.PodGroup) {
+		t.Errorf("PodGroup = %#v, want %#v", loaded.PodGroup, original.PodGroup)
+	}
+	if rank := loaded.PodGroup.Rank(); rank != 1 {
+		t.Errorf("Rank() = %d, want 1", rank)
 	}
 }
 

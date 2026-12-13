@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 import yaml
@@ -25,6 +29,11 @@ def step(job: dict, name: str) -> dict:
     return matches[0]
 
 
+def test_ci_helper_changes_trigger_e2e(jobs):
+    filters = yaml.safe_load(step(jobs["changes"], "Filter paths")["with"]["filters"])
+    assert {"hack/ci-build-image.sh", "hack/ci-prepare-cpu-e2e.sh"} <= set(filters["e2e"])
+
+
 def test_gpu_suites_wait_for_the_verified_candidate_and_make_check(jobs):
     for suite in GPU_SUITES:
         assert {"candidate", "check"} <= set(jobs[suite]["needs"])
@@ -32,7 +41,7 @@ def test_gpu_suites_wait_for_the_verified_candidate_and_make_check(jobs):
 
 
 def test_gpu_suites_check_the_running_images_against_the_candidate(jobs):
-    verify = step(jobs["candidate"], "Check each tag resolves to the digest built here")
+    verify = step(jobs["candidate"], "Tag this attempt's images and check their digests")
     assert jobs["candidate"]["outputs"]["digests"] == f"${{{{ steps.{verify['id']}.outputs.digests }}}}"
     assert 'echo "digests=${record}" >> "${GITHUB_OUTPUT}"' in verify["run"]
     for suite in GPU_SUITES:
@@ -43,9 +52,71 @@ def test_gpu_suites_check_the_running_images_against_the_candidate(jobs):
         assert env["SNAPSHOT_E2E_IMAGE_DIGESTS"] == "${{ inputs.image_digests || '' }}"
 
 
+def test_cpu_suite_installs_the_candidate_and_the_operator_with_test_hooks(jobs):
+    cpu = jobs["cpu"]
+    assert set(cpu["needs"]) == {"candidate", "operator_test_hooks"}
+    publish = step(jobs["operator_test_hooks"], "Publish image")
+    assert publish["with"]["overwrite"] is True
+    # As long as hack/prune-ghcr.py keeps the candidate images.
+    assert publish["with"]["retention-days"] == 7
+    assert cpu["with"] == {
+        "snapshot_tag": "${{ needs.candidate.outputs.tag }}",
+        "image_digests": "${{ needs.candidate.outputs.digests }}",
+        "operator_artifact": publish["with"]["name"],
+    }
+    build = step(jobs["operator_test_hooks"], "Build image")["with"]
+    assert "--build-arg GO_BUILD_TAGS=snapshot_e2e" in build["build_args"]
+    assert build["push"] == "false"
+
+    called = yaml.safe_load((ROOT / cpu["uses"]).read_text())
+    assert set(cpu["with"]) <= set(called[True]["workflow_call"]["inputs"])
+    # The name the CPU job installs the operator under.
+    assert called["env"]["IMAGE_REGISTRY"] == build["registry"]
+    assert called["env"]["IMAGE_TAG"] == build["tags"]
+    job = called["jobs"]["cpu-e2e"]
+    # Every step that builds or pushes an image is for a manual run only.
+    for name in (
+        "Create the image registry",
+        "Set up Docker Buildx",
+        "Log in to GHCR",
+        "Build images and create k3d cluster",
+        "Verify the bundled tar on an older placeholder",
+    ):
+        assert step(job, name)["if"] == "${{ !inputs.snapshot_tag }}"
+    install = step(job, "Install Snapshot")["run"]
+    assert "jq -c 'del(.operator)'" in install
+
+
+def test_the_restore_bundle_check_does_not_delay_the_candidate(jobs):
+    bundle = jobs["agent_bundle"]
+    assert bundle["needs"] == "changes"
+    check = step(bundle, "Verify the bundled tar on an older placeholder")
+    assert "hack/verify-bundle-glibc.sh" in check["run"]
+    assert "Verify the bundled tar on an older placeholder" not in [
+        s.get("name") for s in jobs["images"]["steps"]
+    ]
+    # A bundle that fails the check stops the run before the GPU runners.
+    for suite in GPU_SUITES:
+        assert "agent_bundle" in jobs[suite]["needs"]
+
+
+def test_cpu_store_job_installs_the_verified_candidate(jobs):
+    job = jobs["cpu_stores"]
+    assert job["needs"] == "candidate"
+    assert job["with"] == {
+        "snapshot_tag": "${{ needs.candidate.outputs.tag }}",
+        "image_digests": "${{ needs.candidate.outputs.digests }}",
+    }
+    env = yaml.safe_load((ROOT / job["uses"]).read_text())["jobs"]["stores"]["env"]
+    assert env["SNAPSHOT_E2E_SNAPSHOT_TAG"] == "${{ inputs.snapshot_tag }}"
+    assert env["SNAPSHOT_E2E_IMAGE_DIGESTS"] == "${{ inputs.image_digests || '' }}"
+    for suite in GPU_SUITES:
+        assert "cpu_stores" in jobs[suite]["needs"]
+
+
 def test_candidate_checks_every_built_image(jobs):
     images = jobs["images"]["strategy"]["matrix"]["image"]
-    script = step(jobs["candidate"], "Check each tag resolves to the digest built here")["run"]
+    script = step(jobs["candidate"], "Tag this attempt's images and check their digests")["run"]
     assert f"for image in {' '.join(images)}; do" in script
     record = step(jobs["images"], "Record digest")
     assert record["env"]["DIGEST"] == "${{ steps.build.outputs.digest }}"
@@ -67,3 +138,48 @@ def test_pr_e2e_requires_every_other_job(jobs):
     for job in others - {"changes"}:
         selector = f".{job}" if job.isidentifier() else f'.["{job}"]'
         assert selector in script, f"PR E2E does not check {job}"
+
+
+@pytest.mark.parametrize("failed_phase", ["", "not serial", "serial"])
+def test_native_parallel_and_serial_phases_preserve_failures(tmp_path, failed_phase):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/e2e.yaml").read_text())
+    native = workflow["jobs"]["e2e"]
+    script = step(native, "Run snapshot and SnapshotJob lifecycle tests")["run"]
+    # Run the actual workflow script with pytest replaced by a recorder. A
+    # failing parallel phase must still run serial cases and fail the step.
+    uv = tmp_path / "uv"
+    uv.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "with open(os.environ['CALL_LOG'], 'a') as f:\n"
+        "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "phase = sys.argv[sys.argv.index('-m') + 1]\n"
+        "sys.exit(7 if phase == os.environ['FAILED_PHASE'] else 0)\n"
+    )
+    uv.chmod(0o755)
+    call_log = tmp_path / "calls.jsonl"
+    result = subprocess.run(
+        ["bash", "-c", script],
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "RUNNER_TEMP": str(tmp_path),
+            "CALL_LOG": str(call_log),
+            "FAILED_PHASE": failed_phase,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == (7 if failed_phase else 0), result.stderr
+    parallel, serial = [json.loads(line) for line in call_log.read_text().splitlines()]
+    assert parallel[parallel.index("-m") + 1] == "not serial"
+    assert parallel[parallel.index("-n") + 1] == "2"
+    assert serial[serial.index("-m") + 1] == "serial"
+    assert "-n" not in serial
+    for args in (parallel, serial):
+        assert {arg.partition("::")[0] for arg in args if ".py" in arg} == {
+            "e2e/tests/test_snapshot_lifecycle.py",
+            "e2e/tests/test_snapshotjob.py",
+            "e2e/tests/test_snapshot_stores.py",
+        }

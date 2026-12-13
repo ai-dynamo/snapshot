@@ -11,17 +11,23 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	"github.com/go-logr/logr"
 	"golang.org/x/sys/unix"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/logging"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 )
 
 func main() {
+	run(executor.RestoreInNamespace)
+}
+
+func run(restore func(context.Context, executor.RestoreOptions, logr.Logger) (*executor.RestoreInNamespaceResult, error)) {
 	// Logs go to stderr so stdout is reserved for the structured result.
 	log := logging.ConfigureLogger("stderr").WithName("nsrestore")
 
@@ -39,7 +45,10 @@ func main() {
 	gpuMountAliases := flag.String("gpu-mount-aliases", "{}", "Checkpoint path to destination GPU path JSON")
 	cgroupRoot := flag.String("cgroup-root", "", "CRIU cgroup root remap path")
 	lsmProfile := flag.String("lsm-profile", "", "CRIU lsm_profile for the restored processes")
+	lsmMountContext := flag.String("lsm-mount-context", "", "CRIU lsm_mount_context for the mounts CRIU recreates")
 	targetPodIP := flag.String("target-pod-ip", "", "Restore pod IP for CRIU TCP socket remapping")
+	relaySessionFD := flag.Int("relay-session-fd", -1, "Inherited session socket of the cuInterpose relay of a pod group member")
+	relayArgs := flag.String("relay-args", "", "Space-separated arguments that place the cuInterpose relay in its pod group")
 	bundleDir := flag.String("bundle-dir", nsmount.SnapshotBinDst, "Path where the agent binary bundle is mounted in this namespace")
 	flag.Parse()
 
@@ -52,12 +61,23 @@ func main() {
 	}
 
 	opts := executor.RestoreOptions{
-		CheckpointPath: *checkpointPath,
-		CUDADeviceMap:  *cudaDeviceMap,
-		CgroupRoot:     *cgroupRoot,
-		LSMProfile:     *lsmProfile,
-		TargetPodIP:    *targetPodIP,
-		BundleDir:      *bundleDir,
+		CheckpointPath:  *checkpointPath,
+		CUDADeviceMap:   *cudaDeviceMap,
+		CgroupRoot:      *cgroupRoot,
+		LSMProfile:      *lsmProfile,
+		LSMMountContext: *lsmMountContext,
+		TargetPodIP:     *targetPodIP,
+		BundleDir:       *bundleDir,
+	}
+
+	if *relaySessionFD >= 0 {
+		if err := validateInheritedDescriptors([]inheritedDescriptor{{"relay session socket", *relaySessionFD, unix.S_IFSOCK}}); err != nil {
+			fatal(log, err, "invalid relay session socket")
+		}
+		opts.Relay = &cuda.CuInterposeRelay{
+			Session: os.NewFile(uintptr(*relaySessionFD), "relay-session"),
+			Args:    strings.Fields(*relayArgs),
+		}
 	}
 
 	var err error
@@ -77,7 +97,7 @@ func main() {
 	if err := json.Unmarshal([]byte(*gpuMountAliases), &opts.GPUMountAliases); err != nil {
 		fatal(log, err, "invalid GPU device paths")
 	}
-	result, err := executor.RestoreInNamespace(ctx, opts, log)
+	result, err := restore(ctx, opts, log)
 	if err != nil {
 		// The host agent reads the cause from stdout; stderr only reaches its logs.
 		_ = json.NewEncoder(os.Stdout).Encode(executor.RestoreInNamespaceResult{Error: err.Error(), Step: string(executor.StepOf(err))})

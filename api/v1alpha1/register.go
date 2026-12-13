@@ -19,9 +19,13 @@ var GroupVersion = SchemeGroupVersion
 
 // Kind names, for callers that set TypeMeta explicitly when building objects.
 const (
-	KindPodSnapshot            = "PodSnapshot"
-	KindPodSnapshotContent     = "PodSnapshotContent"
-	KindPodSnapshotContentList = "PodSnapshotContentList"
+	KindPodSnapshot             = "PodSnapshot"
+	KindPodSnapshotContent      = "PodSnapshotContent"
+	KindPodSnapshotContentList  = "PodSnapshotContentList"
+	KindPodGroupSnapshot        = "PodGroupSnapshot"
+	KindPodGroupSnapshotContent = "PodGroupSnapshotContent"
+	KindPodGroupRestore         = "PodGroupRestore"
+	KindSnapshotStore           = "SnapshotStore"
 )
 
 func AddToScheme(s *runtime.Scheme) error {
@@ -29,6 +33,10 @@ func AddToScheme(s *runtime.Scheme) error {
 		&PodSnapshot{}, &PodSnapshotList{},
 		&PodSnapshotContent{}, &PodSnapshotContentList{},
 		&SnapshotJob{}, &SnapshotJobList{},
+		&PodGroupSnapshot{}, &PodGroupSnapshotList{},
+		&PodGroupSnapshotContent{}, &PodGroupSnapshotContentList{},
+		&PodGroupRestore{}, &PodGroupRestoreList{},
+		&SnapshotStore{}, &SnapshotStoreList{},
 	)
 	metav1.AddToGroupVersion(s, SchemeGroupVersion)
 	return nil

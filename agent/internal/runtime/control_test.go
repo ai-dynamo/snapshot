@@ -4,15 +4,21 @@
 package runtime
 
 import (
+	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
+
+	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
-// fakeContainer lays out procRoot/<pid>/root/snapshot-control, as the agent
-// sees a container through /host/proc, and returns procRoot, the PID and the
-// control directory. The PID is arbitrary: nothing reads the real /proc.
+// fakeContainer creates the procfs paths used to reach a container control directory.
 func fakeContainer(t *testing.T) (procRoot string, pid int, controlDir string) {
 	t.Helper()
 	procRoot = t.TempDir()
@@ -141,6 +147,97 @@ func TestWriteControlSentinelWithoutControlDir(t *testing.T) {
 	}
 	if err := writeControlSentinel(procRoot, pid, "restore-complete", nil); err == nil {
 		t.Fatal("expected an error for a missing control mount")
+	}
+}
+
+func TestWriteRefreshEnvironment(t *testing.T) {
+	uid, gid := os.Getuid(), os.Getgid()
+	tests := []struct {
+		name string
+		env  []string
+		want string
+	}{
+		{
+			name: "entries end with NUL",
+			env:  []string{"POD_NAME=restore-pod", "EMPTY=", "MULTI=a=b\nc"},
+			want: "POD_NAME=restore-pod\x00EMPTY=\x00MULTI=a=b\nc\x00",
+		},
+		{name: "no environment", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			procRoot, pid, controlDir := fakeContainer(t)
+			process := &specs.Process{Env: tt.env, User: specs.User{UID: uint32(uid), GID: uint32(gid)}}
+
+			if err := writeRefreshEnvironment(procRoot, pid, process); err != nil {
+				t.Fatalf("writeRefreshEnvironment: %v", err)
+			}
+
+			path := filepath.Join(controlDir, podcontract.RefreshEnvironmentFile)
+			if got := readSentinel(t, path); got != tt.want {
+				t.Errorf("refresh environment = %q, want %q", got, tt.want)
+			}
+			var st unix.Stat_t
+			if err := unix.Stat(path, &st); err != nil {
+				t.Fatal(err)
+			}
+			if perm := st.Mode & 0o7777; perm != 0o600 {
+				t.Errorf("mode = %#o, want 0600: the environment can hold Secret values", perm)
+			}
+			if int(st.Uid) != uid || int(st.Gid) != gid {
+				t.Errorf("owner = %d:%d, want the process's user %d:%d", st.Uid, st.Gid, uid, gid)
+			}
+		})
+	}
+}
+
+// As root, the agent gives the file to the process's user and group, whatever
+// they are.
+func TestWriteRefreshEnvironmentGivesTheFileAway(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("only root can give a file to another user")
+	}
+	procRoot, pid, controlDir := fakeContainer(t)
+	process := &specs.Process{Env: []string{"A=b"}, User: specs.User{UID: 65534, GID: 65533}}
+
+	if err := writeRefreshEnvironment(procRoot, pid, process); err != nil {
+		t.Fatalf("writeRefreshEnvironment: %v", err)
+	}
+
+	var st unix.Stat_t
+	if err := unix.Stat(filepath.Join(controlDir, podcontract.RefreshEnvironmentFile), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Uid != 65534 || st.Gid != 65533 {
+		t.Errorf("owner = %d:%d, want 65534:65533", st.Uid, st.Gid)
+	}
+}
+
+// Only root can give a file away, so as another user the write fails, and
+// leaves no file behind.
+func TestWriteRefreshEnvironmentFailsWithoutTheOwner(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can give the file to any user")
+	}
+	procRoot, pid, controlDir := fakeContainer(t)
+	process := &specs.Process{Env: []string{"A=b"}, User: specs.User{UID: 0, GID: 0}}
+
+	if err := writeRefreshEnvironment(procRoot, pid, process); err == nil {
+		t.Fatal("writeRefreshEnvironment gave a file to root without being root")
+	}
+	entries, err := os.ReadDir(controlDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("control dir has %d entries, want none", len(entries))
+	}
+}
+
+func TestWriteRefreshEnvironmentWithoutProcess(t *testing.T) {
+	procRoot, pid, _ := fakeContainer(t)
+	if err := writeRefreshEnvironment(procRoot, pid, nil); err == nil {
+		t.Fatal("writeRefreshEnvironment without a process: want an error")
 	}
 }
 
@@ -278,6 +375,48 @@ func TestOpenPodControlDirCreatesContainerDir(t *testing.T) {
 	}
 }
 
+func TestWritePodRefreshEnvironment(t *testing.T) {
+	podsDir, volume := podsDirWithControlVolume(t)
+	dir := filepath.Join(volume, "main")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, podcontract.RefreshEnvironmentFile)
+	if err := os.WriteFile(path, []byte("PREVIOUS=1\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	previous, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer previous.Close()
+
+	user := specs.User{UID: uint32(os.Geteuid()), GID: uint32(os.Getegid())}
+	if user.UID == 0 {
+		user.UID, user.GID = 1234, 2345
+	}
+	volumes := PodControlVolumes{PodsDir: podsDir}
+	process := &specs.Process{User: user, Env: []string{"POD_NAME=restore-pod", "PATH=/usr/bin"}}
+	if err := volumes.WriteRefreshEnvironment(t.Context(), "uid", "main", process); err != nil {
+		t.Fatal(err)
+	}
+	var stat unix.Stat_t
+	if err := unix.Stat(path, &stat); err != nil {
+		t.Fatal(err)
+	}
+	if stat.Mode&0o777 != 0o600 || stat.Uid != user.UID || stat.Gid != user.GID {
+		t.Fatalf("refresh environment mode and owner = %04o %d:%d, want 0600 %d:%d", stat.Mode&0o777, stat.Uid, stat.Gid, user.UID, user.GID)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "POD_NAME=restore-pod\x00PATH=/usr/bin\x00" {
+		t.Fatalf("refresh environment = %q, %v", data, err)
+	}
+	oldData, err := io.ReadAll(previous)
+	if err != nil || string(oldData) != "PREVIOUS=1\x00" {
+		t.Fatalf("the open descriptor lost the previous file: %q, %v", oldData, err)
+	}
+}
+
 func TestOpenPodControlDirRequiresVolume(t *testing.T) {
 	if _, err := openPodControlDir(t.TempDir(), "uid", "main"); err == nil {
 		t.Fatal("expected an error when kubelet has not set up the volume")
@@ -343,5 +482,75 @@ func TestWriteFileInDirRejectsPaths(t *testing.T) {
 		if err := writeString(dir, name, "x", 0o644); err == nil {
 			t.Errorf("WriteFileInDir(%q) succeeded, want error", name)
 		}
+	}
+}
+
+func TestReadPodControlSentinel(t *testing.T) {
+	podsDir, _ := podsDirWithControlVolume(t)
+	dir, err := openPodControlDir(podsDir, "uid", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	const name = "restore-complete"
+	file := filepath.Join(dir.Name(), name)
+	if got, err := readSentinelInDir(dir, name); err != nil || got != nil {
+		t.Fatalf("missing sentinel = %q, %v", got, err)
+	}
+	const contents = "pid=42\nattempt=group\n"
+	if err := os.WriteFile(file, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readSentinelInDir(dir, name); err != nil || string(got) != contents {
+		t.Fatalf("sentinel = %q, %v, want %q", got, err, contents)
+	}
+	if err := os.WriteFile(file, []byte(strings.Repeat("x", 4097)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSentinelInDir(dir, name); err == nil {
+		t.Fatal("read an oversized sentinel")
+	}
+	if err := os.WriteFile(file+".old", []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(file+".old", file); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSentinelInDir(dir, name); err == nil {
+		t.Fatal("followed a symbolic link")
+	}
+}
+
+func TestWriteFileInDirLeavesMarkerAloneOnCancellation(t *testing.T) {
+	dir, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	const name = "restore-complete"
+	if err := writeString(dir, name, "original", 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = writeFileInDir(ctx, dir, name, 0o644, -1, -1, func(w io.Writer) error {
+		_, err := io.WriteString(w, "unpublished")
+		cancel()
+		return err
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("write during shutdown: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir.Name(), name))
+	if err != nil || string(data) != "original" {
+		t.Fatalf("marker = %q, read error = %v", data, err)
+	}
+	entries, err := os.ReadDir(dir.Name())
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("entries = %v, read error = %v", entries, err)
 	}
 }

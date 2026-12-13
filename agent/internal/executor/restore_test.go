@@ -22,13 +22,22 @@ import (
 	"testing"
 	"time"
 
+	containerdapi "github.com/containerd/containerd/api/services/containers/v1"
+	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/testr"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
+	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -241,27 +250,54 @@ func TestCleanupRestoreMountsRetainsLibrariesOnlyAfterSuccess(t *testing.T) {
 	}
 }
 
-// TestMain reports the restore proxy as every container's PID 1: the fake
-// runtimes return PIDs that do not exist on the test machine.
+// TestMain reports the restore proxy as every container's PID 1, and drops
+// the refresh environment: the fake runtimes return PIDs that do not exist on
+// the test machine.
 func TestMain(m *testing.M) {
 	readInitCmdline = func(int) (string, error) { return podcontract.RestoreProxyPath, nil }
+	writeRefreshEnvironmentFunc = func(int, *specs.Process) error { return nil }
 	os.Exit(m.Run())
 }
 
 type restoreFakeRuntime struct {
-	resolvedID             string
-	resolvedByPodContainer string
-	resolveByPodHit        bool
-	imageID                string
-	imageIDError           error
-	imageIDHit             bool
-	env                    []string
-	apparmorProfile        string
+	resolvedID               string
+	resolveContainerAgainPID int
+	resolveContainerAgain    func(context.Context, string) (int, *specs.Spec, error)
+	resolveContainerOnceErr  error
+	resolvedByPodContainer   string
+	resolveByPodHit          bool
+	imageID                  string
+	imageIDError             error
+	imageIDHit               bool
+	env                      []string
+	apparmorProfile          string
+	selinuxLabel             string
+	mountLabel               string
+	namespaces               []specs.LinuxNamespace
+	podUIDFn                 func(context.Context, string) (string, error)
+	stopFn                   func(context.Context, string) error
 }
 
 func (r *restoreFakeRuntime) ResolveContainer(ctx context.Context, id string) (int, *specs.Spec, error) {
+	pid := 123
+	if r.resolveContainerOnceErr != nil {
+		err := r.resolveContainerOnceErr
+		r.resolveContainerOnceErr = nil
+		return 0, nil, err
+	}
+	if r.resolvedID == id {
+		if r.resolveContainerAgain != nil {
+			return r.resolveContainerAgain(ctx, id)
+		}
+		if r.resolveContainerAgainPID != 0 {
+			pid = r.resolveContainerAgainPID
+		}
+	}
 	r.resolvedID = id
-	return 123, &specs.Spec{Process: &specs.Process{Env: r.env, ApparmorProfile: r.apparmorProfile}}, nil
+	return pid, &specs.Spec{
+		Process: &specs.Process{Env: r.env, ApparmorProfile: r.apparmorProfile, SelinuxLabel: r.selinuxLabel},
+		Linux:   &specs.Linux{MountLabel: r.mountLabel, Namespaces: r.namespaces},
+	}, nil
 }
 
 func (r *restoreFakeRuntime) ResolveContainerIDByPod(ctx context.Context, pod, ns, ctr string) (string, error) {
@@ -279,11 +315,21 @@ func (r *restoreFakeRuntime) ResolveContainerImageID(_ context.Context, _ string
 	return r.imageID, r.imageIDError
 }
 
-func (r *restoreFakeRuntime) ResolveContainerPodUID(context.Context, string) (string, error) {
+func (r *restoreFakeRuntime) ResolveContainerPodUID(ctx context.Context, id string) (string, error) {
+	if r.podUIDFn != nil {
+		return r.podUIDFn(ctx, id)
+	}
 	return "", errors.New("not implemented")
 }
 
-func (r *restoreFakeRuntime) TerminateContainer(context.Context, string) error {
+func (r *restoreFakeRuntime) ContainerState(context.Context, string) (runtimeapi.ContainerState, error) {
+	return runtimeapi.ContainerState_CONTAINER_RUNNING, nil
+}
+
+func (r *restoreFakeRuntime) TerminateContainer(ctx context.Context, id string) error {
+	if r.stopFn != nil {
+		return r.stopFn(ctx, id)
+	}
 	return errors.New("not implemented")
 }
 
@@ -325,6 +371,43 @@ func TestInspectRestoreUsesContainerIDWhenProvided(t *testing.T) {
 	}
 	if rt.resolveByPodHit {
 		t.Fatal("ResolveContainerByPod should not be used when ContainerID is provided")
+	}
+}
+
+func TestInspectRestoreRejectsCgroupV1(t *testing.T) {
+	original := resolveCgroupRootFromHostPID
+	t.Cleanup(func() { resolveCgroupRootFromHostPID = original })
+	resolveCgroupRootFromHostPID = func(pid int) (string, error) {
+		if pid != 123 {
+			t.Fatalf("resolved cgroup for PID %d, want destination PID 123", pid)
+		}
+		return "", fmt.Errorf("destination membership: %w", snapshotruntime.ErrCgroupV1Unsupported)
+	}
+	for _, skipCompatCheck := range []bool{false, true} {
+		manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
+			types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
+		snap, _, err := inspectRestore(context.Background(), &restoreFakeRuntime{}, testr.New(t), RestoreRequest{
+			ContainerID: "placeholder-id", SkipCompatCheck: skipCompatCheck,
+		}, manifest)
+		if snap != nil || !errors.Is(err, snapshotruntime.ErrCgroupV1Unsupported) {
+			t.Fatalf("inspectRestore(skipCompatCheck=%t) = %v, %v; want unsupported cgroup v1", skipCompatCheck, snap, err)
+		}
+	}
+}
+
+func TestInspectRestorePreservesCgroupV2Root(t *testing.T) {
+	original := resolveCgroupRootFromHostPID
+	t.Cleanup(func() { resolveCgroupRootFromHostPID = original })
+	resolveCgroupRootFromHostPID = func(int) (string, error) {
+		return "/kubepods/restore/main", nil
+	}
+	manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
+		types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
+	snap, _, err := inspectRestore(context.Background(), &restoreFakeRuntime{}, testr.New(t), RestoreRequest{
+		ContainerID: "placeholder-id",
+	}, manifest)
+	if err != nil || snap == nil || snap.CgroupRoot != "/kubepods/restore/main" {
+		t.Fatalf("inspectRestore = %v, %v; want destination cgroup v2 root", snap, err)
 	}
 }
 
@@ -488,6 +571,86 @@ func TestInspectRestoreTakesThePlaceholdersLSMProfile(t *testing.T) {
 	}
 }
 
+// The agent takes the spec's users for the node's, so the compatibility bypass
+// does not admit a container with a user namespace of its own.
+func TestInspectRestoreRefusesAUserNamespace(t *testing.T) {
+	manifest := types.NewCheckpointManifest(
+		"content-uid-123",
+		"main",
+		types.CRIUDumpManifest{},
+		types.NewSourcePodManifest("source-id", 456, "node-1", "source-pod", "default", "10.0.0.11", nil),
+		types.OverlayManifest{},
+		types.HostManifest{},
+	)
+	rt := &restoreFakeRuntime{namespaces: []specs.LinuxNamespace{{Type: specs.UserNamespace, Path: "/proc/42/ns/user"}}}
+	req := RestoreRequest{
+		ContentUID:               "content-uid-123",
+		ContainerID:              "placeholder-id",
+		PodName:                  "restore-pod",
+		PodNamespace:             "default",
+		ArtifactContainerName:    "main",
+		DestinationContainerName: "main",
+		SkipCompatCheck:          true,
+	}
+
+	_, _, err := inspectRestore(context.Background(), rt, testr.New(t), req, manifest)
+
+	var incompatible *compat.IncompatibleError
+	if !errors.As(err, &incompatible) || incompatible.Mismatches[0].Check != compat.CheckUserNamespace {
+		t.Fatalf("inspectRestore(user namespace) = %v, want a user-namespace refusal", err)
+	}
+}
+
+func TestMountLabelFromSpec(t *testing.T) {
+	for name, tc := range map[string]struct {
+		spec *specs.Spec
+		want string
+	}{
+		"SELinux": {spec: &specs.Spec{Linux: &specs.Linux{MountLabel: "system_u:object_r:container_file_t:s0:c1,c2"}},
+			want: "system_u:object_r:container_file_t:s0:c1,c2"},
+		"no label": {spec: &specs.Spec{Linux: &specs.Linux{}}},
+		"no linux": {spec: &specs.Spec{}},
+		"no spec":  {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := mountLabelFromSpec(tc.spec); got != tc.want {
+				t.Fatalf("mountLabelFromSpec = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestInspectRestoreTakesThePlaceholdersMountLabel(t *testing.T) {
+	manifest := types.NewCheckpointManifest(
+		"content-uid-123",
+		"main",
+		types.CRIUDumpManifest{LSMLabels: true},
+		types.NewSourcePodManifest("source-id", 456, "node-1", "source-pod", "default", "10.0.0.11", nil),
+		types.OverlayManifest{},
+		types.HostManifest{},
+	)
+	rt := &restoreFakeRuntime{
+		selinuxLabel: "system_u:system_r:container_t:s0:c254,c373",
+		mountLabel:   "system_u:object_r:container_file_t:s0:c254,c373",
+	}
+	req := RestoreRequest{
+		ContentUID:               "content-uid-123",
+		ContainerID:              "placeholder-id",
+		PodName:                  "restore-pod",
+		PodNamespace:             "default",
+		ArtifactContainerName:    "main",
+		DestinationContainerName: "main",
+	}
+
+	snap, _, err := inspectRestore(context.Background(), rt, testr.New(t), req, manifest)
+	if err != nil {
+		t.Fatalf("inspectRestore: %v", err)
+	}
+	if snap.LSMMountContext != rt.mountLabel {
+		t.Fatalf("LSMMountContext = %q, want %q", snap.LSMMountContext, rt.mountLabel)
+	}
+}
+
 // The MIG check and GPU discovery read one nvidia-smi listing between them.
 func TestInspectRestoreRunsNvidiaSMIOnce(t *testing.T) {
 	calls := filepath.Join(t.TempDir(), "calls")
@@ -542,11 +705,15 @@ func TestInspectRestoreRequiresTheRestoreProxy(t *testing.T) {
 		withoutProxy bool
 		wantErr      string
 	}{
-		"the proxy":            {cmdline: "/snapshot-control/snapshot-restore-proxy"},
-		"a node without it":    {cmdline: "sleep infinity", withoutProxy: true},
-		"the image's command":  {cmdline: "sleep infinity", wantErr: "NRI plugin did not set up this container"},
-		"the proxy with args":  {cmdline: "/snapshot-control/snapshot-restore-proxy --x", wantErr: "NRI plugin"},
-		"PID 1 cannot be read": {readErr: errors.New("no such process"), wantErr: "no such process"},
+		"the proxy":                       {cmdline: "/snapshot-control/snapshot-restore-proxy"},
+		"the proxy with a command":        {cmdline: "/snapshot-control/snapshot-restore-proxy -- python -m server --port 8000"},
+		"a -- in the command's arguments": {cmdline: "/snapshot-control/snapshot-restore-proxy -- python -m server -- --port 8000"},
+		"the proxy with no command":       {cmdline: "/snapshot-control/snapshot-restore-proxy --"},
+		"a node without it":               {cmdline: "sleep infinity", withoutProxy: true},
+		"the image's command":             {cmdline: "sleep infinity", wantErr: "NRI plugin did not set up this container"},
+		"the proxy with a flag":           {cmdline: "/snapshot-control/snapshot-restore-proxy --x"},
+		"another program in that folder":  {cmdline: "/snapshot-control/snapshot-restore-proxy-other -- sleep", wantErr: "NRI plugin"},
+		"PID 1 cannot be read":            {readErr: errors.New("no such process"), wantErr: "no such process"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var readPID int
@@ -1148,6 +1315,93 @@ func TestRestoreStepsNameTheFailingPhase(t *testing.T) {
 	}
 }
 
+// bundleMounter records the bundle mount, the first change the restore makes
+// in the placeholder.
+type bundleMounter struct{ restoreSourceMounter }
+
+func (m *bundleMounter) MountBundle(ctx context.Context, pid int) (nsmount.MountPoint, error) {
+	*m.events = append(*m.events, "mount bundle")
+	return m.restoreSourceMounter.MountBundle(ctx, pid)
+}
+
+// The refresh environment is written before anything else changes in the
+// placeholder, so it is there before the restored process runs.
+func TestRestoreWritesTheRefreshEnvironmentFirst(t *testing.T) {
+	base := t.TempDir()
+	directory, err := nsmount.ResolveArtifactPath(base, "content", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := &types.CheckpointManifest{Artifact: types.ArtifactManifest{ContentUID: "content", ContainerName: "main"}}
+	if err := types.WriteManifest(directory, manifest); err != nil {
+		t.Fatal(err)
+	}
+	// PageBroker is unreachable, so the restore stops after the bundle mount.
+	notADirectory := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(notADirectory, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	socketPath := filepath.Join(notADirectory, "pagebroker.sock")
+
+	tests := []struct {
+		name       string
+		writeErr   error
+		wantStep   Step
+		wantEvents []string
+	}{
+		{
+			name:       "written",
+			wantStep:   StepPrepareRestore,
+			wantEvents: []string{"write refresh environment", "mount bundle", "unmount bundle"},
+		},
+		{
+			name:       "write fails",
+			writeErr:   errors.New("control volume is read-only"),
+			wantStep:   StepWriteRefreshEnv,
+			wantEvents: []string{"write refresh environment"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var events []string
+			var gotPID int
+			var gotProcess *specs.Process
+			defaultWrite := writeRefreshEnvironmentFunc
+			t.Cleanup(func() { writeRefreshEnvironmentFunc = defaultWrite })
+			writeRefreshEnvironmentFunc = func(pid int, process *specs.Process) error {
+				events = append(events, "write refresh environment")
+				gotPID, gotProcess = pid, process
+				return tt.writeErr
+			}
+			rt := &restoreFakeRuntime{env: []string{"POD_NAME=restore-pod", "PATH=/usr/bin"}}
+			ctx, cancel := context.WithTimeout(context.Background(), pageBrokerTestTimeout)
+			defer cancel()
+
+			_, err := Restore(ctx, rt, testr.New(t), RestoreRequest{
+				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
+				PageBrokerControlSocketPath: socketPath, SkipCompatCheck: true,
+			}, &bundleMounter{restoreSourceMounter{events: &events}})
+
+			if got := StepOf(err); got != tt.wantStep {
+				t.Fatalf("StepOf(%v) = %q, want %q", err, got, tt.wantStep)
+			}
+			if !reflect.DeepEqual(events, tt.wantEvents) {
+				t.Errorf("events = %q, want %q", events, tt.wantEvents)
+			}
+			// restoreFakeRuntime resolves every container to PID 123.
+			if gotPID != 123 {
+				t.Errorf("refresh environment written for PID %d, want the placeholder's 123", gotPID)
+			}
+			if gotProcess == nil || !reflect.DeepEqual(gotProcess.Env, rt.env) {
+				t.Errorf("refresh environment process = %+v, want the placeholder's with env %q", gotProcess, rt.env)
+			}
+		})
+	}
+}
+
 func TestRestoreKeepsTheStepNSRestoreNamed(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -1393,13 +1647,20 @@ func TestRestoreCommitFailureAfterSuccessfulUnmountReturnsCleanupError(t *testin
 
 func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 	const gpuUUID = "GPU-11111111-1111-1111-1111-111111111111"
-	for _, mode := range []string{"cpu", "invalid-context", "custom-storage"} {
+	for _, mode := range []string{"cpu", "invalid-context", "custom-storage", "shutdown", "group", "group replaced during staging", "group container absent during staging", "group runtime temporarily unavailable"} {
 		t.Run(mode, func(t *testing.T) {
+			customStorage := mode != "cpu" && mode != "invalid-context"
+			replacedDuringStaging := mode == "group replaced during staging"
+			transientCRI := mode == "group runtime temporarily unavailable"
+			absentDuringStaging := mode == "group container absent during staging"
+			grouped := mode == "group" || replacedDuringStaging || absentDuringStaging || transientCRI
+			ctx, cancel := context.WithTimeout(t.Context(), pageBrokerTestTimeout)
+			defer cancel()
 			base := t.TempDir()
 			manifest := emptyRestoreManifest()
 			manifest.CUDA.CustomStorage = mode != "cpu"
 			runtime := &restoreFakeRuntime{}
-			if mode == "custom-storage" {
+			if customStorage {
 				manifest.CUDA.PIDs = []int{12}
 				manifest.CUDA.SourceGPUUUIDs = []string{gpuUUID}
 				runtime.env = []string{"NVIDIA_VISIBLE_DEVICES=" + gpuUUID}
@@ -1424,23 +1685,89 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 				hostProcPath = hostProc
 				t.Setenv("PATH", tools)
 			}
+			var member *group.Member
+			var peerResult chan error
+			if grouped {
+				local, peer := joinMembers(t)
+				member = local
+				manifest.PodGroup = capturedAs("member-0", "member-0", "member-1")
+				peerResult = make(chan error, 1)
+				go func() {
+					peerManifest := &types.CheckpointManifest{PodGroup: capturedAs("member-1", "member-0", "member-1")}
+					peerResult <- admitRestore(ctx, peer, "10.0.0.2", peerManifest, nil, func() error { return nil })
+				}()
+			}
 			directory := writeRestoreArtifact(t, base, manifest)
 			listener := listenPageBroker(t)
 			// Leave room for duplicate cleanup events so the order assertion reports them.
 			events := make(chan string, 8)
+			liveContainer := "placeholder"
+			executed := false
+			if customStorage {
+				runtime.stopFn = func(_ context.Context, id string) error {
+					if id == liveContainer {
+						liveContainer = ""
+					}
+					events <- "stop " + id
+					return nil
+				}
+				originalExec := execNSRestoreFunc
+				t.Cleanup(func() { execNSRestoreFunc = originalExec })
+				execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+					executed = true
+					if replacedDuringStaging || absentDuringStaging {
+						t.Error("nsrestore ran after the staged destination was replaced or removed")
+					}
+					if mode == "shutdown" {
+						cancel()
+						return nil, fmt.Errorf("while running nsrestore: %w", ctx.Err())
+					}
+					liveContainer = "replacement"
+					return nil, errors.New("while running nsrestore: original container disappeared")
+				}
+			}
 			exchanges := []pageBrokerExchange{stageExchange(directory), abortExchange().onRequest(func() { events <- "abort" })}
 			if mode == "invalid-context" {
 				exchanges = nil
 			}
 			server := servePageBroker(listener, exchanges...)
 			mounts := &cleanupMounter{events: events}
-			ctx, cancel := context.WithTimeout(context.Background(), pageBrokerTestTimeout)
-			defer cancel()
+			var mounter RestoreMounter = mounts
+			switch {
+			case absentDuringStaging:
+				backend := newMissingContainerd(t)
+				mounter = restoreMountHook{cleanupMounter: mounts, afterMount: func() {
+					runtime.resolveContainerAgain = backend.ResolveContainer
+				}}
+			case replacedDuringStaging:
+				mounter = restoreMountHook{cleanupMounter: mounts, afterMount: func() {
+					runtime.resolveContainerAgainPID = 456
+				}}
+			case transientCRI:
+				mounter = restoreMountHook{cleanupMounter: mounts, afterMount: func() {
+					runtime.resolveContainerOnceErr = status.Error(codes.Unavailable, "CRI is restarting")
+				}}
+			}
+			var destination GroupRestoreDestination
+			if grouped {
+				volume := snapshotruntime.PodControlVolumes{PodsDir: t.TempDir()}
+				uid := "verified-host-pod"
+				require.NoError(t, os.MkdirAll(filepath.Join(volume.PodsDir, uid, "volumes", "kubernetes.io~empty-dir",
+					podcontract.SnapshotControlVolumeName), 0o700))
+				destination = testGroupRestoreDestination{markFailed: func(ctx context.Context) error {
+					if err := volume.Write(ctx, uid, "engine", podcontract.RestoreFailedFile, []byte("restore failed\n")); err != nil {
+						return err
+					}
+					events <- uid + "/engine/" + podcontract.RestoreFailedFile
+					return nil
+				}}
+			}
 			_, err := Restore(ctx, runtime, testr.New(t), RestoreRequest{
-				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
+				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", DestinationContainerName: "engine", ContainerID: "placeholder",
 				PageBrokerControlSocketPath: listener.Addr().String(),
 				PageBrokerRestoreMode:       "staged", CustomStorageAvailable: true, SkipCompatCheck: true,
-			}, mounts)
+				TargetPodIP: "10.0.0.1", Group: member, GroupDestination: destination, WithoutProxy: grouped,
+			}, mounter)
 			if err == nil {
 				t.Fatal("expected restore failure")
 			}
@@ -1451,13 +1778,24 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 			if mode == "invalid-context" && !strings.Contains(err.Error(), "GPU context requires captured PIDs") {
 				t.Fatalf("expected GPU context failure before staging: %v", err)
 			}
-			if mode == "custom-storage" && !strings.Contains(err.Error(), "while running nsrestore") {
+			if transientCRI {
+				require.True(t, executed, "a transient CRI error must not suppress nsrestore")
+			}
+			if absentDuringStaging {
+				require.NotErrorIs(t, err, context.DeadlineExceeded)
+			}
+			if replacedDuringStaging || absentDuringStaging {
+				require.ErrorIs(t, err, ErrPinnedContainerChanged)
+			} else if customStorage && !strings.Contains(err.Error(), "while running nsrestore") {
 				t.Fatalf("expected failure after staging mount: %v", err)
 			}
 			if mounts.mounted != 2*wantCleanup || mounts.bundle != wantCleanup || mounts.staging != wantCleanup {
 				t.Fatalf("mount cleanup: %+v; restore: %v", mounts, err)
 			}
 			waitPageBrokerTest(t, server)
+			if peerResult != nil {
+				require.NoError(t, <-peerResult)
+			}
 			close(events)
 			var observed []string
 			for event := range events {
@@ -1467,14 +1805,63 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 			switch mode {
 			case "cpu":
 				want = []string{"unmount staging", "unmount bundle", "abort"}
+			case "shutdown":
+				want = []string{"abort", "stop placeholder", "unmount staging", "unmount bundle"}
+			case "group", "group replaced during staging", "group container absent during staging", "group runtime temporarily unavailable":
+				want = []string{"verified-host-pod/engine/restore-failed", "abort", "unmount staging", "unmount bundle"}
 			case "custom-storage":
-				want = []string{"abort", "unmount staging", "unmount bundle"}
+				if liveContainer != "replacement" {
+					t.Fatalf("live container = %q", liveContainer)
+				}
+				want = []string{"abort", "stop placeholder", "unmount staging", "unmount bundle"}
 			}
 			if !reflect.DeepEqual(observed, want) {
 				t.Fatalf("cleanup order = %v, want %v", observed, want)
 			}
 		})
 	}
+}
+
+// restoreMountHook changes the runtime observation after staging.
+type restoreMountHook struct {
+	*cleanupMounter
+	afterMount func()
+}
+
+func (m restoreMountHook) MountPageBroker(ctx context.Context, bundle nsmount.MountPoint, path string) (nsmount.MountPoint, error) {
+	point, err := m.cleanupMounter.MountPageBroker(ctx, bundle, path)
+	m.afterMount()
+	return point, err
+}
+
+// newMissingContainerd uses the real adapter. The containerd SDK translates
+// this service's gRPC error into native errdefs.NotFound before returning it.
+func newMissingContainerd(t *testing.T) *snapshotruntime.ContainerdRuntime {
+	t.Helper()
+	listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "cri.sock"))
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	containerdapi.RegisterContainersServer(server, missingContainerd{})
+	runtimeapi.RegisterRuntimeServiceServer(server, missingContainerd{})
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	backend, err := snapshotruntime.NewContainerdRuntime(listener.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, backend.Close()) })
+	return backend
+}
+
+type missingContainerd struct {
+	containerdapi.UnimplementedContainersServer
+	runtimeapi.UnimplementedRuntimeServiceServer
+}
+
+func (missingContainerd) Get(context.Context, *containerdapi.GetContainerRequest) (*containerdapi.GetContainerResponse, error) {
+	return nil, status.Error(codes.NotFound, "destination gone during staging")
+}
+
+func (missingContainerd) Version(context.Context, *runtimeapi.VersionRequest) (*runtimeapi.VersionResponse, error) {
+	return &runtimeapi.VersionResponse{RuntimeApiVersion: "v1"}, nil
 }
 
 func TestFailedRestoreWaitsForAbortBeforeTermination(t *testing.T) {
@@ -1737,49 +2124,6 @@ func TestCustomStorageFilesReachChild(t *testing.T) {
 	}
 }
 
-// Only an AppArmor profile or "none" needs securityfs, and only where it is
-// missing.
-func TestMountSecurityFSForCRIUMountsOnlyWhenNeeded(t *testing.T) {
-	visible := t.TempDir()
-	if err := os.Mkdir(filepath.Join(visible, "apparmor"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for name, tc := range map[string]struct {
-		path, profile string
-	}{
-		"no profile":               {path: t.TempDir(), profile: ""},
-		"SELinux":                  {path: t.TempDir(), profile: "selinux:system_u:system_r:container_t:s0"},
-		"none, AppArmor visible":   {path: visible, profile: criu.LSMProfileNone},
-		"AppArmor already visible": {path: visible, profile: "apparmor:cri-containerd.apparmor.d"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			unmount, err := mountSecurityFSForCRIU(tc.path, tc.profile, testr.New(t))
-			if err != nil {
-				t.Fatalf("mountSecurityFSForCRIU: %v", err)
-			}
-			if err := unmount(); err != nil {
-				t.Fatalf("unmount: %v", err)
-			}
-		})
-	}
-}
-
-// within bounds the securityfs unmount: a call that blocks gives an error in
-// time, and a call that returns passes its result through.
-func TestWithin(t *testing.T) {
-	unmountErr := errors.New("unmount failed")
-	if err := within(time.Second, func() error { return unmountErr }); !errors.Is(err, unmountErr) {
-		t.Fatalf("within(returns) = %v, want %v", err, unmountErr)
-	}
-
-	block := make(chan struct{})
-	defer close(block)
-	err := within(10*time.Millisecond, func() error { <-block; return nil })
-	if err == nil || !strings.Contains(err.Error(), "no answer in 10ms") {
-		t.Fatalf("within(blocks) = %v, want a timeout", err)
-	}
-}
-
 func TestRestoreBoundFetchesMetadataAndStagesPublishedArtifact(t *testing.T) {
 	publishedArtifact := &pagebroker.PublishedArtifact{
 		StoreId:        "store-v1-" + strings.Repeat("a", 64),
@@ -1907,4 +2251,23 @@ func TestRestoreBoundFetchesMetadataAndStagesPublishedArtifact(t *testing.T) {
 	if mounts.staged != "/pagebroker/staging/restore/test" || mounts.artifact != "" {
 		t.Fatalf("bound restore must mount via MountPageBroker, not MountArtifact: %+v", mounts)
 	}
+}
+
+type testGroupRestoreDestination struct {
+	writeEnvironment func(context.Context, *specs.Process) error
+	markFailed       func(context.Context) error
+}
+
+func (d testGroupRestoreDestination) WriteRefreshEnvironment(ctx context.Context, process *specs.Process) error {
+	if d.writeEnvironment == nil {
+		return nil
+	}
+	return d.writeEnvironment(ctx, process)
+}
+
+func (d testGroupRestoreDestination) MarkFailed(ctx context.Context) error {
+	if d.markFailed == nil {
+		return nil
+	}
+	return d.markFailed(ctx)
 }

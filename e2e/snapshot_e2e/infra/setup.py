@@ -6,6 +6,9 @@
 from __future__ import annotations
 
 import argparse
+from functools import cache
+import hashlib
+import http.client
 import json
 import os
 import re
@@ -16,6 +19,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -26,6 +30,7 @@ import yaml
 from kubernetes import client
 from kubernetes.client import ApiException
 from packaging.version import Version
+from urllib3.exceptions import HTTPError
 
 from snapshot_e2e import k8s
 from snapshot_e2e.frameworks import SharedModelCache
@@ -37,11 +42,13 @@ DEFAULT_TEST_NAMESPACE = "snapshot-e2e"
 DEFAULT_SNAPSHOT_RELEASE = "snapshot"
 DEFAULT_PVC_NAME = "snapshot-pvc"
 DEFAULT_PVC_SIZE = "2Gi"
+DEFAULT_EXTRA_PVC_NAME = "snapshot-pvc-extra"
 DEFAULT_STORAGE_CLASS = ""
 DEFAULT_VCLUSTER_K8S_VERSION = "v1.32.13"
 DEFAULT_VCLUSTER_LOCAL_PORT = 8443
 DEFAULT_HELM_TIMEOUT = "6m"
 DEFAULT_CHART = "./charts/snapshot"
+CHART_RECORD_NAME = "snapshot-e2e-chart-{release}-{namespace}-{cluster}.json"
 DEFAULT_READY_TIMEOUT_SECONDS = 900
 PROGRESS_INTERVAL_SECONDS = 30
 
@@ -180,6 +187,21 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--pvc-size",
         default=os.environ.get("SNAPSHOT_E2E_PVC_SIZE", DEFAULT_PVC_SIZE),
         help=f"Checkpoint PVC size. Default: {DEFAULT_PVC_SIZE}.",
+    )
+    parser.add_argument(
+        "--multi-store",
+        action=argparse.BooleanOptionalAction,
+        default=k8s.bool_env("SNAPSHOT_E2E_MULTI_STORE"),
+        help=(
+            "Create a second claim and list it in the chart, bind new contents "
+            "to stores, and address artifacts, so tests can use more than one "
+            "snapshot store. Falls back to SNAPSHOT_E2E_MULTI_STORE."
+        ),
+    )
+    parser.add_argument(
+        "--extra-pvc-name",
+        default=os.environ.get("SNAPSHOT_E2E_EXTRA_PVC_NAME", DEFAULT_EXTRA_PVC_NAME),
+        help=f"Second claim for --multi-store. Default: {DEFAULT_EXTRA_PVC_NAME}.",
     )
     parser.add_argument(
         "--storage-class",
@@ -371,6 +393,20 @@ def setup_snapshot_install(args: argparse.Namespace, context: SetupContext) -> N
         storage_class=args.storage_class,
         access_mode="ReadWriteOnce" if k8s.cpu_only_mode() else "ReadWriteMany",
     )
+    helm_overrides = snapshot_helm_overrides(
+        args.mode, context.host_namespace, args.helm_set
+    )
+    if args.multi_store:
+        ensure_checkpoint_pvc(
+            namespace=args.test_namespace,
+            name=args.extra_pvc_name,
+            size=args.pvc_size,
+            storage_class=args.storage_class,
+            access_mode="ReadWriteOnce" if k8s.cpu_only_mode() else "ReadWriteMany",
+        )
+        wait_for_pvc_bound(args.test_namespace, args.extra_pvc_name, args.storage_class)
+        # First, so the user's overrides still win.
+        helm_overrides[:0] = multi_store_overrides(args.extra_pvc_name)
     install_snapshot_chart(
         kubeconfig=context.target_kubeconfig_value or None,
         namespace=args.test_namespace,
@@ -380,10 +416,17 @@ def setup_snapshot_install(args: argparse.Namespace, context: SetupContext) -> N
         timeout=args.helm_timeout,
         chart=args.chart_ref,
         chart_version=args.chart_version,
-        helm_overrides=snapshot_helm_overrides(
-            args.mode, context.host_namespace, args.helm_set
-        ),
+        helm_overrides=helm_overrides,
     )
+
+
+def multi_store_overrides(extra_pvc_name: str) -> list[str]:
+    """Helm --set assignments that let tests use more than one snapshot store."""
+    return [
+        f"storage.pvc.claimNames={{{extra_pvc_name}}}",
+        "operator.bindNewContents=true",
+        "pageBroker.artifactAddressing=true",
+    ]
 
 
 def snapshot_helm_overrides(
@@ -446,31 +489,102 @@ def image_name(image: str) -> str:
 
 
 def running_image_mismatches(
-    pods: Sequence[client.V1Pod], expected: dict[str, str]
+    pods: Sequence[client.V1Pod], expected: dict[str, str],
+    *,
+    equivalent: Callable[[client.V1Pod, str, str, str], bool] | None = None,
 ) -> list[str]:
     """Describe every way the running containers differ from the expected digests."""
     problems = []
     seen = set()
     for pod in pods:
-        statuses = [
-            *(pod.status.init_container_statuses or []),
-            *(pod.status.container_statuses or []),
-        ]
-        for status in statuses:
-            name = image_name(status.image or "")
-            if name not in expected:
-                continue
-            seen.add(name)
-            # containerd reports repo@sha256:..., Docker prefixes docker-pullable://.
-            running = (status.image_id or "").rsplit("@", 1)[-1]
-            if running != expected[name]:
-                problems.append(
-                    f"{pod.metadata.name}/{status.name} runs {name} {running or 'unknown'}, "
-                    f"expected {expected[name]}"
-                )
+        if pod.spec is None:
+            problems.append(f"{pod.metadata.name} has no Pod spec to identify running images")
+            continue
+        groups = (
+            (pod.status.init_container_statuses or [], pod.spec.init_containers or []),
+            (pod.status.container_statuses or [], pod.spec.containers or []),
+        )
+        for statuses, containers in groups:
+            for status in statuses:
+                matches = [container for container in containers if container.name == status.name]
+                if len(matches) != 1 or not matches[0].image:
+                    problems.append(
+                        f"{pod.metadata.name}/{status.name} needs one matching container image "
+                        f"in the Pod spec, found {len(matches)}"
+                    )
+                    continue
+                # Runtime image names can be stale or rewritten by a registry
+                # mirror. The Pod spec names the requested repository; only
+                # image_id supplies evidence of the content actually running.
+                image = matches[0].image
+                name = image_name(image)
+                if name not in expected:
+                    continue
+                seen.add(name)
+                running = (status.image_id or "").rsplit("@", 1)[-1]
+                if running != expected[name]:
+                    detail = ""
+                    if equivalent is not None:
+                        try:
+                            if equivalent(pod, image, running, expected[name]):
+                                continue
+                        except SetupError as exc:
+                            detail = f"; could not verify platform image: {exc}"
+                    problems.append(
+                        f"{pod.metadata.name}/{status.name} runs {name} {running or 'unknown'}, "
+                        f"expected {expected[name]}{detail}"
+                    )
     for name in sorted(set(expected) - seen):
         problems.append(f"no running container uses the {name} image")
     return problems
+
+
+def platform_image_digest(
+    image: str, digest: str, platform: tuple[str, str],
+    read_manifest: Callable[[str, str], dict],
+) -> str:
+    """Resolve an immutable GHCR reference to its runnable platform manifest."""
+    repository = image.split("@", 1)[0].rsplit(":", 1)[0]
+    if not repository.startswith("ghcr.io/"):
+        raise SetupError(f"cannot resolve image outside GHCR: {image}")
+    repository = repository.removeprefix("ghcr.io/")
+    if not re.fullmatch(r"[a-z0-9._-]+(?:/[a-z0-9._-]+)+", repository):
+        raise SetupError(f"invalid GHCR repository: {repository}")
+    seen = set()
+    while True:
+        if not isinstance(digest, str) or not DIGEST_PATTERN.fullmatch(digest):
+            raise SetupError(f"invalid manifest digest: {digest!r}")
+        if digest in seen:
+            raise SetupError("manifest index contains a cycle")
+        seen.add(digest)
+        manifest = read_manifest(repository, digest)
+        media_type = manifest.get("mediaType")
+        if media_type in (
+            "application/vnd.oci.image.manifest.v1+json",
+            "application/vnd.docker.distribution.manifest.v2+json",
+        ):
+            return digest
+        if media_type not in (
+            "application/vnd.oci.image.index.v1+json",
+            "application/vnd.docker.distribution.manifest.list.v2+json",
+        ):
+            raise SetupError(f"unsupported manifest type: {media_type!r}")
+        entries = manifest.get("manifests")
+        if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
+            raise SetupError(f"invalid manifest entries in {digest}")
+        candidates = []
+        for entry in entries:
+            target = entry.get("platform") or {}
+            annotations = entry.get("annotations") or {}
+            if not isinstance(target, dict) or not isinstance(annotations, dict):
+                raise SetupError(f"invalid platform descriptor in {digest}")
+            if (target.get("os"), target.get("architecture")) == platform and (
+                annotations.get("vnd.docker.reference.type") != "attestation-manifest"
+            ):
+                candidates.append(entry)
+        if len(candidates) != 1:
+            raise SetupError(f"expected one {'/'.join(platform)} image in {digest}, found {len(candidates)}")
+        digest = candidates[0].get("digest")
 
 
 def verify_running_images(*, namespace: str, release: str, expected: dict[str, str]) -> None:
@@ -478,11 +592,85 @@ def verify_running_images(*, namespace: str, release: str, expected: dict[str, s
     pods = client.CoreV1Api().list_namespaced_pod(
         namespace=namespace, label_selector=selector
     ).items
-    problems = running_image_mismatches(pods, expected)
+
+    def registry_read(request: str | urllib.request.Request) -> bytes:
+        # Retry transient read failures. Digest and JSON checks stay outside
+        # this loop so invalid content fails immediately.
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    return response.read()
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as exc:
+                permanent_http_error = isinstance(exc, urllib.error.HTTPError) and exc.code not in (
+                    408, 429, 500, 502, 503, 504
+                )
+                if permanent_http_error or attempt == 2:
+                    raise
+            log(f"Retrying image registry read after transient failure, attempt {attempt + 2}/3")
+            time.sleep(attempt + 1)
+        raise AssertionError("registry read exhausted without a result")
+
+    @cache
+    def registry_token(repository: str) -> str:
+        query = urllib.parse.urlencode({"service": "ghcr.io", "scope": f"repository:{repository}:pull"})
+        return json.loads(registry_read(f"https://ghcr.io/token?{query}"))["token"]
+
+    @cache
+    def read_manifest(repository: str, digest: str) -> dict:
+        request = urllib.request.Request(
+            f"https://ghcr.io/v2/{repository}/manifests/{digest}",
+            headers={
+                "Authorization": f"Bearer {registry_token(repository)}",
+                "Accept": ", ".join([
+                    "application/vnd.oci.image.index.v1+json",
+                    "application/vnd.docker.distribution.manifest.list.v2+json",
+                    "application/vnd.oci.image.manifest.v1+json",
+                    "application/vnd.docker.distribution.manifest.v2+json",
+                ]),
+            },
+        )
+        raw = registry_read(request)
+        if "sha256:" + hashlib.sha256(raw).hexdigest() != digest:
+            raise SetupError(f"registry manifest bytes do not match {digest}")
+        manifest = json.loads(raw)
+        if not isinstance(manifest, dict):
+            raise SetupError(f"manifest {digest} is not an object")
+        return manifest
+
+    @cache
+    def node_platform(name: str) -> tuple[str, str]:
+        node = k8s.read_node(name)
+        labels = (node.metadata.labels or {}) if node.metadata else {}
+        platform = (labels.get("kubernetes.io/os", ""), labels.get("kubernetes.io/arch", ""))
+        if not all(platform):
+            raise SetupError(f"node {name} has no OS/architecture labels")
+        return platform
+
+    lookup_errors: dict[tuple[str, str, str], SetupError] = {}
+
+    def equivalent(pod: client.V1Pod, image: str, running: str, recorded: str) -> bool:
+        # containerd can report an older index for the same runnable image.
+        # Compare platform manifests and keep the recorded provenance index.
+        key = (image, running, recorded)
+        if key in lookup_errors:
+            raise lookup_errors[key]
+        try:
+            if pod.spec is None or not pod.spec.node_name:
+                raise SetupError(f"pod {pod.metadata.name} has no assigned node")
+            platform = node_platform(pod.spec.node_name)
+            return platform_image_digest(image, running, platform, read_manifest) == platform_image_digest(
+                image, recorded, platform, read_manifest
+            )
+        except (OSError, ValueError, KeyError, TypeError, ApiException, http.client.IncompleteRead) as exc:
+            error = SetupError(f"image identity lookup failed: {exc}")
+            lookup_errors[key] = error
+            raise error from exc
+
+    problems = running_image_mismatches(pods, expected, equivalent=equivalent)
     if problems:
         raise SetupError("Snapshot is not running the expected images: " + "; ".join(problems))
     for name, digest in sorted(expected.items()):
-        log(f"Snapshot {name} runs {digest}")
+        log(f"Snapshot {name} matches recorded image {digest}")
 
 
 def setup_snapshot_readiness(args: argparse.Namespace, context: SetupContext) -> None:
@@ -520,6 +708,12 @@ def setup_snapshot_uninstall(args: argparse.Namespace, context: SetupContext) ->
         delete_checkpoint_pvc(namespace=args.test_namespace, name=args.pvc_name)
     except SetupError as exc:
         failures.append(f"PVC deletion: {exc}")
+
+    if args.multi_store:
+        try:
+            delete_checkpoint_pvc(namespace=args.test_namespace, name=args.extra_pvc_name)
+        except SetupError as exc:
+            failures.append(f"extra PVC deletion: {exc}")
 
     if failures:
         raise SetupError("snapshot uninstall incomplete: " + "; ".join(failures))
@@ -656,6 +850,34 @@ def create_vcluster(
             "hostPathMapper": {
                 "enabled": True,
             },
+            # The chart requests 256Mi but allows 4Gi, so with its defaults the
+            # scheduler packs every suite's control plane onto one node.
+            "statefulSet": {
+                "resources": {
+                    "requests": {
+                        "cpu": "500m",
+                        "memory": "1Gi",
+                    },
+                },
+                "scheduling": {
+                    "affinity": {
+                        "podAntiAffinity": {
+                            "preferredDuringSchedulingIgnoredDuringExecution": [
+                                {
+                                    "weight": 100,
+                                    "podAffinityTerm": {
+                                        "labelSelector": {"matchLabels": {"app": "vcluster"}},
+                                        "namespaceSelector": {
+                                            "matchLabels": {"snapshot-e2e": "true"}
+                                        },
+                                        "topologyKey": "kubernetes.io/hostname",
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                },
+            },
         },
         "sync": {
             "fromHost": {
@@ -711,18 +933,23 @@ def vcluster_node_sync_selector_labels() -> dict[str, str]:
     except ApiException as exc:
         raise SetupError(f"failed to list nodes for vCluster node sync: {exc}") from exc
 
+    selector = node_sync_selector(nodes)
+    if selector:
+        log(
+            "Using AKS user-node selector for vCluster node sync: "
+            f"{AKS_USER_NODE_LABEL}={AKS_USER_NODE_VALUE}"
+        )
+    else:
+        log("No AKS user-node label found; vCluster will sync all host nodes")
+    return selector
+
+
+def node_sync_selector(nodes: Sequence[client.V1Node]) -> dict[str, str]:
     for node in nodes:
-        labels = node.metadata.labels or {}
-        if labels.get(AKS_USER_NODE_LABEL) == AKS_USER_NODE_VALUE:
+        if (node.metadata.labels or {}).get(AKS_USER_NODE_LABEL) == AKS_USER_NODE_VALUE:
             # Matches the current AKS CI runner layout. If that cluster layout
             # changes, revisit which host nodes the vCluster should sync.
-            log(
-                "Using AKS user-node selector for vCluster node sync: "
-                f"{AKS_USER_NODE_LABEL}={AKS_USER_NODE_VALUE}"
-            )
             return {AKS_USER_NODE_LABEL: AKS_USER_NODE_VALUE}
-
-    log("No AKS user-node label found; vCluster will sync all host nodes")
     return {}
 
 
@@ -1016,6 +1243,46 @@ def ensure_checkpoint_pvc(
         log(f"PVC {namespace}/{name} already exists: {detail}")
 
 
+def wait_for_pvc_bound(
+    namespace: str,
+    name: str,
+    storage_class: str,
+    *,
+    timeout_seconds: int = 120,
+    interval_seconds: float = 2,
+) -> None:
+    """The chart render needs a bound claim, so setup waits for the phase Bound.
+
+    A claim of a WaitForFirstConsumer class stays Pending until a pod uses it,
+    so setup refuses it at once.
+    """
+    api = client.CoreV1Api()
+    pvc = api.read_namespaced_persistent_volume_claim(name, namespace)
+    class_name = pvc.spec.storage_class_name or storage_class
+    if class_name:
+        try:
+            mode = client.StorageV1Api().read_storage_class(class_name).volume_binding_mode
+        except ApiException as exc:
+            if exc.status != 404:
+                raise SetupError(f"failed to read storage class {class_name}: {exc}") from exc
+            mode = None
+        if mode == "WaitForFirstConsumer" and pvc.status.phase != "Bound":
+            raise SetupError(
+                f"PVC {namespace}/{name} is Pending and storage class {class_name} has "
+                "volumeBindingMode WaitForFirstConsumer; the extra claim needs a class "
+                "with immediate binding"
+            )
+    deadline = time.monotonic() + timeout_seconds
+    while pvc.status.phase != "Bound":
+        if time.monotonic() >= deadline:
+            raise SetupError(
+                f"PVC {namespace}/{name} is not bound after {timeout_seconds}s: "
+                f"phase={pvc.status.phase}"
+            )
+        time.sleep(interval_seconds)
+        pvc = api.read_namespaced_persistent_volume_claim(name, namespace)
+
+
 def parse_helm_overrides(
     values: Sequence[str] | None, env_value: str | None = None
 ) -> list[str]:
@@ -1127,6 +1394,40 @@ def install_snapshot_chart(
     if kubeconfig:
         env["KUBECONFIG"] = kubeconfig
     run(command, env=env)
+    record_installed_chart(namespace, release, chart, chart_version, kubeconfig)
+
+
+def chart_record_path(namespace: str, release: str, kubeconfig: str | None = None) -> Path:
+    """One record per cluster, release and namespace; the kubeconfig names the cluster."""
+    cluster = hashlib.sha256((kubeconfig or "").encode()).hexdigest()[:12]
+    return Path(tempfile.gettempdir()) / CHART_RECORD_NAME.format(
+        release=release, namespace=namespace, cluster=cluster
+    )
+
+
+def record_installed_chart(
+    namespace: str,
+    release: str,
+    chart: str,
+    chart_version: str | None,
+    kubeconfig: str | None = None,
+) -> None:
+    """Keeps the chart of the release, so later value changes upgrade from it."""
+    chart_record_path(namespace, release, kubeconfig).write_text(
+        json.dumps({"chart": chart, "version": chart_version}), encoding="utf-8"
+    )
+
+
+def installed_chart(
+    namespace: str, release: str, kubeconfig: str | None = None
+) -> tuple[str, str | None] | None:
+    try:
+        record = json.loads(
+            chart_record_path(namespace, release, kubeconfig).read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    return record["chart"], record.get("version")
 
 
 def uninstall_snapshot_chart(
@@ -1212,6 +1513,7 @@ def wait_for_pods_ready(
     deadline = time.monotonic() + timeout_seconds
     last_report = 0.0
     last_detail = "not checked"
+    pods: list[client.V1Pod] = []
     while time.monotonic() < deadline:
         pods = api.list_namespaced_pod(
             namespace=namespace, label_selector=label_selector
@@ -1223,7 +1525,11 @@ def wait_for_pods_ready(
         last_report = progress(description, last_detail, last_report)
         time.sleep(5)
     print_pods(namespace, label_selector)
-    raise SetupError(f"timed out waiting for {description}; last state: {last_detail}")
+    raise readiness_timeout(
+        f"timed out waiting for {description}; last state: {last_detail}",
+        namespace,
+        pods,
+    )
 
 
 def wait_for_daemonset_rollout_by_selector(
@@ -1238,6 +1544,7 @@ def wait_for_daemonset_rollout_by_selector(
     deadline = time.monotonic() + timeout_seconds
     last_report = 0.0
     last_detail = "not checked"
+    pods: list[client.V1Pod] = []
     while time.monotonic() < deadline:
         daemonsets = apps_api.list_namespaced_daemon_set(
             namespace=namespace, label_selector=label_selector
@@ -1256,9 +1563,48 @@ def wait_for_daemonset_rollout_by_selector(
             return
         last_report = progress(f"{description} daemonset", last_detail, last_report)
         time.sleep(5)
-    raise SetupError(
-        f"timed out waiting for {description} daemonset; last state: {last_detail}"
+    raise readiness_timeout(
+        f"timed out waiting for {description} daemonset; last state: {last_detail}",
+        namespace,
+        pods,
     )
+
+
+def readiness_timeout(
+    message: str, namespace: str, pods: list[client.V1Pod]
+) -> SetupError:
+    reason = report_unready_pod_events(namespace, pods)
+    if reason:
+        message = f"{message}; scheduler: {reason}"
+    return SetupError(message)
+
+
+def report_unready_pod_events(namespace: str, pods: list[client.V1Pod]) -> str:
+    unready = [pod for pod in pods if not pod_ready(pod)][:10]
+    if not unready:
+        return ""
+    log(f"Warning events of unready pods in {namespace}:")
+    scheduling = ""
+    for pod in unready:
+        name = pod.metadata.name
+        try:
+            events = k8s.list_events(
+                namespace,
+                field_selector={"involvedObject.name": name, "type": "Warning"},
+            )
+        except ApiException as exc:
+            log(f"  {name}: could not list events: {exc.status} {exc.reason}")
+            continue
+        except HTTPError as exc:
+            log(f"  {name}: could not list events: {exc}")
+            continue
+        if not events:
+            log(f"  {name}: no Warning events")
+        for event in events:
+            log(f"  {name}: {event.reason} (x{event.count or 1}): {event.message}")
+            if not scheduling and event.reason == "FailedScheduling" and event.message:
+                scheduling = event.message.strip()
+    return scheduling
 
 
 def wait_for_daemonset_rollout(
