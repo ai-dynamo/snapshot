@@ -1413,6 +1413,9 @@ func (op *restoreOperation) recoverCompletedRestore(ctx context.Context) (bool, 
 	if exists {
 		return true, nil
 	}
+	if _, recorded := op.pod.Annotations[podcontract.RestoreContainerIDsAnnotation]; recorded {
+		return false, nil
+	}
 	// An agent older than this change wrote it on the control volume. To be removed in a later release.
 	exists, err = op.controller.controlSentinelExistsFn(hostPID, podcontract.RestoreCompleteFile)
 	if err != nil {

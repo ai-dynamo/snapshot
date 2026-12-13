@@ -2736,6 +2736,44 @@ func TestRunRestoreFinalizesCompletionSentinelOnTheControlVolumeWithoutReplay(t 
 	require.NoError(t, err)
 }
 
+// See SNEP-999, Temporary checks for upgrades.
+func TestRecoverCompletedRestoreReadsTheControlVolumeOnlyWithoutARecord(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		recorded bool
+		want     bool
+	}{
+		{name: "restored by an older agent", want: true},
+		{name: "recorded by this agent", recorded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+			if tc.recorded {
+				pod.Annotations[podcontract.RestoreContainerIDsAnnotation] = "main=ctr-old"
+			}
+			pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
+				Type:   corev1.PodConditionType(podcontract.RestoredCondition),
+				Status: corev1.ConditionFalse,
+				Reason: podcontract.RestoreReasonInProgress,
+			})
+			w := makeTestController(t, pod)
+			w.runtime = &fakeRuntime{resolveContainerPID: 4242}
+			read := false
+			w.controlSentinelExistsFn = func(int, string) (bool, error) {
+				read = true
+				return true, nil
+			}
+			artifact := &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"}
+
+			completed, err := w.newRestoreOperation(pod, &restorePlan{artifact: artifact}, "main", "ctr-abc", time.Time{}).recoverCompletedRestore(context.Background())
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, completed)
+			assert.Equal(t, !tc.recorded, read)
+		})
+	}
+}
+
 func TestRestoreDestinationsForGroup(t *testing.T) {
 	pod := restorePod(map[string]string{
 		podcontract.RestoreFromGroupAnnotation:   "pair",
