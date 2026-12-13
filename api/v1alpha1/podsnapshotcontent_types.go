@@ -19,19 +19,30 @@ func IsPodSnapshotContentFailed(c *PodSnapshotContent) bool {
 	return meta.IsStatusConditionTrue(c.Status.Conditions, PodSnapshotConditionFailed)
 }
 
-// PodSnapshotContentSpec defines the desired state of PodSnapshotContent. It is
-// populated by the PodSnapshotReconciler (operator) at creation time and is
-// immutable thereafter.
-// +kubebuilder:validation:XValidation:rule="!has(self.containers) || self.containers.all(c, c.name in self.source.podRef.containers)",message="containers must name containers in source.podRef.containers"
-type PodSnapshotContentSpec struct {
-	// PodSnapshotRef is the back-pointer to the bound PodSnapshot. It may span
-	// namespaces because PodSnapshotContent is cluster-scoped.
-	// +kubebuilder:validation:Required
-	PodSnapshotRef PodSnapshotReference `json:"snapshotRef"`
+// IsImported reports whether the content describes a snapshot that this cluster
+// did not checkpoint. Such content has no source pod and no PodSnapshot that
+// asked for it.
+func (c *PodSnapshotContent) IsImported() bool {
+	return c.Spec.Source == nil
+}
 
-	// Source describes what to checkpoint: the source pod and the node it runs on.
-	// +kubebuilder:validation:Required
-	Source PodSnapshotContentSource `json:"source"`
+// PodSnapshotContentSpec defines the desired state of PodSnapshotContent. The
+// operator writes it at creation and it is immutable thereafter.
+// +kubebuilder:validation:XValidation:rule="has(self.snapshotRef) == has(self.source)",message="snapshotRef and source are set together"
+// +kubebuilder:validation:XValidation:rule="has(self.source) || (has(self.storage) && has(self.storage.snapshotStoreName) && has(self.storage.reclaimPolicy) && self.storage.reclaimPolicy == 'Retain')",message="content with no source requires storage with snapshotStoreName and reclaimPolicy Retain"
+// +kubebuilder:validation:XValidation:rule="has(self.source) || (!has(self.podGroup) && !has(self.checkpointRetryLimit))",message="podGroup and checkpointRetryLimit require a source"
+// +kubebuilder:validation:XValidation:rule="!has(self.containers) || !has(self.source) || self.containers.all(c, c.name in self.source.podRef.containers)",message="containers must name containers in source.podRef.containers"
+type PodSnapshotContentSpec struct {
+	// PodSnapshotRef is the PodSnapshot that asked for the checkpoint. It may
+	// span namespaces because PodSnapshotContent is cluster-scoped. It is
+	// absent on imported content.
+	// +optional
+	PodSnapshotRef *PodSnapshotReference `json:"snapshotRef,omitempty"`
+
+	// Source describes what to checkpoint: the source pod and the node it runs
+	// on. It is absent on imported content.
+	// +optional
+	Source *PodSnapshotContentSource `json:"source,omitempty"`
 
 	// Storage binds this content to one configured store. Omitted on legacy
 	// content; the producer will start writing it with artifact-flow integration.
@@ -123,6 +134,57 @@ type PodSnapshotContentStatus struct {
 	// callers leave this absent; its presence does not replace Ready/Failed.
 	// +optional
 	Storage *CheckpointStorageStatus `json:"storage,omitempty"`
+
+	// BoundPodSnapshots lists the PodSnapshots that can restore from this
+	// content. Only the operator writes it.
+	// +optional
+	// +listType=map
+	// +listMapKey=uid
+	// +kubebuilder:validation:MaxItems=64
+	BoundPodSnapshots []BoundPodSnapshot `json:"boundPodSnapshots,omitempty"`
+
+	// SharedSnapshots lists the SharedSnapshots that resolve to this content.
+	// Only the operator writes it.
+	// +optional
+	// +listType=map
+	// +listMapKey=uid
+	// +kubebuilder:validation:MaxItems=64
+	SharedSnapshots []BoundSharedSnapshot `json:"sharedSnapshots,omitempty"`
+}
+
+// BoundPodSnapshot identifies one PodSnapshot that is bound to a content.
+// +kubebuilder:validation:XValidation:rule="size(self.uid) > 0",message="uid is required"
+type BoundPodSnapshot struct {
+	// Namespace of the PodSnapshot.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Namespace string `json:"namespace"`
+
+	// Name of the PodSnapshot.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name"`
+
+	// UID of the PodSnapshot. A PodSnapshot that is created again with the
+	// same name is not this entry.
+	// +kubebuilder:validation:Required
+	UID types.UID `json:"uid"`
+}
+
+// BoundSharedSnapshot identifies one SharedSnapshot that resolves to a content.
+// +kubebuilder:validation:XValidation:rule="size(self.uid) > 0",message="uid is required"
+type BoundSharedSnapshot struct {
+	// Name of the SharedSnapshot.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name"`
+
+	// UID of the SharedSnapshot.
+	// +kubebuilder:validation:Required
+	UID types.UID `json:"uid"`
 }
 
 // +kubebuilder:object:root=true
@@ -130,9 +192,11 @@ type PodSnapshotContentStatus struct {
 // +kubebuilder:resource:scope=Cluster,shortName=podsnapcontent
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.startedContainerID) || (has(self.status) && has(self.status.startedContainerID) && self.status.startedContainerID == oldSelf.status.startedContainerID)",message="status.startedContainerID is write-once"
 // +kubebuilder:validation:XValidation:rule="!has(self.status) || !has(self.status.storage) || has(self.spec.storage)",message="publication descriptors require a storage binding"
-// +kubebuilder:validation:XValidation:rule="!has(self.status) || !has(self.status.storage) || self.status.storage.artifacts.all(a, self.spec.source.podRef.containers.exists(c, c == a.containerName))",message="publication descriptors must name checkpointed containers"
-// +kubebuilder:printcolumn:name="PodSnapshot",type="string",JSONPath=".spec.snapshotRef.name",description="Bound PodSnapshot"
-// +kubebuilder:printcolumn:name="Namespace",type="string",JSONPath=".spec.snapshotRef.namespace",description="PodSnapshot namespace"
+// +kubebuilder:validation:XValidation:rule="!has(self.status) || !has(self.status.storage) || !has(self.spec.source) || self.status.storage.artifacts.all(a, self.spec.source.podRef.containers.exists(c, c == a.containerName))",message="publication descriptors must name checkpointed containers"
+// +kubebuilder:validation:XValidation:rule="has(self.spec.source) || !has(self.spec.containers) || !has(self.status) || !has(self.status.storage) || self.spec.containers.all(c, self.status.storage.artifacts.exists(a, a.containerName == c.name))",message="containers of imported content must name published containers"
+// +kubebuilder:printcolumn:name="PodSnapshot",type="string",JSONPath=".spec.snapshotRef.name",description="PodSnapshot that took the checkpoint"
+// +kubebuilder:printcolumn:name="Namespace",type="string",JSONPath=".spec.snapshotRef.namespace",description="Namespace of that PodSnapshot"
+// +kubebuilder:printcolumn:name="Store",type="string",JSONPath=".spec.storage.snapshotStoreName",description="SnapshotStore of the content"
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status",description="Ready condition"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 

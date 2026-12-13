@@ -107,6 +107,12 @@ func (sr *PodSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, nil
 	}
 
+	// The paths below checkpoint a source Pod. A PodSnapshot that names a
+	// SharedSnapshot has no source Pod, so it has no work here.
+	if snap.Spec.Source.PodRef == nil {
+		return ctrl.Result{}, nil
+	}
+
 	// Once a PodSnapshotContent is bound it drives the capture result. Its pending path also observes
 	// source-pod termination so an abandoned capture reaches a concrete terminal state.
 	if boundName := ptr.Deref(snap.Status.BoundPodSnapshotContentName, ""); boundName != "" {
@@ -273,7 +279,7 @@ func (sr *PodSnapshotReconciler) readAuthoritativeSourcePod(ctx context.Context,
 func pendingCaptureSourceFailure(snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod) (string, error) {
 	key := client.ObjectKeyFromObject(pod)
 	wantUID := snap.Spec.Source.PodRef.UID
-	if wantUID == "" {
+	if wantUID == "" && content.Spec.Source != nil {
 		wantUID = content.Spec.Source.PodRef.UID
 	}
 	if wantUID != "" && pod.UID != wantUID {
@@ -318,7 +324,7 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if err = validateSourcePod(snap.Spec.Source.PodRef, pod); err != nil {
+	if err = validateSourcePod(*snap.Spec.Source.PodRef, pod); err != nil {
 		if errors.Is(err, errPodSnapshotPodUnscheduled) {
 			// The Pod watch re-enqueues this snapshot when the source is scheduled.
 			return ctrl.Result{}, sr.recordPendingReason(ctx, snap, snapshotv1alpha1.ReasonSourcePodUnscheduled,
@@ -439,7 +445,11 @@ func containerReady(pod *corev1.Pod, name string) bool {
 // (namespace, name, and UID). It is pod-free: the content↔pod relationship is the
 // PodSnapshotContent's own concern, not the PodSnapshot reconciler's.
 func verifyContentBacklink(snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) error {
-	if ref := content.Spec.PodSnapshotRef; ref.Namespace != snap.Namespace || ref.Name != snap.Name ||
+	ref := content.Spec.PodSnapshotRef
+	if ref == nil {
+		return fmt.Errorf("PodSnapshotContent %q has no backlink to a PodSnapshot", content.Name)
+	}
+	if ref.Namespace != snap.Namespace || ref.Name != snap.Name ||
 		ref.UID == "" || ref.UID != snap.UID {
 		return fmt.Errorf("PodSnapshotContent %q is bound to %s/%s (uid %q), not %s/%s (uid %q)",
 			content.Name, ref.Namespace, ref.Name, ref.UID, snap.Namespace, snap.Name, snap.UID)
@@ -567,12 +577,12 @@ func (sr *PodSnapshotReconciler) buildPodSnapshotContent(snap *snapshotv1alpha1.
 			Labels:     labels,
 		},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{
 				Namespace: snap.Namespace,
 				Name:      snap.Name,
 				UID:       snap.UID,
 			},
-			Source: snapshotv1alpha1.PodSnapshotContentSource{
+			Source: &snapshotv1alpha1.PodSnapshotContentSource{
 				PodRef:   snapshotv1alpha1.PodReference{Name: pod.Name, UID: pod.UID, Containers: snap.Spec.Source.PodRef.Containers},
 				NodeName: pod.Spec.NodeName,
 			},
@@ -785,7 +795,8 @@ func (sr *PodSnapshotReconciler) storeToWaitingPodSnapshots(ctx context.Context,
 
 func podSnapshotSourcePodIndexValues(obj client.Object) []string {
 	snap, ok := obj.(*snapshotv1alpha1.PodSnapshot)
-	if !ok || snap.Spec.Source.PodRef.Name == "" {
+	// A PodSnapshot that names a SharedSnapshot has no source pod.
+	if !ok || snap.Spec.Source.PodRef == nil || snap.Spec.Source.PodRef.Name == "" {
 		return nil
 	}
 	return []string{snap.Spec.Source.PodRef.Name}
@@ -864,7 +875,11 @@ func podSnapshotRefFromContentObj(obj any) (snapshotv1alpha1.PodSnapshotReferenc
 	if !ok {
 		return snapshotv1alpha1.PodSnapshotReference{}, fmt.Errorf("expected *PodSnapshotContent, got %T", obj)
 	}
-	return content.Spec.PodSnapshotRef, nil
+	if content.Spec.PodSnapshotRef == nil {
+		// Imported content has no PodSnapshot that took the checkpoint.
+		return snapshotv1alpha1.PodSnapshotReference{}, nil
+	}
+	return *content.Spec.PodSnapshotRef, nil
 }
 
 // podSnapshotContentName composes the deterministic cluster-scoped PodSnapshotContent name from

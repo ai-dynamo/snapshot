@@ -190,6 +190,11 @@ func (q *Queue) processEnsureOrigin(ctx context.Context, key WorkItemKey) error 
 	if content.UID != key.UID || !content.DeletionTimestamp.IsZero() {
 		return nil
 	}
+	// The record names the PodSnapshot of the content. Content with no
+	// PodSnapshot, such as imported content, gets no record.
+	if content.Spec.PodSnapshotRef == nil {
+		return nil
+	}
 	backend, err := q.backendForContent(ctx, content)
 	if err != nil {
 		return err
@@ -209,6 +214,9 @@ func (q *Queue) processEnsureOrigin(ctx context.Context, key WorkItemKey) error 
 
 // originRecord returns the content of `.origin` for a content.
 func (q *Queue) originRecord(content *snapshotv1alpha1.PodSnapshotContent) ([]byte, error) {
+	if content.Spec.PodSnapshotRef == nil {
+		return nil, fmt.Errorf("PodSnapshotContent %s has no backlink to a PodSnapshot", content.Name)
+	}
 	return json.Marshal(originRecord{
 		Version:   markerVersion,
 		ClusterID: q.config.ClusterID,

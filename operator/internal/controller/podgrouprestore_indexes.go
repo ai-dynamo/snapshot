@@ -86,7 +86,10 @@ func podGroupSnapshotSourceIndex(obj client.Object) []string {
 	members := obj.(*snapshotv1alpha1.PodGroupSnapshot).Spec.Members
 	names := make([]string, 0, len(members))
 	for _, member := range members {
-		names = append(names, member.Source.PodRef.Name)
+		// A panic in an index function stops the operator.
+		if member.Source.PodRef != nil {
+			names = append(names, member.Source.PodRef.Name)
+		}
 	}
 	return names
 }
