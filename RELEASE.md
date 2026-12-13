@@ -84,8 +84,10 @@ has landed there since.
    [changelog entries](changelog.d/README.md) into a new `X.Y.Z` section of
    `CHANGELOG.md`. Open a pull request with the result and merge it.
 3. Publish a [GitHub Release](https://github.com/ai-dynamo/snapshot/releases/new)
-   with a new tag `vX.Y.Z` targeting the release branch, and write user-facing
-   release notes (see below).
+   with a new tag `vX.Y.Z`, and write user-facing release notes (see below).
+   Target the commit that merged the changelog pull request, not the tip of
+   the release branch. A pull request merged after it then goes into the next
+   release, together with its entry.
 4. The `Release` workflow triggers on `release: published` and:
    - runs the full validation gate against the release commit,
    - builds and pushes the operator and agent images to
