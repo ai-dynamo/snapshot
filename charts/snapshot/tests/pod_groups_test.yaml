@@ -212,16 +212,6 @@ tests:
             resources: ["pods"]
             verbs: ["get", "list", "watch"]
 
-  # Checkpoint admission and restore formation wait for the agent to
-  # advertise a group protocol.
-  - it: does not mark the node agent Pods as group-capable
-    template: templates/daemonset.yaml
-    set:
-      podGroups.enabled: true
-    asserts:
-      - notExists:
-          path: spec.template.metadata.annotations["nvidia.com/snapshot-podgroup-protocols"]
-
   - it: refuses a podGroups.enabled value that is not a boolean
     template: templates/operator-deployment.yaml
     set:

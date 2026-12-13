@@ -51,10 +51,11 @@ test:
 	$(MAKE) -C agent test
 	$(MAKE) -C operator test
 
-# Run the operator and coordinator integration tests with envtest.
+# Run the operator, coordinator, and agent integration tests with envtest.
 test-integration:
 	$(MAKE) -C operator test-integration
 	$(MAKE) -C coordinator test-integration
+	$(MAKE) -C agent test-integration
 
 build:
 	$(MAKE) -C coordinator build
