@@ -9,12 +9,28 @@ message FilesystemStorage
 {
   optional string directory = 1;
 }
+message S3Storage
+{
+  string endpoint = 1;
+  string region = 2;
+  string bucket = 3;
+  string prefix = 4;
+  bytes credentials = 5;  // The shared-credentials content of the store's Secret. Empty: workload identity.
+  string addressing = 6;  // "path" or "virtual"; empty means virtual.
+  bool allow_http = 7;
+  bytes ca_bundle = 8;    // PEM from the store's ConfigMap. Empty: system roots.
+  // Identifies the credentials and the CA bundle of this request. The caller
+  // computes it, so PageBroker can tell clients apart without hashing. Empty
+  // when the caller sends none; PageBroker then reuses no client.
+  string settings_digest = 9;
+}
 message StorageBackend
 {
   // Requests require exactly one storage kind.
   oneof kind
   {
     FilesystemStorage filesystem = 1;
+    S3Storage s3 = 2;
   }
 }
 message PosixCopyIOEngine {}
@@ -65,6 +81,14 @@ message ArtifactTarget
 {
   string store_id = 1;            // Must match the configured store before I/O.
   ArtifactIdentity artifact = 2;  // Logical destination within that store.
+  // Store that holds the artifact, resolved by the caller. A filesystem store
+  // is always named here and is served without the store check. Absent selects
+  // the configured S3 store.
+  StorageBackend storage = 3;
+  // The `.origin` record of the artifact directory, built by the caller.
+  // PageBroker writes it before the first object of a publication when the
+  // file is absent, and never changes it. Empty: PageBroker writes nothing.
+  bytes origin = 4;
 }
 // Immutable publication descriptor, persisted by Snapshot after checkpoint Commit.
 // Handles are opaque to callers; the configured backend selects the reader.
@@ -72,6 +96,10 @@ message PublishedArtifact
 {
   string store_id = 1;                 // Bind subsequent reads to the original store.
   string artifact_handle = 2;          // Backend locator; callers persist it unchanged.
+  // Store that holds the artifact, resolved by the caller; not persisted. A
+  // filesystem store is always named here and is served without the store
+  // check. Absent selects the configured S3 store.
+  StorageBackend storage = 3;
 }
 
 message StagedRestoreRequest
@@ -89,7 +117,13 @@ message StagedRestoreRequest
 // Keeps the source open for direct reads. Does not create CPU staging files.
 message DirectRestoreRequest
 {
-  StorageBackend source = 1;
+  // Exactly one of source or artifact is required.
+  oneof selector
+  {
+    StorageBackend source = 1;       // Filesystem directory of a snapshot without a store binding.
+    PublishedArtifact artifact = 3;  // Publication in a filesystem store; an object store has no direct read.
+  }
+  // Required for source. Optional with artifact, where only POSIX copy applies.
   IOEngine io_engine = 2;
 }
 message PrepareStagedCheckpointRequest
@@ -119,9 +153,16 @@ message GetArtifactMetadataRequest
     ArtifactTarget target = 2;
   }
 }
+// Captures into a temporary directory beside the destination, which Commit renames into place.
 message PrepareDirectCheckpointRequest
 {
-  StorageBackend destination = 1;
+  // Exactly one of destination or target is required.
+  oneof selector
+  {
+    StorageBackend destination = 1;  // Filesystem directory of a snapshot without a store binding.
+    ArtifactTarget target = 3;       // Publication in a filesystem store; an object store has no direct write.
+  }
+  // Required for destination. Optional with target, where only POSIX copy applies.
   IOEngine io_engine = 2;
 }
 // Completes a live transaction. PageBroker retains up to 1,024 terminal transactions for up to one hour.

@@ -19,3 +19,7 @@ libc.workspace = true
 rustix.workspace = true
 serde.workspace = true
 tempfile.workspace = true
+
+[dev-dependencies]
+# For the coordinator's fake of the agent's side of a session socket.
+serde_bytes.workspace = true
