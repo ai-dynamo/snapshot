@@ -1673,8 +1673,13 @@ def restore_again_after_the_restored_process_dies(
         restore = snap.restore_pod(config=config, run=run, gpu=gpu, source_node=source_node)
         restore["spec"]["restartPolicy"] = "Always"
         if not snap.restore_proxy_on(config, source_node):
+            # The container's own command does not reap the killed process, so kill -0 still finds it.
+            alive = (
+                f'pid="$(sed -n "s/^pid=//p" {snap.RESTORE_DONE})"; '
+                'grep -q "^State:[[:space:]]*[^Z[:space:]]" "/proc/$pid/status"'
+            )
             restore["spec"]["containers"][0]["livenessProbe"] = {
-                "exec": {"command": ["sh", "-c", f'kill -0 "$(sed -n "s/^pid=//p" {snap.RESTORE_DONE})"']},
+                "exec": {"command": ["sh", "-c", alive]},
                 "periodSeconds": 1,
                 "failureThreshold": 1,
             }
