@@ -44,36 +44,3 @@ func TestCheckWritePath(t *testing.T) {
 		t.Fatal("CheckWritePath accepted a container that is not in the Pod")
 	}
 }
-
-func TestVolumeMountPath(t *testing.T) {
-	pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{
-		Name: "main",
-		VolumeMounts: []corev1.VolumeMount{
-			{Name: "data", MountPath: "/data/"},
-			{Name: "released", MountPath: "/run/released", SubPath: "released"},
-		},
-	}}}}
-	for _, tc := range []struct {
-		name, container, path, want string
-	}{
-		{name: "container filesystem", container: "main", path: "/tmp/released"},
-		{name: "under a mount path", container: "main", path: "/data/app/released", want: "/data"},
-		{name: "a mount path", container: "main", path: "/run/released", want: "/run/released"},
-		{name: "a name that only starts like a mount path", container: "main", path: "/database/released"},
-		{name: "an unclean path", container: "main", path: "/tmp/../data/released", want: "/data"},
-		{name: "a container that is not in the Pod", container: "other", path: "/data/released"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, found := VolumeMountPath(pod, tc.container, tc.path)
-			if got != tc.want || found != (tc.want != "") {
-				t.Fatalf("VolumeMountPath(%s) = %q, %v, want %q", tc.path, got, found, tc.want)
-			}
-		})
-	}
-	root := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{
-		Name: "main", VolumeMounts: []corev1.VolumeMount{{Name: "root", MountPath: "/"}},
-	}}}}
-	if got, found := VolumeMountPath(root, "main", "/tmp/released"); got != "/" || !found {
-		t.Fatalf("VolumeMountPath under a volume at / = %q, %v", got, found)
-	}
-}

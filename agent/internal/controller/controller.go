@@ -216,8 +216,9 @@ type restorePlan struct {
 	// preflight already checked it against the destination containers.
 	postRestore       postRestoreHandler
 	postRestorePeriod time.Duration
-	// postRestoreFile is the path of a file postRestore action, or "".
-	postRestoreFile string
+	// postRestoreAction is the checkpoint's lifecycle.postRestore action, or
+	// nil.
+	postRestoreAction *snapshotv1alpha1.PostRestoreAction
 }
 
 type restoreResultState int
@@ -900,7 +901,7 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 		skipCompatCheck:   skipCompatCheck,
 		postRestore:       postRestore,
 		postRestorePeriod: postRestorePeriod,
-		postRestoreFile:   postRestoreFilePath(action),
+		postRestoreAction: action,
 	}, nil
 }
 
@@ -1302,7 +1303,12 @@ func (w *NodeController) restoreDestinationOnce(
 	}
 	result.containerID = containerID
 	record, _ := podcontract.RestoreContainerIDsFromAnnotations(pod.Annotations)
-	if reason, skip := notRestoredAgain(pod, plan.postRestoreFile, destination, record[destination], containerID); skip {
+	reason, skip, err := w.notRestoredAgain(ctx, plan.postRestoreAction, record[destination], containerID)
+	if err != nil {
+		// Restoring a container that may hold the file could resume its process early.
+		reason, skip = "not restored again: "+err.Error(), true
+	}
+	if skip {
 		return w.endDestinationNotRestoredAgain(ctx, pod, destination, record[destination], containerID, reason)
 	}
 	if recorded := record[destination]; recorded != "" && recorded != snapshotruntime.StripCRIScheme(containerID) {

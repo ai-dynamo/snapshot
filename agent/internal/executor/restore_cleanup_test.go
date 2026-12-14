@@ -446,7 +446,7 @@ func servePageBrokerReplies(t *testing.T, events chan<- string, replies ...broke
 	server := make(chan error, 1)
 	go func() {
 		for _, reply := range replies {
-			if err := answerPageBroker(listener, events, reply); err != nil {
+			if err := answerPageBrokerReply(listener, events, reply); err != nil {
 				server <- err
 				return
 			}
@@ -457,7 +457,7 @@ func servePageBrokerReplies(t *testing.T, events chan<- string, replies ...broke
 	return pagebroker.Client{ControlSocketPath: listener.Addr().String()}
 }
 
-func answerPageBroker(listener *net.UnixListener, events chan<- string, reply brokerReply) error {
+func answerPageBrokerReply(listener *net.UnixListener, events chan<- string, reply brokerReply) error {
 	connection, err := listener.Accept()
 	if err != nil {
 		return err
