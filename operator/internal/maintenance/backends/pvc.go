@@ -265,6 +265,43 @@ func (b *PVCBackend) ReadMarker(_ context.Context, contentUID, name string) ([]b
 	return data, true, nil
 }
 
+// PublicationExists reports whether the store holds a complete publication at
+// the artifact handle. It reports false when a directory on the path or the
+// mark of the publication is absent. A symlink on the path is an error: it
+// could lead out of the store.
+func (b *PVCBackend) PublicationExists(_ context.Context, handle string) (bool, error) {
+	uid, container, err := publicationHandle(handle)
+	if err != nil {
+		return false, err
+	}
+	artifactsRoot, root, err := resolveOwnedRoot(b.basePath, "", uid)
+	if err != nil {
+		return false, err
+	}
+	containers := filepath.Join(root, containersDirectory)
+	publication := filepath.Join(containers, container)
+	for _, dir := range []string{artifactsRoot, root, containers, publication} {
+		if err := artifact.ValidateDirectory(dir); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, nil
+			}
+			return false, fmt.Errorf("%w: %w", ErrUnsafeArtifact, err)
+		}
+	}
+	mark := filepath.Join(publication, pvcPublicationMark)
+	info, err := os.Lstat(mark)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect %q: %w", mark, err)
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("%w: %q is not a regular file", ErrUnsafeArtifact, mark)
+	}
+	return true, nil
+}
+
 // WriteMarker creates the marker of one content directory, and the directory
 // when it is absent. It never changes a marker that exists and reports
 // whether it created one.
