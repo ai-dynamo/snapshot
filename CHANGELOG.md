@@ -359,6 +359,13 @@ commit-level history for each release is on its
   When a container of a Pod restored before the upgrade starts again, the
   restore fails with a message that says to delete the Pod. See
   [Supported Upgrades](docs/operate/upgrade.md#supported-upgrades).
+- **Breaking for Go code that imports the `api` module:** three fields are
+  now pointers: `PodSnapshotSource.PodRef`,
+  `PodSnapshotContentSpec.PodSnapshotRef` and `PodSnapshotContentSpec.Source`.
+  A `PodSnapshot` can now name a `SharedSnapshot` and not a pod, and a
+  `PodSnapshotContent` for an imported snapshot has no source (#740). Check
+  each pointer for `nil` before you read it. The YAML of these objects does
+  not change, so objects in a cluster need no action on upgrade.
 
 ### Fixed
 

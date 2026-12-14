@@ -39,7 +39,10 @@ func runRestoreFlow(ctx context.Context, opts restoreOptions) (*result, error) {
 		return nil, fmt.Errorf("get PodSnapshot %s/%s: %w", namespace, snapshotName, err)
 	}
 	if snapshot.Spec.Source.PodRef == nil {
-		return nil, fmt.Errorf("PodSnapshot %s/%s has no source.podRef", namespace, snapshotName)
+		return nil, fmt.Errorf(
+			"PodSnapshot %s/%s refers to a SharedSnapshot, which snapshotctl restore does not support: "+
+				"create the restore Pod with the %s annotation",
+			namespace, snapshotName, podcontract.RestoreFromAnnotation)
 	}
 	containers := snapshot.Spec.Source.PodRef.Containers
 	if len(containers) != 1 || strings.TrimSpace(containers[0]) == "" {
