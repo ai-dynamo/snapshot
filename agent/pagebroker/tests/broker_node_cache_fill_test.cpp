@@ -412,3 +412,31 @@ TEST_F(BrokerNodeCacheFillTest, DiskSpaceQueryFailureIsAStorageError)
   EXPECT_FALSE(fs::exists(fills_));
 }
 }
+
+namespace snapshot::pagebroker {
+TEST_F(BrokerNodeCacheFillTest, RefusesAnExistingFillDirectoryWithoutRemovingIt)
+{
+  auto request = Fill({{"main", Publish("main")}});
+  const auto existing = fills_ / "content-uid.fill";
+  fs::create_directories(existing);
+  std::ofstream(existing / "sentinel") << "keep";
+
+  const auto filled = broker_.HandleRequest(request);
+  EXPECT_EQ(filled.failure().code(), Failure::TRANSACTION_CONFLICT) << filled.DebugString();
+  EXPECT_EQ(Contents(existing / "sentinel"), "keep");
+  EXPECT_FALSE(fs::exists(published_));
+  request.mutable_commit();
+  EXPECT_TRUE(broker_.HandleRequest(request).has_failure());
+  EXPECT_EQ(Contents(existing / "sentinel"), "keep");
+}
+
+TEST_F(BrokerNodeCacheFillTest, DiskQueryFailureRefusesStagedRestoreAdmission)
+{
+  const auto request = Restore();
+  test::ScopedStatvfsHook hook(staging_, 0, EIO);
+  const auto response = broker_.HandleRequest(request);
+  EXPECT_EQ(response.failure().code(), Failure::INSUFFICIENT_STORAGE) << response.DebugString();
+  EXPECT_FALSE(fs::exists(staging_ / "restore/restore"));
+  EXPECT_TRUE(fs::is_regular_file(source_ / "image"));
+}
+}

@@ -86,6 +86,10 @@ class Transaction {
       std::chrono::steady_clock::duration lifetime = kDefaultTransactionLifetime, std::string origin = {});
   // Records exclusive ownership after the capture directory has been created.
   void OwnDirectory(const Path& directory);
+  // The caller holds mutex() and starts with no owned directory. Record
+  // ownership without allocating after exclusive creation succeeds.
+  void CreateFillDirectory(Path directory);
+  bool OwnsDirectory(const Path& directory) const;
 
   void Reserve(uintmax_t bytes);
   Cancellation cancellation() const { return cancellation_.WithDeadline(deadline_); }
