@@ -55,9 +55,6 @@ func selectNodeCacheCopies(
 	for i := range policies {
 		policy := &policies[i]
 		copies := policyCopies(policy, snapshots, usable)
-		if len(copies) == 0 {
-			continue
-		}
 		nodeSelector := labels.SelectorFromSet(policy.Spec.NodeSelector)
 		for j := range nodes {
 			node := &nodes[j]
@@ -133,7 +130,7 @@ func policySelectsSnapshot(policy *snapshotv1alpha1.SnapshotCachePolicy, snapsho
 }
 
 func buildNodeCacheSelection(selected map[types.UID]*selectedCopy) nodeCacheSelection {
-	entries := make([]snapshotv1alpha1.NodeCacheSnapshot, 0, len(selected))
+	var entries []snapshotv1alpha1.NodeCacheSnapshot
 	for uid, found := range selected {
 		entry := snapshotv1alpha1.NodeCacheSnapshot{
 			Namespace:   found.snapshot.Namespace,

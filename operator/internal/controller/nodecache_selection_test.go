@@ -129,7 +129,13 @@ func TestSelectNodeCacheCopies(t *testing.T) {
 				boundSnapshot("team-a", "deleting", "deleting", nil),
 			},
 			contents: []snapshotv1alpha1.PodSnapshotContent{notReady, deleting},
-			want:     map[string][]snapshotv1alpha1.NodeCacheSnapshot{},
+			want:     map[string][]snapshotv1alpha1.NodeCacheSnapshot{"n1": nil},
+		},
+		{
+			name:     "a namespace without snapshots still selects matching nodes",
+			policies: []snapshotv1alpha1.SnapshotCachePolicy{cachePolicy("p", poolA, inTeamA)},
+			nodes:    []corev1.Node{cacheNode("n1", poolA), cacheNode("n2", nil)},
+			want:     map[string][]snapshotv1alpha1.NodeCacheSnapshot{"n1": nil},
 		},
 		{
 			name:     "two snapshots on one content give one copy under the first of them",

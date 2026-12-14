@@ -102,6 +102,7 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 	listed := func(name string) []string {
 		nodeCache := &snapshotv1alpha1.SnapshotNodeCache{}
 		if err := cl.Get(ctx, types.NamespacedName{Name: name}, nodeCache); err != nil {
+			require.True(t, apierrors.IsNotFound(err), "get cache: %v", err)
 			return nil
 		}
 		uids := []string{}
@@ -112,9 +113,26 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 	}
 	missing := func(name string) bool {
 		err := cl.Get(ctx, types.NamespacedName{Name: name}, &snapshotv1alpha1.SnapshotNodeCache{})
-		return apierrors.IsNotFound(err)
+		if apierrors.IsNotFound(err) {
+			return true
+		}
+		require.NoError(t, err)
+		return false
 	}
 
+	var selectedUID types.UID
+	require.Eventually(t, func() bool {
+		cache := &snapshotv1alpha1.SnapshotNodeCache{}
+		err := cl.Get(ctx, types.NamespacedName{Name: "node-a"}, cache)
+		if apierrors.IsNotFound(err) {
+			return false
+		}
+		require.NoError(t, err)
+		require.Empty(t, cache.Spec.Snapshots)
+		selectedUID = cache.UID
+		return true
+	}, storeEventually, storeTick)
+	require.True(t, missing("node-b"))
 	t.Run("a copy is listed when its content becomes Ready", func(t *testing.T) {
 		require.NoError(t, cl.Create(ctx, &snapshotv1alpha1.SnapshotCachePolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: "probe"},
@@ -133,6 +151,7 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 		require.Eventually(t, func() bool { return len(listed("node-a")) == 1 }, storeEventually, storeTick)
 		nodeCache := &snapshotv1alpha1.SnapshotNodeCache{}
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-a"}, nodeCache))
+		assert.Equal(t, selectedUID, nodeCache.UID)
 		assert.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{{
 			Namespace: "team-a", Name: "llm-warm", ContentUID: string(content.UID), ContentName: "snapcontent-warm",
 			Policies: []string{"gpu-pool-a", "probe"},
