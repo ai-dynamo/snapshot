@@ -173,7 +173,8 @@ func TestSnapshotReconciler_SkipsAPodSnapshotWithNoSourcePod(t *testing.T) {
 func TestVerifyContentBacklinkRefusesContentWithNoBacklink(t *testing.T) {
 	snap := makeSnapshotForReconcile()
 	content := &snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: "imported"}}
-	require.ErrorContains(t, verifyContentBacklink(snap, content), "has no backlink")
+	require.ErrorContains(t, verifyContentBacklink(snap, content), "does not list PodSnapshot")
+	require.ErrorContains(t, verifyCheckpointContent(snap, content), "is the checkpoint of")
 }
 
 func TestSnapshotReconciler_BuildsWorkOrderAndBinds(t *testing.T) {
@@ -205,6 +206,8 @@ func TestSnapshotReconciler_BuildsWorkOrderAndBinds(t *testing.T) {
 	require.NotNil(t, content.Spec.CheckpointRetryLimit,
 		"the request's retry limit propagates to PodSnapshotContent")
 	assert.Equal(t, int32(3), *content.Spec.CheckpointRetryLimit)
+	assert.Equal(t, []snapshotv1alpha1.BoundPodSnapshot{{Namespace: "inference", Name: snap.Name, UID: "snap-uid"}},
+		content.Status.BoundPodSnapshots, "the content lists the PodSnapshot that asked for the checkpoint")
 
 	updated := &snapshotv1alpha1.PodSnapshot{}
 	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "inference", Name: snap.Name}, updated))
@@ -1510,6 +1513,158 @@ func TestSnapshotReconciler_BoundContentConflictFails(t *testing.T) {
 	assert.Equal(t, "ContentConflict", failed.Reason)
 }
 
+// boundContentFor returns content that records snap as the PodSnapshot that
+// asked for the checkpoint, with an empty status.boundPodSnapshots.
+func boundContentFor(snap *snapshotv1alpha1.PodSnapshot) *snapshotv1alpha1.PodSnapshotContent {
+	return &snapshotv1alpha1.PodSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-snap-uid"},
+		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: snap.Namespace, Name: snap.Name, UID: snap.UID},
+			Source:         &snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0"}},
+		},
+	}
+}
+
+// Content from before status.boundPodSnapshots existed has an empty list. The
+// bound path fills it from spec.snapshotRef.
+func TestSnapshotReconciler_FillsTheListOfContentFromBeforeTheList(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	snap.Status.BoundPodSnapshotContentName = ptr.To("podsnapshotcontent-snap-uid")
+	r := makeSnapshotReconciler(s, snap, boundContentFor(snap), scheduledPod())
+
+	reconcileSnapshot(t, r, snap.Name)
+
+	content := &snapshotv1alpha1.PodSnapshotContent{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: "podsnapshotcontent-snap-uid"}, content))
+	assert.Equal(t, []snapshotv1alpha1.BoundPodSnapshot{{Namespace: snap.Namespace, Name: snap.Name, UID: snap.UID}},
+		content.Status.BoundPodSnapshots)
+
+	// A second pass writes nothing to the content.
+	reconcileSnapshot(t, r, snap.Name)
+	second := &snapshotv1alpha1.PodSnapshotContent{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: content.Name}, second))
+	assert.Equal(t, content.ResourceVersion, second.ResourceVersion)
+}
+
+// The status of a PodSnapshot is not proof. A PodSnapshot whose status names
+// the content of another PodSnapshot fails, and the content does not list it.
+func TestSnapshotReconciler_ForgedBindingDoesNotEnterTheList(t *testing.T) {
+	owner := makeSnapshotForReconcile()
+	listed := boundContentFor(owner)
+	listed.Status.BoundPodSnapshots = []snapshotv1alpha1.BoundPodSnapshot{
+		{Namespace: owner.Namespace, Name: owner.Name, UID: owner.UID},
+	}
+	for _, tc := range []struct {
+		name    string
+		content *snapshotv1alpha1.PodSnapshotContent
+	}{
+		{name: "content with an empty list", content: boundContentFor(owner)},
+		{name: "content that lists its owner", content: listed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := snapshotReconcilerScheme()
+			forged := makeSnapshotForReconcile()
+			forged.Name, forged.UID = "forged", "forged-uid"
+			forged.Status.BoundPodSnapshotContentName = ptr.To(tc.content.Name)
+			r := makeSnapshotReconciler(s, forged, tc.content.DeepCopy())
+
+			reconcileSnapshot(t, r, forged.Name)
+
+			updated := &snapshotv1alpha1.PodSnapshot{}
+			require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: forged.Namespace, Name: forged.Name}, updated))
+			failed := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+			require.NotNil(t, failed)
+			assert.Equal(t, "ContentConflict", failed.Reason)
+			content := &snapshotv1alpha1.PodSnapshotContent{}
+			require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: tc.content.Name}, content))
+			assert.Equal(t, tc.content.Status.BoundPodSnapshots, content.Status.BoundPodSnapshots)
+		})
+	}
+}
+
+// The PodSnapshot that asked for the checkpoint is added to a list that
+// already names another PodSnapshot. Its binding stays valid.
+func TestSnapshotReconciler_AddsTheCheckpointOwnerToAListWithOtherEntries(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	snap.Status.BoundPodSnapshotContentName = ptr.To("podsnapshotcontent-snap-uid")
+	content := boundContentFor(snap)
+	consumer := snapshotv1alpha1.BoundPodSnapshot{Namespace: "team-b", Name: "consumer", UID: "uid-2"}
+	content.Status.BoundPodSnapshots = []snapshotv1alpha1.BoundPodSnapshot{consumer}
+	r := makeSnapshotReconciler(s, snap, content, scheduledPod())
+
+	reconcileSnapshot(t, r, snap.Name)
+
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: snap.Namespace, Name: snap.Name}, updated))
+	assert.Nil(t, meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
+	listed := &snapshotv1alpha1.PodSnapshotContent{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: content.Name}, listed))
+	assert.Equal(t, []snapshotv1alpha1.BoundPodSnapshot{
+		consumer, {Namespace: snap.Namespace, Name: snap.Name, UID: snap.UID},
+	}, listed.Status.BoundPodSnapshots)
+}
+
+// A failed write of the list of older content does not stop the pass. The
+// content still admits the PodSnapshot, and its status is mirrored.
+func TestSnapshotReconciler_MirrorsStatusWhenTheListWriteFails(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	snap.Status.BoundPodSnapshotContentName = ptr.To("podsnapshotcontent-snap-uid")
+	content := boundContentFor(snap)
+	content.Status.Conditions = []metav1.Condition{{
+		Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue,
+		Reason: "Published", Message: "done", LastTransitionTime: metav1.Now(),
+	}}
+	r := makeSnapshotReconcilerWithInterceptor(s, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if _, isContent := obj.(*snapshotv1alpha1.PodSnapshotContent); isContent {
+				return apierrors.NewConflict(snapshotv1alpha1.GroupVersion.WithResource("podsnapshotcontents").GroupResource(), obj.GetName(), nil)
+			}
+			return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+		},
+	}, snap, content)
+
+	reconcileSnapshot(t, r, snap.Name)
+
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: snap.Namespace, Name: snap.Name}, updated))
+	assert.True(t, meta.IsStatusConditionTrue(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
+}
+
+// The content is written before the PodSnapshot. A failed write to the content
+// leaves the PodSnapshot unbound, and the next reconcile completes both.
+func TestSnapshotReconciler_ListsOnTheContentBeforeItBinds(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	fail := true
+	r := makeSnapshotReconcilerWithInterceptor(s, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if _, isContent := obj.(*snapshotv1alpha1.PodSnapshotContent); isContent && fail {
+				return apierrors.NewConflict(snapshotv1alpha1.GroupVersion.WithResource("podsnapshotcontents").GroupResource(), obj.GetName(), nil)
+			}
+			return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+		},
+	}, snap, scheduledPod())
+	key := types.NamespacedName{Namespace: snap.Namespace, Name: snap.Name}
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+	require.Error(t, err)
+	unbound := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), key, unbound))
+	assert.Nil(t, unbound.Status.BoundPodSnapshotContentName)
+
+	fail = false
+	reconcileSnapshot(t, r, snap.Name)
+	bound := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), key, bound))
+	require.NotNil(t, bound.Status.BoundPodSnapshotContentName)
+	content := &snapshotv1alpha1.PodSnapshotContent{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: *bound.Status.BoundPodSnapshotContentName}, content))
+	assert.Len(t, content.Status.BoundPodSnapshots, 1)
+}
+
 func TestSnapshotReconciler_BoundContentMissingBacklinkUIDFails(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	snap := makeSnapshotForReconcile()
@@ -1529,7 +1684,7 @@ func TestSnapshotReconciler_BoundContentMissingBacklinkUIDFails(t *testing.T) {
 	failed := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
 	require.NotNil(t, failed)
 	assert.Equal(t, "ContentConflict", failed.Reason)
-	assert.Contains(t, failed.Message, `uid ""`)
+	assert.Contains(t, failed.Message, "does not list PodSnapshot")
 }
 
 func TestSnapshotReconciler_PropagateStatusIsIdempotent(t *testing.T) {
