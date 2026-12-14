@@ -51,6 +51,12 @@ Snapshot currently focuses on inference cold-start; further use cases are on the
   supports a platform token service behind a private CA for uploads and
   cleanup only. Restores cannot reach such a service. A credential endpoint
   set with `storage.s3.credentialEndpoint` is not affected.
+- Grouped TCP checkpointing needs distinct IPv4 Pod addresses. The node agent
+  refuses a `hostNetwork` member that keeps TCP connections. While the agent
+  holds a kept connection's traffic, a short `TCP_USER_TIMEOUT` on that
+  connection can expire and close it. The image check then fails the group
+  attempt. See
+  [Holding the Source Container's Traffic](../troubleshooting/checkpoints.md#holding-the-source-containers-traffic).
 
 ## GPU Device Selection and Restore Paths
 
