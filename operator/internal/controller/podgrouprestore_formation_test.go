@@ -22,6 +22,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -767,4 +768,24 @@ func TestRestoreFormationConfirmsCacheMissAtTimeout(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestResolveCapturedContainerIgnoresContentWithNoSource covers content that
+// replaced a member's content at the same name and has no source, such as
+// imported content. It is not the member, so it has no captured container.
+func TestResolveCapturedContainerIgnoresContentWithNoSource(t *testing.T) {
+	fixture := newRestoreFixture(t, []string{"a"})
+	member := fixture.memberContents[0]
+	replacement := &snapshotv1alpha1.PodSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{Name: member.Name, UID: "replacement-uid"},
+	}
+	reader := fake.NewClientBuilder().WithScheme(snapshotReconcilerScheme()).WithObjects(replacement).Build()
+	source := restoreSource{
+		snapshot: fixture.snapshot, content: fixture.content,
+		bindings: map[string]snapshotv1alpha1.ObjectIdentity{"a": {Name: member.Name, UID: member.UID}},
+	}
+
+	captured, err := resolveCapturedContainer(t.Context(), reader, source, "a")
+	require.NoError(t, err)
+	assert.Empty(t, captured)
 }
