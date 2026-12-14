@@ -88,7 +88,7 @@ def delete_source(ctx: UpgradeContext, state: ScenarioState) -> None:
 
 
 # The first release whose agent restores through the restore proxy.
-RESTORE_PROXY_RELEASE = (0, 2)
+RESTORE_PROXY_RELEASE = (0, 3)
 
 
 def has_feature(agent_tag: str, release: tuple[int, int]) -> bool:
