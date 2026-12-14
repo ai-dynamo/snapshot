@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-logr/logr"
+
 	"github.com/ai-dynamo/snapshot/agent/internal/cgrouphold"
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
@@ -22,6 +24,10 @@ import (
 )
 
 const sourceEndPollInterval = 50 * time.Millisecond
+
+// sourceEndLogInterval spaces the reports of a source cgroup that cannot be
+// read, so a lasting error does not flood the log.
+const sourceEndLogInterval = time.Minute
 const sourceFreezeTimeout = 10 * time.Second
 
 var (
@@ -115,15 +121,18 @@ func selectSourceConnections(ctx context.Context, g *group.Member, keep bool, cg
 
 // CRIU kills a source on success. The agent terminates a started group member
 // on failure. Keep its streams held until either cleanup has finished.
-func releaseAfterSourceEnd(cgroup string, release func()) {
+func releaseAfterSourceEnd(log logr.Logger, cgroup string, release func()) {
 	ended := sourceEndedFunc
 	go func() {
-		ended(cgroup)
+		ended(log, cgroup)
 		release()
 	}()
 }
 
-func awaitSourceEnd(cgroup string) {
+// awaitSourceEnd returns once the cgroup has no process or no longer exists.
+// While it cannot tell, the hold stays, and it logs why.
+func awaitSourceEnd(log logr.Logger, cgroup string) {
+	var reported time.Time
 	for {
 		events, err := os.ReadFile(filepath.Join(cgroup, "cgroup.events"))
 		if err == nil && slices.Contains(strings.Split(string(events), "\n"), "populated 0") {
@@ -133,6 +142,10 @@ func awaitSourceEnd(cgroup string) {
 			if _, err := os.Stat(cgroup); errors.Is(err, os.ErrNotExist) {
 				return
 			}
+		}
+		if err != nil && time.Since(reported) >= sourceEndLogInterval {
+			log.Error(err, "Cannot tell whether the source has ended; keeping the hold on its traffic", "cgroup", cgroup)
+			reported = time.Now()
 		}
 		time.Sleep(sourceEndPollInterval)
 	}

@@ -225,8 +225,9 @@ func CheckDumpedPIDs(checkpointDir string, required []int) error {
 	return nil
 }
 
-// SkipNetworkLock lets a group capture hold its selected connections on the
-// container cgroup while CRIU dumps the source.
+// SkipNetworkLock lets a group capture that holds its selected connections on
+// the container cgroup dump without CRIU's network lock. A capture that holds
+// nothing keeps the lock.
 func SkipNetworkLock(criuOpts *criurpc.CriuOpts) {
 	criuOpts.NetworkLock = criurpc.CriuNetworkLockMethod_SKIP.Enum()
 }
