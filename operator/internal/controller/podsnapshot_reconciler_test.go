@@ -1633,9 +1633,38 @@ func TestSnapshotReconciler_MirrorsStatusWhenTheListWriteFails(t *testing.T) {
 	assert.True(t, meta.IsStatusConditionTrue(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
 }
 
+// A list with other entries does not admit the checkpoint owner until the
+// owner is added. A failed write returns an error, so the reconcile runs
+// again, and the PodSnapshot is not failed.
+func TestSnapshotReconciler_RetriesWhenTheOwnerIsNotAddedToAListWithOtherEntries(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	snap.Status.BoundPodSnapshotContentName = ptr.To("podsnapshotcontent-snap-uid")
+	content := boundContentFor(snap)
+	content.Status.BoundPodSnapshots = []snapshotv1alpha1.BoundPodSnapshot{
+		{Namespace: "team-b", Name: "consumer", UID: "uid-2"},
+	}
+	r := makeSnapshotReconcilerWithInterceptor(s, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if _, isContent := obj.(*snapshotv1alpha1.PodSnapshotContent); isContent {
+				return apierrors.NewConflict(snapshotv1alpha1.GroupVersion.WithResource("podsnapshotcontents").GroupResource(), obj.GetName(), nil)
+			}
+			return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+		},
+	}, snap, content)
+	key := types.NamespacedName{Namespace: snap.Namespace, Name: snap.Name}
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+	require.Error(t, err)
+
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), key, updated))
+	assert.Nil(t, meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
+}
+
 // The content is written before the PodSnapshot. A failed write to the content
 // leaves the PodSnapshot unbound, and the next reconcile completes both.
-func TestSnapshotReconciler_ListsOnTheContentBeforeItBinds(t *testing.T) {
+func TestSnapshotReconciler_AddsToTheContentListBeforeItBinds(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	snap := makeSnapshotForReconcile()
 	fail := true

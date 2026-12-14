@@ -19,7 +19,7 @@ import (
 // maxBoundPodSnapshots is the CRD limit on status.boundPodSnapshots.
 const maxBoundPodSnapshots = 64
 
-// listCheckpointPodSnapshot adds the PodSnapshot that asked for the checkpoint
+// addBoundPodSnapshot adds the PodSnapshot that asked for the checkpoint
 // to status.boundPodSnapshots of its content. It is a no-op when the content
 // already lists the PodSnapshot. It refuses any other PodSnapshot: the rule
 // reads spec.snapshotRef of the content, which is immutable, and never the
@@ -28,7 +28,7 @@ const maxBoundPodSnapshots = 64
 // The write carries the resource version of the content. A status write by the
 // agent between the read and this write gives a conflict, and the reconcile
 // runs again.
-func (sr *PodSnapshotReconciler) listCheckpointPodSnapshot(
+func (sr *PodSnapshotReconciler) addBoundPodSnapshot(
 	ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent,
 ) error {
 	if content.ListsPodSnapshot(snap) {
@@ -46,7 +46,7 @@ func (sr *PodSnapshotReconciler) listCheckpointPodSnapshot(
 	})
 	if err := sr.Status().Patch(ctx, content, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
 		content.Status.BoundPodSnapshots = original.Status.BoundPodSnapshots
-		return fmt.Errorf("list PodSnapshot %s/%s on PodSnapshotContent %q: %w", snap.Namespace, snap.Name, content.Name, err)
+		return fmt.Errorf("add PodSnapshot %s/%s to the list of PodSnapshotContent %q: %w", snap.Namespace, snap.Name, content.Name, err)
 	}
 	return nil
 }
