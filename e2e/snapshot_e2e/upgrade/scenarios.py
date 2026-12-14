@@ -428,9 +428,14 @@ STORE_VALUES = ["operator.bindNewContents=true", "pageBroker.artifactAddressing=
 OLD_AGENT_WAIT_SECONDS = 120
 # The agent reports a request that its PageBroker cannot serve for a store as
 # BrokerRejected. A broker with a store identity answers STORE_MISMATCH; a
-# filesystem broker without one answers that it does not support artifacts.
+# filesystem broker without one answers that it has no engine for artifacts, or
+# that its engine does not support them.
 STORE_REFUSAL_REASON = "BrokerRejected"
-STORE_REFUSAL_MESSAGES = ("PageBroker STORE_MISMATCH", "transfer engine does not support artifacts")
+STORE_REFUSAL_MESSAGES = (
+    "PageBroker STORE_MISMATCH",
+    "configured I/O engine not found",
+    "transfer engine does not support artifacts",
+)
 
 
 def wait_for_agents(ctx: UpgradeContext, replaced: set[str] | None = None) -> None:

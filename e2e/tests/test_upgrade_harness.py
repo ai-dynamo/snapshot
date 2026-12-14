@@ -599,6 +599,7 @@ def snapshot_with(*conditions: tuple[str, str, str], message: str = "") -> dict:
     "message",
     [
         "PageBroker STORE_MISMATCH: target belongs to another store",
+        "PageBroker INVALID_REQUEST: configured I/O engine not found",
         "PageBroker INVALID_REQUEST: transfer engine does not support artifacts",
     ],
 )
