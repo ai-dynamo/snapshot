@@ -842,6 +842,7 @@ def test_cpu_container_whose_restore_failed_is_restored_when_it_starts_again(
             restore_token=run.restore_token,
             checkpoint_observations=checkpoint_observations,
             gpu=False,
+            proxy=snap.restore_proxy_on(config, source_node),
         )
     except Exception:
         snap.debug_dump(config, run)
@@ -1689,7 +1690,8 @@ def restore_again_after_the_restored_process_dies(
 
         restore = snap.restore_pod(config=config, run=run, gpu=gpu, source_node=source_node)
         restore["spec"]["restartPolicy"] = "Always"
-        if not snap.restore_proxy_on(config, source_node):
+        proxy = snap.restore_proxy_on(config, source_node)
+        if not proxy:
             # The container's own command does not reap the killed process, so kill -0 still finds it.
             alive = (
                 f'pid="$(sed -n "s/^pid=//p" {snap.RESTORE_DONE})"; '
@@ -1757,6 +1759,7 @@ def restore_again_after_the_restored_process_dies(
             restore_token=run.restore_token,
             checkpoint_observations=checkpoint_observations,
             gpu=gpu,
+            proxy=proxy,
         )
         pod = k8s.read_pod(config.namespace, run.restore_pod)
         assert pod.status.container_statuses[0].restart_count == 1
