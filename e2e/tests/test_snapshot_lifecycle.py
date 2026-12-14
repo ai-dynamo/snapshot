@@ -965,7 +965,7 @@ def test_refused_restore_says_why_and_does_no_criu_work(
 
         # The placeholder is still the placeholder: a refusal costs no CRIU work,
         # so the workload never sees restore-complete.
-        assert not snap.file_present(config.namespace, run.restore_pod, snap.RESTORE_DONE)
+        assert_placeholder_saw_no_restore(config, run)
     except Exception:
         snap.debug_dump(config, run)
         raise
@@ -1012,7 +1012,7 @@ def test_refused_cpu_restore_says_why_and_does_no_criu_work(
 
         # The placeholder is still the placeholder: a refusal costs no CRIU work,
         # so the workload never sees restore-complete.
-        assert not snap.file_present(config.namespace, run.restore_pod, snap.RESTORE_DONE)
+        assert_placeholder_saw_no_restore(config, run)
     except Exception:
         snap.debug_dump(config, run)
         raise
@@ -1051,7 +1051,7 @@ def test_restore_onto_a_cpu_missing_an_instruction_set_is_refused(
         assert f"cpu-features: source {missing}, target missing" in refusal.message
         assert_restore_events(config.namespace, run.restore_pod, {"RestoreIncompatible"})
         assert "RestoreFailed" not in restore_event_reasons(config.namespace, run.restore_pod)
-        assert not snap.file_present(config.namespace, run.restore_pod, snap.RESTORE_DONE)
+        assert_placeholder_saw_no_restore(config, run)
     except Exception:
         snap.debug_dump(config, run)
         raise
@@ -1180,7 +1180,7 @@ def test_restore_into_a_pod_missing_a_mount_is_refused_by_path(
 
         assert_restore_events(config.namespace, run.restore_pod, {"RestoreIncompatible"})
         assert "RestoreFailed" not in restore_event_reasons(config.namespace, run.restore_pod)
-        assert not snap.file_present(config.namespace, run.restore_pod, snap.RESTORE_DONE)
+        assert_placeholder_saw_no_restore(config, run)
     except Exception:
         snap.debug_dump(config, run)
         raise
@@ -1562,6 +1562,15 @@ def with_empty_dir(pod: dict[str, Any], path: str, name: str = "own-mount") -> d
     pod["spec"]["volumes"].append({"name": name, "emptyDir": {}})
     pod["spec"]["containers"][0]["volumeMounts"].append({"name": name, "mountPath": path})
     return pod
+
+
+def assert_placeholder_saw_no_restore(config: k8s.E2EConfig, run: snap.TestRun) -> None:
+    """The refused restore Pod's container has no restore-complete.
+
+    A refusal needs no container, so it can land before the container starts.
+    """
+    snap.wait_for_container_running(config.namespace, run.restore_pod)
+    assert not snap.file_present(config.namespace, run.restore_pod, snap.RESTORE_DONE)
 
 
 def snapshot_annotations(pod: object) -> dict[str, str]:
