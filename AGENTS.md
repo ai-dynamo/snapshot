@@ -270,7 +270,8 @@ sees describes the capability, not the mechanism behind it.
   between copies of the same cached object. Cached Pods are never sent to
   Update or Apply. Extend the transform and its test if a controller needs
   another field.
-- Do not edit generated files (`zz_generated*.go`, both CRD directories).
+- Do not edit generated files (`zz_generated*.go`, both CRD directories,
+  `CHANGELOG.md`).
 - Do not bump dependencies as a side effect of an unrelated change; Dependabot
   handles routine updates.
 - Never put a security vulnerability in a public issue or pull request — follow

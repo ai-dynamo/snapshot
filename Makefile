@@ -26,7 +26,7 @@ AGENT_BASE_IMAGE ?= $(shell sed -n 's/^ARG AGENT_BASE_IMAGE=//p' agent/Dockerfil
 AGENT_PLATFORM ?= linux/amd64
 AGENT_BASE_PACKAGES = agent/compliance/base-packages$(if $(filter linux/arm64,$(AGENT_PLATFORM)),.arm64).tsv
 
-.PHONY: tidy generate test test-integration build lint verify-generate verify-crds verify-toc update-toc verify-troubleshooting-steps verify-changelog check fmt add-license-headers \
+.PHONY: tidy generate test test-integration build lint verify-generate verify-crds verify-toc update-toc verify-troubleshooting-steps changelog verify-changelog check fmt add-license-headers \
         verify-license-headers govulncheck helm-lint docker-build-agent docker-build-operator docker-build-pagebroker \
         capture-base-packages verify-base-packages docker-export-agent-bundle \
         linux-build linux-test pagebroker-check-generated cpu-e2e
@@ -142,11 +142,23 @@ verify-troubleshooting-steps:
 	@sh hack/verify-troubleshooting-steps.sh
 
 # Pull requests add changelog entries as files under changelog.d/unreleased/,
-# so no two of them edit the same lines of CHANGELOG.md. verify-changelog
-# renders every entry into a version section without writing it, so an entry
-# that cannot be placed fails the pull request.
+# so no two of them edit the same lines of CHANGELOG.md, which changie builds
+# from changelog.d/. changelog folds the entries into a VERSION section at
+# release time; verify-changelog runs the same step without writing, so an entry
+# that cannot be placed fails the pull request, and so does a CHANGELOG.md that
+# no longer matches changelog.d/.
+changelog: $(CHANGIE)
+	@test "$(VERSION)" != latest || \
+	  (echo "ERROR: set VERSION to the release version, such as 'make changelog VERSION=0.4.0'"; exit 1)
+	@! sed '1,/^## \[Unreleased\]/d' changelog.d/header.tpl.md | grep -q . || \
+	  (echo "ERROR: move the entries under [Unreleased] in changelog.d/header.tpl.md to changelog.d/unreleased/ first"; exit 1)
+	$(CHANGIE) batch "$(VERSION)"
+	$(CHANGIE) merge
+
 verify-changelog: $(CHANGIE)
 	@$(CHANGIE) batch 0.0.0-check --dry-run --allow-no-changes > /dev/null
+	@$(CHANGIE) merge --dry-run | diff -u CHANGELOG.md - || \
+	  (echo "ERROR: CHANGELOG.md does not match changelog.d/; edit changelog.d/, not CHANGELOG.md, see changelog.d/README.md"; exit 1)
 
 # Run build/test inside a Linux container (local dev only; CI runs on Linux natively).
 linux-build:
