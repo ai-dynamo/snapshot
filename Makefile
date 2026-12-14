@@ -76,8 +76,10 @@ fmt:
 
 # A license header on controller-gen output would be stripped by the next generate,
 # so both CRD copies are exempt. The rest of the chart carries SPDX headers.
+# Changelog entries are short-lived data that changie writes and deletes.
 LICENSE_IGNORES := -ignore '**/zz_generated*.go' -ignore '**/.gitkeep' \
-                   -ignore '$(CHART_CRD_DIR)/**' -ignore '$(CRD_SRC_DIR)/**'
+                   -ignore '$(CHART_CRD_DIR)/**' -ignore '$(CRD_SRC_DIR)/**' \
+                   -ignore 'changelog.d/unreleased/**'
 
 add-license-headers: $(ADDLICENSE)
 	$(ADDLICENSE) -f hack/boilerplate.addlicense.txt $(LICENSE_IGNORES) . .github/workflows
@@ -139,15 +141,24 @@ verify-toc: $(MDTOC)
 verify-troubleshooting-steps:
 	@sh hack/verify-troubleshooting-steps.sh
 
-# Pull requests add changelog entries as files under changelog.d/, so no two of
-# them edit the same lines of CHANGELOG.md. changelog folds the files into a
-# VERSION section at release time; verify-changelog runs the same step without
-# writing, so an entry that cannot be placed fails the pull request.
-changelog:
-	@python3 hack/changelog.py release --version "$(VERSION)" $(if $(DATE),--date "$(DATE)")
+# Pull requests add changelog entries as files under changelog.d/unreleased/,
+# so no two of them edit the same lines of CHANGELOG.md, which changie builds
+# from changelog.d/. changelog folds the entries into a VERSION section at
+# release time; verify-changelog runs the same step without writing, so an entry
+# that cannot be placed fails the pull request, and so does a CHANGELOG.md that
+# no longer matches changelog.d/.
+changelog: $(CHANGIE)
+	@test "$(VERSION)" != latest || \
+	  (echo "ERROR: set VERSION to the release version, such as 'make changelog VERSION=0.4.0'"; exit 1)
+	$(CHANGIE) batch "$(VERSION)"
+	$(CHANGIE) merge
+	@# merge updates the links in changelog.d/ only after it has written CHANGELOG.md.
+	$(CHANGIE) merge --dry-run > CHANGELOG.md
 
-verify-changelog:
-	@python3 hack/changelog.py check
+verify-changelog: $(CHANGIE)
+	@$(CHANGIE) batch 0.0.0-check --dry-run --allow-no-changes > /dev/null
+	@$(CHANGIE) merge --dry-run | diff -u CHANGELOG.md - || \
+	  (echo "ERROR: CHANGELOG.md does not match changelog.d/; edit changelog.d/, not CHANGELOG.md, see changelog.d/README.md"; exit 1)
 
 # Run build/test inside a Linux container (local dev only; CI runs on Linux natively).
 linux-build:

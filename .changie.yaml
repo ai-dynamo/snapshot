@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# changie builds CHANGELOG.md from changelog.d/: the header, one file per
+# released version, and the entry files in changelog.d/unreleased/. See
+# changelog.d/README.md and the changelog targets in the Makefile.
+changesDir: changelog.d
+unreleasedDir: unreleased
+headerPath: header.tpl.md
+changelogPath: CHANGELOG.md
+versionExt: md
+versionFormat: '## [{{.VersionNoPrefix}}] - {{.Time.Format "2006-01-02"}}'
+kindFormat: '### {{.Kind}}'
+# A body that is empty, starts like a list item or holds a heading would break
+# the list, so it fails the check. Wrapped lines are indented into the item.
+changeFormat: |-
+  {{- if or (not (trim .Body)) (regexMatch "^([-*+]\\s|\\s|<!--)|(?m)^#{1,6}(\\s|$)" .Body) }}{{ fail (print .Filename " is not plain entry text, see changelog.d/README.md") }}{{ end -}}
+  - {{ regexReplaceAll "\n(.)" (trim .Body) "\n  ${1}" }}
+kinds:
+  - label: Added
+  - label: Changed
+  - label: Deprecated
+  - label: Removed
+  - label: Fixed
+  - label: Security
+newlines:
+  beforeKind: 1
+  afterKind: 1
+  endOfVersion: 1
+  beforeChangelogVersion: 1
+# changie merge writes no footer, so the link block at the bottom of
+# CHANGELOG.md lives at the end of the oldest version file, which merge writes
+# last. Every merge applies this replacement again, so only make changelog runs
+# a merge that writes; it then rebuilds CHANGELOG.md with merge --dry-run.
+replacements:
+  - path: changelog.d/0.1.0-alpha.1.md
+    find: '^\[Unreleased\]: (\S+)/compare/\S+\.\.\.HEAD$'
+    replace: "[Unreleased]: ${1}/compare/v{{.VersionNoPrefix}}...HEAD\n[{{.VersionNoPrefix}}]: ${1}/releases/tag/v{{.VersionNoPrefix}}"

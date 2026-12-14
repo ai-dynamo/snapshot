@@ -17,39 +17,66 @@ limitations under the License.
 
 # Changelog Entries
 
-A pull request with a user-visible change adds its [Changelog](../CHANGELOG.md)
-entry as one file in this directory. Do not edit `CHANGELOG.md`. Two pull
-requests that each add a file merge in any order.
+[changie](https://changie.dev) builds the [Changelog](../CHANGELOG.md) from the
+files in this directory. Do not edit `CHANGELOG.md`: `make verify-changelog`
+fails when it does not match this directory.
+
+A pull request with a user-visible change adds its entry as one file in
+`unreleased/`. Two pull requests that each add a file merge in any order.
 
 ## Add an Entry
 
-Put the entry in this file:
+Run `changie new` from the repository root. It asks for the kind and the body,
+and then writes the file. You can also give both on the command line:
 
-```text
-changelog.d/<section>/<issue>-<short-name>.md
+```sh
+changie new --kind Fixed --body "On an SELinux node, a restored process can use its /dev/shm."
 ```
 
-The parts of the path are:
+`make install-tools` installs the pinned version of changie in
+`$(go env GOPATH)/bin`.
 
-- `<section>`: `added`, `changed`, `deprecated`, `removed`, `fixed`, or
-  `security`.
-- `<issue>`: the number of the issue that the pull request links.
-- `<short-name>`: lowercase words joined by hyphens.
+You can also write the file yourself. Name it
+`unreleased/<kind>-<YYYYMMDD>-<HHMMSS>.yaml`, from the time that you write it.
+This example is `unreleased/Fixed-20261214-093000.yaml`:
 
-Write the text of one list item, wrapped at 80 columns. Do not add the `- `
-list marker, a heading, or a license header.
-[Writing Documentation](../docs/development/writing-docs.md) says what an entry
-contains. This example is `changelog.d/fixed/1221-selinux-dev-shm.md`:
-
-```markdown
-On an SELinux node, a restored process can use its `/dev/shm` when the
-restore Pod has other SELinux categories than the source Pod.
+```yaml
+kind: Fixed
+body: |-
+  On an SELinux node, a restored process can use its `/dev/shm` when the
+  restore Pod has other SELinux categories than the source Pod.
+time: 2026-12-14T09:30:00Z
 ```
+
+The fields are:
+
+- `kind`: `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, or `Security`.
+- `body`: the text of one list item, wrapped at 80 columns. Do not add the `- `
+  list marker or a heading.
+  [Writing Documentation](../docs/development/writing-docs.md) says what an
+  entry contains.
+- `time`: when you wrote the entry. The release puts the entries of each kind in
+  this order.
 
 `make verify-changelog` checks every entry file. `make check` and CI run it.
+changie reads only the files that end in `.yaml`.
 
-## Release an Entry
+## Change a Released Entry
 
-`make changelog VERSION=X.Y.Z` moves the `[Unreleased]` entries of
-`CHANGELOG.md` and every entry file into a new `X.Y.Z` section. Then it deletes
-the entry files. [Release Process](../RELEASE.md) says when to run it.
+The header of `CHANGELOG.md` is in `header.tpl.md`. Each released version is in
+`<version>.md`. The links at the bottom are at the end of `0.1.0-alpha.1.md`,
+the oldest version. Edit these files, and then run this command:
+
+```sh
+changie merge --dry-run > CHANGELOG.md
+```
+
+Do not run `changie merge` without `--dry-run`. It adds the link of the newest
+version again.
+
+## Release the Entries
+
+`make changelog VERSION=X.Y.Z` moves the entry files into a new `X.Y.Z` section
+of `CHANGELOG.md`, with the date of today. It adds the link of the version at
+the bottom, and then it deletes the entry files.
+[Release Process](../RELEASE.md) says when to run it.

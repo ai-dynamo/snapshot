@@ -236,8 +236,8 @@ and document the variable name — never the value.
 Before you add or change Markdown under `docs/`, a README, or a changelog entry,
 or add a version requirement such as a minimum driver or CUDA version, read
 [docs/development/writing-docs.md](docs/development/writing-docs.md). A
-changelog entry is a file in `changelog.d/`, not an edit to `CHANGELOG.md`; see
-[changelog.d/README.md](changelog.d/README.md).
+changelog entry is a file in `changelog.d/unreleased/`, not an edit to
+`CHANGELOG.md`; see [changelog.d/README.md](changelog.d/README.md).
 For all new and rewritten documentation, including SNEPs, target 80-100%
 adherence to ASD-STE100 Simplified Technical English. Preserve technical
 meaning. Treat this range as a writing target, not a measured score. Do not
@@ -270,7 +270,8 @@ sees describes the capability, not the mechanism behind it.
   between copies of the same cached object. Cached Pods are never sent to
   Update or Apply. Extend the transform and its test if a controller needs
   another field.
-- Do not edit generated files (`zz_generated*.go`, both CRD directories).
+- Do not edit generated files (`zz_generated*.go`, both CRD directories,
+  `CHANGELOG.md`).
 - Do not bump dependencies as a side effect of an unrelated change; Dependabot
   handles routine updates.
 - Never put a security vulnerability in a public issue or pull request — follow

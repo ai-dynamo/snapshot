@@ -1,0 +1,9 @@
+kind: Changed
+body: |-
+  A restore onto a node whose CPU lacks an instruction set Snapshot knows the
+  source CPU offered, such as AVX-512 on x86_64 or SVE2 on arm64, is refused up
+  front under the new `cpu-features` check rather than restoring a process that
+  dies with `SIGILL`. A snapshot taken before the upgrade recorded no CPU
+  flags and is not checked. See
+  [Runtime compatibility](docs/reference/workload-contract.md#runtime-compatibility).
+time: 2026-12-14T00:00:36Z

@@ -71,16 +71,14 @@ reviews:
     - name: "Add missing changelog entries"
       prompt: |
         After a merge into main, check whether a notable user-facing change in
-        the merged PR has no changelog entry. Entries are files under
-        changelog.d/, in the format that changelog.d/README.md describes;
-        older entries are under Unreleased in CHANGELOG.md. Skip changes
-        already covered in either place or in an open follow-up PR, internal
-        refactors, tests, and CI-only changes.
+        the merged PR has no changelog entry. Entries are YAML files under
+        changelog.d/unreleased/, in the format that changelog.d/README.md
+        describes. Skip changes already covered there or in an open follow-up
+        PR, internal refactors, tests, and CI-only changes.
         Verify the entry against the merged code. State compatibility changes
         and required upgrade actions when relevant.
         Open a follow-up PR that adds only one file,
-        changelog.d/<section>/<issue>-<short-name>.md, where <issue> is the
-        issue that the merged PR links.
+        changelog.d/unreleased/<kind>-<YYYYMMDD>-<HHMMSS>.yaml.
         Do not edit CHANGELOG.md or release notes, commit directly to main,
         or merge the follow-up PR.
     - name: "Track agreed follow-up work"

@@ -1,0 +1,9 @@
+kind: Changed
+body: |-
+  Restoring into a container that has an AppArmor profile or SELinux label now
+  requires a snapshot that saved the processes' labels. The checkpoint records
+  whether it did in the manifest, and a restore without that record is refused
+  up front under the new `lsm-labels` check, which the compatibility bypass does
+  not waive. Checkpoints taken by earlier agent versions don't have the record
+  and must be taken again.
+time: 2026-12-14T00:00:35Z
