@@ -141,8 +141,8 @@ spec:
                 pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                 x-kubernetes-int-or-string: true
               snapshots:
-                description: Snapshots has one entry for each copy that the node tried
-                  to fill.
+                description: Snapshots reports the state of each copy tracked by the
+                  node.
                 items:
                   description: NodeCacheSnapshotStatus reports one copy on a node.
                   properties:
