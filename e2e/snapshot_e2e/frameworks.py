@@ -168,8 +168,22 @@ def guide_main_container(manifest: Path) -> dict:
 
 
 def guide_model(args: list[str]) -> tuple[str, str | None, int]:
-    """Model, revision, and tensor-parallel size from a guide program's engine
-    kwargs, or from a stock server's flags."""
+    """Model, revision, and tensor-parallel size, read from the guide's own
+    command line.
+
+    These are read from the guide rather than stored on FrameworkSpec, so the
+    guide stays the one place that says what a recipe runs and the test cannot
+    disagree with it. FrameworkSpec.model names only the default recipe's
+    model, and test_guide_deploys_the_expected_model holds it to this reader.
+    framework_spec reads a multi-GPU recipe's model here, and
+    _prepare_inference_check reads all three from the running source Pod.
+
+    A guide program takes its engine kwargs as one JSON object in the last
+    argument. A stock server takes `--flag value` words: each flag is paired
+    with the word after it, so a flag without a value picks up its neighbour,
+    which is harmless because only these three keys are read. `--flag=value`
+    is not read.
+    """
     if args[-1].lstrip().startswith("{"):
         kwargs = json.loads(args[-1])
     else:
