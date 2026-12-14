@@ -487,8 +487,11 @@ On failure, `Retain` (the default) keeps the output. `Cleanup` deletes it only
 when the `SnapshotJob` is `Failed` and all source Pod containers are confirmed
 stopped. If the source Pod record is gone, Snapshot requires the unchanged
 one-shot source Job and the built-in Job controller's paired termination and
-terminal conditions as proof that every Pod attempt stopped. If proof cannot
-arrive, Snapshot retains the directory and emits a
-`NonTargetArtifactsRetained` warning once per attempt per operator process.
+terminal conditions as proof that every Pod attempt stopped. This proof
+requires the delayed terminal conditions in Kubernetes 1.31 or newer. All
+[supported Snapshot clusters](../get-started/prerequisites.md#baseline-prerequisites)
+meet this requirement. If proof cannot arrive, Snapshot retains the directory
+and emits a `NonTargetArtifactsRetained` warning once per attempt per operator
+process.
 Verify container exit before manual removal. Successful output is
 caller-managed. This applies only to the shared PVC, not S3 or snapshots.

@@ -54,6 +54,50 @@ def test_restart_operator_waits_for_terminating_previous_pod(monkeypatch) -> Non
     assert callbacks == [2]
 
 
+def test_scale_operator_waits_for_terminating_previous_pod(monkeypatch) -> None:
+    deployment = SimpleNamespace(
+        metadata=SimpleNamespace(name="snapshot-operator", generation=2),
+        spec=SimpleNamespace(replicas=0),
+        status=SimpleNamespace(
+            observed_generation=2,
+            updated_replicas=0,
+            available_replicas=0,
+            replicas=0,
+        ),
+    )
+    terminating = SimpleNamespace(metadata=SimpleNamespace(deletion_timestamp="terminating"))
+    pod_lists = [[terminating], []]
+    patches = []
+    apps = SimpleNamespace(
+        list_namespaced_deployment=lambda *_, **__: SimpleNamespace(items=[deployment]),
+        patch_namespaced_deployment=lambda *args: patches.append(args),
+        read_namespaced_deployment=lambda *_, **__: deployment,
+    )
+    core = SimpleNamespace(
+        list_namespaced_pod=lambda *_, **__: SimpleNamespace(items=pod_lists.pop(0))
+    )
+    monkeypatch.setattr(k8s.client, "AppsV1Api", lambda: apps)
+    monkeypatch.setattr(k8s.client, "CoreV1Api", lambda: core)
+    monkeypatch.setattr(k8s.time, "monotonic", lambda: 0)
+    monkeypatch.setattr(k8s.time, "sleep", lambda _: None)
+
+    k8s.scale_snapshot_operator("snapshot-system", "snapshot", 0)
+
+    assert len(patches) == 1
+    assert patches[0][2] == {"spec": {"replicas": 0}}
+    assert not pod_lists
+
+
+def test_snapshot_operator_replicas_preserves_explicit_zero(monkeypatch) -> None:
+    deployment = SimpleNamespace(spec=SimpleNamespace(replicas=0))
+    apps = SimpleNamespace(
+        list_namespaced_deployment=lambda *_, **__: SimpleNamespace(items=[deployment])
+    )
+    monkeypatch.setattr(k8s.client, "AppsV1Api", lambda: apps)
+
+    assert k8s.snapshot_operator_replicas("snapshot-system", "snapshot") == 0
+
+
 def test_wait_for_snapshotjob_reconcile_ack_matches_event_token(monkeypatch) -> None:
     events = [
         SimpleNamespace(message="reconcile acknowledgment old-token"),

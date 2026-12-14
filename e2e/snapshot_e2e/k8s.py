@@ -273,6 +273,61 @@ def restart_snapshot_operator(
     raise AssertionError(f"Snapshot operator deployment {namespace}/{name} did not roll out")
 
 
+def snapshot_operator_replicas(namespace: str, release: str) -> int:
+    """Return the configured replica count of the sole operator Deployment."""
+    apps = client.AppsV1Api()
+    deployments = apps.list_namespaced_deployment(
+        namespace, label_selector=snapshot_selector(release, "operator")
+    ).items
+    if len(deployments) != 1:
+        names = [deployment.metadata.name for deployment in deployments]
+        raise AssertionError(f"expected one Snapshot operator deployment, found {names}")
+    replicas = deployments[0].spec.replicas
+    return replicas if replicas is not None else 1
+
+
+def scale_snapshot_operator(
+    namespace: str,
+    release: str,
+    replicas: int,
+    timeout: int = 180,
+) -> None:
+    """Scale the sole Snapshot operator Deployment and wait for convergence."""
+    apps = client.AppsV1Api()
+    selector = snapshot_selector(release, "operator")
+    deployments = apps.list_namespaced_deployment(
+        namespace, label_selector=selector
+    ).items
+    if len(deployments) != 1:
+        names = [deployment.metadata.name for deployment in deployments]
+        raise AssertionError(f"expected one Snapshot operator deployment, found {names}")
+    deployment = deployments[0]
+    name = deployment.metadata.name
+    apps.patch_namespaced_deployment(name, namespace, {"spec": {"replicas": replicas}})
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        current = apps.read_namespaced_deployment(name, namespace)
+        status = current.status
+        pods = client.CoreV1Api().list_namespaced_pod(
+            namespace, label_selector=selector
+        ).items
+        if (
+            current.spec.replicas == replicas
+            and (status.observed_generation or 0) >= (current.metadata.generation or 0)
+            and (status.replicas or 0) == replicas
+            and (status.updated_replicas or 0) == replicas
+            and (status.available_replicas or 0) == replicas
+            and len(pods) == replicas
+            and all(pod.metadata.deletion_timestamp is None for pod in pods)
+        ):
+            return
+        time.sleep(1)
+    raise AssertionError(
+        f"Snapshot operator deployment {namespace}/{name} did not scale to {replicas}"
+    )
+
+
 def snapshot_operator_test_hook_enabled(namespace: str, release: str) -> bool:
     """Return whether the deployment supplies the E2E hook input."""
     deployments = client.AppsV1Api().list_namespaced_deployment(

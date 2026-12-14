@@ -350,7 +350,9 @@ func missingPodJobProvesWritersStopped(job *batchv1.Job) (bool, string, error) {
 }
 
 func supportedMissingPodJobPolicy(job *batchv1.Job) bool {
-	if job.Spec.PodFailurePolicy != nil || job.Spec.PodReplacementPolicy != nil || job.Spec.SuccessPolicy != nil ||
+	if job.Spec.PodFailurePolicy != nil ||
+		(job.Spec.PodReplacementPolicy != nil && *job.Spec.PodReplacementPolicy != batchv1.TerminatingOrFailed) ||
+		job.Spec.SuccessPolicy != nil ||
 		job.Spec.BackoffLimitPerIndex != nil || job.Spec.MaxFailedIndexes != nil {
 		return false
 	}

@@ -234,6 +234,26 @@ func TestNonTargetArtifactSweepAfterDeadlinePodRemoval(t *testing.T) {
 			job.Spec.ManagedBy = ptr.To("kubernetes.io/job-controller")
 			job.Spec.CompletionMode = ptr.To(batchv1.NonIndexedCompletion)
 		}, wantDeleted: true},
+		{name: "failure pair with API-defaulted pod replacement policy", mutate: func(job *batchv1.Job) {
+			job.Status.Conditions = append(job.Status.Conditions,
+				batchv1.JobCondition{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue})
+			job.Spec.PodReplacementPolicy = ptr.To(batchv1.TerminatingOrFailed)
+		}, wantDeleted: true},
+		{name: "complete without success criteria met", mutate: func(job *batchv1.Job) {
+			job.Status.Failed = 0
+			job.Status.Succeeded = 1
+			job.Status.Conditions = []batchv1.JobCondition{
+				{Type: batchv1.JobComplete, Status: corev1.ConditionTrue},
+			}
+		}, wantWarning: true},
+		{name: "false success criteria met", mutate: func(job *batchv1.Job) {
+			job.Status.Failed = 0
+			job.Status.Succeeded = 1
+			job.Status.Conditions = []batchv1.JobCondition{
+				{Type: batchv1.JobSuccessCriteriaMet, Status: corev1.ConditionFalse},
+				{Type: batchv1.JobComplete, Status: corev1.ConditionTrue},
+			}
+		}, wantWarning: true},
 		{name: "success condition pair", mutate: func(job *batchv1.Job) {
 			job.Status.Failed = 0
 			job.Status.Succeeded = 1
@@ -300,8 +320,8 @@ func TestNonTargetArtifactSweepAfterPodRemovalRequiresSupportedJobPolicy(t *test
 		mutate func(*batchv1.Job)
 	}{
 		{"pod failure policy", func(job *batchv1.Job) { job.Spec.PodFailurePolicy = &batchv1.PodFailurePolicy{} }},
-		{"pod replacement policy", func(job *batchv1.Job) {
-			job.Spec.PodReplacementPolicy = ptr.To(batchv1.PodReplacementPolicy("Failed"))
+		{"failed-only pod replacement policy", func(job *batchv1.Job) {
+			job.Spec.PodReplacementPolicy = ptr.To(batchv1.Failed)
 		}},
 		{"success policy", func(job *batchv1.Job) { job.Spec.SuccessPolicy = &batchv1.SuccessPolicy{} }},
 		{"backoff per index", func(job *batchv1.Job) { job.Spec.BackoffLimitPerIndex = ptr.To(int32(1)) }},

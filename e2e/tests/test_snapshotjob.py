@@ -752,6 +752,7 @@ def test_snapshotjob_deadline_exceeded_when_helper_overruns(
 
 @pytest.mark.cpu
 @pytest.mark.snapshot_failure
+@pytest.mark.serial
 def test_snapshotjob_deadline_removed_pod_reclaims_non_target_artifacts(
     config: k8s.E2EConfig,
     run: snap.TestRun,
@@ -856,31 +857,6 @@ sleep infinity
         snap.wait_for("maintenance sweep during source Pod termination", retention_sweep, 120)
         assert marker_exists(), "maintenance must retain bytes while the writer may be running"
 
-        def source_stopped() -> bool | None:
-            try:
-                pod = k8s.read_pod(config.namespace, source_name)
-            except ApiException as exc:
-                if exc.status == 404:
-                    pytest.fail("source Pod disappeared before its stopped state was observed")
-                raise
-            if pod.status.phase not in {"Failed", "Succeeded"}:
-                return None
-            statuses = {s.name: s for s in pod.status.container_statuses or []}
-            if all(
-                statuses.get(container.name)
-                and statuses[container.name].state.terminated
-                for container in pod.spec.containers
-            ):
-                return True
-            return None
-
-        snap.wait_for("source Pod container termination", source_stopped, 120)
-        client.CoreV1Api().delete_namespaced_pod(source_name, config.namespace)
-        snap.wait_for_pod_deleted(config.namespace, source_name)
-        assert marker_exists(), (
-            "the non-target artifact must still exist after the Pod record is removed"
-        )
-
         def source_job_proves_termination() -> bool | None:
             job = k8s.read_job(config.namespace, name)
             if not job or not job.status:
@@ -903,7 +879,44 @@ sleep infinity
                 return None
             return True
 
-        snap.wait_for("terminal source Job evidence", source_job_proves_termination, 120)
+        # Stop maintenance before the writer exits. Otherwise the ordinary
+        # Pod-present path may reclaim the attempt during the five-second
+        # sweep between observing termination and deleting the Pod record.
+        operator_replicas = k8s.snapshot_operator_replicas(
+            config.namespace, config.release
+        )
+        try:
+            k8s.scale_snapshot_operator(config.namespace, config.release, 0)
+
+            def source_stopped() -> bool | None:
+                try:
+                    pod = k8s.read_pod(config.namespace, source_name)
+                except ApiException as exc:
+                    if exc.status == 404:
+                        pytest.fail("source Pod disappeared before its stopped state was observed")
+                    raise
+                if pod.status.phase not in {"Failed", "Succeeded"}:
+                    return None
+                statuses = {s.name: s for s in pod.status.container_statuses or []}
+                if all(
+                    statuses.get(container.name)
+                    and statuses[container.name].state.terminated
+                    for container in pod.spec.containers
+                ):
+                    return True
+                return None
+
+            snap.wait_for("source Pod container termination", source_stopped, 120)
+            snap.wait_for("terminal source Job evidence", source_job_proves_termination, 120)
+            client.CoreV1Api().delete_namespaced_pod(source_name, config.namespace)
+            snap.wait_for_pod_deleted(config.namespace, source_name)
+            assert marker_exists(), (
+                "the non-target artifact must still exist after the Pod record is removed"
+            )
+        finally:
+            k8s.scale_snapshot_operator(
+                config.namespace, config.release, operator_replicas
+            )
 
         content_uid = snap.bound_content_uid(config, failed_job["status"]["podSnapshotName"])
         assert content_uid, "captured SnapshotJob must retain its PodSnapshotContent"
