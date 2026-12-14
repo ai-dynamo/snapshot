@@ -141,9 +141,19 @@ values when the cluster has no store.
 
 ### SharedSnapshot
 
-Opens one snapshot to a set of namespaces. A `PodSnapshot` in one of those
-namespaces names the `SharedSnapshot` in `source.sharedSnapshotRef` and
-restores from it.
+Makes one snapshot available to a set of namespaces. An administrator creates
+it. It has two uses, and `spec.source` selects one:
+
+- **Share a snapshot of this cluster.** `source.podSnapshotRef` names a
+  `PodSnapshot` in another namespace of the cluster.
+- **Import a snapshot from another cluster.** `source.storage` names a
+  `SnapshotStore` of this cluster and the artifact handles of the snapshot.
+  The store must point at the location where the other cluster wrote the
+  snapshot. No data is copied.
+
+In both cases, a `PodSnapshot` in one of the allowed namespaces names the
+`SharedSnapshot` in `source.sharedSnapshotRef`. A Pod in that namespace then
+restores from that `PodSnapshot` as from any other.
 
 `spec`: set exactly one of `source.podSnapshotRef` and `source.storage`.
 `source` and `containers` are immutable.
