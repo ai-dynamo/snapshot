@@ -154,9 +154,9 @@ func (sr *PodSnapshotReconciler) mirrorBoundContent(ctx context.Context, snap *s
 	}
 	// Content from before status.boundPodSnapshots existed does not list the
 	// PodSnapshot that asked for the checkpoint. Add it. A failed write does
-	// not stop this pass: a conflict means that the content changed, and its
-	// watch event runs the reconcile again. Until the write succeeds, content
-	// with an empty list still admits this PodSnapshot.
+	// not stop this pass: until the write succeeds, content with an empty
+	// list still admits this PodSnapshot.
+	retryFill := false
 	if content.IsCheckpointOf(snap) && !content.ListsPodSnapshot(snap) {
 		if err := sr.addBoundPodSnapshot(ctx, snap, content); err != nil {
 			// A list with other entries does not admit this PodSnapshot until
@@ -165,12 +165,26 @@ func (sr *PodSnapshotReconciler) mirrorBoundContent(ctx context.Context, snap *s
 			if !content.AdmitsPodSnapshot(snap) {
 				return ctrl.Result{}, err
 			}
+			// A conflict means that the content changed, and its watch event
+			// runs the reconcile again. No event follows any other error, so
+			// ask for another pass.
+			retryFill = !apierrors.IsConflict(err)
 			log.FromContext(ctx).V(1).Info("PodSnapshot is not listed on its content yet",
 				"content", content.Name, "error", err.Error())
 		}
 	}
+	result, err := sr.mirrorAdmittedContent(ctx, snap, content)
+	if err == nil && retryFill && result.RequeueAfter == 0 {
+		result.RequeueAfter = contentListRetryRequeue
+	}
+	return result, err
+}
+
+// mirrorAdmittedContent checks that the content admits the PodSnapshot and
+// mirrors the status of the content onto it.
+func (sr *PodSnapshotReconciler) mirrorAdmittedContent(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) (ctrl.Result, error) {
 	// Defense-in-depth: the content must list this snapshot. It never triggers an extra API read
-	// (the Get above is needed anyway).
+	// (the Get in the caller is needed anyway).
 	if err := verifyContentBacklink(snap, content); err != nil {
 		return sr.failPodSnapshot(ctx, snap, "ContentConflict", err)
 	}
@@ -405,6 +419,10 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 // deletedContentRequeue is the wait for content of this PodSnapshot that is
 // being deleted, before new content is created.
 const deletedContentRequeue = 5 * time.Second
+
+// contentListRetryRequeue is the wait before another try to add a PodSnapshot
+// to the list of its content, after a write that failed without a conflict.
+const contentListRetryRequeue = 30 * time.Second
 
 // waitForStore records why the content of the PodSnapshot was deleted: its
 // store is terminating, gone or replaced. The PodSnapshot waits for a usable

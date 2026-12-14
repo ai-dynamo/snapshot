@@ -1631,6 +1631,41 @@ func TestSnapshotReconciler_MirrorsStatusWhenTheListWriteFails(t *testing.T) {
 	updated := &snapshotv1alpha1.PodSnapshot{}
 	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: snap.Namespace, Name: snap.Name}, updated))
 	assert.True(t, meta.IsStatusConditionTrue(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
+	// The failed write leaves the list empty, and the content still admits the
+	// PodSnapshot through spec.snapshotRef.
+	unlisted := &snapshotv1alpha1.PodSnapshotContent{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: content.Name}, unlisted))
+	assert.Empty(t, unlisted.Status.BoundPodSnapshots)
+}
+
+// A conflict brings a watch event, and any other error does not. After such an
+// error the reconcile asks for another pass, so the list is filled later.
+func TestSnapshotReconciler_AsksForAnotherPassWhenTheListWriteFailsWithoutAConflict(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	snap.Status.BoundPodSnapshotContentName = ptr.To("podsnapshotcontent-snap-uid")
+	content := boundContentFor(snap)
+	content.Status.Conditions = []metav1.Condition{{
+		Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue,
+		Reason: "Published", Message: "done", LastTransitionTime: metav1.Now(),
+	}}
+	r := makeSnapshotReconcilerWithInterceptor(s, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if _, isContent := obj.(*snapshotv1alpha1.PodSnapshotContent); isContent {
+				return apierrors.NewServiceUnavailable("try again")
+			}
+			return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+		},
+	}, snap, content)
+	key := types.NamespacedName{Namespace: snap.Namespace, Name: snap.Name}
+
+	result, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+	assert.Equal(t, contentListRetryRequeue, result.RequeueAfter)
+
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), key, updated))
+	assert.True(t, meta.IsStatusConditionTrue(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
 }
 
 // A list with other entries does not admit the checkpoint owner until the
