@@ -163,7 +163,7 @@ NodeCacheFailureCode(const std::exception& error)
 }
 
 // Checks the request alone, before a transaction exists.
-void
+StorageBackend::KindCase
 ValidateNodeCacheFill(const v1::FillNodeCacheRequest& fill)
 {
   if (fill.sources().empty())
@@ -179,6 +179,7 @@ ValidateNodeCacheFill(const v1::FillNodeCacheRequest& fill)
     if (source.artifact().storage().kind_case() != store_kind)
       throw std::invalid_argument("node cache fill requires sources of the same store kind");
   }
+  return store_kind;
 }
 
 // Prepares every source and returns their total size. Fails with the size
@@ -739,7 +740,7 @@ Broker::FillNodeCache(const Request& request)
   const auto& fill = request.fill_node_cache();
   if (node_cache_root_.empty())
     throw std::invalid_argument("node cache root is required");
-  ValidateNodeCacheFill(fill);
+  const auto store_kind = ValidateNodeCacheFill(fill);
 
   const Path fill_root = node_cache_root_ / kNodeCacheFillDirectory;
   const Path fill_directory = fill_root / (fill.content_uid() + "." + request.transaction_id());
@@ -761,7 +762,7 @@ Broker::FillNodeCache(const Request& request)
     transaction->PrepareTransfer(nullptr, 0, nullptr, lifetime);
     transaction->set_state(Transaction::State::PREPARING);
     const auto cancellation = transaction->cancellation();
-    const auto& engine = fill.sources(0).artifact().storage().has_s3() ? ArtifactEngine() : FilesystemArtifactEngine();
+    const auto& engine = store_kind == StorageBackend::kS3 ? ArtifactEngine() : FilesystemArtifactEngine();
 
     std::vector<PreparedRestore> publications;
     const auto size_bytes = PrepareNodeCacheSources(fill, engine, cancellation, publications);
