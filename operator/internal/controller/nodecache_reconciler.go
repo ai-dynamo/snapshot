@@ -69,12 +69,7 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 	if err := r.NonCacheReadClient.List(ctx, &caches); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list SnapshotNodeCaches: %w", err)
 	}
-	storedSources := 0
-	for i := range caches.Items {
-		if sourceIndex(caches.Items[i].Spec.Snapshots) >= 0 {
-			storedSources++
-		}
-	}
+	storedSources := countStoredSources(caches.Items)
 	available := max(0, r.MaxStoreFills-storedSources)
 	selected := selectNodeCacheCopies(policies.Items, nodes.Items, snapshots.Items, contents.Items)
 	// readyNodes has an entry for every Node, true when the Node is Ready.
@@ -104,7 +99,28 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 		preserveNodeCacheSource(spec.Snapshots, cache.Spec.Snapshots)
 		plans = append(plans, nodeCachePlan{cache: cache, spec: spec})
 	}
-	filling := queueNodeCacheFills(plans, readyNodes, r.Now(), available)
+	granted := queueNodeCacheFills(plans, readyNodes, r.Now(), available)
+	if err := r.applyNodeCachePlans(ctx, plans, selected); err != nil {
+		return ctrl.Result{}, err
+	}
+	if storedSources > 0 || granted {
+		return ctrl.Result{RequeueAfter: nodeCacheQueueInterval}, nil
+	}
+	return ctrl.Result{}, nil
+}
+
+// countStoredSources counts grants before any planned release or deletion.
+func countStoredSources(caches []snapshotv1alpha1.SnapshotNodeCache) int {
+	stored := 0
+	for i := range caches {
+		if sourceIndex(caches[i].Spec.Snapshots) >= 0 {
+			stored++
+		}
+	}
+	return stored
+}
+
+func (r *SnapshotNodeCacheReconciler) applyNodeCachePlans(ctx context.Context, plans []nodeCachePlan, remaining map[string]snapshotv1alpha1.SnapshotNodeCacheSpec) error {
 	for i := range plans {
 		cache := plans[i].cache
 		if apiequality.Semantic.DeepEqual(plans[i].spec, cache.Spec) {
@@ -114,23 +130,20 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 		updated.Spec = plans[i].spec
 		// The live resource version refuses a write over a newer spec or status.
 		if err := r.Update(ctx, updated); err != nil {
-			return ctrl.Result{}, fmt.Errorf("update SnapshotNodeCache %s: %w", cache.Name, err)
+			return fmt.Errorf("update SnapshotNodeCache %s: %w", cache.Name, err)
 		}
 	}
-	for _, name := range slices.Sorted(maps.Keys(selected)) {
-		selection := selected[name]
+	for _, name := range slices.Sorted(maps.Keys(remaining)) {
+		selection := remaining[name]
 		cache := &snapshotv1alpha1.SnapshotNodeCache{
 			ObjectMeta: metav1.ObjectMeta{Name: name},
 			Spec:       selection,
 		}
 		if err := r.Create(ctx, cache); err != nil {
-			return ctrl.Result{}, fmt.Errorf("create SnapshotNodeCache %s: %w", name, err)
+			return fmt.Errorf("create SnapshotNodeCache %s: %w", name, err)
 		}
 	}
-	if storedSources > 0 || filling > 0 {
-		return ctrl.Result{RequeueAfter: nodeCacheQueueInterval}, nil
-	}
-	return ctrl.Result{}, nil
+	return nil
 }
 
 func nodeIsReady(node *corev1.Node) bool {

@@ -28,8 +28,9 @@ type nodeCachePlan struct {
 // queueNodeCacheFills releases obsolete sources and spends only slots that
 // were free in the live list. Planned releases cannot fund grants until a
 // later pass observes them persisted. Plans are in node-name order.
-func queueNodeCacheFills(plans []nodeCachePlan, readyNodes map[string]bool, now time.Time, available int) int {
-	filling := 0
+func queueNodeCacheFills(plans []nodeCachePlan, readyNodes map[string]bool, now time.Time, available int) bool {
+	granted := false
+	// Release only in the desired specs; persisted grants still consume capacity.
 	for i := range plans {
 		plan := &plans[i]
 		source := sourceIndex(plan.spec.Snapshots)
@@ -40,10 +41,9 @@ func queueNodeCacheFills(plans []nodeCachePlan, readyNodes map[string]bool, now 
 		if !statusIsFresh(&plan.cache.Status, now) ||
 			copyIsDone(&plan.cache.Status, plan.spec.Snapshots[source].ContentUID) {
 			plan.spec.Snapshots[source].Source = nil
-			continue
 		}
-		filling++
 	}
+	// Grant only to nodes without a persisted source, using already free slots.
 	for i := range plans {
 		if available == 0 {
 			break
@@ -55,13 +55,13 @@ func queueNodeCacheFills(plans []nodeCachePlan, readyNodes map[string]bool, now 
 		for j := range plan.spec.Snapshots {
 			if !copyIsDone(&plan.cache.Status, plan.spec.Snapshots[j].ContentUID) {
 				plan.spec.Snapshots[j].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
-				filling++
+				granted = true
 				available--
 				break
 			}
 		}
 	}
-	return filling
+	return granted
 }
 
 func statusIsFresh(status *snapshotv1alpha1.SnapshotNodeCacheStatus, now time.Time) bool {
