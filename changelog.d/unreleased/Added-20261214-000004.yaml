@@ -1,9 +1,0 @@
-kind: Added
-body: |-
-  Alpha pod group checkpoint and restore with `podGroups.enabled`. The
-  node agent records the container that started a group checkpoint, restores
-  into the destination pinned by its attempt, and resumes pending cleanup
-  after a restart. Group restore completion markers identify the container
-  instance they release. See
-  [Group Restore Targets](docs/reference/restore-pod-contract.md#group-restore-targets).
-time: 2026-12-14T00:00:04Z

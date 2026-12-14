@@ -1,8 +1,0 @@
-kind: Changed
-body: |-
-  The user-facing documentation, the CRD field descriptions (`kubectl explain`)
-  and the condition and failure messages follow the naming guide: the phase is
-  a **checkpoint** (the verb) and what it writes is a **snapshot** (the noun).
-  No condition type, reason or label changed, so nothing that matches on those
-  strings needs updating; only the two values above were renamed.
-time: 2026-12-14T00:00:31Z

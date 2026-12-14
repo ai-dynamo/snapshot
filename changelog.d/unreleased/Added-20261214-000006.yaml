@@ -1,8 +1,0 @@
-kind: Added
-body: |-
-  Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint
-  copy from a directory on its node's local disk, and reads the snapshot store
-  when the node holds none. An administrator places and removes the copies.
-  Off by default. Deploy the matching agent and PageBroker images together. See
-  [Node Cache](docs/operate/configure-storage.md#node-cache).
-time: 2026-12-14T00:00:06Z

@@ -150,6 +150,8 @@ verify-troubleshooting-steps:
 changelog: $(CHANGIE)
 	@test "$(VERSION)" != latest || \
 	  (echo "ERROR: set VERSION to the release version, such as 'make changelog VERSION=0.4.0'"; exit 1)
+	@! sed '1,/^## \[Unreleased\]/d' changelog.d/header.tpl.md | grep -q . || \
+	  (echo "ERROR: move the entries under [Unreleased] in changelog.d/header.tpl.md to changelog.d/unreleased/ first"; exit 1)
 	$(CHANGIE) batch "$(VERSION)"
 	$(CHANGIE) merge
 	@# merge updates the links in changelog.d/ only after it has written CHANGELOG.md.

@@ -1,7 +1,0 @@
-kind: Added
-body: |-
-  S3 restore tuning accepts
-  `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` to control batch
-  and shared admission bytes. The default remains 10 GB; restart PageBroker
-  after changing it.
-time: 2026-12-14T00:00:16Z
