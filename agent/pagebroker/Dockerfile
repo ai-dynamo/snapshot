@@ -6,7 +6,7 @@ ARG TARGETARCH
 ARG PAGEBROKER_BUILD_IMAGE=ubuntu:24.04@sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254
 # When bumping the base, update the source URL in compliance/README.source.txt
 # to the matching version.
-ARG PAGEBROKER_BASE_IMAGE=nvcr.io/nvidia/distroless/cc:v4.0.8@sha256:92a46f84206c3e4610043eaef50946451019e3c479b71d280015919ba311babb
+ARG PAGEBROKER_BASE_IMAGE=nvcr.io/nvidia/distroless/cc:v4.2.6@sha256:103a0945e7183dcebf03ab09a64c97eb7f08b237f9f5befda07ef9fe054073b5
 
 ARG CUDA_HEADERS_IMAGE=nvcr.io/nvidia/cuda-dl-base:26.08-cuda13.4-devel-ubuntu24.04@sha256:843a5e81ed49ad2a2787aa10e48e926dc1f9440522a122ec2a637c27039fc77d
 
