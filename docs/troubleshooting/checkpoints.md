@@ -372,7 +372,7 @@ it.
 
 ### waiting for the pod group's other members
 
-After GPU capture, group members meet at the `net-freeze` barrier. Each
+After the GPU checkpoint, group members meet at the `net-freeze` barrier. Each
 member that preserves TCP freezes its container and lists its established
 sockets. The members compare their lists and hold traffic on the selected
 streams. The `net-held` barrier ensures that every hold is active before any
@@ -393,7 +393,7 @@ kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'pod group'
 The agent waits up to 10 seconds for all tasks in the source container's
 cgroup to freeze. This keeps socket ownership stable while members compare
 their inventories. If the freeze fails, the agent thaws the cgroup and fails
-the attempt. A Pod captured on its own uses CRIU's normal freeze.
+the attempt. A Pod checkpointed on its own uses CRIU's normal freeze.
 
 **Likely causes:**
 
@@ -408,7 +408,7 @@ kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'freez'
 
 ### holding the source container's traffic
 
-Grouped TCP capture requires distinct IPv4 Pod addresses. The agent refuses
+Grouped TCP checkpointing requires distinct IPv4 Pod addresses. The agent refuses
 a `hostNetwork` member that requests TCP preservation. An eBPF program on
 ingress and another on egress hold a stream only when the frozen inventories
 contain both socket endpoints. The same rule covers connections inside a
