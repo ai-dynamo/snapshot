@@ -362,8 +362,8 @@ def _prepare_workload(
 
     if framework.has_guide_program:
         k8s.apply_configmap(config.namespace, fw.app_configmap(config=config, spec=framework))
-    for name, keys in fw.guide_secrets(framework).items():
-        k8s.ensure_secret(config.namespace, name, {key: secrets.token_hex(32) for key in keys})
+    for name, key in framework.secrets.items():
+        k8s.ensure_secret(config.namespace, name, {key: secrets.token_hex(32)})
     return model_cache
 
 

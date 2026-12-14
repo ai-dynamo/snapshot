@@ -70,6 +70,15 @@ def _specs(*, guide_program: bool) -> pytest.MarkDecorator:
 with_guide_program = _specs(guide_program=True)
 stock_server = _specs(guide_program=False)
 
+MULTI_GPU_RECIPES = [
+    ("vllm", "glm-5.3"),
+    ("sglang", "glm-5.3"),
+    ("tensorrt-llm", "glm-5.3"),
+    ("vllm", "deepseek-v4.1-flash"),
+    ("sglang", "deepseek-v4.1-flash"),
+]
+EVERY_RECIPE = [(name, "") for name in sorted(frameworks.FRAMEWORKS)] + MULTI_GPU_RECIPES
+
 
 def pods(spec: frameworks.FrameworkSpec) -> tuple[dict, dict, workloads.TestRun]:
     run = workloads.TestRun.new("manifest")
@@ -198,23 +207,21 @@ def test_guide_runs_a_program_exactly_when_it_ships_one(spec: frameworks.Framewo
 
 
 @pytest.mark.workload
-def test_e2e_creates_the_secrets_the_guide_pods_read(spec: frameworks.FrameworkSpec) -> None:
+@pytest.mark.parametrize("engine,recipe", EVERY_RECIPE)
+def test_e2e_creates_the_secrets_the_guide_pods_read(
+    monkeypatch: pytest.MonkeyPatch, engine: str, recipe: str,
+) -> None:
+    monkeypatch.setenv("SNAPSHOT_E2E_RECIPE", recipe)
+    spec = frameworks.framework_spec(engine)
     source, restore, _ = pods(spec)
-    assert fw.secret_keys([source["spec"], restore["spec"]]) == fw.guide_secrets(spec)
-
-
-def test_secret_keys_skip_optional_references() -> None:
-    def ref(name: str, key: str, **extra: object) -> dict:
-        return {"name": name.upper(), "valueFrom": {"secretKeyRef": {"name": name, "key": key, **extra}}}
-
-    pod_spec = {
-        "initContainers": [{"name": "init", "env": [ref("admin", "key")]}],
-        "containers": [
-            {"name": "main", "env": [ref("admin", "user"), ref("token", "value", optional=True)]},
-            {"name": "side", "env": [{"name": "PLAIN", "value": "x"}]},
-        ],
+    read = {
+        (ref["name"], ref["key"])
+        for pod in (source, restore)
+        for container in pod["spec"].get("initContainers", []) + pod["spec"]["containers"]
+        for env in container.get("env", [])
+        if (ref := env.get("valueFrom", {}).get("secretKeyRef"))
     }
-    assert fw.secret_keys([pod_spec]) == {"admin": ["key", "user"]}
+    assert read <= set(spec.secrets.items())
 
 
 @pytest.mark.workload
@@ -320,19 +327,8 @@ def test_auto_mode_fails_when_the_agent_says_neither(monkeypatch: pytest.MonkeyP
         pods(frameworks.FRAMEWORKS["vllm"])
 
 
-MULTI_GPU_RECIPES = [
-    ("vllm", "glm-5.3"),
-    ("sglang", "glm-5.3"),
-    ("tensorrt-llm", "glm-5.3"),
-    ("vllm", "deepseek-v4.1-flash"),
-    ("sglang", "deepseek-v4.1-flash"),
-]
-
-
 @pytest.mark.workload
-@pytest.mark.parametrize(
-    "engine,recipe", [(name, "") for name in sorted(frameworks.FRAMEWORKS)] + MULTI_GPU_RECIPES
-)
+@pytest.mark.parametrize("engine,recipe", EVERY_RECIPE)
 def test_guide_deploys_the_expected_model(
     monkeypatch: pytest.MonkeyPatch, engine: str, recipe: str,
 ) -> None:

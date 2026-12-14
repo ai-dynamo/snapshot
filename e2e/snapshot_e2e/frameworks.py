@@ -12,7 +12,7 @@ each phase may take, and which model it serves.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 
@@ -65,6 +65,9 @@ class FrameworkSpec:
     model: str
     revision: str | None = None
     tensor_parallel_size: int = 1
+    # The Secrets the guide has the user create, as name to key. The e2e fills
+    # each with a random value.
+    secrets: dict[str, str] = field(default_factory=dict)
     # Written by the guide program's restored process once its API is
     # listening; holds the first post-restore generation. Unused when the guide
     # runs a stock server: the restored Pod's readiness is then the traffic
@@ -156,6 +159,7 @@ FRAMEWORKS: dict[str, FrameworkSpec] = {
         restore_ready_file="/snapshot-control/sglang-restore-ready",
         restore_error_file="/snapshot-control/sglang-restore-error",
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
+        secrets={"sglang-admin-api-key": "key"},
         # SGLang's own log line, so it holds for the guide program and the
         # stock server alike.
         cold_start_log="Load weight begin",

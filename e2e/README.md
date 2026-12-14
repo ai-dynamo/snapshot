@@ -541,8 +541,8 @@ pre-capture generation) → `PodSnapshot` → restore pod pinned to the source n
 
 A guide whose manifests run a stock server instead of its `app.py` has no
 program. Its source pod is Ready once the server has prepared for the
-checkpoint. The test creates the Secrets the guide's pods read, with random
-values, and copies the hooks of the guide's `PodSnapshot`. The restored pod's
+checkpoint. The test creates the Secrets that the framework's `FrameworkSpec`
+names, with random values, and copies the hooks of the guide's `PodSnapshot`. The restored pod's
 readiness takes the place of the restore-ready file, and `POST /v1/completions`
 takes the place of `POST /generate`.
 
