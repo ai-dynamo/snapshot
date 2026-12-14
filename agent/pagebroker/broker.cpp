@@ -120,21 +120,25 @@ ValidateArtifactMetadata(const GetArtifactMetadataRequest& request)
     throw std::invalid_argument("metadata subject is required");
 }
 
-bool
-HasAvailableSpace(const Path& filesystem, uintmax_t required_bytes)
-{
-  struct statvfs stat {};
-  return statvfs(filesystem.c_str(), &stat) == 0 && uintmax_t(stat.f_bavail) * stat.f_frsize >= required_bytes;
-}
-
 // A failed query is a storage error, not a full disk.
 uintmax_t
 AvailableBytes(const Path& filesystem)
 {
   struct statvfs stat {};
   if (statvfs(filesystem.c_str(), &stat) != 0)
-    throw std::system_error(errno, std::generic_category(), "check node cache disk space");
+    throw std::system_error(errno, std::generic_category(), "query filesystem disk space");
   return uintmax_t(stat.f_bavail) * stat.f_frsize;
+}
+
+bool
+HasAvailableSpace(const Path& filesystem, uintmax_t required_bytes)
+{
+  try {
+    return AvailableBytes(filesystem) >= required_bytes;
+  }
+  catch (const std::system_error&) {
+    return false;
+  }
 }
 
 void
@@ -741,7 +745,6 @@ Broker::FillNodeCache(const Request& request)
   if (transaction->state() != Transaction::State::NEW)
     return Fail(request, Failure::TRANSACTION_CONFLICT, "node cache fill transaction conflicts");
 
-  bool owned = false;
   try {
     const auto artifacts_status = fs::symlink_status(artifacts_root);
     if (fs::exists(artifacts_status) && !fs::is_directory(artifacts_status))
@@ -762,9 +765,7 @@ Broker::FillNodeCache(const Request& request)
 
     cancellation.ThrowIfCancelled();
     EnsureNodeCacheDirectory(fill_root);
-    filesystem_storage::CreateDirectoryExclusive(fill_directory, fs::perms::owner_all);
-    owned = true;
-    transaction->OwnDirectory(fill_directory);
+    transaction->CreateFillDirectory(fill_directory);
     const Path container_root = fill_directory / kContainersDirectory;
     fs::create_directory(container_root);
     for (int i = 0; i < fill.sources_size(); ++i) {
@@ -783,7 +784,7 @@ Broker::FillNodeCache(const Request& request)
   }
   catch (const std::exception& error) {
     const auto code = NodeCacheFailureCode(error);
-    if (!owned) {
+    if (!transaction->OwnsDirectory(fill_directory)) {
       const auto failure = dynamic_cast<const std::invalid_argument*>(&error) ? Failure::INVALID_REQUEST : code;
       return RejectBeforeOwnership(request, transaction, failure, error.what());
     }
