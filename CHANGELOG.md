@@ -34,6 +34,15 @@ commit-level history for each release is on its
 
 ### Added
 
+- vLLM with ModelExpress recipes, for one GPU and for eight GPUs: checkpoint
+  vLLM without its model weights. A restored replica reloads them through
+  ModelExpress, from a running replica over RDMA or from the model cache. See
+  [Prepare a vLLM Workload with ModelExpress](docs/using-snapshot/supported-frameworks/vllm-modelexpress.md).
+
+- Restore More Replicas: a section of Restore a Pod that scales the restored
+  Deployment, so each new pod restores from the same snapshot. See
+  [Restore More Replicas](docs/using-snapshot/restore.md#restore-more-replicas).
+
 - The node agent emits a `LivenessProbeDuringCheckpoint` Warning event when
   the checkpointed container has a liveness probe. A probe that fails during
   the dump restarts the container and fails the checkpoint. See
