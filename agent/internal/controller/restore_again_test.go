@@ -4,12 +4,16 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -296,50 +300,140 @@ func TestSetRestoreInProgressIsFencedOnThePodItRead(t *testing.T) {
 	assert.False(t, sawEventReason(w.clientset.(*fake.Clientset), restoreStatusUpdateFailedReason))
 }
 
+// containerFiles stands in for the filesystems of the destination containers,
+// a temp dir per container ID that holds dirs. It runs the file actions'
+// scripts with the local /bin/sh, with the path moved under the container's
+// dir, and reports a non-zero exit the way cri-client does. The no-op that
+// finds the shell always succeeds.
+type containerFiles struct {
+	t     *testing.T
+	dirs  []string
+	mu    sync.Mutex
+	roots map[string]string
+	// err fails each script, as a runtime that cannot exec does.
+	err error
+	// checked lists the container each script ran in.
+	checked []string
+}
+
+func newContainerFiles(t *testing.T, dirs ...string) *containerFiles {
+	return &containerFiles{t: t, dirs: dirs, roots: map[string]string{}}
+}
+
+func (f *containerFiles) root(containerID string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.roots[containerID] == "" {
+		f.roots[containerID] = f.t.TempDir()
+		for _, dir := range f.dirs {
+			require.NoError(f.t, os.MkdirAll(filepath.Join(f.roots[containerID], dir), 0o755))
+		}
+	}
+	return f.roots[containerID]
+}
+
+// put creates a file at path in the container.
+func (f *containerFiles) put(containerID, path string) {
+	full := filepath.Join(f.root(containerID), path)
+	require.NoError(f.t, os.MkdirAll(filepath.Dir(full), 0o755))
+	require.NoError(f.t, os.WriteFile(full, nil, 0o644))
+}
+
+func (f *containerFiles) ExecSync(ctx context.Context, containerID string, cmd []string, _ time.Duration) ([]byte, []byte, error) {
+	if cmd[len(cmd)-1] == "exit 0" {
+		return nil, nil, nil
+	}
+	root := f.root(containerID)
+	f.mu.Lock()
+	f.checked = append(f.checked, containerID)
+	err := f.err
+	f.mu.Unlock()
+	if err != nil {
+		return nil, nil, err
+	}
+	args := append(append([]string{}, cmd[1:len(cmd)-1]...), filepath.Join(root, cmd[len(cmd)-1]))
+	var stderr bytes.Buffer
+	c := exec.CommandContext(ctx, cmd[0], args...)
+	c.Stderr = &stderr
+	err = c.Run()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return nil, stderr.Bytes(), exitStatus(exit.ExitCode())
+	}
+	return nil, stderr.Bytes(), err
+}
+
 func TestNotRestoredAgain(t *testing.T) {
-	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
-	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "released", MountPath: "/released"}}
+	files := newContainerFiles(t, "/released")
+	files.put("second", "/released/ready")
 	tests := []struct {
-		name, file, recorded, running string
-		want                          bool
+		name              string
+		action            *snapshotv1alpha1.PostRestoreAction
+		recorded, running string
+		want, wantChecked bool
 	}{
-		{name: "a file on a volume in another container", file: "/released/ready", recorded: "first", running: "containerd://second", want: true},
-		{name: "a file in the container's own filesystem", file: "/tmp/ready", recorded: "first", running: "second"},
-		{name: "no file action", recorded: "first", running: "second"},
-		{name: "the container the restore ran in", file: "/released/ready", recorded: "first", running: "containerd://first"},
-		{name: "a destination the restore did not reach", file: "/released/ready", running: "second"},
+		{name: "a new container that has the file", action: filePostRestoreSpec("/released/ready"), recorded: "first", running: "containerd://second", want: true, wantChecked: true},
+		{name: "a new container without the file", action: filePostRestoreSpec("/released/ready"), recorded: "first", running: "third", wantChecked: true},
+		{name: "no postRestore action", recorded: "first", running: "second"},
+		{name: "an HTTP action", action: httpPostRestoreSpec(), recorded: "first", running: "second"},
+		{name: "the container the restore ran in", action: filePostRestoreSpec("/released/ready"), recorded: "second", running: "containerd://second"},
+		{name: "a destination the restore did not reach", action: filePostRestoreSpec("/released/ready"), running: "second"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			reason, skip := notRestoredAgain(pod, test.file, "main", test.recorded, test.running)
+			w := makeTestController(t, restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"}))
+			w.hookExec = files
+			files.checked = nil
+
+			reason, skip, err := w.notRestoredAgain(context.Background(), test.action, test.recorded, test.running)
+
+			require.NoError(t, err)
 			assert.Equal(t, test.want, skip)
+			assert.Equal(t, test.wantChecked, len(files.checked) > 0)
 			if test.want {
-				assert.Contains(t, reason, "/released/ready")
-				assert.Contains(t, reason, "mounted at /released")
+				assert.Contains(t, reason, "already has the postRestore file /released/ready")
 			}
 		})
 	}
 }
 
-// restartedOnVolume returns a controller for a Pod whose restore succeeded in
-// container "first" of each of containers, which now run "second", and whose
-// snapshot's postRestore file /released/ready is on a volume in onVolume.
-func restartedOnVolume(t *testing.T, containers, onVolume []string) (*NodeController, *corev1.Pod, *[]string) {
+func TestNotRestoredAgainReportsAFileItCannotCheck(t *testing.T) {
+	w := makeTestController(t, restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"}))
+	files := newContainerFiles(t)
+	files.err = errors.New("the runtime is unavailable")
+	w.hookExec = files
+
+	_, skip, err := w.notRestoredAgain(context.Background(), filePostRestoreSpec("/released/ready"), "first", "second")
+
+	require.ErrorContains(t, err, "the runtime is unavailable")
+	assert.Contains(t, err.Error(), "/released/ready")
+	assert.False(t, skip)
+}
+
+// restartedWithFile returns a controller for a Pod whose restore succeeded in
+// container "<name>-first" of each of containers, which now run
+// "<name>-second". The snapshot's postRestore action creates /released/ready,
+// which the new containers of withFile already have, as a file on a volume
+// does after a successful restore. The returned slice lists the sentinels the
+// agent writes.
+func restartedWithFile(t *testing.T, containers, withFile []string) (*NodeController, *corev1.Pod, *[]string, *containerFiles) {
 	t.Helper()
 	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	shaped := pod.Spec.Containers[0]
 	pod.Spec.Containers = nil
 	pod.Status.ContainerStatuses = nil
+	files := newContainerFiles(t, "/released")
 	record := map[string]string{}
 	for _, name := range containers {
-		container := corev1.Container{Name: name}
-		if slices.Contains(onVolume, name) {
-			container.VolumeMounts = []corev1.VolumeMount{{Name: "released", MountPath: "/released"}}
-		}
+		container := *shaped.DeepCopy()
+		container.Name = name
 		pod.Spec.Containers = append(pod.Spec.Containers, container)
 		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, runningContainerStatus(name, name+"-second"))
 		record[name] = name + "-first"
+		if slices.Contains(withFile, name) {
+			files.put(name+"-second", "/released/ready")
+		}
 	}
-	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: "released", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
 	pod.Annotations[podcontract.RestoreContainerIDsAnnotation] = podcontract.FormatRestoreContainerIDs(record)
 	setRestoredCondition(pod, corev1.ConditionTrue, podcontract.RestoreReasonSucceeded)
 	snapshot, content := readySnapshotObjects()
@@ -348,36 +442,38 @@ func restartedOnVolume(t *testing.T, containers, onVolume []string) (*NodeContro
 	}}
 	w := makeTestController(t, pod, snapshot, content)
 	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
+	w.hookExec = files
 	w.keepRestoreRecord(pod, record)
-	var ended []string
+	var sentinels []string
 	w.writeRestoreSentinelFn = func(_ int, name string, _ []byte) error {
-		ended = append(ended, name)
+		sentinels = append(sentinels, name)
 		return nil
 	}
-	return w, pod, &ended
+	return w, pod, &sentinels, files
 }
 
-func TestSetRestoreInProgressEndsAContainerWhosePostRestoreFileIsOnAVolume(t *testing.T) {
-	w, pod, ended := restartedOnVolume(t, []string{"main"}, []string{"main"})
+func TestSetRestoreInProgressEndsAContainerThatAlreadyHasThePostRestoreFile(t *testing.T) {
+	w, pod, ended, _ := restartedWithFile(t, []string{"main"}, []string{"main"})
 
 	require.NoError(t, w.setRestoreInProgress(context.Background(), pod))
 
 	assert.Equal(t, []string{podcontract.RestoreFailedFile}, *ended)
 	payload := string(lastPodStatusApply(t, w).GetPatch())
 	assert.Contains(t, payload, `"reason":"`+podcontract.RestoreReasonFailed+`"`)
-	assert.Contains(t, payload, "postRestore file /released/ready")
+	assert.Contains(t, payload, "already has the postRestore file /released/ready")
 	event := eventForReason(w.clientset.(*fake.Clientset), podcontract.RestoreReasonFailed)
 	require.NotNil(t, event)
 	assert.Equal(t, corev1.EventTypeWarning, event.Type)
 	assert.False(t, sawEventReason(w.clientset.(*fake.Clientset), restoreRepeatedReason))
 	record, kept := w.restoreRecord(pod)
-	assert.True(t, kept, "the record keeps the restored container, so each later container is ended too")
+	assert.True(t, kept, "the record keeps the restored container, so each later container is checked too")
 	assert.Equal(t, map[string]string{"main": "main-first"}, record)
 }
 
 func TestSetRestoreInProgressLeavesAnEndedContainerAndAStatedConditionAlone(t *testing.T) {
-	w, pod, ended := restartedOnVolume(t, []string{"main"}, []string{"main"})
-	reason, _ := notRestoredAgain(pod, "/released/ready", "main", "main-first", "main-second")
+	w, pod, ended, _ := restartedWithFile(t, []string{"main"}, []string{"main"})
+	reason, _, err := w.notRestoredAgain(context.Background(), filePostRestoreSpec("/released/ready"), "main-first", "main-second")
+	require.NoError(t, err)
 	setPodCondition(&pod.Status, corev1.PodCondition{
 		Type: corev1.PodConditionType(podcontract.RestoredCondition), Status: corev1.ConditionFalse,
 		Reason: podcontract.RestoreReasonFailed, Message: "Restore failed for all 1 destination container(s) from PodSnapshot snapshot-a: main: " + reason,
@@ -392,8 +488,8 @@ func TestSetRestoreInProgressLeavesAnEndedContainerAndAStatedConditionAlone(t *t
 	assert.False(t, sawEventReason(w.clientset.(*fake.Clientset), podcontract.RestoreReasonFailed))
 }
 
-func TestSetRestoreInProgressRestoresAgainASiblingWhosePostRestoreFileIsNotOnAVolume(t *testing.T) {
-	w, pod, ended := restartedOnVolume(t, []string{"engine-0", "engine-1"}, []string{"engine-0"})
+func TestSetRestoreInProgressRestoresAgainASiblingWithoutThePostRestoreFile(t *testing.T) {
+	w, pod, ended, _ := restartedWithFile(t, []string{"engine-0", "engine-1"}, []string{"engine-0"})
 
 	require.NoError(t, w.setRestoreInProgress(context.Background(), pod))
 
@@ -405,48 +501,93 @@ func TestSetRestoreInProgressRestoresAgainASiblingWhosePostRestoreFileIsNotOnAVo
 	assert.False(t, w.restoreHandled(pod))
 }
 
-func TestControllerRunsEndEachNewContainerWhosePostRestoreFileIsOnAnEmptyDir(t *testing.T) {
-	w, pod, ended := restartedOnVolume(t, []string{"main"}, []string{"main"})
+func TestSetRestoreInProgressRestoresAgainAContainerWhoseFileCannotBeChecked(t *testing.T) {
+	w, pod, ended, files := restartedWithFile(t, []string{"main"}, []string{"main"})
+	files.err = errors.New("the runtime is unavailable")
+
+	require.NoError(t, w.setRestoreInProgress(context.Background(), pod))
+
+	assert.Empty(t, *ended, "the restore pass checks the file again")
+	assert.Contains(t, string(lastPodStatusApply(t, w).GetPatch()), `"reason":"`+podcontract.RestoreReasonInProgress+`"`)
+	assert.True(t, sawEventReason(w.clientset.(*fake.Clientset), restoreRepeatedReason))
+}
+
+func TestControllerEndsEachNewContainerThatHasThePostRestoreFileUntilTheWorkloadDeletesIt(t *testing.T) {
+	w, pod, sentinels, files := restartedWithFile(t, []string{"main"}, []string{"main"})
+	_, content := readySnapshotObjects()
+	path, err := nsmount.ResolveArtifactPath(w.config.Storage.BasePath, string(content.UID), "main")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(path, 0o700))
 	restores := 0
 	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
 		restores++
-		return executor.RestoreResult{}, nil
+		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 1}, nil
 	}
 
 	processQueuedRestorePod(t, w, pod)
 
-	assert.Equal(t, []string{podcontract.RestoreFailedFile}, *ended)
+	assert.Equal(t, []string{podcontract.RestoreFailedFile}, *sentinels)
 	live := livePod(t, w, pod)
 	condition := restoredPodCondition(live)
 	require.NotNil(t, condition)
 	assert.Equal(t, corev1.ConditionFalse, condition.Status)
 	assert.Equal(t, podcontract.RestoreReasonFailed, condition.Reason)
-	assert.Contains(t, condition.Message, "postRestore file /released/ready")
+	assert.Contains(t, condition.Message, "already has the postRestore file /released/ready")
 
+	files.put("main-third", "/released/ready")
 	live = restartContainer(t, w, live, "main-third")
 	processQueuedRestorePod(t, w, live)
 
 	assert.Zero(t, restores)
-	assert.Equal(t, []string{podcontract.RestoreFailedFile, podcontract.RestoreFailedFile}, *ended)
+	assert.Equal(t, []string{podcontract.RestoreFailedFile, podcontract.RestoreFailedFile}, *sentinels)
 	assert.Equal(t, "main=main-first", livePod(t, w, pod).Annotations[podcontract.RestoreContainerIDsAnnotation])
+
+	live = restartContainer(t, w, livePod(t, w, pod), "main-fourth")
+	processQueuedRestorePod(t, w, live)
+	processQueuedRestorePod(t, w, livePod(t, w, pod))
+
+	assert.Equal(t, 1, restores)
+	live = livePod(t, w, pod)
+	condition = restoredPodCondition(live)
+	require.NotNil(t, condition)
+	assert.Equal(t, podcontract.RestoreReasonSucceeded, condition.Reason)
+	assert.Equal(t, "main=main-fourth", live.Annotations[podcontract.RestoreContainerIDsAnnotation])
 }
 
-func TestARestorePassDoesNotRestoreAgainAContainerWhosePostRestoreFileIsOnAVolume(t *testing.T) {
-	w, pod, ended := restartedOnVolume(t, []string{"main"}, []string{"main"})
+func TestARestorePassDoesNotRestoreAgainAContainerThatHasThePostRestoreFile(t *testing.T) {
+	w, pod, ended, _ := restartedWithFile(t, []string{"main"}, []string{"main"})
 	restores := 0
 	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
 		restores++
 		return executor.RestoreResult{}, nil
 	}
-	plan := &restorePlan{artifact: &restoreArtifact{SnapshotName: "snapshot-a"}, postRestoreFile: "/released/ready"}
+	plan := &restorePlan{artifact: &restoreArtifact{SnapshotName: "snapshot-a"}, postRestoreAction: filePostRestoreSpec("/released/ready")}
 
 	result := w.restoreDestination(context.Background(), pod, plan, "main", "inference/restore-worker", true)
 
 	assert.Zero(t, restores)
 	assert.Equal(t, []string{podcontract.RestoreFailedFile}, *ended)
 	assert.Equal(t, restoreResultFailed, result.state)
-	assert.Contains(t, result.reason, "postRestore file /released/ready")
+	assert.Contains(t, result.reason, "already has the postRestore file /released/ready")
 	assert.Equal(t, "main-first", result.containerID, "the record keeps the restored container")
+}
+
+func TestARestorePassEndsAContainerWhoseFileCannotBeChecked(t *testing.T) {
+	w, pod, ended, files := restartedWithFile(t, []string{"main"}, []string{"main"})
+	files.err = errors.New("the runtime is unavailable")
+	restores := 0
+	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+		restores++
+		return executor.RestoreResult{}, nil
+	}
+	plan := &restorePlan{artifact: &restoreArtifact{SnapshotName: "snapshot-a"}, postRestoreAction: filePostRestoreSpec("/released/ready")}
+
+	result := w.restoreDestination(context.Background(), pod, plan, "main", "inference/restore-worker", true)
+
+	assert.Zero(t, restores)
+	assert.Equal(t, []string{podcontract.RestoreFailedFile}, *ended)
+	assert.Equal(t, restoreResultFailed, result.state)
+	assert.Contains(t, result.reason, "cannot check for its postRestore file /released/ready")
 }
 
 // A restore that allows retries counts its attempts against one deadline,
