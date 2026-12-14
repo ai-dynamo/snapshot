@@ -266,3 +266,42 @@ func servePageBrokerExchanges(listener *net.UnixListener, directory string, exch
 	}
 	return nil
 }
+
+func TestRestoreFailureChanges(t *testing.T) {
+	cleanupFailed := errors.New("abort: unavailable")
+	cases := []struct {
+		name    string
+		failure *RestoreFailure
+		want    string
+	}{
+		{name: "untouched", failure: &RestoreFailure{Step: StepMountBundle}},
+		{name: "untouched and non-retryable", failure: &RestoreFailure{Step: StepReadManifest, NonRetryable: true}},
+		{
+			name:    "changed, with the step",
+			failure: &RestoreFailure{Step: StepMountBundle, ContainerChanged: true},
+			want:    "changed the container while mounting agent bundle into placeholder",
+		},
+		{
+			name:    "changed, without a step",
+			failure: &RestoreFailure{ContainerChanged: true},
+			want:    "changed the container",
+		},
+		{
+			name:    "cleanup failed, gives the cause and not the step",
+			failure: &RestoreFailure{Step: StepPrepareRestore, Cleanup: cleanupFailed},
+			want:    "left something it could not undo: abort: unavailable",
+		},
+		{
+			name:    "changed is reported before cleanup",
+			failure: &RestoreFailure{Step: StepMountBundle, ContainerChanged: true, Cleanup: cleanupFailed},
+			want:    "changed the container while mounting agent bundle into placeholder",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.failure.Changes(); got != tc.want {
+				t.Fatalf("Changes() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

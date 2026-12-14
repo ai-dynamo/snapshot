@@ -64,8 +64,12 @@ func (w *NodeController) failLegacyRestoredPod(ctx context.Context, pod *corev1.
 			requeue = true
 		}
 	}
+	// A condition write moves the time the next run finds started containers by.
+	if requeue {
+		return true
+	}
 	if condition.Status == corev1.ConditionFalse && condition.Reason == podcontract.RestoreReasonFailed && condition.Message == legacyRestoredPodMessage {
-		return requeue
+		return false
 	}
 	_, err = w.applyFencedRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonFailed, legacyRestoredPodMessage)
 	switch {

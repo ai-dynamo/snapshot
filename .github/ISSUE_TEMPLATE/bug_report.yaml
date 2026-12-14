@@ -2,23 +2,25 @@
 # SPDX-License-Identifier: Apache-2.0
 
 name: Bug Report
-description: Tell us about a problem you are experiencing with Snapshot
+description: Report a problem with Snapshot
 labels: ["bug"]
 
 body:
   - type: markdown
     attributes:
       value: |
-        Do not report security vulnerabilities here - see
+        Do not report security vulnerabilities here. See
         [SECURITY.md](https://github.com/ai-dynamo/snapshot/blob/main/SECURITY.md).
+
+        Report one problem. Separate what you saw from what you think caused it.
+        See [Writing an Issue](https://github.com/ai-dynamo/snapshot/blob/main/CONTRIBUTING.md#writing-an-issue)
+        for the ASD-STE100 guidance.
 
   - type: textarea
     id: problem
     attributes:
       label: What happened?
-      description: |
-        Please provide as much detail as possible. Incomplete reports may not be
-        addressed in a timely manner.
+      description: Describe what Snapshot did. Include the exact error message if you saw one.
     validations:
       required: true
 
@@ -33,7 +35,10 @@ body:
     id: reproduction
     attributes:
       label: How can we reproduce it?
-      description: Minimal steps, manifests, or commands that trigger the problem.
+      description: |
+        List the shortest steps that reproduce the problem.
+        Include the commands or manifests you used.
+        If you do not know how to reproduce the problem, say so.
     validations:
       required: true
 
@@ -55,7 +60,7 @@ body:
     id: logs
     attributes:
       label: Relevant logs, events, or resource YAML
-      description: Output is rendered as a code block, so no backticks are needed.
+      description: Include only the relevant output. GitHub formats it as a code block.
       render: shell
 
   - type: checkboxes
