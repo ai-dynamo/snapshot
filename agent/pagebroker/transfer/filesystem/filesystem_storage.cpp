@@ -357,35 +357,61 @@ RenameNoReplace(const Path& from, const Path& to)
 
 namespace {
 void
-CopyFile(const Path& source, const Path& destination, const Cancellation& cancellation)
+CheckCopySource(const CheckpointFile& file, int descriptor)
 {
-  const FileDescriptor source_fd(open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+  struct stat status {};
+  if (fstat(descriptor, &status) != 0)
+    throw std::system_error(errno, std::generic_category(), "stat publication source");
+  if (!S_ISREG(status.st_mode) || status.st_size < 0 || static_cast<uintmax_t>(status.st_size) != file.size_bytes)
+    throw TransferError(Failure::ARTIFACT_CORRUPT, "publication source does not match its inventoried size");
+}
+
+void
+CopyFile(const CheckpointFile& file, const Path& destination, const Cancellation& cancellation)
+{
+  const FileDescriptor source_fd(open(file.source_locator.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
   if (source_fd.get() < 0)
     throw std::system_error(errno, std::generic_category(), "open publication file");
+  CheckCopySource(file, source_fd.get());
   cancellation.ThrowIfCancelled();
   const FileDescriptor destination_fd(open(destination.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
   if (destination_fd.get() < 0)
     throw std::system_error(errno, std::generic_category(), "create publication file");
 
-  for (;;) {
+  uintmax_t remaining = file.size_bytes;
+  while (remaining > 0) {
     cancellation.ThrowIfCancelled();
-    const auto count = sendfile(destination_fd.get(), source_fd.get(), nullptr, kSendfileChunkBytes);
-    if (count == 0)
-      return;
-    if (count < 0 && errno != EINTR)
+    const auto chunk = static_cast<size_t>(std::min(remaining, uintmax_t{kSendfileChunkBytes}));
+    const auto count = sendfile(destination_fd.get(), source_fd.get(), nullptr, chunk);
+    if (count < 0) {
+      if (errno == EINTR)
+        continue;
       throw std::system_error(errno, std::generic_category(), "copy publication file");
+    }
+    if (count == 0)
+      throw TransferError(Failure::ARTIFACT_CORRUPT, "publication source ended before its inventoried size");
+    remaining -= static_cast<uintmax_t>(count);
   }
+  // Also check empty files and changes made while copying. Never publish a
+  // source that grew after admission or a short local copy.
+  CheckCopySource(file, source_fd.get());
+  struct stat status {};
+  if (fstat(destination_fd.get(), &status) != 0)
+    throw std::system_error(errno, std::generic_category(), "stat publication copy");
+  if (status.st_size < 0 || static_cast<uintmax_t>(status.st_size) != file.size_bytes)
+    throw TransferError(Failure::STORAGE_ERROR, "publication copy does not match its inventoried size");
+  cancellation.ThrowIfCancelled();
 }
 
 // A restore keeps fs::copy_file, which keeps the mode of the source file when
 // the inventory records none.
 void
-CopyWholeFile(const Path& source, const Path& destination, const Cancellation&)
+CopyWholeFile(const CheckpointFile& file, const Path& destination, const Cancellation&)
 {
-  fs::copy_file(source, destination);
+  fs::copy_file(file.source_locator, destination);
 }
 
-using FileCopy = void (*)(const Path& source, const Path& destination, const Cancellation& cancellation);
+using FileCopy = void (*)(const CheckpointFile& file, const Path& destination, const Cancellation& cancellation);
 
 void
 CopyTree(const CheckpointInventory& inventory, const Path& destination, const Cancellation& cancellation,
@@ -407,7 +433,7 @@ CopyTree(const CheckpointInventory& inventory, const Path& destination, const Ca
   }
   for (const auto& file : inventory.files) {
     cancellation.ThrowIfCancelled();
-    copy_file(file.source_locator, destination / file.relative_path, cancellation);
+    copy_file(file, destination / file.relative_path, cancellation);
     cancellation.ThrowIfCancelled();
     if (file.permissions != fs::perms::unknown)
       fs::permissions(destination / file.relative_path, file.permissions);

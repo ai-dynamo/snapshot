@@ -54,7 +54,7 @@ const (
 	// The fixed deadline passed while PageBroker still remembers the transaction; no new storage operations
 	// start. Unknown or reaped transactions return TRANSACTION_NOT_FOUND.
 	Failure_TRANSACTION_EXPIRED   Failure_Code = 27
-	Failure_NODE_CACHE_SIZE_LIMIT Failure_Code = 28 // The copy does not fit under the cache limit or on disk.
+	Failure_NODE_CACHE_SIZE_LIMIT Failure_Code = 28 // The copy does not fit under the policy cache size limit.
 )
 
 // Enum value maps for Failure_Code.

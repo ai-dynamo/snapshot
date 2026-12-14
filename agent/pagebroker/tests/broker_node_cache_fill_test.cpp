@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "tests/broker_transfer_fixture.hpp"
+#include "transfer/filesystem/filesystem_storage.hpp"
 
 #include <initializer_list>
 #include <iterator>
@@ -66,6 +67,34 @@ class BrokerNodeCacheFillTest : public BrokerTransferTest {
       *source->mutable_artifact() = artifact;
     }
     return request;
+  }
+
+  void ExpectChangedSourceFails(const std::string& replacement, bool initially_empty = false)
+  {
+    const auto publication = Publish("main");
+    const auto source = Path(filesystem_storage::ArtifactDirectory(publication).filesystem().directory()) / "pages.img";
+    if (initially_empty)
+      std::ofstream(source).close();
+    auto request = Fill({{"main", publication}});
+    request.mutable_fill_node_cache()->set_free_bytes(initially_empty ? 8 : 12);
+    bool changed = false;
+    test::ScopedMkdirHook hook([&](const char* path) {
+      if (Path(path) != fills_ / "content-uid.fill")
+        return;
+      std::ofstream output(source);
+      output << replacement;
+      output.close();
+      EXPECT_TRUE(output.good());
+      changed = true;
+    });
+    const auto response = broker_.HandleRequest(request);
+    EXPECT_TRUE(changed);
+    EXPECT_EQ(response.failure().code(), Failure::ARTIFACT_CORRUPT) << response.DebugString();
+    EXPECT_FALSE(fs::exists(published_));
+    EXPECT_FALSE(fs::exists(fills_ / "content-uid.fill"));
+    request.mutable_commit();
+    EXPECT_TRUE(broker_.HandleRequest(request).has_failure());
+    EXPECT_FALSE(fs::exists(published_));
   }
 
   const Path cache_ = root_.path() / "cache";
@@ -172,7 +201,7 @@ TEST_F(BrokerNodeCacheFillTest, DiskFullWhileCopyingRemovesTheStagedFiles)
   });
 
   const auto filled = broker_.HandleRequest(request);
-  EXPECT_EQ(filled.failure().code(), Failure::NODE_CACHE_SIZE_LIMIT) << filled.DebugString();
+  EXPECT_EQ(filled.failure().code(), Failure::INSUFFICIENT_STORAGE) << filled.DebugString();
   EXPECT_TRUE(fs::is_empty(fills_));
   EXPECT_FALSE(fs::exists(published_));
 }
@@ -243,3 +272,49 @@ TEST_F(BrokerNodeCacheFillTest, RequiresANodeCacheRoot)
   EXPECT_EQ(without_cache.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
 }
 }  // namespace snapshot::pagebroker
+
+namespace snapshot::pagebroker {
+TEST_F(BrokerNodeCacheFillTest, RejectsSourceGrowthAfterInventory)
+{
+  ExpectChangedSourceFails(std::string(8192, 'x'));
+}
+TEST_F(BrokerNodeCacheFillTest, RejectsSourceTruncationAfterInventory)
+{
+  ExpectChangedSourceFails("x");
+}
+TEST_F(BrokerNodeCacheFillTest, RejectsGrowthOfAnEmptySourceAfterInventory)
+{
+  ExpectChangedSourceFails("x", true);
+}
+TEST_F(BrokerNodeCacheFillTest, ExactBudgetFitsIncludingAnEmptyFile)
+{
+  const auto publication = Publish("main");
+  const auto directory = Path(filesystem_storage::ArtifactDirectory(publication).filesystem().directory());
+  std::ofstream(directory / "empty").close();
+  auto request = Fill({{"main", publication}});
+  request.mutable_fill_node_cache()->set_free_bytes(12);
+  const auto response = broker_.HandleRequest(request);
+  ASSERT_TRUE(response.has_fill_node_cache_complete()) << response.DebugString();
+  EXPECT_EQ(response.fill_node_cache_complete().size_bytes(), 12u);
+  request.mutable_commit();
+  ASSERT_TRUE(broker_.HandleRequest(request).has_commit_complete());
+  EXPECT_EQ(fs::file_size(published_ / "containers/main/empty"), 0u);
+  EXPECT_EQ(fs::file_size(published_ / "containers/main/pages.img"), 4u);
+}
+TEST_F(BrokerNodeCacheFillTest, LowDiskSpaceIsNotAPolicyRefusal)
+{
+  const auto request = Fill({{"main", Publish("main")}});
+  test::ScopedStatvfsHook hook(cache_, 0);
+  EXPECT_EQ(broker_.HandleRequest(request).failure().code(), Failure::INSUFFICIENT_STORAGE);
+  EXPECT_FALSE(fs::exists(published_));
+  EXPECT_FALSE(fs::exists(fills_));
+}
+TEST_F(BrokerNodeCacheFillTest, DiskSpaceQueryFailureIsAStorageError)
+{
+  const auto request = Fill({{"main", Publish("main")}});
+  test::ScopedStatvfsHook hook(cache_, 0, EIO);
+  EXPECT_EQ(broker_.HandleRequest(request).failure().code(), Failure::STORAGE_ERROR);
+  EXPECT_FALSE(fs::exists(published_));
+  EXPECT_FALSE(fs::exists(fills_));
+}
+}
