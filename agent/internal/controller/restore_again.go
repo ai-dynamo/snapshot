@@ -98,6 +98,13 @@ func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev
 	if len(restarted) == 0 {
 		return errors.Join(endErr, w.failNotRestoredAgain(ctx, pod, notAgain))
 	}
+	// A write whose response is lost still sets the restore in progress.
+	for _, container := range restarted {
+		w.finishedRestoreDestinations.Delete(restoreContainerKey(pod.UID, container))
+	}
+	for _, destination := range notAgain {
+		w.finishedRestoreDestinations.Delete(restoreContainerKey(pod.UID, destination.name))
+	}
 	message := fmt.Sprintf("Restoring again: container(s) %s started after the restore ended", strings.Join(restarted, ", "))
 	_, err = w.applyFencedRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress, message)
 	switch {
@@ -111,7 +118,6 @@ func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev
 	}
 	w.handledRestores.Delete(string(pod.UID))
 	for _, container := range restarted {
-		w.finishedRestoreDestinations.Delete(restoreContainerKey(pod.UID, container))
 		w.log.Info("Restoring again", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "container", container,
 			"recorded_container_id", record[container], "running_container_id", restoreContainerIDFromStatus(pod, container))
 	}
