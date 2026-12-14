@@ -70,17 +70,6 @@ rules:
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["create", "patch"]
-  {{- if (.Values.storage.nodeCache | default dict).enabled }}
-  - apiGroups: ["nvidia.com"]
-    resources: ["snapshotcachepolicies"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["nvidia.com"]
-    resources: ["snapshotnodecaches"]
-    verbs: ["get", "list", "watch", "create", "update", "delete"]
-  - apiGroups: [""]
-    resources: ["nodes"]
-    verbs: ["get", "list", "watch"]
-  {{- end }}
   {{- if (.Values.podGroups).enabled }}
   - apiGroups: ["nvidia.com"]
     resources: ["podgroupsnapshots"]

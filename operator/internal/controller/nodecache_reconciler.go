@@ -70,7 +70,7 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 		// The object goes with its Node, or when no policy selects the node
 		// and the node has removed its copies.
 		if !hasNode || (!isSelected && len(cache.Status.Snapshots) == 0) {
-			if err := r.Delete(ctx, cache, client.Preconditions{UID: &cache.UID}); client.IgnoreNotFound(err) != nil {
+			if err := r.Delete(ctx, cache, client.Preconditions{UID: &cache.UID, ResourceVersion: &cache.ResourceVersion}); client.IgnoreNotFound(err) != nil {
 				failures = append(failures, fmt.Errorf("delete SnapshotNodeCache %s: %w", cache.Name, err))
 			}
 			continue

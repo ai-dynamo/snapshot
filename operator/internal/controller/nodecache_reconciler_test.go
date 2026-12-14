@@ -160,3 +160,74 @@ func TestTrimNodeForCacheKeepsTheNameLabelsAndReadyCondition(t *testing.T) {
 		}},
 	}, trimmed)
 }
+
+func TestSnapshotNodeCacheDeleteConflictsWithNewStatus(t *testing.T) {
+	node := cacheNode("n1", nil)
+	cache := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "n1"}}
+	once := true
+	cl := nodeCacheClient(t, &node, cache).WithInterceptorFuncs(interceptor.Funcs{
+		Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if once {
+				once = false
+				latest := &snapshotv1alpha1.SnapshotNodeCache{}
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(obj), latest); err != nil {
+					return err
+				}
+				latest.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyReady}}
+				if err := cl.Status().Update(ctx, latest); err != nil {
+					return err
+				}
+			}
+			return cl.Delete(ctx, obj, opts...)
+		},
+	}).Build()
+	reconciler := &SnapshotNodeCacheReconciler{Client: cl}
+	_, err := reconciler.Reconcile(t.Context(), nodeCachePass)
+	require.True(t, apierrors.IsConflict(err), "got %v", err)
+	stored, err := getNodeCache(t, cl, "n1")
+	require.NoError(t, err)
+	require.Len(t, stored.Status.Snapshots, 1)
+	_, err = reconciler.Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	stored, err = getNodeCache(t, cl, "n1")
+	require.NoError(t, err)
+	stored.Status.Snapshots = nil
+	require.NoError(t, cl.Status().Update(t.Context(), stored))
+	_, err = reconciler.Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	_, err = getNodeCache(t, cl, "n1")
+	require.True(t, apierrors.IsNotFound(err))
+}
+
+func TestSnapshotNodeCacheAliasesPreserveSourceAndStatus(t *testing.T) {
+	node := cacheNode("n1", nil)
+	policy := cachePolicy("p", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"})
+	first := boundSnapshot("team-a", "first", "c1", nil)
+	second := boundSnapshot("team-a", "second", "c1", nil)
+	content := readyContent("c1")
+	cl := nodeCacheClient(t, &node, &policy, &first, &second, &content).Build()
+	reconciler := &SnapshotNodeCacheReconciler{Client: cl}
+	_, err := reconciler.Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	stored, err := getNodeCache(t, cl, "n1")
+	require.NoError(t, err)
+	stored.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+	require.NoError(t, cl.Update(t.Context(), stored))
+	stored.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyPending}}
+	require.NoError(t, cl.Status().Update(t.Context(), stored))
+	require.NoError(t, cl.Delete(t.Context(), &first))
+	_, err = reconciler.Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	stored, err = getNodeCache(t, cl, "n1")
+	require.NoError(t, err)
+	require.Len(t, stored.Spec.Snapshots, 1)
+	assert.Equal(t, "second", stored.Spec.Snapshots[0].Name)
+	require.NotNil(t, stored.Spec.Snapshots[0].Source)
+	require.NoError(t, cl.Delete(t.Context(), &second))
+	_, err = reconciler.Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	stored, err = getNodeCache(t, cl, "n1")
+	require.NoError(t, err)
+	assert.Empty(t, stored.Spec.Snapshots)
+	require.Len(t, stored.Status.Snapshots, 1)
+}

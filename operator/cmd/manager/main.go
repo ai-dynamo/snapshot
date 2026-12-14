@@ -46,8 +46,6 @@ func main() {
 	bindNewContents := flag.Bool("bind-new-contents", false,
 		"Bind new content to the configured store after all agents support artifact addressing")
 	podGroups := bindPodGroupFlags(flag.CommandLine)
-	enableNodeCache := flag.Bool("enable-node-cache", false,
-		"Write the copies that SnapshotCachePolicy objects select into the SnapshotNodeCache of each node")
 	defaultSnapshotStore := flag.String("default-snapshot-store", "default",
 		"Name of the SnapshotStore that is reconciled while new contents are not bound to a store")
 	pageBrokerS3ConfigNamespace := flag.String("pagebroker-s3-config-namespace", "",
@@ -235,24 +233,16 @@ func main() {
 		os.Exit(1)
 	}
 
-	if *enableNodeCache {
-		if err := (&controller.SnapshotNodeCacheReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
-			ctrl.Log.Error(err, "unable to set up SnapshotNodeCache controller")
-			os.Exit(1)
-		}
-	}
-
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		ctrl.Log.Error(err, "unable to start manager")
 		os.Exit(1)
 	}
 }
 
-// operatorCacheOptions keeps only the Pod and Node fields the controllers read.
+// operatorCacheOptions keeps only the Pod fields the controllers read.
 func operatorCacheOptions() cache.Options {
 	return cache.Options{ByObject: map[client.Object]cache.ByObject{
-		&corev1.Pod{}:  {Transform: controller.TrimPodForCache},
-		&corev1.Node{}: {Transform: controller.TrimNodeForCache},
+		&corev1.Pod{}: {Transform: controller.TrimPodForCache},
 	}}
 }
 
