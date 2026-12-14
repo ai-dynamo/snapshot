@@ -53,7 +53,7 @@ While discussing [SNEP-247](https://github.com/ai-dynamo/snapshot/pull/836), whi
 
 ### Non-Goals
 
-- **A retry limit or an opt-out.** Every start after the restore ended gets a new restore, except in a container whose `postRestore` file is on a volume ([Limitations](#limitations-risks-and-mitigations)). Retrying a failed restore in place, with a limit, is [#247](https://github.com/ai-dynamo/snapshot/issues/247), with its SNEP in [#836](https://github.com/ai-dynamo/snapshot/pull/836).
+- **A retry limit or an opt-out.** Every start after the restore ended gets a new restore, unless the container already has its `postRestore` file ([Limitations](#limitations-risks-and-mitigations)). Retrying a failed restore in place, with a limit, is [#247](https://github.com/ai-dynamo/snapshot/issues/247), with its SNEP in [#836](https://github.com/ai-dynamo/snapshot/pull/836).
 - **Moving the other files on the control volume.** The source container clears its own `ready-for-snapshot` before it initializes ([Workload Contract](../../reference/workload-contract.md#checkpoint-source-workload)). The restore proxy stays on the volume.
 - **Restoring a Pod group member again.** The agent will not restore a group restore Pod again ([Finding a container that started again](#finding-a-container-that-started-again)). The agent's part of group restore, from [SNEP-324](https://github.com/ai-dynamo/snapshot/pull/325), merged in [#934](https://github.com/ai-dynamo/snapshot/pull/934). This change moves its results to the new path too ([Where the results live](#where-the-results-live)), and ends a member's container that starts again.
 
@@ -82,7 +82,7 @@ With this proposal:
 - The Pod's `nvidia.com/Restored` condition returns to `RestoreInProgress` with a `RestoreRepeated` event, then ends as the new restore does.
 - In a Pod with several restored containers, only the one that started again is restored again. The others keep their running processes, and their `lifecycle.postRestore` action runs again.
 - A container that starts again while the Pod's restore still runs waits, and is restored once that restore ends.
-- A container whose `postRestore` file is on a volume is not restored again. It exits with code 112, as today, and `Restored` says why.
+- A container that already has its `postRestore` file is not restored again. It exits with code 112, as today.
 - A restored process learns that its restore ended from its `lifecycle.postRestore` action. Waiting on `restore-complete` still works at its new path, but is deprecated. An image that waits on the old path must move, and its snapshots must be taken again.
 
 ### User Stories
@@ -117,7 +117,7 @@ Today the container that starts again runs its inert command with nothing restor
 
 **Restoring again needs the `PodSnapshot`.** A repeat restore reads the same `PodSnapshot` and its `PodSnapshotContent`. If either was deleted, the repeat restore fails its preflight, and it is final. This is accepted.
 
-**A container whose `postRestore` file is on a volume is not restored again.** A Pod that keeps its `postRestore` file on an `emptyDir` or another volume still has the earlier file when its container starts again, and the restored process would resume too early. So that container exits with code 112, as today ([Finding a container that started again](#finding-a-container-that-started-again)). To restore it again, the restore Pod must not mount a volume over the file's path. The file then goes in the container's own filesystem, which the checkpoint leaves out ([Starting each restore without an earlier result](#starting-each-restore-without-an-earlier-result)). The agent compares the path with the container's mounts, so it does not catch a link from the root filesystem to a volume. This is accepted.
+**A container that already has its `postRestore` file is not restored again.** A file on an `emptyDir` or another volume stays after a restore succeeds, and the next restored process would resume too early. That container exits with code 112, as today ([Finding a container that started again](#finding-a-container-that-started-again)). To restore it again, the workload deletes the file after it reads it, or keeps the file off volumes. This is accepted.
 
 ## Design Details
 
@@ -204,7 +204,7 @@ if req.PostRestoreFile != "" {
   - It will take the Pod's record from memory. An agent with none, as after a restart, will read it from `nvidia.com/restore-container-ids` once the `nvidia.com/Restored` condition shows a final outcome.
   - It will read each destination's running container ID from the Pod status ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1702-L1712)).
   - When the running and recorded IDs differ, the destination runs a new container, and the controller will restore it again.
-  - It will not restore a destination again when the snapshot's file `postRestore` action writes on a volume, that is, when the file's path is one of the container's mount paths or lies under one. The volume still holds the file from the earlier restore, and the agent counts an existing file as the notification ([postrestore.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/lifecyclehooks/postrestore.go#L48-L61)). The restored process runs while the agent still restores its GPU state ([restore.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/criu/restore.go#L53-L56)), so it would find the file and resume before its restore ends. Instead, the agent will write `restore-failed` in each new container of that destination, so it exits with code 112, as today. It will set `nvidia.com/Restored` to `False` with `RestoreFailed` and a message that names the file, and emit the same warning event.
+  - Before it restores a destination again, it will check whether the new container already has the snapshot's `postRestore` file. The agent counts an existing file as the notification ([postrestore.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/lifecyclehooks/postrestore.go#L48-L61)), and the restored process runs before its GPU state is restored ([restore.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/criu/restore.go#L53-L56)), so it would resume too early. When the file is there, the agent will write `restore-failed` in the container instead, so it exits with code 112, and set `nvidia.com/Restored` to `False` with a message that names the file.
   - It will leave a Pod without `nvidia.com/restore-container-ids` alone, since an agent older than this change restored it.
   - It will leave a group restore Pod alone. The controller handles only Pods with `nvidia.com/restore-from` ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L501-L507)), and a group restore Pod must not carry it ([restore_group.go](https://github.com/ai-dynamo/snapshot/blob/e2fd29e8f722449957dbe78ac7f2c8dddcc7e1d1/api/podcontract/restore_group.go#L41-L43)). Its `nvidia.com/RestoreStarted` condition already says that the agent never runs CRIU in it again ([restore_status.go](https://github.com/ai-dynamo/snapshot/blob/e2fd29e8f722449957dbe78ac7f2c8dddcc7e1d1/api/podcontract/restore_status.go#L44-L49)). A member's container that starts again finds no result, and the group startup gate does not expire. So when a member runs a container other than the one its `restore-released` names, the group code will write `restore-failed` in that container's `/tmp/snapshot-restore`. Its proxy then exits with code 112, as it does today when it finds the earlier result.
 
@@ -307,7 +307,7 @@ With these checks, the parts can still be upgraded in any order. A Pod caught be
 ### API
 
 - **A new annotation.** `nvidia.com/restore-container-ids`, the copy of the agent's record that a restarted agent reads ([Finding a container that started again](#finding-a-container-that-started-again)). The restore Pod contract will name it as the agent's, which callers must not set.
-- **The [Workload Contract](../../reference/workload-contract.md).** Step 9 will wait on `/tmp/snapshot-restore/restore-complete`, deprecated in favor of an HTTP `lifecycle.postRestore` action. A `postRestore` file will go in the container's own filesystem, not an `emptyDir` ([Lifecycle Hooks](../../reference/workload-contract.md#lifecycle-hooks)). A container whose file is on a volume is not restored again.
+- **The [Workload Contract](../../reference/workload-contract.md).** Step 9 will wait on `/tmp/snapshot-restore/restore-complete`, deprecated in favor of an HTTP `lifecycle.postRestore` action. A `postRestore` file will go in the container's own filesystem, or the workload deletes it after it reads it ([Lifecycle Hooks](../../reference/workload-contract.md#lifecycle-hooks)).
 - **The [Restore Pod Contract](../../reference/restore-pod-contract.md).** It will drop its `restartPolicy: Never` advice and use the new gate in its examples. Exit code 112 will also mean an earlier result was in place. Its cold start section will give the new path of `cold-start`.
 - **The [API Reference](../../reference/api.md#the-snapshot-control-volume).** Its control volume section will list `restore-complete` under `/tmp/snapshot-restore`, marked deprecated.
 
@@ -330,7 +330,7 @@ A controller run on a Pod whose restore has ended compares the record in memory 
 ### Monitoring
 
 - **The `RestoreRepeated` event** on the Pod when its restore starts again, naming each container that started again.
-- **The `nvidia.com/Restored` condition**, which returns to `RestoreInProgress`. It turns `False` when a container whose `postRestore` file is on a volume starts again.
+- **The `nvidia.com/Restored` condition**, which returns to `RestoreInProgress`.
 - **The `nvidia.com/restore-container-ids` annotation**, which shows the container each destination's last restore ran in.
 - **Logs.** The agent will log each container that started again, with its recorded and running IDs.
 
@@ -346,7 +346,7 @@ N/A
 
 - A controller run that finds a container other than the recorded one sets the restore back in progress and restores it. A sibling keeps its restored process and gets its action again.
 - A container created during a restore is restored once that restore ends.
-- A destination whose `postRestore` file is on an `emptyDir`, whose container starts again. The controller run does not restore it, writes `restore-failed` in the new container, and sets `Restored` to `False`.
+- A destination with its `postRestore` file on an `emptyDir`. After a successful restore, its next container gets `restore-failed`. After a failed restore, or once the workload deleted the file, its next container is restored.
 - A Pod restored before an agent upgrade, with no record, that the controller run leaves alone.
 - A group restore that writes each member's results in its `/tmp/snapshot-restore`, and its release proof on the control volume.
 - A group restore Pod whose member's container starts again. The controller run leaves it alone, and the new container exits with code 112.
@@ -355,7 +355,7 @@ N/A
 
 - A restore Pod with `restartPolicy: Always` whose restored process exits is restored again in the same Pod. Its container waits on `/tmp/snapshot-restore/restore-complete`. The condition shows `RestoreRepeated`, and the restored process matches the source.
 - The same case in the lane without the restore proxy ([e2e-cpu.yaml](../../../.github/workflows/e2e-cpu.yaml), "Run CPU tests without the restore proxy").
-- [Story 2](#story-2-a-restore-fails-while-the-node-is-busy): a restore that fails, then a restore in the next container that succeeds.
+- [Story 2](#story-2-a-restore-fails-while-the-node-is-busy): a restore that fails, then a restore in the next container that succeeds, also with the `postRestore` file on an `emptyDir`.
 - An agent restart between the two restores, so the agent reads the annotation.
 
 In the upgrade suite ([e2e-upgrade.yaml](../../../.github/workflows/e2e-upgrade.yaml)), an upgrade from the previous release, with a Pod that the previous release restored.
