@@ -129,9 +129,9 @@ type NodeController struct {
 	// begins before kubelet publishes the container in the Pod status.
 	startedRestoreContainers sync.Map
 
-	// finishedRestoreDestinations holds, per restoreContainerKey, the result of
-	// a destination whose restore ended in an earlier pass, so a pass that
-	// waits on a sibling neither restores nor notifies it again.
+	// finishedRestoreDestinations holds, per restoreContainerKey, the result
+	// and content UID of a destination whose restore ended in an earlier pass,
+	// so a pass for the same content neither restores nor notifies it again.
 	finishedRestoreDestinations sync.Map
 
 	// runningAttempts holds, per container ID, the context.CancelCauseFunc of
@@ -230,6 +230,11 @@ type restoreResult struct {
 	state       restoreResultState
 	// reason explains a failed or incompatible outcome.
 	reason string
+}
+
+type finishedRestoreDestination struct {
+	contentUID string
+	result     restoreResult
 }
 
 type restorePendingError struct {
@@ -1251,7 +1256,7 @@ func (t restoreTally) progressMessage(snapshotName string) string {
 
 // restoreDestination resolves and restores one destination independently of
 // its siblings, returning only its worker-local outcome to the coordinator.
-// A destination that ended in an earlier pass reports the same outcome.
+// A destination that ended in an earlier pass for this content reports the same outcome.
 func (w *NodeController) restoreDestination(
 	ctx context.Context,
 	pod *corev1.Pod,
@@ -1260,12 +1265,16 @@ func (w *NodeController) restoreDestination(
 	restoreStarted bool,
 ) restoreResult {
 	key := restoreContainerKey(pod.UID, destination)
-	if finished, ok := w.finishedRestoreDestinations.Load(key); ok {
-		return finished.(restoreResult)
+	contentUID := plan.artifact.ContentUID
+	if cached, ok := w.finishedRestoreDestinations.Load(key); ok {
+		finished := cached.(finishedRestoreDestination)
+		if finished.contentUID == contentUID {
+			return finished.result
+		}
 	}
 	result := w.restoreDestinationOnce(ctx, pod, plan, destination, podKey, restoreStarted)
 	if result.state != restoreResultPending {
-		w.finishedRestoreDestinations.Store(key, result)
+		w.finishedRestoreDestinations.Store(key, finishedRestoreDestination{contentUID: contentUID, result: result})
 	}
 	return result
 }
