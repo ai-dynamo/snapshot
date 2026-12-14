@@ -121,20 +121,13 @@ ValidateArtifactMetadata(const GetArtifactMetadataRequest& request)
     throw std::invalid_argument("metadata subject is required");
 }
 
-bool
-HasAvailableSpace(const Path& filesystem, uintmax_t required_bytes)
-{
-  struct statvfs stat {};
-  return statvfs(filesystem.c_str(), &stat) == 0 && uintmax_t(stat.f_bavail) * stat.f_frsize >= required_bytes;
-}
-
 // A failed query is a storage error, not a full disk.
 uintmax_t
 AvailableBytes(const Path& filesystem)
 {
   struct statvfs stat {};
   if (statvfs(filesystem.c_str(), &stat) != 0)
-    throw std::system_error(errno, std::generic_category(), "check node cache disk space");
+    throw std::system_error(errno, std::generic_category(), "query filesystem disk space");
   return uintmax_t(stat.f_bavail) * stat.f_frsize;
 }
 
@@ -147,6 +140,17 @@ NodeCacheDirectoryExists(const Path& directory)
   if (!fs::is_directory(status))
     throw TransferError(Failure::STORAGE_ERROR, "node cache path must be a directory");
   return true;
+}
+
+bool
+HasAvailableSpace(const Path& filesystem, uintmax_t required_bytes)
+{
+  try {
+    return AvailableBytes(filesystem) >= required_bytes;
+  }
+  catch (const std::system_error&) {
+    return false;
+  }
 }
 
 void
@@ -175,7 +179,7 @@ NodeCacheFailureCode(const std::exception& error)
 }
 
 // Checks the request alone, before a transaction exists.
-void
+StorageBackend::KindCase
 ValidateNodeCacheFill(const v1::FillNodeCacheRequest& fill)
 {
   if (fill.sources().empty())
@@ -191,6 +195,7 @@ ValidateNodeCacheFill(const v1::FillNodeCacheRequest& fill)
     if (source.artifact().storage().kind_case() != store_kind)
       throw std::invalid_argument("node cache fill requires sources of the same store kind");
   }
+  return store_kind;
 }
 
 // Prepares every source and returns their total size. Fails with the size
@@ -770,7 +775,7 @@ Broker::FillNodeCache(const Request& request)
   const auto& fill = request.fill_node_cache();
   if (node_cache_root_.empty())
     throw std::invalid_argument("node cache root is required");
-  ValidateNodeCacheFill(fill);
+  const auto store_kind = ValidateNodeCacheFill(fill);
 
   const Path fill_root = node_cache_root_ / kNodeCacheFillDirectory;
   const Path fill_directory = fill_root / (fill.content_uid() + "." + request.transaction_id());
@@ -781,7 +786,6 @@ Broker::FillNodeCache(const Request& request)
   if (transaction->state() != Transaction::State::NEW)
     return Fail(request, Failure::TRANSACTION_CONFLICT, "node cache fill transaction conflicts");
 
-  bool owned = false;
   try {
     {
       // Cleanup can wait for this transaction. Admission must never wait for cleanup.
@@ -799,7 +803,7 @@ Broker::FillNodeCache(const Request& request)
     transaction->PrepareTransfer(nullptr, 0, nullptr, lifetime);
     transaction->set_state(Transaction::State::PREPARING);
     const auto cancellation = transaction->cancellation();
-    const auto& engine = fill.sources(0).artifact().storage().has_s3() ? ArtifactEngine() : FilesystemArtifactEngine();
+    const auto& engine = store_kind == StorageBackend::kS3 ? ArtifactEngine() : FilesystemArtifactEngine();
 
     std::vector<PreparedRestore> publications;
     const auto size_bytes = PrepareNodeCacheSources(fill, engine, cancellation, publications);
@@ -808,9 +812,7 @@ Broker::FillNodeCache(const Request& request)
 
     cancellation.ThrowIfCancelled();
     EnsureNodeCacheDirectory(fill_root);
-    filesystem_storage::CreateDirectoryExclusive(fill_directory, fs::perms::owner_all);
-    owned = true;
-    transaction->OwnDirectory(fill_directory);
+    transaction->CreateFillDirectory(fill_directory);
     const Path container_root = fill_directory / kContainersDirectory;
     fs::create_directory(container_root);
     for (int i = 0; i < fill.sources_size(); ++i) {
@@ -829,7 +831,7 @@ Broker::FillNodeCache(const Request& request)
   }
   catch (const std::exception& error) {
     const auto code = NodeCacheFailureCode(error);
-    if (!owned) {
+    if (!transaction->OwnsDirectory(fill_directory)) {
       const auto failure = dynamic_cast<const std::invalid_argument*>(&error) ? Failure::INVALID_REQUEST : code;
       return RejectBeforeOwnership(request, transaction, failure, error.what());
     }

@@ -367,7 +367,7 @@ CheckCopySource(const CheckpointFile& file, int descriptor)
 }
 
 void
-CopyFile(const CheckpointFile& file, const Path& destination, const Cancellation& cancellation)
+CopyAndVerifyFile(const CheckpointFile& file, const Path& destination, const Cancellation& cancellation)
 {
   const FileDescriptor source_fd(open(file.source_locator.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
   if (source_fd.get() < 0)
@@ -406,7 +406,7 @@ CopyFile(const CheckpointFile& file, const Path& destination, const Cancellation
 // A restore keeps fs::copy_file, which keeps the mode of the source file when
 // the inventory records none.
 void
-CopyWholeFile(const CheckpointFile& file, const Path& destination, const Cancellation&)
+CopyRestoreFile(const CheckpointFile& file, const Path& destination, const Cancellation&)
 {
   fs::copy_file(file.source_locator, destination);
 }
@@ -455,13 +455,13 @@ CopyTree(const CheckpointInventory& inventory, const Path& destination, const Ca
 void
 StageRestore(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation)
 {
-  CopyTree(inventory, destination, cancellation, CopyWholeFile);
+  CopyTree(inventory, destination, cancellation, CopyRestoreFile);
 }
 
 void
 CopyPublication(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation)
 {
-  CopyTree(inventory, destination, cancellation, CopyFile);
+  CopyTree(inventory, destination, cancellation, CopyAndVerifyFile);
 }
 
 namespace {

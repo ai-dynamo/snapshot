@@ -94,6 +94,11 @@ class Transaction {
   void MarkNodeCacheFill() { node_cache_fill_.store(true); }
   bool is_node_cache_fill() const { return node_cache_fill_.load(); }
 
+  // The caller holds mutex() and starts with no owned directory. Record
+  // ownership without allocating after exclusive creation succeeds.
+  void CreateFillDirectory(Path directory);
+  bool OwnsDirectory(const Path& directory) const;
+
   void Reserve(uintmax_t bytes);
   Cancellation cancellation() const { return cancellation_.WithDeadline(deadline_); }
   CheckpointPublication* publication() { return publication_ ? &*publication_ : nullptr; }

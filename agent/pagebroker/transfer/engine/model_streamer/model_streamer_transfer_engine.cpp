@@ -47,13 +47,14 @@ RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation, 
   catch (const std::invalid_argument&) {
     throw TransferError(Failure::INVALID_REQUEST, "invalid checkpoint request or source");
   }
-  catch (const std::exception& error) {
-    // A fill reserves each file first, so a full disk fails here and not during the download.
-    const auto* io_error = dynamic_cast<const std::system_error*>(&error);
-    if (node_cache_fill && io_error && io_error->code() == std::errc::no_space_on_device)
+  catch (const std::system_error& error) {
+    // A fill reserves each file before the download starts.
+    if (node_cache_fill && error.code() == std::errc::no_space_on_device)
       throw TransferError(Failure::INSUFFICIENT_STORAGE, "node cache copy does not fit on the disk");
-    throw TransferError(Failure::STORAGE_ERROR, "checkpoint storage operation failed");
   }
+  catch (const std::exception&) {
+  }
+  throw TransferError(Failure::STORAGE_ERROR, "checkpoint storage operation failed");
 }
 
 // The S3 storage that the request names, or null for the startup store.
