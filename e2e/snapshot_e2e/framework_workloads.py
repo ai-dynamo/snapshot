@@ -205,28 +205,6 @@ def podsnapshot_containers(spec: FrameworkSpec) -> list[dict[str, Any]] | None:
     return load_manifest(spec.podsnapshot_manifest)["spec"].get("containers")
 
 
-def secret_keys(pod_specs: list[dict[str, Any]]) -> dict[str, list[str]]:
-    """The keys each Secret must hold for these Pod specs' required
-    secretKeyRef environment variables, by Secret name."""
-    keys: dict[str, set[str]] = {}
-    for pod_spec in pod_specs:
-        for container in pod_spec.get("initContainers", []) + pod_spec["containers"]:
-            for env in container.get("env", []):
-                ref = env.get("valueFrom", {}).get("secretKeyRef")
-                if ref is not None and not ref.get("optional", False):
-                    keys.setdefault(ref["name"], set()).add(ref["key"])
-    return {name: sorted(names) for name, names in sorted(keys.items())}
-
-
-def guide_secrets(spec: FrameworkSpec) -> dict[str, list[str]]:
-    """The Secrets the guide's source and restore Pods read, which the guide
-    has the user create."""
-    return secret_keys([
-        load_manifest(path)["spec"]["template"]["spec"]
-        for path in (spec.deployment_manifest, spec.restore_deployment_manifest)
-    ])
-
-
 def model_cache_pvc(
     *,
     config: k8s.E2EConfig,
