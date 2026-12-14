@@ -82,7 +82,7 @@ With this proposal:
 - The Pod's `nvidia.com/Restored` condition returns to `RestoreInProgress` with a `RestoreRepeated` event, then ends as the new restore does.
 - In a Pod with several restored containers, only the one that started again is restored again. The others keep their running processes, and their `lifecycle.postRestore` action runs again.
 - A container that starts again while the Pod's restore still runs waits, and is restored once that restore ends.
-- A container that already has its `postRestore` file is not restored again. It exits with code 112, as today.
+- A container that already has its `postRestore` file is not restored again. It exits with code 112, as today, and `Restored` says why.
 - A restored process learns that its restore ended from its `lifecycle.postRestore` action. Waiting on `restore-complete` still works at its new path, but is deprecated. An image that waits on the old path must move, and its snapshots must be taken again.
 
 ### User Stories
@@ -330,7 +330,7 @@ A controller run on a Pod whose restore has ended compares the record in memory 
 ### Monitoring
 
 - **The `RestoreRepeated` event** on the Pod when its restore starts again, naming each container that started again.
-- **The `nvidia.com/Restored` condition**, which returns to `RestoreInProgress`.
+- **The `nvidia.com/Restored` condition**, which returns to `RestoreInProgress`. It turns `False` when a container that already has its `postRestore` file starts again.
 - **The `nvidia.com/restore-container-ids` annotation**, which shows the container each destination's last restore ran in.
 - **Logs.** The agent will log each container that started again, with its recorded and running IDs.
 
