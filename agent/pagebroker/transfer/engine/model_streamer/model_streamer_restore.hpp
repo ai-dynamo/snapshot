@@ -120,18 +120,18 @@ struct ModelStreamerRestoreResources {
   RestoreBatchSlots batch_slots;
 };
 
-// Materializes restore inventories through Model Streamer while one worker
-// coordinates multiple in-flight submissions and their responses. Concurrent
-// Stage calls must use separate destinations. Healthy native sessions stay open
-// between restores. Coordinators of one process must share one
-// ModelStreamerRestoreResources, or one ending its session breaks the others.
-// A failed coordinator may be replaced after its native session has stopped.
 // Whether a restore reserves the disk space of each file before the download.
 enum class FileReservation {
   FromSetting,  // Follows the restore_preallocate setting.
   Always
 };
 
+// Materializes restore inventories through Model Streamer while one worker
+// coordinates multiple in-flight submissions and their responses. Concurrent
+// Stage calls must use separate destinations. Healthy native sessions stay open
+// between restores. Coordinators of one process must share one
+// ModelStreamerRestoreResources, or one ending its session breaks the others.
+// A failed coordinator may be replaced after its native session has stopped.
 class ModelStreamerRestore {
  public:
   // Creates an inactive restore coordinator that starts on its first Stage call.
