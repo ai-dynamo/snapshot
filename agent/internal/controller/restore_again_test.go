@@ -525,6 +525,20 @@ func TestSetRestoreInProgressForgetsTheEndedResultBeforeItWrites(t *testing.T) {
 	assert.False(t, kept)
 }
 
+func TestSetRestoreInProgressForgetsTheResultOfASiblingThatKeptItsContainer(t *testing.T) {
+	w, pod, _, _ := restartedWithFile(t, []string{"engine-0", "engine-1"}, nil)
+	pod.Status.ContainerStatuses[0] = runningContainerStatus("engine-0", "engine-0-first")
+	require.NoError(t, w.clientset.(*fake.Clientset).Tracker().Update(corev1.SchemeGroupVersion.WithResource("pods"), pod, pod.Namespace))
+	key := restoreContainerKey(pod.UID, "engine-0")
+	w.finishedRestoreDestinations.Store(key, restoreResult{destination: "engine-0", state: restoreResultSucceeded, containerID: "engine-0-first"})
+
+	require.NoError(t, w.setRestoreInProgress(context.Background(), pod))
+
+	assert.Contains(t, string(lastPodStatusApply(t, w).GetPatch()), "container(s) engine-1 started after the restore ended")
+	_, kept := w.finishedRestoreDestinations.Load(key)
+	assert.False(t, kept, "the next pass repeats the postRestore action of engine-0")
+}
+
 func TestSetRestoreInProgressRestoresAgainAContainerWhoseFileCannotBeChecked(t *testing.T) {
 	w, pod, ended, files := restartedWithFile(t, []string{"main"}, []string{"main"})
 	files.err = errors.New("the runtime is unavailable")
