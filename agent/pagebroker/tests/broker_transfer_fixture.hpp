@@ -87,6 +87,13 @@ class InterruptingEngine : public TransferEngine {
   Callback callback_;
 };
 
+// Overrides queries for one cache path on this thread. Other paths use statvfs.
+class ScopedStatvfsHook {
+ public:
+  ScopedStatvfsHook(Path path, uintmax_t available, int error = 0);
+  ~ScopedStatvfsHook();
+};
+
 // Installs the current thread's directory-creation callback for this scope.
 class ScopedMkdirHook {
  public:

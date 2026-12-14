@@ -298,7 +298,7 @@ message Failure
     // The fixed deadline passed while PageBroker still remembers the transaction; no new storage operations
     // start. Unknown or reaped transactions return TRANSACTION_NOT_FOUND.
     TRANSACTION_EXPIRED = 27;
-    NODE_CACHE_SIZE_LIMIT = 28; // The copy does not fit under the cache limit or on disk.
+    NODE_CACHE_SIZE_LIMIT = 28; // The copy does not fit under the policy cache size limit.
   }
   optional Code code = 1;
   optional string message = 2; // Storage-extension codes: at most 1024 UTF-8 bytes, no credentials or SDK bodies.
