@@ -9,7 +9,9 @@ you have a Ready `PodSnapshot` with a name. You use that name in
 - Run the commands from [Choose Your Recipe](README.md#choose-your-recipe) in the
   same terminal. The commands on this page use the values they set.
 - Prepare the workload on the page for your framework
-  ([vLLM](supported-frameworks/vllm.md), [SGLang](supported-frameworks/sglang.md),
+  ([vLLM](supported-frameworks/vllm.md),
+  [vLLM with ModelExpress](supported-frameworks/vllm-modelexpress.md),
+  [SGLang](supported-frameworks/sglang.md),
   [TensorRT-LLM](supported-frameworks/tensorrt-llm.md), or
   [Triton](supported-frameworks/triton.md)). What you need from it depends on
   the method you choose.
