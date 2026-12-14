@@ -19,7 +19,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -50,6 +49,7 @@ func makeSnapshotReconciler(s *runtime.Scheme, objs ...client.Object) *PodSnapsh
 func makeSnapshotReconcilerWithInterceptor(s *runtime.Scheme, funcs interceptor.Funcs, objs ...client.Object) *PodSnapshotReconciler {
 	testClient := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).
 		WithIndex(&snapshotv1alpha1.PodSnapshot{}, podSnapshotSourcePodNameField, podSnapshotSourcePodIndexValues).
+		WithIndex(&snapshotv1alpha1.PodSnapshot{}, podSnapshotBoundContentField, podSnapshotBoundContentIndexValues).
 		WithStatusSubresource(&snapshotv1alpha1.PodSnapshot{}, &snapshotv1alpha1.PodSnapshotContent{}).
 		WithInterceptorFuncs(funcs).Build()
 	return &PodSnapshotReconciler{
@@ -1359,34 +1359,6 @@ func TestSnapshotReconciler_CascadeDelete(t *testing.T) {
 	} else {
 		assert.True(t, apierrors.IsNotFound(err))
 	}
-}
-
-func TestSnapshotContentToSnapshot_UnwrapsTombstone(t *testing.T) {
-	content := &snapshotv1alpha1.PodSnapshotContent{
-		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-abc123"},
-		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "podsnapshot-abc123"},
-		},
-	}
-
-	direct := podSnapshotContentToPodSnapshot(context.Background(), content)
-	require.Len(t, direct, 1)
-	assert.Equal(t, "podsnapshot-abc123", direct[0].Name)
-
-	tombstone := cache.DeletedFinalStateUnknown{Key: "podsnapshotcontent-abc123", Obj: content}
-	ref, err := podSnapshotRefFromContentObj(tombstone)
-	require.NoError(t, err)
-	assert.Equal(t, "podsnapshot-abc123", ref.Name)
-	assert.Equal(t, "inference", ref.Namespace)
-
-	// A non-PodSnapshotContent object is a malformed watch event, surfaced as an error.
-	_, err = podSnapshotRefFromContentObj(&corev1.Pod{})
-	require.Error(t, err)
-	assert.Empty(t, podSnapshotContentToPodSnapshot(context.Background(), &corev1.Pod{}))
-
-	// A content with an empty backref name (malformed/partial) maps to no requests.
-	emptyRef := &snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: "orphan"}}
-	assert.Empty(t, podSnapshotContentToPodSnapshot(context.Background(), emptyRef))
 }
 
 func TestSnapshotReconciler_EnsureFinalizerAddsThenProceeds(t *testing.T) {
