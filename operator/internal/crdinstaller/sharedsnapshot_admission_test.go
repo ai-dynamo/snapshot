@@ -92,6 +92,12 @@ func TestSharedSnapshotCreateAdmission(t *testing.T) {
 		{"no-source", sharedFromPodSnapshot, func(s *snapshotv1.SharedSnapshotSpec) {
 			s.Source.PodSnapshotRef = nil
 		}, "exactly one of podSnapshotRef and storage is required"},
+		{"pod-snapshot-namespace-is-not-a-label", sharedFromPodSnapshot, func(s *snapshotv1.SharedSnapshotSpec) {
+			s.Source.PodSnapshotRef.Namespace = "team.training"
+		}, "spec.source.podSnapshotRef.namespace"},
+		{"pod-snapshot-name-is-not-an-object-name", sharedFromPodSnapshot, func(s *snapshotv1.SharedSnapshotSpec) {
+			s.Source.PodSnapshotRef.Name = "Llama snapshot"
+		}, "spec.source.podSnapshotRef.name"},
 		{"containers-with-pod-snapshot", sharedFromPodSnapshot, func(s *snapshotv1.SharedSnapshotSpec) {
 			s.Containers = []snapshotv1.ContainerSnapshotConfig{{Name: "main"}}
 		}, "containers is allowed only with source.storage"},
@@ -122,6 +128,11 @@ func TestSharedSnapshotStatusAdmission(t *testing.T) {
 	cl := startPodGroupEnv(t)
 	shared := sharedFromStorage("status")
 	require.NoError(t, cl.Create(t.Context(), shared))
+
+	// An empty name would make the write-once rule keep the object without a
+	// content for good.
+	empty := client.RawPatch(types.MergePatchType, []byte(`{"status":{"contentName":""}}`))
+	requireAdmission(t, cl.Status().Patch(t.Context(), shared, empty), "status.contentName")
 
 	shared.Status.ContentName = "podsnapshotcontent-a"
 	shared.Status.Conditions = []metav1.Condition{{
@@ -200,6 +211,9 @@ func TestPodSnapshotSourceAdmission(t *testing.T) {
 			SnapshotStoreName: "team-a",
 		}, ""},
 		{"shared", snapshotv1.PodSnapshotSpec{Source: snapshotv1.PodSnapshotSource{SharedSnapshotRef: sharedRef}}, ""},
+		{"shared-name-is-not-an-object-name", snapshotv1.PodSnapshotSpec{Source: snapshotv1.PodSnapshotSource{
+			SharedSnapshotRef: &snapshotv1.SharedSnapshotReference{Name: "Llama stable"},
+		}}, "spec.source.sharedSnapshotRef.name"},
 		{"both", snapshotv1.PodSnapshotSpec{
 			Source: snapshotv1.PodSnapshotSource{PodRef: podRef, SharedSnapshotRef: sharedRef},
 		}, "exactly one of podRef and sharedSnapshotRef is required"},
