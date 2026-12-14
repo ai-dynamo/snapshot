@@ -855,29 +855,17 @@ Broker::DeleteNodeCacheCopy(const Request& request)
   std::shared_lock maintenance_lock(node_cache_maintenance_mutex_);
   // Validate the parent without following links, even when the copy is absent.
   (void)NodeCacheDirectoryExists(artifacts_root);
-  {
-    std::lock_guard readers_lock(node_cache_readers_->mutex);
-    auto& entry = node_cache_readers_->entries[uid];
-    if (entry.readers > 0)
-      return Fail(request, Failure::NODE_CACHE_COPY_IN_USE, "a restore is using the node cache copy");
-    if (entry.removal == NodeCacheReaders::Removal::Active)
-      return Fail(request, Failure::UNAVAILABLE, "node cache copy removal is in progress");
-    entry.removal = NodeCacheReaders::Removal::Active;
-  }
+  node_cache_readers_->BeginRemoval(uid);
   try {
     // Keep the UID claimed while doing recursive I/O, without holding the
     // reader mutex. A retry can finish a partially removed tree at this path.
     filesystem_storage::RemoveStaging(copy);
   }
   catch (...) {
-    std::lock_guard readers_lock(node_cache_readers_->mutex);
-    node_cache_readers_->entries.at(uid).removal = NodeCacheReaders::Removal::Retryable;
+    node_cache_readers_->RemovalFailed(uid);
     throw;
   }
-  {
-    std::lock_guard readers_lock(node_cache_readers_->mutex);
-    node_cache_readers_->entries.erase(uid);
-  }
+  node_cache_readers_->RemovalComplete(uid);
   return response;
 }
 
@@ -1133,10 +1121,7 @@ Broker::Commit(const Request& request)
     try {
       EnsureNodeCacheDirectory(fill->final_directory().parent_path());
       transaction->cancellation().ThrowIfCancelled();
-      std::lock_guard readers_lock(node_cache_readers_->mutex);
-      const auto entry = node_cache_readers_->entries.find(fill->final_directory().filename().string());
-      if (entry != node_cache_readers_->entries.end() && entry->second.removal != NodeCacheReaders::Removal::None)
-        return Fail(request, Failure::UNAVAILABLE, "node cache copy removal has not finished");
+      auto publication_lock = node_cache_readers_->LockForPublication(fill->final_directory().filename().string());
       transaction->cancellation().ThrowIfCancelled();
       transaction->RenameStaging(fill->fill_directory(), fill->final_directory());
     }

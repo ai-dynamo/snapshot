@@ -90,7 +90,8 @@ class Transaction {
   // Renames an owned directory and drops ownership of its former name.
   void RenameStaging(const Path& directory, const Path& destination);
 
-  // The kind is fixed before the fill enters the registry of live fills.
+  // Mark the fill under the maintenance lock so cleanup can
+  // identify it before staging starts.
   void MarkNodeCacheFill() { node_cache_fill_.store(true); }
   bool is_node_cache_fill() const { return node_cache_fill_.load(); }
 
