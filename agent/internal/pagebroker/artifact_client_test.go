@@ -233,6 +233,10 @@ func TestNodeCacheFailuresRemainTyped(t *testing.T) {
 		{Failure_NODE_CACHE_COPY_IN_USE, func(c Client, ctx context.Context) error {
 			return c.DeleteNodeCacheCopy(ctx, "tx", "content-1")
 		}},
+		{Failure_INSUFFICIENT_STORAGE, func(c Client, ctx context.Context) error {
+			_, err := c.FillNodeCache(ctx, "tx", "content-1", []*NodeCacheSource{{ContainerName: "main", Artifact: testPublication()}}, 0, 0)
+			return err
+		}},
 		{Failure_NODE_CACHE_SIZE_LIMIT, func(c Client, ctx context.Context) error {
 			sources := []*NodeCacheSource{{ContainerName: "main", Artifact: testPublication()}}
 			_, err := c.FillNodeCache(ctx, "tx", "content-1", sources, 0, 0)
@@ -692,21 +696,6 @@ func TestGPUArtifactCheckpointIsDirectOnlyInAFilesystemStore(t *testing.T) {
 			}
 			if got := imageDirectoryOf(response); got != directory {
 				t.Fatalf("image directory = %q, want %q", got, directory)
-			}
-		})
-	}
-}
-
-func TestFillNodeCacheFailuresRemainTyped(t *testing.T) {
-	for _, code := range []Failure_Code{Failure_NODE_CACHE_SIZE_LIMIT, Failure_INSUFFICIENT_STORAGE} {
-		t.Run(code.String(), func(t *testing.T) {
-			broker := artifactTestServer(t, func(connection net.Conn, request *Request) error {
-				return sendResponse(connection, replyFor(request, &Response_Failure{Failure: &Failure{Code: code.Enum()}}))
-			})
-			_, err := broker.FillNodeCache(t.Context(), "fill", "uid", []*NodeCacheSource{{ContainerName: "main"}}, 12, time.Minute)
-			var failure *FailureError
-			if !errors.As(err, &failure) || failure.Code() != code {
-				t.Fatalf("FillNodeCache lost failure code %v: %v", code, err)
 			}
 		})
 	}

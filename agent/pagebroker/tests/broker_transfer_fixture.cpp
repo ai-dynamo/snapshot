@@ -15,6 +15,7 @@ namespace {
 // Interrupt transaction directory creation without changing production code. Each
 // worker owns its hook; unrelated filesystem operations remain unchanged.
 thread_local std::function<void(const char*)> mkdir_hook;
+thread_local std::function<void(const snapshot::pagebroker::Path&)> remove_staging_hook;
 struct StatvfsOverride {
   snapshot::pagebroker::Path path;
   uintmax_t available;
@@ -47,12 +48,29 @@ extern "C" int __wrap_statvfs(const char* path, struct statvfs* result)
   return 0;
 }
 
+// Symbol read from broker.o with nm; only the unit test binary wraps this call.
+extern "C" void __real__ZN8snapshot10pagebroker18filesystem_storage13RemoveStagingERKNSt10filesystem7__cxx114pathE(
+    const snapshot::pagebroker::Path&);
+extern "C" void __wrap__ZN8snapshot10pagebroker18filesystem_storage13RemoveStagingERKNSt10filesystem7__cxx114pathE(
+    const snapshot::pagebroker::Path& path)
+{
+  if (remove_staging_hook)
+    remove_staging_hook(path);
+  __real__ZN8snapshot10pagebroker18filesystem_storage13RemoveStagingERKNSt10filesystem7__cxx114pathE(path);
+}
+
 namespace snapshot::pagebroker::test {
 ScopedStatvfsHook::ScopedStatvfsHook(Path path, uintmax_t available, int error)
 {
   statvfs_override = StatvfsOverride{std::move(path), available, error};
 }
 ScopedStatvfsHook::~ScopedStatvfsHook() { statvfs_override.reset(); }
+
+ScopedRemoveStagingHook::ScopedRemoveStagingHook(std::function<void(const Path&)> hook)
+{
+  remove_staging_hook = std::move(hook);
+}
+ScopedRemoveStagingHook::~ScopedRemoveStagingHook() { remove_staging_hook = {}; }
 
 ScopedMkdirHook::ScopedMkdirHook(std::function<void(const char*)> hook)
 {

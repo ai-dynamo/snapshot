@@ -31,9 +31,8 @@ namespace {
 
 constexpr char kRestoreStagingDirectory[] = "restore";
 constexpr char kCheckpointStagingDirectory[] = "checkpoint";
-// Holds fills in progress and copies that a delete detached.
+// Holds fills in progress and temporary entries awaiting cleanup.
 constexpr char kNodeCacheFillDirectory[] = ".fill";
-constexpr char kNodeCacheDeletedSuffix[] = ".deleted";
 
 constexpr auto kGpuAbortTimeout = std::chrono::seconds{30};
 constexpr auto kTerminalTransactionRetention = std::chrono::hours(1);
@@ -851,29 +850,32 @@ Broker::DeleteNodeCacheCopy(const Request& request)
   response.mutable_delete_node_cache_copy_complete();
   const Path artifacts_root = node_cache_root_ / kArtifactsDirectory;
   const Path copy = artifacts_root / uid;
-  const Path fill_root = node_cache_root_ / kNodeCacheFillDirectory;
-  const Path deleted_copy = fill_root / (uid + "." + request.transaction_id() + kNodeCacheDeletedSuffix);
   std::shared_lock maintenance_lock(node_cache_maintenance_mutex_);
-  if (!NodeCacheDirectoryExists(artifacts_root) || !fs::exists(fs::symlink_status(copy)))
-    return response;
-  EnsureNodeCacheDirectory(fill_root);
+  // Validate the parent without following links, even when the copy is absent.
+  (void)NodeCacheDirectoryExists(artifacts_root);
   {
-    // A new reader takes this mutex, so only the check and the rename run under it.
     std::lock_guard readers_lock(node_cache_readers_->mutex);
-    if (node_cache_readers_->counts.contains(uid))
+    auto& entry = node_cache_readers_->entries[uid];
+    if (entry.readers > 0)
       return Fail(request, Failure::NODE_CACHE_COPY_IN_USE, "a restore is using the node cache copy");
-    try {
-      filesystem_storage::RenameNoReplace(copy, deleted_copy);
-    }
-    catch (const std::system_error& error) {
-      // Another delete detached the copy after the check above.
-      if (error.code() != std::errc::no_such_file_or_directory)
-        throw;
-      return response;
-    }
+    if (entry.removal == NodeCacheReaders::Removal::Active)
+      return Fail(request, Failure::UNAVAILABLE, "node cache copy removal is in progress");
+    entry.removal = NodeCacheReaders::Removal::Active;
   }
-  // A crash or failed removal leaves the detached copy for the cleanup sweep.
-  filesystem_storage::RemoveStaging(deleted_copy);
+  try {
+    // Keep the UID claimed while doing recursive I/O, without holding the
+    // reader mutex. A retry can finish a partially removed tree at this path.
+    filesystem_storage::RemoveStaging(copy);
+  }
+  catch (...) {
+    std::lock_guard readers_lock(node_cache_readers_->mutex);
+    node_cache_readers_->entries.at(uid).removal = NodeCacheReaders::Removal::Retryable;
+    throw;
+  }
+  {
+    std::lock_guard readers_lock(node_cache_readers_->mutex);
+    node_cache_readers_->entries.erase(uid);
+  }
   return response;
 }
 
@@ -1128,6 +1130,11 @@ Broker::Commit(const Request& request)
     // also lose the rename, which leaves the copy under the fill directory.
     try {
       EnsureNodeCacheDirectory(fill->final_directory().parent_path());
+      transaction->cancellation().ThrowIfCancelled();
+      std::lock_guard readers_lock(node_cache_readers_->mutex);
+      const auto entry = node_cache_readers_->entries.find(fill->final_directory().filename().string());
+      if (entry != node_cache_readers_->entries.end() && entry->second.removal != NodeCacheReaders::Removal::None)
+        return Fail(request, Failure::UNAVAILABLE, "node cache copy removal has not finished");
       transaction->cancellation().ThrowIfCancelled();
       transaction->RenameStaging(fill->fill_directory(), fill->final_directory());
     }

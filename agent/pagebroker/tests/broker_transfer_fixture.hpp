@@ -94,6 +94,13 @@ class ScopedStatvfsHook {
   ~ScopedStatvfsHook();
 };
 
+// Intercepts cleanup on this thread. The hook may fail or pause before removal.
+class ScopedRemoveStagingHook {
+ public:
+  explicit ScopedRemoveStagingHook(std::function<void(const Path&)> hook);
+  ~ScopedRemoveStagingHook();
+};
+
 // Installs the current thread's directory-creation callback for this scope.
 class ScopedMkdirHook {
  public:

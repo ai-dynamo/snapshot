@@ -1548,8 +1548,9 @@ func (x *FillNodeCacheComplete) GetSizeBytes() uint64 {
 	return 0
 }
 
-// Removes a published copy. An absent copy is already deleted. The transaction
-// ID only names a temporary directory: PageBroker keeps no transaction.
+// Removes a published copy in place. An absent copy is already deleted. Retry
+// Delete after a partial removal before reading or publishing the same UID.
+// Request and transaction IDs are required, but PageBroker keeps no transaction.
 type DeleteNodeCacheCopyRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ContentUid    string                 `protobuf:"bytes,1,opt,name=content_uid,json=contentUid,proto3" json:"content_uid,omitempty"`

@@ -4,6 +4,8 @@
 #include "tests/broker_transfer_fixture.hpp"
 
 #include <future>
+#include <system_error>
+#include <vector>
 #include <stop_token>
 
 namespace snapshot::pagebroker {
@@ -70,6 +72,16 @@ class BrokerNodeCacheDeleteTest : public BrokerTransferTest {
     return request;
   }
 
+  bool IsCopyRemoval(const Path& path) const
+  {
+    return path == copy_ || path == fills_ / "content-uid.delete.deleted";
+  }
+
+  void ExpectNoDetachedCopies() const
+  {
+    EXPECT_TRUE(!fs::exists(fills_) || fs::is_empty(fills_));
+  }
+
   const Path cache_ = root_.path() / "cache";
   const Path fills_ = cache_ / ".fill";
   const Path copy_ = cache_ / "artifacts/content-uid";
@@ -91,7 +103,7 @@ TEST_F(BrokerNodeCacheDeleteTest, DeletingACopyRemovesItAndItsTemporaryDirectory
 
   EXPECT_TRUE(deleted.has_delete_node_cache_copy_complete()) << deleted.DebugString();
   EXPECT_FALSE(fs::exists(copy_));
-  EXPECT_TRUE(fs::is_empty(fills_));
+  ExpectNoDetachedCopies();
   EXPECT_TRUE(broker_.HandleRequest(request).has_delete_node_cache_copy_complete());
 }
 
@@ -164,7 +176,7 @@ TEST_F(BrokerNodeCacheDeleteTest, DeleteDoesNotFollowLinksInTheCopy)
   EXPECT_TRUE(deleted.has_delete_node_cache_copy_complete()) << deleted.DebugString();
   EXPECT_FALSE(fs::exists(copy_));
   EXPECT_EQ(fs::file_size(outside), 4u);
-  EXPECT_TRUE(fs::is_empty(fills_));
+  ExpectNoDetachedCopies();
 }
 
 TEST_F(BrokerNodeCacheDeleteTest, RefusesUnsafeContentUIDs)
@@ -188,7 +200,7 @@ TEST_F(BrokerNodeCacheDeleteTest, CleanRemovesStagedAndLeftoverFillsButKeepsPubl
 
   const auto cleaned = broker_.HandleRequest(Clean());
   EXPECT_TRUE(cleaned.has_clean_node_cache_fills_complete()) << cleaned.DebugString();
-  EXPECT_TRUE(fs::is_empty(fills_));
+  ExpectNoDetachedCopies();
   EXPECT_TRUE(fs::is_regular_file(container_ / "image"));
 
   fill.mutable_commit();
@@ -247,7 +259,7 @@ TEST_F(BrokerNodeCacheDeleteTest, CleanCancelsAnActiveFillBeforeSweeping)
   EXPECT_EQ(rejected.failure().code(), Failure::UNAVAILABLE);
   EXPECT_EQ(interrupted.failure().code(), Failure::UNAVAILABLE) << interrupted.DebugString();
   EXPECT_TRUE(cleaned.has_clean_node_cache_fills_complete()) << cleaned.DebugString();
-  EXPECT_TRUE(fs::is_empty(fills_));
+  ExpectNoDetachedCopies();
   EXPECT_FALSE(fs::exists(cache_ / "artifacts/fill-uid"));
 }
 
@@ -258,3 +270,176 @@ TEST_F(BrokerNodeCacheDeleteTest, CleanSucceedsAndDeleteFailsWithoutANodeCacheRo
   EXPECT_EQ(without_cache.HandleRequest(Delete()).failure().code(), Failure::INVALID_REQUEST);
 }
 }  // namespace snapshot::pagebroker
+
+namespace snapshot::pagebroker {
+TEST_F(BrokerNodeCacheDeleteTest, FailedRemovalRetriesWithTheSameOrANewTransaction)
+{
+  for (const bool new_transaction : {false, true}) {
+    SCOPED_TRACE(new_transaction ? "new transaction" : "same transaction");
+    CreateCopy();
+    bool failed = false;
+    {
+      test::ScopedRemoveStagingHook hook([&](const Path& path) {
+        if (!IsCopyRemoval(path))
+          return;
+        fs::remove(path / "containers/main/image");
+        failed = true;
+        throw fs::filesystem_error("injected partial removal", path, std::make_error_code(std::errc::io_error));
+      });
+      EXPECT_EQ(broker_.HandleRequest(Delete()).failure().code(), Failure::STORAGE_ERROR);
+    }
+    ASSERT_TRUE(failed);
+    EXPECT_EQ(broker_.HandleRequest(OpenCopy("direct-after-failure")).failure().code(), Failure::UNAVAILABLE);
+    EXPECT_EQ(broker_.HandleRequest(OpenCopy("staged-after-failure", false)).failure().code(), Failure::UNAVAILABLE);
+    auto retry = Delete();
+    if (new_transaction)
+      retry.set_transaction_id("retry-delete");
+    EXPECT_TRUE(broker_.HandleRequest(retry).has_delete_node_cache_copy_complete());
+    EXPECT_FALSE(fs::exists(copy_));
+    ExpectNoDetachedCopies();
+    EXPECT_TRUE(broker_.HandleRequest(Delete()).has_delete_node_cache_copy_complete());
+  }
+}
+
+TEST_F(BrokerNodeCacheDeleteTest, RemovingACopyBlocksItsReadersAndOtherDeletesOnly)
+{
+  CreateCopy();
+  const auto unrelated_path = cache_ / "artifacts/other-uid/containers/main";
+  fs::create_directories(unrelated_path);
+  std::ofstream(unrelated_path / "image") << "other";
+  std::promise<void> entered, release;
+  auto started = entered.get_future();
+  auto released = release.get_future();
+  auto deleting = std::async(std::launch::async, [&] {
+    test::ScopedRemoveStagingHook hook([&](const Path& path) {
+      if (IsCopyRemoval(path)) {
+        entered.set_value();
+        released.wait();
+      }
+    });
+    return broker_.HandleRequest(Delete());
+  });
+  if (started.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
+    release.set_value();
+    ADD_FAILURE() << "delete did not reach cleanup: " << deleting.get().DebugString();
+    return;
+  }
+  // Run competing requests asynchronously: a lock held across cleanup must
+  // fail the bounded wait, rather than deadlock the test.
+  auto competing = std::async(std::launch::async, [&] {
+    const auto second = broker_.HandleRequest(Delete());
+    const auto direct = broker_.HandleRequest(OpenCopy("direct-during-delete"));
+    const auto staged = broker_.HandleRequest(OpenCopy("staged-during-delete", false));
+    auto other = OpenCopy("unrelated");
+    other.mutable_direct_restore()->mutable_source()->mutable_filesystem()->set_directory(unrelated_path.string());
+    const auto unrelated = broker_.HandleRequest(other);
+    other.mutable_commit();
+    const auto committed = broker_.HandleRequest(other);
+    return std::vector<Response>{second, direct, staged, unrelated, committed};
+  });
+  const auto responsive = competing.wait_for(std::chrono::seconds(3));
+  release.set_value();
+  const auto deleted = deleting.get();
+  const auto results = competing.get();
+  ASSERT_EQ(responsive, std::future_status::ready);
+  ASSERT_TRUE(deleted.has_delete_node_cache_copy_complete()) << deleted.DebugString();
+  for (size_t i = 0; i < 3; ++i)
+    EXPECT_EQ(results[i].failure().code(), Failure::UNAVAILABLE) << results[i].DebugString();
+  EXPECT_TRUE(results[3].has_direct_restore_ready()) << results[3].DebugString();
+  EXPECT_TRUE(results[4].has_commit_complete());
+  EXPECT_FALSE(fs::exists(copy_));
+}
+
+TEST_F(BrokerNodeCacheDeleteTest, FillCommitWaitsForRemovalOfTheSameUID)
+{
+  auto fill = Fill("replacement");
+  fill.mutable_fill_node_cache()->set_content_uid("content-uid");
+  ASSERT_TRUE(broker_.HandleRequest(fill).has_fill_node_cache_complete());
+  CreateCopy();
+  std::promise<void> entered, release;
+  auto started = entered.get_future();
+  auto released = release.get_future();
+  auto deleting = std::async(std::launch::async, [&] {
+    test::ScopedRemoveStagingHook hook([&](const Path& path) {
+      if (IsCopyRemoval(path)) {
+        entered.set_value();
+        released.wait();
+      }
+    });
+    return broker_.HandleRequest(Delete());
+  });
+  if (started.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
+    release.set_value();
+    ADD_FAILURE() << "delete did not reach cleanup: " << deleting.get().DebugString();
+    return;
+  }
+  fill.mutable_commit();
+  auto committing = std::async(std::launch::async, [&] { return broker_.HandleRequest(fill); });
+  const auto responsive = committing.wait_for(std::chrono::seconds(3));
+  release.set_value();
+  const auto first_commit = committing.get();
+  const auto deleted = deleting.get();
+  ASSERT_EQ(responsive, std::future_status::ready);
+  EXPECT_EQ(first_commit.failure().code(), Failure::UNAVAILABLE) << first_commit.DebugString();
+  ASSERT_TRUE(deleted.has_delete_node_cache_copy_complete());
+  ASSERT_TRUE(broker_.HandleRequest(fill).has_commit_complete());
+  const auto reader = OpenCopy("replacement-reader");
+  EXPECT_TRUE(broker_.HandleRequest(reader).has_direct_restore_ready());
+  EXPECT_TRUE(fs::is_regular_file(container_ / "manifest.yaml"));
+}
+
+TEST_F(BrokerNodeCacheDeleteTest, RestartCanFinishPartialRemovalAndRetryALostReply)
+{
+  CreateCopy();
+  {
+    test::ScopedRemoveStagingHook hook([&](const Path& path) {
+      if (!IsCopyRemoval(path))
+        return;
+      fs::remove(path / "containers/main/image");
+      throw fs::filesystem_error("injected partial removal", path, std::make_error_code(std::errc::io_error));
+    });
+    EXPECT_EQ(broker_.HandleRequest(Delete()).failure().code(), Failure::STORAGE_ERROR);
+  }
+  Broker restarted(staging_ / "restarted", storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, cache_);
+  EXPECT_TRUE(restarted.HandleRequest(Delete()).has_delete_node_cache_copy_complete());
+  EXPECT_FALSE(fs::exists(copy_));
+  ExpectNoDetachedCopies();
+  // Ignore the first successful reply, then retry the same request.
+  EXPECT_TRUE(restarted.HandleRequest(Delete()).has_delete_node_cache_copy_complete());
+}
+}
+
+namespace snapshot::pagebroker {
+
+TEST_F(BrokerNodeCacheDeleteTest, FailedRemovalBlocksPublicationEvenAfterClean)
+{
+  auto fill = Fill("replacement-after-failure");
+  fill.mutable_fill_node_cache()->set_content_uid("content-uid");
+  ASSERT_TRUE(broker_.HandleRequest(fill).has_fill_node_cache_complete());
+  CreateCopy();
+  {
+    test::ScopedRemoveStagingHook hook([&](const Path& path) {
+      if (!IsCopyRemoval(path))
+        return;
+      fs::remove(path / "containers/main/image");
+      throw fs::filesystem_error("injected partial removal", path, std::make_error_code(std::errc::io_error));
+    });
+    EXPECT_EQ(broker_.HandleRequest(Delete()).failure().code(), Failure::STORAGE_ERROR);
+  }
+  fill.mutable_commit();
+  EXPECT_EQ(broker_.HandleRequest(fill).failure().code(), Failure::UNAVAILABLE);
+  // Clean must not clear the failed removal claim. It does discard the staged
+  // replacement, so start another fill only after the removal is complete.
+  EXPECT_TRUE(broker_.HandleRequest(Clean()).has_clean_node_cache_fills_complete());
+  EXPECT_EQ(broker_.HandleRequest(OpenCopy("after-clean")).failure().code(), Failure::UNAVAILABLE);
+  EXPECT_TRUE(broker_.HandleRequest(Delete()).has_delete_node_cache_copy_complete());
+  ExpectNoDetachedCopies();
+  auto replacement = Fill("after-removal");
+  replacement.mutable_fill_node_cache()->set_content_uid("content-uid");
+  ASSERT_TRUE(broker_.HandleRequest(replacement).has_fill_node_cache_complete());
+  replacement.mutable_commit();
+  ASSERT_TRUE(broker_.HandleRequest(replacement).has_commit_complete());
+  EXPECT_TRUE(broker_.HandleRequest(OpenCopy("new-copy")).has_direct_restore_ready());
+}
+
+}

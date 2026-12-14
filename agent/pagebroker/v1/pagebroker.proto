@@ -172,8 +172,9 @@ message FillNodeCacheRequest
 }
 message FillNodeCacheComplete { uint64 size_bytes = 1; }
 
-// Removes a published copy. An absent copy is already deleted. The transaction
-// ID only names a temporary directory: PageBroker keeps no transaction.
+// Removes a published copy in place. An absent copy is already deleted. Retry
+// Delete after a partial removal before reading or publishing the same UID.
+// Request and transaction IDs are required, but PageBroker keeps no transaction.
 message DeleteNodeCacheCopyRequest { string content_uid = 1; }
 message DeleteNodeCacheCopyComplete {}
 

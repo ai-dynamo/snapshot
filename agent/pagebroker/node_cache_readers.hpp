@@ -9,12 +9,19 @@
 #include <unordered_map>
 #include <utility>
 
+#include "transfer/engine/transfer_engine.hpp"
+
 namespace snapshot::pagebroker {
-// Counts the restores that read each node cache copy, by content UID. A delete
-// checks the count and detaches the copy under the mutex that a new reader takes.
+// Coordinates readers, removal and publication by content UID. Failed removal
+// blocks new readers and publication until another Delete finishes cleanup.
 struct NodeCacheReaders {
+  enum class Removal { None, Active, Retryable };
+  struct Entry {
+    unsigned readers = 0;
+    Removal removal = Removal::None;
+  };
   std::mutex mutex;
-  std::unordered_map<std::string, unsigned> counts;
+  std::unordered_map<std::string, Entry> entries;
 };
 
 // Counts one reader of a copy for as long as the object lives.
@@ -24,15 +31,18 @@ class NodeCacheReader {
       : readers_(std::move(readers)), content_uid_(std::move(content_uid))
   {
     std::lock_guard lock(readers_->mutex);
-    ++readers_->counts[content_uid_];
+    auto& entry = readers_->entries[content_uid_];
+    if (entry.removal != NodeCacheReaders::Removal::None)
+      throw TransferError(Failure::UNAVAILABLE, "node cache copy removal has not finished");
+    ++entry.readers;
   }
 
   ~NodeCacheReader()
   {
     std::lock_guard lock(readers_->mutex);
-    const auto entry = readers_->counts.find(content_uid_);
-    if (--entry->second == 0)
-      readers_->counts.erase(entry);
+    const auto entry = readers_->entries.find(content_uid_);
+    if (--entry->second.readers == 0 && entry->second.removal == NodeCacheReaders::Removal::None)
+      readers_->entries.erase(entry);
   }
 
   NodeCacheReader(const NodeCacheReader&) = delete;
