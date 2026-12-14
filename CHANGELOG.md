@@ -34,6 +34,15 @@ commit-level history for each release is on its
 
 ### Added
 
+- With `rbac.create`, the chart creates a ValidatingAdmissionPolicy and its
+  binding, `<fullname>-agent-content-users`. The new
+  `status.boundPodSnapshots` of a `PodSnapshotContent` records which
+  `PodSnapshot` objects can restore from it, and only the operator writes it.
+  The policy refuses a status write from the agent's service account that
+  changes this list or `status.sharedSnapshots`. With `rbac.create: false`,
+  create an equal policy yourself. See
+  [Helm Values](docs/reference/helm-values.md).
+
 - The node agent emits a `LivenessProbeDuringCheckpoint` Warning event when
   the checkpointed container has a liveness probe. A probe that fails during
   the dump restarts the container and fails the checkpoint. See
