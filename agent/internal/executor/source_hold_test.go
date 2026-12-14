@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,25 +35,38 @@ import (
 const testSourceCgroup = "/sys/fs/cgroup/test-source"
 
 type sourceHoldStub struct {
-	steps      chan<- string
-	freezeErr  error
-	fixErr     error
+	steps     chan<- string
+	freezeErr error
+	fixErr    error
+	// sourceEnds closes once, through endSource, when the source ends.
 	sourceEnds chan struct{}
+	endOnce    sync.Once
 	lifted     chan struct{}
+	installed  atomic.Bool
 	hold       *fakeHold
 }
+
+// endSource lets the source end. Calling it again has no effect.
+func (s *sourceHoldStub) endSource() { s.endOnce.Do(func() { close(s.sourceEnds) }) }
 
 func stubSourceHold(t *testing.T, steps chan<- string) *sourceHoldStub {
 	t.Helper()
 	originalCheck, originalHold, originalEnded := checkSourceHoldFunc, installSourceHoldFunc, sourceEndedFunc
 	originalSuspend, originalValidate := suspendSelectedFunc, validateDumpedConnectionsFunc
 	originalCheckFreeze, originalFreeze, originalInventory := checkSourceFreezeFunc, freezeSourceFunc, inventorySourceFunc
+	stub := &sourceHoldStub{steps: steps, sourceEnds: make(chan struct{}), lifted: make(chan struct{})}
 	t.Cleanup(func() {
+		// A capture that installed the hold releases it once the source ends.
+		// End the source and wait for that release, so it does not outlive the
+		// test.
+		stub.endSource()
+		if stub.installed.Load() {
+			stub.awaitLift(t)
+		}
 		checkSourceHoldFunc, installSourceHoldFunc, sourceEndedFunc = originalCheck, originalHold, originalEnded
 		suspendSelectedFunc, validateDumpedConnectionsFunc = originalSuspend, originalValidate
 		checkSourceFreezeFunc, freezeSourceFunc, inventorySourceFunc = originalCheckFreeze, originalFreeze, originalInventory
 	})
-	stub := &sourceHoldStub{steps: steps, sourceEnds: make(chan struct{}), lifted: make(chan struct{})}
 	record := func(step string) {
 		if stub.steps != nil {
 			stub.steps <- step
@@ -82,6 +97,7 @@ func stubSourceHold(t *testing.T, steps chan<- string) *sourceHoldStub {
 		assert.Equal(t, testSourceCgroup, path)
 		assert.ElementsMatch(t, local, held)
 		record("hold")
+		stub.installed.Store(true)
 		return func() { _ = stub.hold.Lift() }, nil
 	}
 	suspendSelectedFunc = func(ctx context.Context, path string, rootPID int, selected []tcphold.OwnedSocket) error {
@@ -108,7 +124,7 @@ func (s *sourceHoldStub) assertHeldUntilTheSourceEnds(t *testing.T) {
 		t.Fatal("the hold was lifted while the source had not ended")
 	case <-time.After(peerDelay):
 	}
-	close(s.sourceEnds)
+	s.endSource()
 	s.awaitLift(t)
 }
 
