@@ -174,7 +174,8 @@ jobs:
           rc=0
           # Each test owns its Pods and snapshot roots. Keep GPU and shared
           # storage load bounded while overlapping independent waits.
-          uv run --locked --project e2e pytest "${tests[@]}" \
+          SNAPSHOT_E2E_REQUIRED_TESTS=test_successful_restore_recovers_cpu_gpu_and_fs_from_snapshot \
+            uv run --locked --project e2e pytest "${tests[@]}" \
             -m "not serial" -n 2 -vv --durations=20 \
             --junitxml="${RUNNER_TEMP}/gpu-e2e-junit.xml" || rc=$?
           # Operator restarts and the node-wide orphan sweep must run alone,

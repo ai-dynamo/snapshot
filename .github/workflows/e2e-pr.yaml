@@ -52,6 +52,7 @@ jobs:
         id: filter
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
+          predicate-quantifier: some-with-excludes
           filters: |
             e2e:
               - "agent/**"
@@ -82,6 +83,18 @@ jobs:
               - ".github/workflows/e2e-frameworks.yaml"
               # The framework workloads' programs and manifests.
               - "docs/using-snapshot/**"
+              # These Go tests run in the regular PR CI test job.
+              - "!agent/**/*_test.go"
+              - "!api/**/*_test.go"
+              - "!operator/**/*_test.go"
+              # These guides are prose. Keep runnable framework recipes selected.
+              - "!agent/cmd/cuda-checkpoint-helper/README.md"
+              - "!agent/pagebroker/MODEL_STREAMER.md"
+              - "!agent/pagebroker/S3.md"
+              - "!agent/pagebroker/transfer/s3/README.md"
+              - "!charts/snapshot/README.md"
+              - "!e2e/README.md"
+              - "!operator/cmd/snapshotctl/README.md"
 
   # The pull_request run of ci.yml checks the same commit, but this run cannot
   # wait on another workflow, and a commit failing lint or govulncheck must not
@@ -444,6 +457,7 @@ jobs:
           set -euo pipefail
           jq -e --arg e2e "${E2E}" '
             .changes.result == "success" and
+            ($e2e == "true" or $e2e == "false") and
             ([.check, .cpu, .cpu_stores, .images, .agent_bundle, .operator_test_hooks, .candidate, .gpu, .frameworks] | if $e2e == "true"
                then all(.result == "success")
                else all(.result == "skipped") end)

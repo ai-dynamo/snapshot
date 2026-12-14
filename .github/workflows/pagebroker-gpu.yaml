@@ -1,0 +1,221 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+
+name: PageBroker GPU tests
+
+# The copy-pr-bot mirror is the trust boundary for GPU jobs. Select paths
+# after the workflow starts so the verdict also reports on irrelevant changes.
+on:
+  push:
+    branches: ['pull-request/[0-9]+']
+
+permissions: {}
+
+concurrency:
+  group: pagebroker-gpu-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      pagebroker: ${{ steps.filter.outputs.pagebroker }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # On mirror pushes this compares with the default branch's merge-base,
+      # including changes from earlier pushes to the same PR.
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          predicate-quantifier: some-with-excludes
+          filters: |
+            pagebroker:
+              - 'agent/pagebroker/**'
+              - 'agent/Dockerfile'
+              - '.github/workflows/pagebroker-gpu.yaml'
+              # Keep these prose files in sync with the PR E2E exclusions.
+              - '!agent/pagebroker/MODEL_STREAMER.md'
+              - '!agent/pagebroker/S3.md'
+              - '!agent/pagebroker/transfer/s3/README.md'
+
+  build:
+    needs: changes
+    if: ${{ needs.changes.outputs.pagebroker == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.work
+          cache-dependency-path: |
+            **/go.sum
+            go.work.sum
+      - run: make check
+      - name: Build and package the hardware tests
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code HEAD -- agent/Dockerfile agent/pagebroker
+          docker build --target build -t pagebroker-gpu-tests agent/pagebroker
+          docker run --rm --network none -i pagebroker-gpu-tests bash -seuo pipefail > binaries.tar.gz <<'SH'
+          mkdir -p /tmp/payload/{bin,lib}
+          cp build/gpu-{checkpoint,transfer}-test /tmp/payload/bin/
+          cp -a /usr/local/lib/. /runtime-lib/. /tmp/payload/lib/
+          cp -a /usr/lib/x86_64-linux-gnu/libprotobuf.so.32* /tmp/payload/lib/
+          tar -czf - -C /tmp/payload .
+          SH
+          printf '%s\n' "$GITHUB_SHA" > revision
+          sed -n 's/^ARG AGENT_BASE_IMAGE=//p' agent/Dockerfile > image
+          sha256sum binaries.tar.gz revision image > SHA256SUMS
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pagebroker-gpu-inputs
+          path: |
+            binaries.tar.gz
+            revision
+            image
+            SHA256SUMS
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+  gpu:
+    needs: build
+    runs-on: prod-deploy-tester-v1
+    timeout-minutes: 20
+    env:
+      KUBE_CONTEXT: nv-prd-dgxc.teleport.sh-dynamo-nebius-2
+      TEST_NAMESPACE: dynamo-deploy-test
+      TEST_POD: snapshot-pagebroker-gpu-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: pagebroker-gpu-inputs
+      - name: Start the one-GPU test pod
+        shell: bash
+        run: |
+          sha256sum --check SHA256SUMS
+          test "$(cat revision)" = "$GITHUB_SHA"
+          image=$(cat image)
+          [[ "$image" =~ ^nvcr\.io/nvidia/[a-zA-Z0-9_./:-]+@sha256:[a-f0-9]{64}$ ]]
+          kubectl --context "$KUBE_CONTEXT" -n "$TEST_NAMESPACE" create -f - <<YAML
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: ${TEST_POD}
+          spec:
+            restartPolicy: Never
+            activeDeadlineSeconds: 900
+            terminationGracePeriodSeconds: 1
+            automountServiceAccountToken: false
+            runtimeClassName: nvidia
+            nodeSelector:
+              kubernetes.io/arch: amd64
+              nvidia.com/gpu.present: 'true'
+              nvidia.com/gpu.product: NVIDIA-H200
+            affinity:
+              nodeAffinity:
+                requiredDuringSchedulingIgnoredDuringExecution:
+                  nodeSelectorTerms:
+                  - matchExpressions:
+                    - key: nvidia.com/cuda.driver-version.major
+                      operator: Gt
+                      values: ['614']
+            tolerations:
+            - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+            - {key: dedicated, operator: Exists, effect: NoSchedule}
+            - {key: CriticalAddonsOnly, operator: Exists, effect: NoSchedule}
+            containers:
+            - name: tests
+              image: ${image}
+              command: [/bin/bash, -c, 'sleep 900']
+              workingDir: /work
+              securityContext:
+                # The CUDA driver checkpoints the test's child process.
+                capabilities: {add: [SYS_PTRACE]}
+                seccompProfile: {type: RuntimeDefault}
+              resources:
+                requests: {cpu: '2', memory: 4Gi, ephemeral-storage: 4Gi, nvidia.com/gpu: '1'}
+                limits: {cpu: '4', memory: 8Gi, ephemeral-storage: 8Gi, nvidia.com/gpu: '1'}
+              volumeMounts:
+              - {name: work, mountPath: /work}
+              - {name: shm, mountPath: /dev/shm}
+            volumes:
+            - {name: work, emptyDir: {}}
+            - {name: shm, emptyDir: {medium: Memory, sizeLimit: 2Gi}}
+          YAML
+          kubectl --context "$KUBE_CONTEXT" -n "$TEST_NAMESPACE" wait "pod/$TEST_POD" --for=condition=Ready --timeout=420s
+          kubectl --context "$KUBE_CONTEXT" -n "$TEST_NAMESPACE" exec -i "$TEST_POD" -- tar -xzf - -C /work < binaries.tar.gz
+
+      - name: Run both PageBroker test binaries
+        shell: bash
+        run: |
+          mkdir -p results
+          timeout 5m kubectl --context "$KUBE_CONTEXT" -n "$TEST_NAMESPACE" exec -i "$TEST_POD" -- bash --noprofile --norc -s <<'SH' 2>&1 | tee results/tests.log
+          set -euo pipefail
+          nvidia-smi --query-gpu=name,driver_version --format=csv
+          export LD_LIBRARY_PATH="/work/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export NIXL_PLUGIN_DIR=/work/lib/plugins
+          status=0
+          for suite in gpu-checkpoint-test gpu-transfer-test; do
+            time timeout 120 "bin/$suite" --gtest_output="json:/work/$suite.json" || status=1
+          done
+          exit "$status"
+          SH
+      - name: Collect results and remove the test pod
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          mkdir -p results
+          cp revision SHA256SUMS results/ 2>/dev/null || true
+          k() { kubectl --context "$KUBE_CONTEXT" -n "$TEST_NAMESPACE" --request-timeout=75s "$@"; }
+          k describe "pod/$TEST_POD" > results/pod.txt || true
+          trap 'k delete "pod/$TEST_POD" --ignore-not-found --timeout=60s || exit 1' EXIT
+          for suite in gpu-checkpoint-test gpu-transfer-test; do
+            k exec "$TEST_POD" -- cat "/work/$suite.json" > "results/$suite.json"
+          done
+          for required in gpu-checkpoint-test:RestoresAllocationThroughRealCustomStorage gpu-transfer-test:PoolRoundTripConcurrentFilesAndRecovery; do
+            jq -e --arg name "${required#*:}" '
+              select(.tests > 0 and .disabled == 0) |
+              [.testsuites[].testsuite[]] as $cases |
+              ($cases | any(.name == $name)) and
+              ($cases | all(.status == "RUN" and .result == "COMPLETED" and (.failures | not)))
+            ' "results/${required%:*}.json"
+          done
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ always() }}
+        with:
+          name: pagebroker-gpu-results-${{ github.run_attempt }}
+          path: results/
+          if-no-files-found: error
+          retention-days: 14
+
+  pagebroker-gpu:
+    name: PR PageBroker GPU
+    needs: [changes, build, gpu]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      CHANGES: ${{ needs.changes.result }}
+      RELEVANT: ${{ needs.changes.outputs.pagebroker }}
+      BUILD: ${{ needs.build.result }}
+      GPU: ${{ needs.gpu.result }}
+    steps:
+      - name: Require the hardware tests for PageBroker changes
+        run: |
+          case "$CHANGES:$RELEVANT:$BUILD:$GPU" in
+            success:true:success:success) echo 'PageBroker GPU tests passed.' ;;
+            success:false:skipped:skipped) echo 'PageBroker GPU tests do not apply.' ;;
+            *) echo "::error::PageBroker GPU verdict failed (changes=$CHANGES relevant=$RELEVANT build=$BUILD gpu=$GPU)"; exit 1 ;;
+          esac
