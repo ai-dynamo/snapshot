@@ -69,6 +69,31 @@ The workload, PageBroker, and the `agent` container must use the same version.
 
 ## Select a Newer User-Mode Driver
 
+On arm64, such as NVIDIA GB10 (DGX Spark), check the
+[driver-managed checkpoint requirement](../get-started/prerequisites.md#prerequisites-by-feature)
+even for a single GPU. If the workload loads an older `libcuda.so`, changing
+only the library for `cuda-checkpoint-helper` does not fix the checkpoint.
+
+For example, on a system that supports
+[CUDA forward compatibility](https://docs.nvidia.com/deploy/cuda-compatibility/latest/forward-compatibility.html),
+you can use `cuda-compat-13-2` for driver-managed checkpoints. If the package
+is in the workload image, a shell entrypoint can select it before it starts
+the workload. Pass the workload command and its arguments to this script.
+
+```sh
+#!/bin/sh
+set -eu
+compat=/usr/local/cuda-13.2/compat
+test -r "$compat/libcuda.so.1" || exit 1
+export LD_LIBRARY_PATH="$compat${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$@"
+```
+
+Use the same library directory for the other containers in the steps below.
+[Check the library](#check-the-library) in the restarted workload before you
+take a new checkpoint. GPU CustomStorage and multi-GPU workloads need a newer
+driver.
+
 On a compatible older kernel-mode driver, the `cuda-compat-13-4` package
 provides user-mode driver 615. It installs the libraries in
 `/usr/local/cuda-13.4/compat`. Installing the package alone does not select it.
