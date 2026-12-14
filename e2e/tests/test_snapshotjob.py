@@ -757,10 +757,10 @@ def test_snapshotjob_deadline_removed_pod_reclaims_non_target_artifacts(
     config: k8s.E2EConfig,
     run: snap.TestRun,
 ) -> None:
-    # FailureTarget starts Pod termination before Failed is published. Keep the
-    # non-target container alive in preStop long enough to observe a maintenance
-    # sweep, then remove its stopped Pod record. The paired terminal conditions
-    # must let a later sweep reclaim only this attempt's non-target artifacts.
+    # FailureTarget starts Pod termination before Failed is published. Hold the
+    # non-target container in preStop until maintenance is paused, then remove
+    # its stopped Pod record. The paired terminal conditions must let a later
+    # sweep reclaim only this attempt's non-target artifacts.
     try:
         name = run.snapshotjob_name
         store_mount = "/snapshot-store"
@@ -774,7 +774,7 @@ printf writer-proof > "$root/writer-e2e-marker"
 sleep infinity
 """,
         )
-        template["spec"]["terminationGracePeriodSeconds"] = 60
+        template["spec"]["terminationGracePeriodSeconds"] = 300
         template["spec"]["volumes"].append(
             {
                 "name": "snapshot-store",
@@ -791,7 +791,11 @@ sleep infinity
                     "command": [
                         "/bin/bash",
                         "-lc",
-                        "sleep 30",
+                        f"""set -euo pipefail
+root={store_mount}/${{SNAPSHOT_NON_TARGET_ARTIFACT_SUBDIR:?}}
+touch "$root/writer-prestop-entered"
+while [ ! -f "$root/writer-release" ]; do sleep 0.1; done
+""",
                     ]
                 }
             }
@@ -814,7 +818,37 @@ sleep infinity
         agent = snap.checkpoint_agent_pod(config, node)
         root = f"{snap.AGENT_CHECKPOINT_DIR}/non-target-artifacts/{uid}"
         marker = f"{root}/writer-e2e-marker"
+        prestop_entered_marker = f"{root}/writer-prestop-entered"
+        writer_release_marker = f"{root}/writer-release"
         canary_root = f"{snap.AGENT_CHECKPOINT_DIR}/non-target-artifacts/{uid}-canary"
+
+        def release_writer() -> None:
+            k8s.exec_command(
+                config.namespace,
+                agent,
+                f"touch {shlex.quote(writer_release_marker)}",
+                container=snap.AGENT_CONTAINER,
+            )
+
+        def source_stopped(*, allow_missing: bool = False) -> bool | None:
+            try:
+                pod = k8s.read_pod(config.namespace, source_name)
+            except ApiException as exc:
+                if exc.status == 404 and allow_missing:
+                    return True
+                if exc.status == 404:
+                    pytest.fail("source Pod disappeared before its stopped state was observed")
+                raise
+            if pod.status.phase not in {"Failed", "Succeeded"}:
+                return None
+            statuses = {s.name: s for s in pod.status.container_statuses or []}
+            if all(
+                statuses.get(container.name)
+                and statuses[container.name].state.terminated
+                for container in pod.spec.containers
+            ):
+                return True
+            return None
 
         def marker_exists() -> bool | None:
             output = k8s.exec_command(
@@ -839,6 +873,17 @@ sleep infinity
         )
         assert snap.condition(failed_job, "Failed")["reason"] == "DeadlineExceeded"
         assert snap.condition(failed_job, "Captured")["status"] == "True"
+
+        def prestop_entered() -> bool | None:
+            output = k8s.exec_command(
+                config.namespace,
+                agent,
+                f"test -f {shlex.quote(prestop_entered_marker)} && printf entered",
+                container=snap.AGENT_CONTAINER,
+            )
+            return True if output == "entered" else None
+
+        snap.wait_for("non-target writer preStop entry", prestop_entered, 120)
 
         def retention_sweep() -> bool | None:
             for operator in k8s.list_snapshot_pods(
@@ -885,26 +930,12 @@ sleep infinity
         operator_replicas = k8s.snapshot_operator_replicas(
             config.namespace, config.release
         )
+        writer_released = False
+
         try:
             k8s.scale_snapshot_operator(config.namespace, config.release, 0)
-
-            def source_stopped() -> bool | None:
-                try:
-                    pod = k8s.read_pod(config.namespace, source_name)
-                except ApiException as exc:
-                    if exc.status == 404:
-                        pytest.fail("source Pod disappeared before its stopped state was observed")
-                    raise
-                if pod.status.phase not in {"Failed", "Succeeded"}:
-                    return None
-                statuses = {s.name: s for s in pod.status.container_statuses or []}
-                if all(
-                    statuses.get(container.name)
-                    and statuses[container.name].state.terminated
-                    for container in pod.spec.containers
-                ):
-                    return True
-                return None
+            release_writer()
+            writer_released = True
 
             snap.wait_for("source Pod container termination", source_stopped, 120)
             snap.wait_for("terminal source Job evidence", source_job_proves_termination, 120)
@@ -914,9 +945,13 @@ sleep infinity
                 "the non-target artifact must still exist after the Pod record is removed"
             )
         finally:
-            k8s.scale_snapshot_operator(
-                config.namespace, config.release, operator_replicas
-            )
+            try:
+                if not writer_released:
+                    release_writer()
+            finally:
+                k8s.scale_snapshot_operator(
+                    config.namespace, config.release, operator_replicas
+                )
 
         content_uid = snap.bound_content_uid(config, failed_job["status"]["podSnapshotName"])
         assert content_uid, "captured SnapshotJob must retain its PodSnapshotContent"
@@ -952,6 +987,17 @@ sleep infinity
                 container=snap.AGENT_CONTAINER,
             )
     except Exception:
+        if "release_writer" in locals():
+            try:
+                release_writer()
+                if "source_stopped" in locals():
+                    snap.wait_for(
+                        "source Pod termination during cleanup",
+                        lambda: source_stopped(allow_missing=True),
+                        30,
+                    )
+            except Exception:
+                pass
         if all(key in locals() for key in ("agent", "root", "canary_root")):
             k8s.exec_command(
                 config.namespace,
