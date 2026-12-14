@@ -23,6 +23,7 @@ from snapshot_e2e import k8s
 from snapshot_e2e.frameworks import API_PORT
 from snapshot_e2e.frameworks import CONTAINER
 from snapshot_e2e.frameworks import REQUEST_TIMEOUT_SECONDS
+from snapshot_e2e.frameworks import InferenceAPI
 
 # Short answers fit the guide APIs' existing generation limits.
 _CHAT_CHECKS = {
@@ -87,16 +88,16 @@ def verify_chat_answers(
     pod: str,
     prompts: dict[str, str],
     *,
-    api: str = "generate",
+    api: InferenceAPI = InferenceAPI.GENERATE,
     model: str | None = None,
 ) -> dict[str, str]:
     """Check whole answers, allowing case, whitespace and surrounding punctuation.
 
-    `api` is the FrameworkSpec's inference_api; "openai" needs the served model.
+    `api` is the FrameworkSpec's inference_api; OPENAI needs the served model.
     """
     answers = {}
     for name, (_, expected) in _CHAT_CHECKS.items():
-        if api == "openai":
+        if api is InferenceAPI.OPENAI:
             answer = request_completion(namespace, pod, prompts[name], model=model)
         else:
             answer = request_generate(namespace, pod, prompts[name])

@@ -5,6 +5,7 @@
 
 import pytest
 
+from snapshot_e2e import frameworks
 from snapshot_e2e import inference
 
 
@@ -29,7 +30,9 @@ def test_semantic_answers_ask_a_stock_server_for_completions(
         inference, "request_generate", lambda *args: pytest.fail("a stock server has no /generate")
     )
     prompts = {key: key for key in answers}
-    assert inference.verify_chat_answers("ns", "pod", prompts, api="openai", model="m") == answers
+    assert inference.verify_chat_answers(
+        "ns", "pod", prompts, api=frameworks.InferenceAPI.OPENAI, model="m"
+    ) == answers
     assert models == ["m"] * len(answers)
 
 
