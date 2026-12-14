@@ -301,8 +301,7 @@ commit-level history for each release is on its
   containerd 2.2 or newer. On a node without it, the agent restores without the
   proxy, as before, and restore Pods need an inert command there. Restore Pods
   on nodes with the proxy keep the source's command, which never
-  runs, and are expected to use `restartPolicy: Never`: a restored container
-  that starts again ends in `CrashLoopBackOff`. The agent mounts the runtime's
+  runs. The agent mounts the runtime's
   NRI socket directory, `/var/run/nri`, and the new chart value
   `daemonset.nriHostNamespace` limits it to one host namespace, for clusters
   that share nodes, such as vCluster tenants: each installation sets its own.

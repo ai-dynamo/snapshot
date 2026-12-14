@@ -193,9 +193,10 @@ the longest restore you expect.
 ## Restoring Again
 
 A destination container that starts again after the Pod's restore ended is
-restored again from the same `PodSnapshot`, in the same Pod. This happens under
-`restartPolicy: Always` or `OnFailure` when the restored process exits, or when
-the agent kills the container after a failed restore. Each start gets a new
+restored again from the same `PodSnapshot`, in the same Pod. This happens when
+the restored process exits under `restartPolicy: Always`, or exits with an error
+under `OnFailure`. It also happens under both when a restore fails and its
+container ends. Each start gets a new
 restore, with no limit. To give a Pod one restore only, use
 `restartPolicy: Never`.
 
@@ -212,7 +213,8 @@ Do not set or change it.
 A restore again reads the same `PodSnapshot` and its `PodSnapshotContent`. If
 either was deleted, the restore fails and is not tried again. A destination
 container with a volume at `/tmp` is not restored again. Its next container
-finds the earlier result on the volume, and exits with code 112.
+finds the earlier result on the volume, and its restore proxy exits with code
+112.
 
 A destination container that already has its `lifecycle.postRestore` file
 when it starts again is not restored again. A file on a volume, such as an
@@ -220,13 +222,14 @@ when it starts again is not restored again. A file on a volume, such as an
 would resume before its restore ends. Before the agent restores a destination
 again, it looks for the file in the new container, as the container's user.
 When the file is there, or when the agent cannot look for it, the agent writes
-`restore-failed` in the container, which then exits with code 112. The agent
-sets `nvidia.com/Restored` to `False` with a message that names the file. The
-reason is `RestoreFailed`, or `RestorePartiallySucceeded` when another
+`restore-failed` in the container, and its restore proxy exits with code 112.
+The agent sets `nvidia.com/Restored` to `False` with a message that names the
+file. The reason is `RestoreFailed`, or `RestorePartiallySucceeded` when another
 destination is restored again. A failed restore does not create the file, so
-the next container is restored. To restore such a container again, delete the
-file after the application reads it, or put the file in the container's own
-filesystem. See [Lifecycle Hooks](workload-contract.md#lifecycle-hooks).
+the next container is restored. To restore such a container again, put the file
+in the container's own filesystem, or delete it after the application reads it.
+A container that ends before the application deletes the file leaves it on the
+volume. See [Lifecycle Hooks](workload-contract.md#lifecycle-hooks).
 
 ## Cold start
 
@@ -286,7 +289,8 @@ Without the proxy:
   the workload gets no `SIGTERM`; it is killed at the end of the grace period.
 - After a failed restore, the agent kills the container. A container that
   starts again is restored again, as described in
-  [Restoring Again](#restoring-again).
+  [Restoring Again](#restoring-again). A container that is not restored again
+  keeps its inert command until its liveness probe ends it.
 - The proxy's exit codes, 112, 113, 126 and 127, do not apply, and there is no
   cold start.
 
