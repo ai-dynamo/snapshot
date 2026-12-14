@@ -115,7 +115,7 @@ func servePageBroker(listener *net.UnixListener, exchanges ...pageBrokerExchange
 	result := make(chan error, 1)
 	go func() {
 		for i, exchange := range exchanges {
-			if err := answerPageBroker(listener, exchange); err != nil {
+			if err := answerPageBrokerExchange(listener, exchange); err != nil {
 				result <- fmt.Errorf("PageBroker exchange %d: %w", i+1, err)
 				return
 			}
@@ -125,7 +125,7 @@ func servePageBroker(listener *net.UnixListener, exchanges ...pageBrokerExchange
 	return result
 }
 
-func answerPageBroker(listener *net.UnixListener, exchange pageBrokerExchange) error {
+func answerPageBrokerExchange(listener *net.UnixListener, exchange pageBrokerExchange) error {
 	connection, err := listener.Accept()
 	if err != nil {
 		return err
