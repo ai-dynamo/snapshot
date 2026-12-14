@@ -231,7 +231,8 @@ When the file is there, or when the agent cannot look for it, the agent writes
 The agent sets `nvidia.com/Restored` to `False` with a message that names the
 file. The reason is `RestoreFailed`, or `RestorePartiallySucceeded` when another
 destination is restored again. A failed restore does not create the file, so
-the next container is restored. To restore such a container again, put the file
+the next container is restored when the file is not on the volume from an
+earlier container. To restore such a container again, put the file
 in the container's own filesystem, or delete it after the application reads it.
 A container that ends before the application deletes the file leaves it on the
 volume. See [Lifecycle Hooks](workload-contract.md#lifecycle-hooks).

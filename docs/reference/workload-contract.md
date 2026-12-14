@@ -206,7 +206,9 @@ A workload that uses them:
   restore, and also when the container ends before the workload deletes it. A
   container that starts again and finds the file is not restored again. With
   the restore proxy, it exits with code 112. See
-  [Restoring Again](restore-pod-contract.md#restoring-again).
+  [Restoring Again](restore-pod-contract.md#restoring-again). In a restore Pod
+  with several destination containers, give each its own path on a volume, for
+  example with `subPath`.
 - **MUST** answer HTTP on all of the container's addresses, not only the source
   Pod's IP: requests go to the Pod IP, which changes on restore. A NetworkPolicy
   must let the node agent reach the port.
