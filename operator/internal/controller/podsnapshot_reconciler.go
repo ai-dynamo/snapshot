@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -15,7 +14,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -938,46 +936,28 @@ func sourcePodCapturePredicate() predicate.Predicate {
 	}
 }
 
-// podSnapshotContentToPodSnapshot maps a PodSnapshotContent (including a delete-event tombstone) back
-// to its PodSnapshots: the one in spec.snapshotRef, and each one in status.boundPodSnapshots. It
-// MUST unwrap cache.DeletedFinalStateUnknown so that the final PodSnapshotContent delete still
-// re-enqueues them and the cascade can complete.
-func podSnapshotContentToPodSnapshot(ctx context.Context, obj client.Object) []reconcile.Request {
-	content, err := podSnapshotContentFromObj(obj)
-	if err != nil {
-		log.FromContext(ctx).Error(err, "Failed to map PodSnapshotContent to PodSnapshot")
+// podSnapshotContentToPodSnapshot returns the PodSnapshots that an event on a PodSnapshotContent
+// wakes: the one in spec.snapshotRef, and each one in status.boundPodSnapshots. Imported content
+// has no spec.snapshotRef. A PodSnapshot can be in both places: controller-runtime adds equal
+// requests to the queue one time. It also takes the object out of a delete-event tombstone
+// before it calls this function.
+func podSnapshotContentToPodSnapshot(_ context.Context, obj client.Object) []reconcile.Request {
+	content, ok := obj.(*snapshotv1alpha1.PodSnapshotContent)
+	if !ok {
 		return nil
 	}
 	var requests []reconcile.Request
-	add := func(namespace, name string) {
-		request := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: namespace, Name: name}}
-		if name != "" && !slices.Contains(requests, request) {
-			requests = append(requests, request)
-		}
-	}
-	// Imported content has no PodSnapshot that took the checkpoint.
 	if ref := content.Spec.PodSnapshotRef; ref != nil {
-		add(ref.Namespace, ref.Name)
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name},
+		})
 	}
 	for _, bound := range content.Status.BoundPodSnapshots {
-		add(bound.Namespace, bound.Name)
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: bound.Namespace, Name: bound.Name},
+		})
 	}
 	return requests
-}
-
-// podSnapshotContentFromObj returns the PodSnapshotContent of a watch event, unwrapping a
-// cache.DeletedFinalStateUnknown tombstone first so the final delete event still re-enqueues
-// its PodSnapshots and the cascade can complete (F-2.2). It errors when the object is not a
-// PodSnapshotContent (a malformed watch event, not a control-flow skip).
-func podSnapshotContentFromObj(obj any) (*snapshotv1alpha1.PodSnapshotContent, error) {
-	if tombstone, isTombstone := obj.(cache.DeletedFinalStateUnknown); isTombstone {
-		obj = tombstone.Obj
-	}
-	content, ok := obj.(*snapshotv1alpha1.PodSnapshotContent)
-	if !ok {
-		return nil, fmt.Errorf("expected *PodSnapshotContent, got %T", obj)
-	}
-	return content, nil
 }
 
 // podSnapshotContentName composes the deterministic cluster-scoped PodSnapshotContent name from
