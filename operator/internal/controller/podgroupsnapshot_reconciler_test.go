@@ -52,6 +52,7 @@ func checkpointStore(objects ...client.Object) client.WithWatch {
 	return fake.NewClientBuilder().WithScheme(snapshotReconcilerScheme()).WithObjects(objects...).
 		WithStatusSubresource(&snapshotv1alpha1.PodGroupSnapshot{}, &snapshotv1alpha1.PodGroupSnapshotContent{},
 			&snapshotv1alpha1.PodSnapshot{}, &snapshotv1alpha1.PodSnapshotContent{}, &snapshotv1alpha1.PodGroupRestore{}).
+		WithIndex(&snapshotv1alpha1.PodSnapshot{}, podSnapshotBoundContentField, podSnapshotBoundContentIndexValues).
 		WithIndex(&snapshotv1alpha1.PodGroupSnapshot{}, podGroupBoundContentField, podGroupBoundContentIndex).
 		WithIndex(&snapshotv1alpha1.PodGroupSnapshot{}, podGroupUIDField, podGroupUIDIndex).
 		WithIndex(&snapshotv1alpha1.PodGroupSnapshot{}, podGroupSnapshotSourceField, podGroupSnapshotSourceIndex).
