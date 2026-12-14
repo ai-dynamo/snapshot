@@ -200,7 +200,9 @@ A workload that uses them:
   before the restore. Snapshot takes an existing file as the notification, so
   the application is never notified. A container that starts again gets a new
   filesystem with no file, and the checkpoint leaves the file out of the
-  snapshot. A file on a volume, such as an `emptyDir`, stays there after the
+  snapshot. A snapshot taken by an earlier release can still hold the file,
+  when its source was itself restored and notified. Take such a snapshot again.
+  A file on a volume, such as an `emptyDir`, stays there after the
   restore, and also when the container ends before the workload deletes it. A
   container that starts again and finds the file is not restored again. With
   the restore proxy, it exits with code 112. See
