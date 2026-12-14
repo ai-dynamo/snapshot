@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from pathlib import Path
 
 import yaml
@@ -42,6 +43,18 @@ SOURCE_READY_TIMEOUT_SECONDS = 900
 CHECKPOINT_TIMEOUT_SECONDS = 300
 RESTORE_TIMEOUT_SECONDS = 300
 POD_DELETE_TIMEOUT_SECONDS = 180
+
+
+class InferenceAPI(StrEnum):
+    GENERATE = "/generate"
+    OPENAI = "/v1/completions"
+
+
+# Keyed by the last word of the guide's main container command.
+INFERENCE_APIS = {
+    "/snapshot-app/app.py": InferenceAPI.GENERATE,
+    "sglang.launch_server": InferenceAPI.OPENAI,
+}
 
 
 @dataclass(frozen=True)
@@ -88,10 +101,8 @@ class FrameworkSpec:
         return guide_main_container(self.deployment_manifest)["command"][-1].endswith("/app.py")
 
     @property
-    def inference_api(self) -> str:
-        """The restored Pod's inference check: a guide program's POST /generate,
-        or a stock server's POST /v1/completions."""
-        return "generate" if self.has_guide_program else "openai"
+    def inference_api(self) -> InferenceAPI:
+        return INFERENCE_APIS[guide_main_container(self.deployment_manifest)["command"][-1]]
 
     @property
     def manifest_dir(self) -> Path:

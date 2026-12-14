@@ -194,6 +194,7 @@ def test_stock_server_resumes_through_the_guide_podsnapshot(
 @pytest.mark.workload
 def test_guide_runs_a_program_exactly_when_it_ships_one(spec: frameworks.FrameworkSpec) -> None:
     assert spec.has_guide_program == spec.app_py.is_file()
+    assert (spec.inference_api is frameworks.InferenceAPI.GENERATE) == spec.has_guide_program
 
 
 @pytest.mark.workload
