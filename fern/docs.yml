@@ -163,8 +163,8 @@ navigation:
         path: ../docs/development/development-environment.md
         slug: development-environment
       - page: Set Up a Development Environment with a Coding Agent
-        path: ../docs/development/agent-setup-prompt.md
-        slug: agent-setup-prompt
+        path: ../docs/development/coding-agent-setup.md
+        slug: coding-agent-setup
       - page: Build from Source
         path: ../docs/development/build-from-source.md
         slug: build-from-source
