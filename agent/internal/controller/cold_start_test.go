@@ -631,6 +631,8 @@ func TestPassPublishesTheConditionBeforeItWritesTheTrigger(t *testing.T) {
 	assert.Contains(t, condition.Message, "main: boom. Falling back to the container command.")
 	assert.Empty(t, h.released, "a cold start releases nothing")
 	assert.Len(t, h.events(t, coldStartRequestedReason), 1)
+	assert.Len(t, h.events(t, podcontract.RestoreReasonFailed), 1,
+		"the condition was published before the trigger, and its event still follows")
 	assert.Empty(t, h.events(t, coldStartNotPossibleReason))
 	assert.True(t, h.stored("main").coldStart.requested)
 }
@@ -662,6 +664,7 @@ func TestPassEndsADestinationAsBeforeWhenItsTriggerCannotBeWritten(t *testing.T)
 		condition.Message, "the condition must not promise a cold start that does not happen")
 	assert.Empty(t, h.events(t, coldStartRequestedReason))
 	assert.Len(t, h.events(t, coldStartNotPossibleReason), 1)
+	assert.Len(t, h.events(t, podcontract.RestoreReasonFailed), 1, "one event for the verdict that was recorded last")
 	assert.Zero(t, h.stored("main").coldStart.pid)
 	assert.NotEmpty(t, h.stored("main").coldStart.failure)
 }
