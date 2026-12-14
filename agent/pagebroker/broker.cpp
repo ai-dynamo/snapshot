@@ -167,7 +167,7 @@ NodeCacheFailureCode(const std::exception& error)
 {
   const auto* system_error = dynamic_cast<const std::system_error*>(&error);
   if (system_error && system_error->code() == std::errc::no_space_on_device)
-    return Failure::NODE_CACHE_SIZE_LIMIT;
+    return Failure::INSUFFICIENT_STORAGE;
   // A cleanup, an Abort or a shutdown stopped the fill. The caller can retry it.
   const auto* stopped = dynamic_cast<const CancellationError*>(&error);
   if (stopped && stopped->reason != CancellationError::Reason::DEADLINE_EXCEEDED)
@@ -805,7 +805,7 @@ Broker::FillNodeCache(const Request& request)
     std::vector<PreparedRestore> publications;
     const auto size_bytes = PrepareNodeCacheSources(fill, engine, cancellation, publications);
     if (AvailableBytes(node_cache_root_) < size_bytes)
-      throw TransferError(Failure::NODE_CACHE_SIZE_LIMIT, "insufficient node cache disk space");
+      throw TransferError(Failure::INSUFFICIENT_STORAGE, "insufficient node cache disk space");
 
     cancellation.ThrowIfCancelled();
     EnsureNodeCacheDirectory(fill_root);

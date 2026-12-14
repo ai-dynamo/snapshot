@@ -302,3 +302,40 @@ TEST(FilesystemStorageTest, RefusesAnOriginOutsideTheArtifactLayoutOrBehindALink
   EXPECT_TRUE(fs::is_empty(root.path() / "target"));
 }
 }  // namespace snapshot::pagebroker
+
+namespace snapshot::pagebroker {
+TEST(FilesystemStorageTest, CopyRejectsANonRegularSourceAfterInventory)
+{
+  test::TemporaryDirectory root;
+  const auto source = root.path() / "source";
+  fs::create_directory(source);
+  std::ofstream(source / "image") << "data";
+  const auto inventory = filesystem_storage::BuildCheckpointInventory(source);
+  fs::remove(source / "image");
+  fs::create_directory(source / "image");
+  try {
+    filesystem_storage::CopyPublication(inventory, root.path() / "copy");
+    FAIL() << "accepted a directory in place of a file";
+  }
+  catch (const TransferError& error) {
+    EXPECT_EQ(error.code, Failure::ARTIFACT_CORRUPT);
+  }
+}
+
+TEST(FilesystemStorageTest, CopyPreservesSourceOpenErrors)
+{
+  test::TemporaryDirectory root;
+  const auto source = root.path() / "source";
+  fs::create_directory(source);
+  std::ofstream(source / "image") << "data";
+  const auto inventory = filesystem_storage::BuildCheckpointInventory(source);
+  fs::remove(source / "image");
+  try {
+    filesystem_storage::CopyPublication(inventory, root.path() / "copy");
+    FAIL() << "accepted a missing source file";
+  }
+  catch (const std::system_error& error) {
+    EXPECT_EQ(error.code(), std::errc::no_such_file_or_directory);
+  }
+}
+}

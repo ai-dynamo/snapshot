@@ -696,3 +696,18 @@ func TestGPUArtifactCheckpointIsDirectOnlyInAFilesystemStore(t *testing.T) {
 		})
 	}
 }
+
+func TestFillNodeCacheFailuresRemainTyped(t *testing.T) {
+	for _, code := range []Failure_Code{Failure_NODE_CACHE_SIZE_LIMIT, Failure_INSUFFICIENT_STORAGE} {
+		t.Run(code.String(), func(t *testing.T) {
+			broker := artifactTestServer(t, func(connection net.Conn, request *Request) error {
+				return sendResponse(connection, replyFor(request, &Response_Failure{Failure: &Failure{Code: code.Enum()}}))
+			})
+			_, err := broker.FillNodeCache(t.Context(), "fill", "uid", []*NodeCacheSource{{ContainerName: "main"}}, 12, time.Minute)
+			var failure *FailureError
+			if !errors.As(err, &failure) || failure.Code() != code {
+				t.Fatalf("FillNodeCache lost failure code %v: %v", code, err)
+			}
+		})
+	}
+}
