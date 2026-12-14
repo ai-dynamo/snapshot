@@ -11,7 +11,6 @@ package lifecyclehooks
 import (
 	"fmt"
 	"path"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -42,24 +41,6 @@ func CheckWritePath(pod *corev1.Pod, container, filePath string) error {
 		}
 	}
 	return nil
-}
-
-// VolumeMountPath returns the mount path of the container's volume that holds
-// filePath: the path is the mount path or lies under it. A link from the root
-// filesystem into a volume is not followed.
-func VolumeMountPath(pod *corev1.Pod, container, filePath string) (string, bool) {
-	c := findContainer(pod, container)
-	if c == nil {
-		return "", false
-	}
-	filePath = path.Clean(filePath)
-	for _, m := range c.VolumeMounts {
-		mountPath := path.Clean(m.MountPath)
-		if filePath == mountPath || strings.HasPrefix(filePath, strings.TrimSuffix(mountPath, "/")+"/") {
-			return mountPath, true
-		}
-	}
-	return "", false
 }
 
 func findContainer(pod *corev1.Pod, name string) *corev1.Container {
