@@ -29,9 +29,11 @@ def step(job: dict, name: str) -> dict:
     return matches[0]
 
 
-def test_ci_helper_changes_trigger_e2e(jobs):
-    filters = yaml.safe_load(step(jobs["changes"], "Filter paths")["with"]["filters"])
-    assert {"hack/ci-build-image.sh", "hack/ci-prepare-cpu-e2e.sh"} <= set(filters["e2e"])
+def test_pr_e2e_selects_repository_changes_outside_the_explicit_exclusions(jobs):
+    path_filter = step(jobs["changes"], "Filter paths")["with"]
+    assert path_filter["predicate-quantifier"] == "some-with-excludes"
+    filters = yaml.safe_load(path_filter["filters"])
+    assert [rule for rule in filters["e2e"] if not rule.startswith("!")] == ["**"]
 
 
 def test_gpu_suites_wait_for_the_verified_candidate_and_make_check(jobs):
