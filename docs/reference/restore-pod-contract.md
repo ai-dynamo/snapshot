@@ -236,9 +236,11 @@ an earlier container. To restore such a container again, put the file
 in the container's own filesystem, or delete it after the application reads it.
 A container that ends before the application deletes the file leaves it on the
 volume. To restore that Pod again, delete it and create it again, which also
-deletes its `emptyDir`. On a volume that outlives the Pod, such as a
-`PersistentVolumeClaim`, also remove the file, and, when the volume is mounted
-at `/tmp`, the `/tmp/snapshot-restore` directory. See
+deletes its `emptyDir`. When the volume outlives the Pod, such as a
+`PersistentVolumeClaim`, do these steps in this order. First, delete the Pod.
+Then remove the file from the volume, and, when the volume is mounted at
+`/tmp`, the `/tmp/snapshot-restore` directory. Then create the Pod again. A
+Pod that starts before you remove them is not restored. See
 [Lifecycle Hooks](workload-contract.md#lifecycle-hooks).
 
 ## Cold start
