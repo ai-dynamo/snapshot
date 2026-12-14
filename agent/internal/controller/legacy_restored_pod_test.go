@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"path"
 	"testing"
 	"time"
@@ -144,6 +145,38 @@ func TestAFailedPodAnOlderAgentRestoredEndsEachContainerThatStartsAgain(t *testi
 	assert.Equal(t, []int{4242}, run.failed)
 	assert.False(t, hasPodStatusApply(w), "the condition already says to delete the Pod")
 	assert.Nil(t, eventForReason(w.clientset.(*fake.Clientset), podcontract.RestoreReasonFailed))
+}
+
+// See SNEP-999, Temporary checks for upgrades.
+func TestAPodAnOlderAgentRestoredFailsOnlyOnceEachContainerThatStartedAgainIsEnded(t *testing.T) {
+	pod := legacyRestoredPod(corev1.ConditionTrue, podcontract.RestoreReasonSucceeded, "",
+		legacyRestoreEndedAt.Add(time.Minute), legacyRestoreGate)
+	snapshot, content := readySnapshotObjects()
+	w := makeTestController(t, pod, snapshot, content)
+	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
+	writeErr := errors.New("the container's filesystem is unavailable")
+	var failed []int
+	w.writeRestoreSentinelFn = func(pid int, name string, _ []byte) error {
+		if writeErr != nil {
+			return writeErr
+		}
+		if name == podcontract.RestoreFailedFile {
+			failed = append(failed, pid)
+		}
+		return nil
+	}
+
+	assert.True(t, w.failLegacyRestoredPod(context.Background(), pod))
+	assert.False(t, hasPodStatusApply(w), "a condition write would hide the container from the next run")
+
+	writeErr = nil
+	assert.False(t, w.failLegacyRestoredPod(context.Background(), livePod(t, w, pod)))
+
+	assert.Equal(t, []int{4242}, failed)
+	condition := restoredPodCondition(livePod(t, w, pod))
+	require.NotNil(t, condition)
+	assert.Equal(t, corev1.ConditionFalse, condition.Status)
+	assert.Equal(t, legacyRestoredPodMessage, condition.Message)
 }
 
 // See SNEP-999, Finding a container that started again.

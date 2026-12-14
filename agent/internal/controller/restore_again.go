@@ -18,6 +18,7 @@ import (
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
+	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
 // restartedDestinations lists the destinations of the Pod's ended restore that
@@ -62,8 +63,8 @@ func (w *NodeController) containerRestarted(pod *corev1.Pod) bool {
 
 // setRestoreInProgress sets the Pod's ended restore back in progress, so the
 // next run restores the restarted destinations. A restarted destination whose
-// postRestore file is on a volume is ended instead, and when no other
-// destination restarted, Restored says why. Until the cached Pod
+// new container already has the postRestore file is ended instead, and when
+// no other destination restarted, Restored says why. Until the cached Pod
 // shows the restore in progress, it still shows the ended restore and its
 // record, so the Pod is read from the API server and checked again there.
 func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev1.Pod) error {
@@ -87,15 +88,15 @@ func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev
 		return nil
 	}
 	record, _ := w.restoreRecord(pod)
-	restarted, onVolume := w.splitNotRestoredAgain(ctx, pod, record, restarted)
+	restarted, notAgain := w.splitNotRestoredAgain(ctx, pod, record, restarted)
 	var endErr error
-	for _, destination := range onVolume {
+	for _, destination := range notAgain {
 		if err := w.endContainerNotRestoredAgain(ctx, pod, destination.name, record[destination.name], destination.running, destination.reason); err != nil {
 			endErr = errors.Join(endErr, err)
 		}
 	}
 	if len(restarted) == 0 {
-		return errors.Join(endErr, w.failNotRestoredAgain(ctx, pod, onVolume))
+		return errors.Join(endErr, w.failNotRestoredAgain(ctx, pod, notAgain))
 	}
 	message := fmt.Sprintf("Restoring again: container(s) %s started after the restore ended", strings.Join(restarted, ", "))
 	_, err = w.applyFencedRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress, message)
@@ -118,66 +119,78 @@ func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev
 	return endErr
 }
 
-// destinationNotRestoredAgain is a restarted destination whose postRestore
-// file is on a volume.
+// destinationNotRestoredAgain is a restarted destination whose new container
+// already has the postRestore file.
 type destinationNotRestoredAgain struct {
 	name, running, reason string
 }
 
 // notRestoredAgain reports a destination that runs a container other than
-// recorded, the one its restore ran in, and whose postRestore file is on a
-// volume. The volume still holds the file from that restore, and the agent
-// counts an existing file as the notification, so a process restored there
-// would resume while the agent still restores its GPU state. Such a
-// destination is not restored again.
-func notRestoredAgain(pod *corev1.Pod, file, destination, recorded, containerID string) (string, bool) {
-	if file == "" || recorded == "" || recorded == snapshotruntime.StripCRIScheme(containerID) {
-		return "", false
+// recorded, the one its restore ran in, when that container already has the
+// file of action, as one on a volume does after a successful restore. The
+// agent counts an existing file as the notification, so a process restored
+// there would resume while the agent still restores its GPU state. Such a
+// destination is not restored again. The check runs as the container's user,
+// as the action does.
+func (w *NodeController) notRestoredAgain(ctx context.Context, action *snapshotv1alpha1.PostRestoreAction, recorded, containerID string) (string, bool, error) {
+	containerID = snapshotruntime.StripCRIScheme(containerID)
+	file := postRestoreFilePath(action)
+	if file == "" || recorded == "" || recorded == containerID {
+		return "", false, nil
 	}
-	mountPath, onVolume := lifecyclehooks.VolumeMountPath(pod, destination, file)
-	if !onVolume {
-		return "", false
+	exists, err := lifecyclehooks.FileExists(ctx, w.hookExec, containerID, file, postRestoreTimeout(action))
+	if err != nil {
+		return "", false, fmt.Errorf("cannot check for its postRestore file %s: %w", file, err)
 	}
-	return fmt.Sprintf("not restored again: its postRestore file %s is on the volume mounted at %s, which still holds the file from the earlier restore", file, mountPath), true
+	if !exists {
+		return "", false, nil
+	}
+	return fmt.Sprintf("not restored again: its new container already has the postRestore file %s", file), true, nil
 }
 
 // splitNotRestoredAgain takes the destinations that are not restored again
 // out of restarted. When the snapshot cannot be read, it takes none, and the
-// restore pass checks each destination again once its preflight read it.
+// restore pass checks each destination again once its preflight read it. A
+// destination whose file cannot be checked stays too, for the same reason.
 func (w *NodeController) splitNotRestoredAgain(ctx context.Context, pod *corev1.Pod, record map[string]string, restarted []string) ([]string, []destinationNotRestoredAgain) {
-	file, err := w.postRestoreFile(ctx, pod)
-	if err != nil || file == "" {
+	action, err := w.postRestoreActionOf(ctx, pod)
+	if err != nil || postRestoreFilePath(action) == "" {
 		return restarted, nil
 	}
 	var again []string
-	var onVolume []destinationNotRestoredAgain
+	var notAgain []destinationNotRestoredAgain
 	for _, destination := range restarted {
 		running := restoreContainerIDFromStatus(pod, destination)
-		if reason, skip := notRestoredAgain(pod, file, destination, record[destination], running); skip {
-			onVolume = append(onVolume, destinationNotRestoredAgain{name: destination, running: running, reason: reason})
+		reason, skip, err := w.notRestoredAgain(ctx, action, record[destination], running)
+		if err != nil {
+			w.log.Error(err, "Cannot tell whether to restore a container again; the restore pass checks it again",
+				"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "container", destination)
+		}
+		if skip {
+			notAgain = append(notAgain, destinationNotRestoredAgain{name: destination, running: running, reason: reason})
 		} else {
 			again = append(again, destination)
 		}
 	}
-	return again, onVolume
+	return again, notAgain
 }
 
-// postRestoreFile returns the path of the snapshot's file postRestore action,
-// or "" without one.
-func (w *NodeController) postRestoreFile(ctx context.Context, pod *corev1.Pod) (string, error) {
+// postRestoreActionOf returns the snapshot's lifecycle.postRestore action, or
+// nil without one.
+func (w *NodeController) postRestoreActionOf(ctx context.Context, pod *corev1.Pod) (*snapshotv1alpha1.PostRestoreAction, error) {
 	snapshot, err := w.getPodSnapshotFromPod(ctx, pod)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	content, err := w.getPodSnapshotContentFromSnapshot(ctx, pod, snapshot)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	source, err := singleTargetContainer(content.Spec.Source.PodRef.Containers)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return postRestoreFilePath(postRestoreAction(content, source)), nil
+	return postRestoreAction(content, source), nil
 }
 
 // forgetEarlierAttempts drops the destination's attempts when they ran in a
@@ -200,7 +213,7 @@ func (w *NodeController) forgetEarlierAttempts(pod *corev1.Pod, destination, con
 
 // endDestinationNotRestoredAgain ends the destination's container in a
 // restore pass. The result keeps the container the destination's restore ran
-// in, so each later container of the destination is ended too.
+// in, so each later container of the destination is checked again.
 func (w *NodeController) endDestinationNotRestoredAgain(ctx context.Context, pod *corev1.Pod, destination, recorded, containerID, reason string) restoreResult {
 	if err := w.endContainerNotRestoredAgain(ctx, pod, destination, recorded, containerID, reason); err != nil {
 		w.log.Error(err, "Failed to end a container that is not restored again",
@@ -234,11 +247,11 @@ func (w *NodeController) endContainerNotRestoredAgain(ctx context.Context, pod *
 
 // failNotRestoredAgain sets Restored to RestoreFailed for the destinations
 // that are not restored again, unless it already gives each one's reason.
-func (w *NodeController) failNotRestoredAgain(ctx context.Context, pod *corev1.Pod, onVolume []destinationNotRestoredAgain) error {
+func (w *NodeController) failNotRestoredAgain(ctx context.Context, pod *corev1.Pod, notAgain []destinationNotRestoredAgain) error {
 	condition := findRestoredCondition(pod)
-	reasons := make([]string, 0, len(onVolume))
+	reasons := make([]string, 0, len(notAgain))
 	stated := condition != nil && condition.Status == corev1.ConditionFalse
-	for _, destination := range onVolume {
+	for _, destination := range notAgain {
 		reason := fmt.Sprintf("%s: %s", destination.name, destination.reason)
 		reasons = append(reasons, reason)
 		stated = stated && strings.Contains(condition.Message, reason)

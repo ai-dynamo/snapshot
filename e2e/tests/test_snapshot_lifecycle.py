@@ -777,25 +777,40 @@ def test_restored_cpu_container_that_starts_again_after_an_agent_restart_is_rest
 
 @pytest.mark.cpu
 @pytest.mark.snapshot_success
+@pytest.mark.parametrize(
+    "post_restore_file", [False, True], ids=["no_post_restore", "post_restore_file_on_an_empty_dir"]
+)
 def test_cpu_container_whose_restore_failed_is_restored_when_it_starts_again(
     config: k8s.E2EConfig,
     run: snap.TestRun,
+    post_restore_file: bool,
 ) -> None:
     """A restore fails, and a container that kubelet starts next is restored.
 
     The checkpoint is damaged for the first restore, and repaired once that
     restore fails. A restore that runs before the repair fails the same way, so
-    the test waits for the restore of the container that runs at the end.
+    the test waits for the restore of the container that runs at the end. With
+    post_restore_file, the snapshot's postRestore file is on an emptyDir, which
+    a failed restore leaves without the file, so the next container is
+    restored too.
     """
     try:
-        _, source_node, checkpoint_observations = create_valid_checkpoint(config, run, gpu=False)
+        if post_restore_file:
+            source_node, checkpoint_observations = checkpoint_with_post_restore(config, run, "file")
+        else:
+            _, source_node, checkpoint_observations = create_valid_checkpoint(
+                config, run, gpu=False
+            )
         _, content = snap.wait_for_snapshot_ready(config.namespace, run.snapshot_name)
         content_uid = content["metadata"]["uid"]
         snap.corrupt_checkpoint_image(config, source_node, content_uid)
-        k8s.delete_pod(config.namespace, run.source_pod)
-        snap.wait_for_pod_deleted(config.namespace, run.source_pod)
+        if not post_restore_file:
+            k8s.delete_pod(config.namespace, run.source_pod)
+            snap.wait_for_pod_deleted(config.namespace, run.source_pod)
 
         restore = snap.restore_pod(config=config, run=run, gpu=False, source_node=source_node)
+        if post_restore_file:
+            snap.add_release_dir(restore)
         restore["spec"]["restartPolicy"] = "Always"
         k8s.create_pod(restore)
         snap.wait_for_pod_event(config.namespace, run.restore_pod, "RestoreFailed")
@@ -818,6 +833,8 @@ def test_cpu_container_whose_restore_failed_is_restored_when_it_starts_again(
         )
         snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=300)
         assert_restore_events(config.namespace, run.restore_pod, {"RestoreFailed", "RestoreRepeated"})
+        if post_restore_file:
+            assert snap.file_present(config.namespace, run.restore_pod, snap.RELEASE_MARKER)
         snap.assert_restored_state(
             config.namespace,
             run.restore_pod,
