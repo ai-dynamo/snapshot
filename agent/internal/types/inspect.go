@@ -52,7 +52,65 @@ type RestoreContainerSnapshot struct {
 	// LSMProfile is the placeholder container's AppArmor profile or SELinux
 	// label, as CRIU's lsm_profile takes it ("apparmor:<name>" or
 	// "selinux:<label>"), or criu.LSMProfileNone ("none:") when it has none.
-	LSMProfile      string
+	LSMProfile string
+	// LSMMountContext is the SELinux label the runtime gives the placeholder
+	// container's mounts, empty when it gives none.
+	LSMMountContext string
 	CUDADeviceMap   string
 	GPUMountAliases map[string]string
+	// Process is the placeholder container's process in its runtime spec: the
+	// environment and user the runtime starts it with. Nil when the runtime
+	// gave no process.
+	Process *specs.Process
+}
+
+// GPUFabric is where a GPU is in its NVLink fabric, as nvidia-smi reports it.
+// GPUs share memory over NVLink only within one clique of one cluster.
+type GPUFabric struct {
+	UUID        string `json:"uuid"`
+	ClusterUUID string `json:"clusterUUID"`
+	// CliqueID is the GPU's legacy clique ID, which is the ID of the first of
+	// its Unicast Pointer cliques.
+	CliqueID string `json:"cliqueID"`
+	// State and Status are the GPU's registration with the fabric, which
+	// assigns its cluster and clique.
+	State  string `json:"state"`
+	Status string `json:"status"`
+	// Cliques are the GPU's cliques by type, which nvidia-smi lists from v615
+	// on. They are empty when nvidia-smi did not report them: an older
+	// nvidia-smi, or a GPU for which it printed no entry. A GPU whose cliques
+	// it reported has at least one, so cliques without a Multicast Pointer
+	// clique say that the GPU is in none, as in a partition with no multicast
+	// teams.
+	Cliques []FabricClique `json:"cliques,omitempty"`
+}
+
+// FabricCliqueMulticastPointer is the type of the cliques within which GPUs
+// can share a multicast object, as nvidia-smi names it.
+const FabricCliqueMulticastPointer = "Multicast Pointer"
+
+// FabricClique is one of a GPU's cliques in its NVLink fabric. A GPU has
+// cliques of several types, one type for each kind of operation on the fabric.
+type FabricClique struct {
+	// Type is the clique's type as nvidia-smi names it: Unicast Pointer,
+	// Multicast Pointer, Unicast LE or Multicast LE.
+	Type string `json:"type"`
+	ID   uint32 `json:"id"`
+}
+
+// MulticastCliques returns the IDs of the GPU's Multicast Pointer cliques, and
+// whether nvidia-smi reported the GPU's cliques by type at all. Without that,
+// the IDs say nothing.
+func (f GPUFabric) MulticastCliques() (ids []uint32, reported bool) {
+	for _, clique := range f.Cliques {
+		if clique.Type == FabricCliqueMulticastPointer {
+			ids = append(ids, clique.ID)
+		}
+	}
+	return ids, len(f.Cliques) > 0
+}
+
+// Ready reports that the GPU has registered with its fabric.
+func (f GPUFabric) Ready() bool {
+	return f.State == "Completed" && f.Status == "Success"
 }

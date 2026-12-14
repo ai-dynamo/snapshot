@@ -105,6 +105,16 @@ spec:
                   PodSnapshotTemplate defines the properties of the PodSnapshot produced by
                   this job. The controller fills in spec.source from the pod it creates.
                 properties:
+                  checkpointRetryLimit:
+                    description: |-
+                      CheckpointRetryLimit is copied to the generated PodSnapshot: how many
+                      times a failed checkpoint may be retried, over and above the first
+                      attempt, to a maximum of 10. Unset defers to the agent's cluster-wide default, which is
+                      distinct from an explicit 0 asking for no retry.
+                    format: int32
+                    maximum: 10
+                    minimum: 0
+                    type: integer
                   containers:
                     description: |-
                       Containers is copied to the generated PodSnapshot: settings for the
@@ -344,6 +354,13 @@ spec:
                     - message: metadata.annotations keys must be valid Kubernetes
                         qualified names
                       rule: '!has(self.annotations) || self.annotations.all(k, !format.qualifiedName().validate(k).hasValue())'
+                  snapshotStoreName:
+                    description: |-
+                      SnapshotStoreName is the SnapshotStore that holds the snapshot. It
+                      is copied to the PodSnapshot. Empty means the default store.
+                    maxLength: 63
+                    pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$
+                    type: string
                   targetContainers:
                     default:
                     - main

@@ -12,12 +12,17 @@
 
 #include <cerrno>
 #include <climits>
+#include <cstdlib>
 #include <fstream>
 #include <future>
+#include <initializer_list>
+#include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 
 #include "file_descriptor.hpp"
+#include "tests/credential_environment.hpp"
 #include "tests/temporary_directory.hpp"
 
 namespace {
@@ -96,6 +101,52 @@ class RcloneProcessTest : public ::testing::Test {
 TEST_F(RcloneProcessTest, PassesLiteralArgumentsAndOnlySuppliedEnvironment)
 {
   EXPECT_NO_THROW(Upload({"bucket", "literal/$(false); `false` with spaces quote'\""}, Deadline()));
+}
+
+class DefaultCredentialChainTest : public RcloneProcessTest {
+ protected:
+  void SetUp() override
+  {
+    RcloneProcessTest::SetUp();
+    for (const auto& [name, value] : std::initializer_list<std::pair<const char*, const char*>>{
+             {"AWS_ROLE_ARN", "arn:aws:iam::000000000000:role/fake-role"},
+             {"AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/fake/web-identity-token"},
+             {"AWS_CONTAINER_CREDENTIALS_FULL_URI", "https://credentials.example.test/v1"},
+             {"AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "/var/run/fake/container-token"},
+             {"AWS_ACCESS_KEY_ID", "fake-ambient-key"},
+             {"AWS_SECRET_ACCESS_KEY", "fake-ambient-secret"},
+             {"AWS_SESSION_TOKEN", "fake-ambient-token"},
+             {"AWS_PROFILE", "other"},
+             {"AWS_ENDPOINT_URL_STS", "https://sts.example.test"}})
+      setenv(name, value, 1);
+    connection.region = "us-west-2";
+  }
+  void UploadWithChain(const std::string& key)
+  {
+    S3Client chain(connection);
+    chain.UploadFiles(directory.path(), {"bucket", key}, {{"source", 8}}, Deadline());
+  }
+  test::CredentialEnvironment environment;
+  S3Connection connection;
+};
+
+TEST_F(DefaultCredentialChainTest, PassesOnlyIdentityVariablesAndTheStoreRegion)
+{
+  EXPECT_NO_THROW(UploadWithChain("default-chain"));
+}
+
+TEST_F(DefaultCredentialChainTest, PrefersTheInjectedRegion)
+{
+  setenv("AWS_REGION", "eu-central-1", 1);
+  setenv("AWS_DEFAULT_REGION", "ap-south-1", 1);
+  EXPECT_NO_THROW(UploadWithChain("default-chain-region"));
+}
+
+TEST_F(DefaultCredentialChainTest, PassesTheCustomCa)
+{
+  connection.ca_file = (directory.path() / "ca.pem").string();
+  std::ofstream(connection.ca_file) << "fake-ca\n";
+  EXPECT_NO_THROW(UploadWithChain("default-chain-ca"));
 }
 
 TEST_F(RcloneProcessTest, DividesBufferBudgetBetweenRcloneProcesses)
@@ -283,6 +334,56 @@ TEST_F(RcloneProcessTest, ExpiredNotifiedWaiterDoesNotStrandAvailableSlot)
   ExpectReaped();
 }
 
+// Two stores have two clients. Sharing the permits keeps the operation limit,
+// and the buffer that follows from it, for the process.
+TEST_F(RcloneProcessTest, ClientsOfTwoStoresShareOnePermit)
+{
+  S3Limits limits;
+  limits.active_files = 1;
+  const auto permits = std::make_shared<S3OperationPermits>(limits.active_files);
+  auto other_store = Connection();
+  other_store.region = "eu-central-1";
+  S3Client first_client(Connection(), limits, permits);
+  S3Client second_client(other_store, limits, permits);
+
+  Cancellation first_cancellation = Deadline();
+  auto first = std::async(std::launch::async, [&] {
+    EXPECT_THROW(first_client.UploadFiles(directory.path(), {"bucket", "stubborn"}, {{"source", 8}},
+                                          first_cancellation), CancellationError);
+  });
+  const auto ready = source.string() + ".ready";
+  const auto ready_deadline = TestClock::now() + std::chrono::seconds(5);
+  while (!std::filesystem::exists(ready) && TestClock::now() < ready_deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT_TRUE(std::filesystem::exists(ready));
+
+  // A cancelled waiter leaves without a permit.
+  Cancellation cancelled = Deadline();
+  cancelled.Cancel();
+  EXPECT_THROW(second_client.Head({"bucket", "cancelled-waiter"}, cancelled), CancellationError);
+
+  Cancellation second_cancellation = Deadline();
+  AdmissionWait waiting;
+  waiting.deadline = second_cancellation.Deadline();
+  auto second = std::async(std::launch::async, [&] {
+    ObserveAdmissionWait observation(waiting);
+    second_client.UploadFiles(directory.path(), {"bucket", "literal/$(false); `false` with spaces quote'\""},
+                              {{"source", 8}}, second_cancellation);
+  });
+  // The second upload reaches the permit wait and stays there while the first runs.
+  auto entered = waiting.entered.get_future();
+  EXPECT_EQ(entered.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  EXPECT_EQ(second.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout);
+
+  first_cancellation.Cancel();
+  EXPECT_NO_THROW(first.get());
+  EXPECT_EQ(second.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  // Unblock the future even when a regression leaves the waiter asleep.
+  second_cancellation.Cancel();
+  EXPECT_NO_THROW(second.get());
+  ExpectReaped();
+}
+
 TEST_F(RcloneProcessTest, DeadlineIssuesNoWrites)
 {
   try {
@@ -311,6 +412,19 @@ TEST_F(RcloneProcessTest, MissingExecutableFailsAndReaps)
     std::rethrow_exception(failure);
   } catch (const S3Error& error) {
     EXPECT_EQ(error.http_status, 0);
+  }
+  ExpectReaped();
+}
+
+TEST_F(RcloneProcessTest, UnresolvedCredentialsAreNamedWithoutRetainingTheLog)
+{
+  try {
+    Upload({"bucket", "no-credentials"}, Deadline());
+    FAIL();
+  } catch (const S3Error& error) {
+    EXPECT_EQ(error.http_status, 0);
+    EXPECT_TRUE(error.credentials_unresolved);
+    EXPECT_STREQ(error.what(), S3Error::kCredentialsUnresolvedMessage);
   }
   ExpectReaped();
 }

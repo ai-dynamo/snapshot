@@ -3,16 +3,22 @@
 
 #include "model_streamer_config.hpp"
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <cstdlib>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #include "s3_config.hpp"
 #include "utils/config.hpp"
 #include "utils/json.hpp"
+
+extern char** environ;
 
 namespace snapshot::pagebroker::model_streamer::settings {
 namespace {
@@ -20,6 +26,7 @@ using Json = nlohmann::json;
 constexpr char kReadChunkBytesKey[] = "readChunkBytes";
 constexpr char kRestoreBatchBytesKey[] = "restoreBatchBytes";
 constexpr char kRestorePreparationSlotsKey[] = "restorePreparationSlots";
+constexpr char kRestorePreallocateKey[] = "restorePreallocate";
 constexpr char kProcessGroupSizeKey[] = "processGroupSize";
 constexpr char kS3ReaderKey[] = "s3Reader";
 constexpr char kConcurrencyKey[] = "concurrency";
@@ -48,6 +55,8 @@ constexpr char kLogLevelEnv[] = "RUNAI_STREAMER_LOG_LEVEL";
 constexpr char kLogToStderrEnv[] = "RUNAI_STREAMER_LOG_TO_STDERR";
 constexpr char kLegacyConcurrencyEnv[] = "RUNAI_STREAMER_CONCURRENCY";
 constexpr char kAwsEc2MetadataDisabledEnv[] = "AWS_EC2_METADATA_DISABLED";
+constexpr char kAwsVariablePrefix[] = "AWS_";
+constexpr char kNoFile[] = "/dev/null";
 
 constexpr char kNativeBooleanTrue[] = "1";
 constexpr char kNativeBooleanFalse[] = "0";
@@ -199,7 +208,7 @@ ParseConfig(std::string_view text)
   catch (const std::exception&) {
     Invalid("JSON");
   }
-  ValidateFields(value, "", {kRestoreBatchBytesKey, kRestorePreparationSlotsKey, kS3ReaderKey, kLoggingKey});
+  ValidateFields(value, "", {kRestoreBatchBytesKey, kRestorePreparationSlotsKey, kRestorePreallocateKey, kS3ReaderKey, kLoggingKey});
   if (value.contains(kS3ReaderKey))
     ValidateFields(value.at(kS3ReaderKey), kS3ReaderKey, {});
   if (value.contains(kLoggingKey))
@@ -213,6 +222,14 @@ ParseConfig(std::string_view text)
     }
     catch (const std::exception&) {
       Invalid(kRestorePreparationSlotsKey);
+    }
+  }
+  if (value.contains(kRestorePreallocateKey)) {
+    try {
+      options.restore_preallocate = utils::config::ReadField<bool>(value, kRestorePreallocateKey);
+    }
+    catch (const std::exception&) {
+      Invalid(kRestorePreallocateKey);
     }
   }
   if (value.contains(kRestoreBatchBytesKey)) {
@@ -311,17 +328,60 @@ ResolveOptions(Options options, const S3Config* storage)
   return options;
 }
 
+namespace {
+// Ambient AWS_* variables that are neither workload identity inputs nor set by
+// ConfigureEnvironment. rclone never receives them, so the native reader must not either.
+std::vector<std::string>
+UnlistedAwsVariables(const std::map<std::string, std::string>& kept)
+{
+  std::vector<std::string> names;
+  for (char** variable = environ; variable != nullptr && *variable != nullptr; ++variable) {
+    const std::string_view entry(*variable);
+    const std::string name(entry.substr(0, entry.find('=')));
+    if (!name.starts_with(kAwsVariablePrefix) || kept.contains(name))
+      continue;
+    if (std::find(std::begin(kWorkloadIdentityVariables), std::end(kWorkloadIdentityVariables), name) ==
+        std::end(kWorkloadIdentityVariables))
+      names.push_back(name);
+  }
+  return names;
+}
+
+void
+UnsetUnlistedAwsVariables(const std::map<std::string, std::string>& kept)
+{
+  for (const auto& name : UnlistedAwsVariables(kept)) {
+    if (unsetenv(name.c_str()) != 0)
+      throw std::runtime_error("configure Model Streamer startup environment: " + name);
+  }
+}
+}  // namespace
+
 void
 ConfigureEnvironment(const Options& options, const S3Config* storage)
 {
   auto environment = options.NativeEnvironment();
+  // A request with no credentials uses the default chain of this process, so the
+  // process keeps no ambient keys, profiles or node-role access.
+  environment[kAwsEc2MetadataDisabledEnv] = kDisableEc2Metadata;
+  environment[kAwsConfigFileEnv] = kNoFile;
+  environment[kAwsSharedCredentialsFileEnv] = kNoFile;
   if (storage) {
-    const auto& connection = storage->transfer.connection;
-    environment[kS3VirtualAddressingEnv] = connection.use_virtual_addressing
-        ? kS3VirtualAddressingEnabled : kS3VirtualAddressingDisabled;
-    environment[kAwsEc2MetadataDisabledEnv] = kDisableEc2Metadata;
-    environment[kAwsCaBundleEnv] = connection.ca_file;
+    environment[kAwsCaBundleEnv] = storage->transfer.connection.ca_file;
+  } else if (const auto* bundle = std::getenv(kAwsCaBundleEnv); bundle && *bundle) {
+    // With no startup store, the chart's CA bundle still applies to every store that a request names.
+    environment[kAwsCaBundleEnv] = bundle;
   }
+  // The native chain takes the token exchange region only from AWS_DEFAULT_REGION.
+  // The configured region is kept in every mode, for a request with no credentials.
+  // Only a startup store on the default chain falls back to its own region.
+  const bool startup_chain = storage && storage->transfer.connection.UsesDefaultCredentialChain();
+  if (const auto region = TokenExchangeRegion(startup_chain ? storage->transfer.connection : S3Connection{});
+      !region.empty()) {
+    environment[kAwsRegionEnv] = region;
+    environment[kAwsDefaultRegionEnv] = region;
+  }
+  UnsetUnlistedAwsVariables(environment);
   for (const auto& [name, value] : environment) {
     if (setenv(name.c_str(), value.c_str(), 1) != 0)
       throw std::runtime_error("configure Model Streamer startup environment: " + name);

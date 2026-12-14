@@ -26,12 +26,5 @@ func TestArtifactCleanupConfigValidateS3DoesNotRequireBasePath(t *testing.T) {
 	cfg := validArtifactCleanupConfig()
 	cfg.BasePath = ""
 	cfg.BackendType = "s3"
-	cfg.S3 = &S3Config{Bucket: "checkpoints", Region: "us-east-1", CredentialsPath: "/etc/snapshot/s3-credentials/credentials"}
 	require.NoError(t, cfg.Validate())
-}
-
-func TestArtifactCleanupConfigValidateS3RequiresS3Config(t *testing.T) {
-	cfg := validArtifactCleanupConfig()
-	cfg.BackendType = "s3"
-	require.ErrorContains(t, cfg.Validate(), "artifact cleanup s3 config is required")
 }
