@@ -69,7 +69,8 @@ spec:
           persistentVolumeClaim:
             claimName: model-cache
         - name: snapshot-control
-          emptyDir: {}
+          emptyDir:
+            medium: Memory
         - name: shm
           emptyDir:
             medium: Memory

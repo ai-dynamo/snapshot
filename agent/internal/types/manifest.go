@@ -5,6 +5,8 @@ package types
 
 import (
 	"fmt"
+	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,6 +17,7 @@ import (
 
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
 	"gopkg.in/yaml.v3"
 
 	"github.com/ai-dynamo/snapshot/api/compat"
@@ -34,6 +37,53 @@ type CheckpointManifest struct {
 	Host     HostManifest      `yaml:"host,omitempty"`
 	// CuInterpose identifies the libraries verified in the source processes.
 	CuInterpose *CuInterposeManifest `yaml:"cuinterpose,omitempty"`
+	// PodGroup records the pod group capture this checkpoint is one member of.
+	// Nil for a Pod captured on its own.
+	PodGroup *PodGroupManifest `yaml:"podGroup,omitempty"`
+}
+
+// PodGroupManifestVersion is the version of PodGroupManifest this agent
+// writes, and the only one it restores.
+const PodGroupManifestVersion = 1
+
+// PodGroupManifest is a member's part in a pod group capture: what a group
+// restore checks every member against, and builds its IP map from. It is the
+// same for every member of one capture except for MemberID, FabricPeers and
+// MulticastPeers.
+type PodGroupManifest struct {
+	Version int `yaml:"version"`
+	// CaptureUID is the PodGroupSnapshot's UID. Every member must restore the
+	// same one.
+	CaptureUID string `yaml:"captureUID"`
+	// MemberID identifies this artifact's own member.
+	MemberID string `yaml:"memberID"`
+	// Members is the ordered member table, so a member's index is its rank.
+	Members []PodGroupManifestMember `yaml:"members"`
+	// FabricPeers are the ranks of the members whose Pods shared GPU memory
+	// over NVLink with this member's, in either direction. A restore checks
+	// that their GPUs and this member's are all in one NVLink clique.
+	FabricPeers []int `yaml:"fabricPeers,omitempty"`
+	// MulticastPeers are those of FabricPeers whose Pods shared a multicast
+	// object with this member's. A restore checks that their GPUs and this
+	// member's also have a multicast clique in common. An artifact without
+	// them shared no multicast object.
+	MulticastPeers []int `yaml:"multicastPeers,omitempty"`
+}
+
+// Rank returns the rank of the artifact's own member, its index in Members, or
+// -1 if Members does not list it.
+func (g *PodGroupManifest) Rank() int {
+	return slices.IndexFunc(g.Members, func(m PodGroupManifestMember) bool { return m.ID == g.MemberID })
+}
+
+// PodGroupManifestMember is one member of a pod group capture, as it was at
+// capture.
+type PodGroupManifestMember struct {
+	ID     string `yaml:"id"`
+	PodUID string `yaml:"podUID"`
+	// Containers are the member's captured containers: one today.
+	Containers []string   `yaml:"containers"`
+	PodIP      netip.Addr `yaml:"podIP"`
 }
 
 // ArtifactManifest pins an on-disk checkpoint to the Kubernetes content object
@@ -244,11 +294,29 @@ func WriteManifest(checkpointDir string, data *CheckpointManifest) error {
 	return nil
 }
 
+// safeReadRegularFile reads path only when it is a regular file: it does not
+// follow a symbolic link and does not block on a named pipe.
+func safeReadRegularFile(path string) ([]byte, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return io.ReadAll(file)
+}
+
 // ReadManifest reads checkpoint manifest from a checkpoint directory.
 func ReadManifest(checkpointDir string) (*CheckpointManifest, error) {
 	manifestPath := filepath.Join(checkpointDir, manifestFilename)
 
-	content, err := os.ReadFile(manifestPath)
+	content, err := safeReadRegularFile(manifestPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read checkpoint manifest: %w", err)
 	}

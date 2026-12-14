@@ -8,8 +8,9 @@
 namespace snapshot::pagebroker {
 class PosixCopyEngine final : public TransferEngine {
  public:
-  // Retains the storage root used to validate filesystem locations.
-  explicit PosixCopyEngine(Path storage_root);
+  // Retains the roots that locations are validated against. An empty
+  // storage_root refuses every checkpoint; node_cache_root is only read.
+  explicit PosixCopyEngine(Path storage_root, Path node_cache_root = {});
 
   // Identifies the POSIX transfer implementation.
   IoEngine type() const override;
@@ -33,7 +34,8 @@ class PosixCopyEngine final : public TransferEngine {
       const PublishedArtifact* artifact = nullptr, Cancellation cancellation = {}) const override;
 
   // Scans local checkpoint output before publication admission.
-  CheckpointInventory InspectCheckpoint(const Path& source, const PublishedArtifact* artifact = nullptr,
+  CheckpointInventory InspectCheckpoint(const Path& source, const StorageBackend& destination,
+      const PublishedArtifact* artifact = nullptr,
       Cancellation cancellation = {}) const override;
 
   // Publishes checkpoint output using the filesystem strategy for its mode.
@@ -41,7 +43,18 @@ class PosixCopyEngine final : public TransferEngine {
       CheckpointPublication* publication = nullptr, Cancellation cancellation = {},
       TransferMode mode = TransferMode::Staged) const override;
 
+  PublishedArtifact ResolveArtifactTarget(const ArtifactTarget& target) const override;
+
+  // Also requires the publication to exist in the storage root. A copy in the
+  // node cache is not a publication.
+  void ValidateArtifact(const PublishedArtifact& artifact, const StorageBackend& storage = {}) const override;
+
  private:
+  // Selects the root a restore source must lie beneath.
+  const Path& RestoreRoot(const StorageBackend& source) const;
+
   Path storage_root_;
+  Path node_cache_root_;
+  Path node_cache_artifacts_;
 };
 }  // namespace snapshot::pagebroker

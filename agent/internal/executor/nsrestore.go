@@ -5,18 +5,16 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
-	"sync"
 	"syscall"
 	"time"
 
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
-	"golang.org/x/sys/unix"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
@@ -35,9 +33,21 @@ type RestoreOptions struct {
 	GPUMountAliases        map[string]string
 	CgroupRoot             string
 	LSMProfile             string
+	LSMMountContext        string
 	TargetPodIP            string
 	// BundleDir is the path where the agent's binary bundle is mounted inside this namespace.
 	BundleDir string
+	// Relay, for a member of a pod group, runs the cuInterpose coordinator as
+	// its Pod's relay in the group.
+	Relay *cuda.CuInterposeRelay
+}
+
+// RestoreInNamespaceProgress is a line nsrestore writes on stdout ahead of its
+// result.
+type RestoreInNamespaceProgress struct {
+	// ChangingContainer is sent right before nsrestore first changes the
+	// container. A failed run that never sent it left the container as it was.
+	ChangingContainer bool `json:"changingContainer"`
 }
 
 type RestoreInNamespaceResult struct {
@@ -49,8 +59,21 @@ type RestoreInNamespaceResult struct {
 	CUDARestoreDuration    time.Duration `json:"cudaRestoreDuration"`
 	// Error is set, with every other field empty, when nsrestore exits non-zero.
 	// Step names the part of the in-namespace restore it came from, when known.
+	// Code is the PageBroker failure code, when PageBroker reported the failure.
 	Error string `json:"error,omitempty"`
 	Step  string `json:"step,omitempty"`
+	Code  string `json:"code,omitempty"`
+}
+
+// NewRestoreInNamespaceFailure is the result nsrestore reports for a failed
+// restore.
+func NewRestoreInNamespaceFailure(err error) RestoreInNamespaceResult {
+	result := RestoreInNamespaceResult{Error: err.Error(), Step: string(StepOf(err))}
+	var failure *pagebroker.FailureError
+	if errors.As(err, &failure) {
+		result.Code = failure.Code().String()
+	}
+	return result
 }
 
 // CleanupError is the wire representation of a successful restore whose
@@ -71,6 +94,7 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 		"has_cuda_map", opts.CUDADeviceMap != "",
 		"cgroup_root", opts.CgroupRoot,
 		"lsm_profile", opts.LSMProfile,
+		"lsm_mount_context", opts.LSMMountContext,
 		"target_pod_ip_present", opts.TargetPodIP != "",
 	)
 	m, err := types.ReadManifest(opts.CheckpointPath)
@@ -108,7 +132,7 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 	if err := criu.ConfigureInetRemap(m, opts.TargetPodIP, log); err != nil {
 		return nil, failStep(StepPrepareCRIURestore, err)
 	}
-	criuOpts, err := criu.BuildRestoreOpts(m, opts.CgroupRoot, opts.LSMProfile, log)
+	criuOpts, err := criu.BuildRestoreOpts(m, opts.CgroupRoot, opts.LSMProfile, opts.LSMMountContext, log)
 	if err != nil {
 		return nil, failStep(StepPrepareCRIURestore, err)
 	}
@@ -151,6 +175,9 @@ func executeRestore(
 ) (timings *nsrestorePhaseTimings, restoredPID int, cleanupErr error, retErr error) {
 	timings = &nsrestorePhaseTimings{}
 
+	if err := json.NewEncoder(os.Stdout).Encode(RestoreInNamespaceProgress{ChangingContainer: true}); err != nil {
+		return nil, 0, nil, failStep(StepApplyRootfsDiff, fmt.Errorf("report restore progress: %w", err))
+	}
 	overlayStart := time.Now()
 	if err := snapshotruntime.ApplyRootfsDiff(opts.CheckpointPath, "/", opts.BundleDir, log); err != nil {
 		return nil, 0, nil, failStep(StepApplyRootfsDiff, fmt.Errorf("rootfs diff failed: %w", err))
@@ -238,18 +265,9 @@ func executeRestore(
 	if err := criu.RemoveKdatCache("/"); err != nil {
 		return nil, 0, nil, failStep(StepRestoreCRIU, fmt.Errorf("remove CRIU's kernel cache from the restore target: %w", err))
 	}
-	unmountSecurityFS, err := mountSecurityFSForCRIU(securityFSPath, opts.LSMProfile, log)
+	criuPID, cleanup, prepare, restore, err := runCRIURestore(criuOpts, m, opts, log)
 	if err != nil {
-		return nil, 0, nil, failStep(StepRestoreCRIU, err)
-	}
-	defer func() {
-		if err := unmountSecurityFS(); err != nil {
-			log.Error(err, "failed to unmount securityfs")
-		}
-	}()
-	criuPID, cleanup, prepare, restore, err := criu.ExecuteRestore(criuOpts, m, opts.CheckpointPath, opts.BundleDir, unmountSecurityFS, log)
-	if err != nil {
-		return nil, 0, nil, failStep(StepRestoreCRIU, err)
+		return nil, 0, nil, err
 	}
 	restoredPID = int(criuPID)
 	// Cleanup runs after CUDA unlock. A cleanup-only failure is returned
@@ -295,53 +313,98 @@ func executeRestore(
 		)
 	}
 
-	// CUDA restore — remap checkpoint-time innermost namespace PIDs onto the
-	// current visible restored PIDs before invoking cuda-checkpoint.
 	if !m.CUDA.IsEmpty() {
-		restorePIDs, err := snapshotruntime.ResolveManifestPIDsToObservedPIDs(processes, restoredPID, m.CUDA.PIDs)
+		timings.cudaRestoreDuration, err = restoreGPU(ctx, m, opts, processes, restoredPID, gpuMounts,
+			cudaJobFile, cudaHelperFdPath, coordinatorFdPath, log)
 		if err != nil {
-			return nil, 0, nil, failStep(StepRestoreCUDA, fmt.Errorf("failed to resolve restored CUDA PIDs: %w", err))
-		}
-		log.V(1).Info("Resolved manifest CUDA PIDs to current restore PIDs",
-			"manifest_cuda_pids", m.CUDA.PIDs,
-			"restored_cuda_pids", restorePIDs,
-			"criu_callback_pid", restoredPID,
-		)
-		cudaStart := time.Now()
-		for _, pid := range restorePIDs {
-			if err := gpuMounts.RestoreNativePaths(pid); err != nil {
-				return nil, 0, nil, failStep(StepRestoreCUDA, fmt.Errorf("restore GPU device mounts: %w", err))
-			}
-		}
-		if m.CUDA.CustomStorage {
-			// Kept serial: running the CustomStorage restores in parallel slows them.
-			err = restoreCustomStorage(ctx, opts, m.CUDA.PIDs, restorePIDs, log)
-		} else {
-			concurrency := len(restorePIDs)
-			if cudaJobFile != "" {
-				// The launch-job file is not thread safe.
-				concurrency = 1
-			}
-			_, err = cuda.RestoreAndUnlockProcessTree(ctx, restorePIDs, opts.CUDADeviceMap, cudaHelperFdPath, concurrency, log)
-		}
-		timings.cudaRestoreDuration = time.Since(cudaStart)
-		if err != nil {
-			return nil, 0, nil, failStep(StepRestoreCUDA, fmt.Errorf("CUDA restore failed: %w", err))
-		}
-		if m.CuInterpose.UsesCoordinator() {
-			// CUDA is unlocked, but the application still waits for restore-complete. Socket
-			// names retain the checkpoint's innermost namespace PIDs, whereas the native CUDA
-			// calls above need PIDs visible to the restoring process.
-			err := cuda.RestoreCuInterpose(ctx, opts.CheckpointPath, m.CuInterpose.PIDs, coordinatorFdPath)
-			if err != nil {
-				return nil, 0, nil, failStep(StepRestoreCUDA, fmt.Errorf("restore cuinterpose: %w", err))
-			}
+			return nil, 0, nil, err
 		}
 	}
 
 	// Retain aliases only once CUDA restore and unlock have also succeeded.
 	gpuMountsCommitted = true
 	return timings, restoredPID, nil, nil
+}
+
+var (
+	exposeLSMForRestoreFunc = criu.ExposeLSMForRestore
+	executeCRIURestoreFunc  = criu.ExecuteRestore
+)
+
+// runCRIURestore runs the CRIU restore with the restore target's LSM visible to
+// CRIU. The LSM undo is CRIU's pre-restore hook, and runs again on return in
+// case CRIU stopped before the hook.
+func runCRIURestore(
+	criuOpts *criurpc.CriuOpts,
+	m *types.CheckpointManifest,
+	opts RestoreOptions,
+	log logr.Logger,
+) (int32, func() error, time.Duration, time.Duration, error) {
+	hideLSM, err := exposeLSMForRestoreFunc(opts.LSMProfile, log)
+	if err != nil {
+		return 0, nil, 0, 0, failStep(StepRestoreCRIU, err)
+	}
+	defer func() {
+		if err := hideLSM(); err != nil {
+			log.Error(err, "failed to remove the LSM mounts for CRIU")
+		}
+	}()
+	pid, cleanup, prepare, restore, err := executeCRIURestoreFunc(criuOpts, m, opts.CheckpointPath, opts.BundleDir, hideLSM, log)
+	if err != nil {
+		return 0, nil, 0, 0, failStep(StepRestoreCRIU, err)
+	}
+	return pid, cleanup, prepare, restore, nil
+}
+
+// restoreGPU restores the CUDA state of the processes CRIU restored under
+// restoredPID, and returns how long that took. It remaps the checkpoint-time
+// innermost namespace PIDs onto the PIDs visible in processes before invoking
+// cuda-checkpoint. A checkpoint that uses the cuInterpose coordinator then runs
+// it, and its failure fails the restore, so the application never receives
+// restore-complete.
+func restoreGPU(ctx context.Context, m *types.CheckpointManifest, opts RestoreOptions, processes []snapshotruntime.ProcessDetails,
+	restoredPID int, gpuMounts *criu.GPUDeviceMounts, cudaJobFile, cudaHelperFdPath, coordinatorFdPath string, log logr.Logger,
+) (time.Duration, error) {
+	restorePIDs, err := snapshotruntime.ResolveManifestPIDsToObservedPIDs(processes, restoredPID, m.CUDA.PIDs)
+	if err != nil {
+		return 0, failStep(StepRestoreCUDA, fmt.Errorf("failed to resolve restored CUDA PIDs: %w", err))
+	}
+	log.V(1).Info("Resolved manifest CUDA PIDs to current restore PIDs",
+		"manifest_cuda_pids", m.CUDA.PIDs,
+		"restored_cuda_pids", restorePIDs,
+		"criu_callback_pid", restoredPID,
+	)
+	cudaStart := time.Now()
+	for _, pid := range restorePIDs {
+		if err := gpuMounts.RestoreNativePaths(pid); err != nil {
+			return 0, failStep(StepRestoreCUDA, fmt.Errorf("restore GPU device mounts: %w", err))
+		}
+	}
+	if m.CUDA.CustomStorage {
+		// Kept serial: running the CustomStorage restores in parallel slows them.
+		err = restoreCustomStorage(ctx, opts, m.CUDA.PIDs, restorePIDs, log)
+	} else {
+		concurrency := len(restorePIDs)
+		if cudaJobFile != "" {
+			// The launch-job file is not thread safe.
+			concurrency = 1
+		}
+		_, err = cuda.RestoreAndUnlockProcessTree(ctx, restorePIDs, opts.CUDADeviceMap, cudaHelperFdPath, concurrency, log)
+	}
+	cudaDuration := time.Since(cudaStart)
+	if err != nil {
+		return 0, failStep(StepRestoreCUDA, fmt.Errorf("CUDA restore failed: %w", err))
+	}
+	if m.CuInterpose.UsesCoordinator() {
+		// CUDA is unlocked, but the application still waits for restore-complete. Socket
+		// names retain the checkpoint's innermost namespace PIDs, whereas the native CUDA
+		// calls above need PIDs visible to the restoring process.
+		err := cuda.RestoreCuInterpose(ctx, opts.CheckpointPath, m.CuInterpose.PIDs, coordinatorFdPath, opts.Relay)
+		if err != nil {
+			return 0, failStep(StepRestoreCUDA, fmt.Errorf("restore cuinterpose: %w", err))
+		}
+	}
+	return cudaDuration, nil
 }
 
 func restoreCustomStorage(ctx context.Context, opts RestoreOptions, capturedPIDs, restorePIDs []int, log logr.Logger) error {
@@ -370,59 +433,4 @@ func restoreCustomStorage(ctx context.Context, opts RestoreOptions, capturedPIDs
 	}
 	logGPUResult(log, result)
 	return nil
-}
-
-const (
-	// securityFSPath is where securityfs is mounted, and where CRIU looks for
-	// AppArmor before it applies an apparmor lsm_profile.
-	securityFSPath = "/sys/kernel/security"
-
-	// securityFSUnmountTimeout bounds the securityfs unmount. CRIU waits for
-	// it, and a timeout aborts the restore.
-	securityFSUnmountTimeout = 10 * time.Second
-)
-
-// mountSecurityFSForCRIU mounts securityfs read-only where it is missing, so
-// CRIU can detect AppArmor, including for "none:" restores on AppArmor hosts.
-// The returned unmount detaches it from the caller's mount namespace, within
-// securityFSUnmountTimeout. It is safe to call more than once.
-func mountSecurityFSForCRIU(path, lsmProfile string, log logr.Logger) (unmount func() error, err error) {
-	noop := func() error { return nil }
-	if !strings.HasPrefix(lsmProfile, "apparmor:") && lsmProfile != criu.LSMProfileNone {
-		return noop, nil
-	}
-	if _, err := os.Stat(filepath.Join(path, "apparmor")); err == nil {
-		return noop, nil
-	}
-	if err := unix.Mount("securityfs", path, "securityfs",
-		unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {
-		return nil, fmt.Errorf("mount securityfs at %s for lsm_profile %q: %w", path, lsmProfile, err)
-	}
-	log.V(1).Info("Mounted securityfs for CRIU", "path", path)
-	var once sync.Once
-	var unmountErr error
-	return func() error {
-		once.Do(func() {
-			err := within(securityFSUnmountTimeout, func() error { return unix.Unmount(path, unix.MNT_DETACH) })
-			if err != nil {
-				unmountErr = fmt.Errorf("unmount securityfs at %s: %w", path, err)
-				return
-			}
-			log.V(1).Info("Unmounted securityfs", "path", path)
-		})
-		return unmountErr
-	}, nil
-}
-
-// within runs fn, and returns an error if it takes longer than timeout. fn
-// keeps running after that, and its result is dropped.
-func within(timeout time.Duration, fn func() error) error {
-	errC := make(chan error, 1)
-	go func() { errC <- fn() }()
-	select {
-	case err := <-errC:
-		return err
-	case <-time.After(timeout):
-		return fmt.Errorf("no answer in %s", timeout)
-	}
 }

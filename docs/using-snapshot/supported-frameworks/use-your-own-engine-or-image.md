@@ -5,8 +5,8 @@ SPDX-License-Identifier: Apache-2.0
 
 # Use Your Own Engine or Image
 
-Snapshot is not limited to vLLM, SGLang and TensorRT-LLM. It works with any
-inference engine whose workload meets the
+Snapshot is not limited to vLLM, SGLang, TensorRT-LLM and Triton Inference
+Server. It works with any inference engine whose workload meets the
 [Workload Contract](../../reference/workload-contract.md), which covers:
 
 - How the workload prepares for a checkpoint
