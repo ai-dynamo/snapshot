@@ -154,8 +154,6 @@ changelog: $(CHANGIE)
 	  (echo "ERROR: move the entries under [Unreleased] in changelog.d/header.tpl.md to changelog.d/unreleased/ first"; exit 1)
 	$(CHANGIE) batch "$(VERSION)"
 	$(CHANGIE) merge
-	@# merge updates the links in changelog.d/ only after it has written CHANGELOG.md.
-	$(CHANGIE) merge --dry-run > CHANGELOG.md
 
 verify-changelog: $(CHANGIE)
 	@$(CHANGIE) batch 0.0.0-check --dry-run --allow-no-changes > /dev/null
