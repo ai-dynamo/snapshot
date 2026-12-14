@@ -50,6 +50,7 @@ func makeSnapshotReconciler(s *runtime.Scheme, objs ...client.Object) *PodSnapsh
 func makeSnapshotReconcilerWithInterceptor(s *runtime.Scheme, funcs interceptor.Funcs, objs ...client.Object) *PodSnapshotReconciler {
 	testClient := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).
 		WithIndex(&snapshotv1alpha1.PodSnapshot{}, podSnapshotSourcePodNameField, podSnapshotSourcePodIndexValues).
+		WithIndex(&snapshotv1alpha1.PodSnapshot{}, podSnapshotBoundContentField, podSnapshotBoundContentIndexValues).
 		WithStatusSubresource(&snapshotv1alpha1.PodSnapshot{}, &snapshotv1alpha1.PodSnapshotContent{}).
 		WithInterceptorFuncs(funcs).Build()
 	return &PodSnapshotReconciler{
@@ -1374,13 +1375,13 @@ func TestSnapshotContentToSnapshot_UnwrapsTombstone(t *testing.T) {
 	assert.Equal(t, "podsnapshot-abc123", direct[0].Name)
 
 	tombstone := cache.DeletedFinalStateUnknown{Key: "podsnapshotcontent-abc123", Obj: content}
-	ref, err := podSnapshotRefFromContentObj(tombstone)
+	unwrapped, err := podSnapshotContentFromObj(tombstone)
 	require.NoError(t, err)
-	assert.Equal(t, "podsnapshot-abc123", ref.Name)
-	assert.Equal(t, "inference", ref.Namespace)
+	assert.Equal(t, "podsnapshot-abc123", unwrapped.Spec.PodSnapshotRef.Name)
+	assert.Equal(t, "inference", unwrapped.Spec.PodSnapshotRef.Namespace)
 
 	// A non-PodSnapshotContent object is a malformed watch event, surfaced as an error.
-	_, err = podSnapshotRefFromContentObj(&corev1.Pod{})
+	_, err = podSnapshotContentFromObj(&corev1.Pod{})
 	require.Error(t, err)
 	assert.Empty(t, podSnapshotContentToPodSnapshot(context.Background(), &corev1.Pod{}))
 
