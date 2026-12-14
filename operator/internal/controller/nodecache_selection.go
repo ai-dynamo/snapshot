@@ -14,14 +14,6 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// nodeCacheSelection is the list of copies that one node should hold.
-type nodeCacheSelection struct {
-	// Snapshots holds at most NodeCacheMaxSnapshots entries, by namespace and name.
-	Snapshots []snapshotv1alpha1.NodeCacheSnapshot
-	// Unlisted counts the selected copies beyond Snapshots.
-	Unlisted int32
-}
-
 // selectedCopy is one copy that a policy selects, under the first PodSnapshot
 // of its content by namespace and name.
 type selectedCopy struct {
@@ -38,7 +30,7 @@ func selectNodeCacheCopies(
 	nodes []corev1.Node,
 	snapshots []snapshotv1alpha1.PodSnapshot,
 	contents []snapshotv1alpha1.PodSnapshotContent,
-) map[string]nodeCacheSelection {
+) map[string]snapshotv1alpha1.SnapshotNodeCacheSpec {
 	// A copy is listed only for a content that is Ready and not being deleted.
 	usable := make(map[string]types.UID, len(contents))
 	for i := range contents {
@@ -66,25 +58,30 @@ func selectNodeCacheCopies(
 				selected = map[types.UID]*selectedCopy{}
 				byNode[node.Name] = selected
 			}
-			for uid, found := range copies {
-				entry := selected[uid]
-				if entry == nil {
-					entry = &selectedCopy{snapshot: found.snapshot, contentName: found.contentName}
-					selected[uid] = entry
-				} else if compareNamespacedName(found.snapshot, entry.snapshot) < 0 {
-					entry.snapshot = found.snapshot
-				}
-				// Policies are visited in name order, so the names stay sorted.
-				entry.policies = append(entry.policies, policy.Name)
-			}
+			mergePolicyCopies(selected, copies, policy.Name)
 		}
 	}
 
-	result := make(map[string]nodeCacheSelection, len(byNode))
+	result := make(map[string]snapshotv1alpha1.SnapshotNodeCacheSpec, len(byNode))
 	for node, selected := range byNode {
 		result[node] = buildNodeCacheSelection(selected)
 	}
 	return result
+}
+
+// mergePolicyCopies adds one policy's deduplicated copies to one node.
+func mergePolicyCopies(selected map[types.UID]*selectedCopy, copies map[types.UID]selectedCopy, policyName string) {
+	for uid, found := range copies {
+		entry := selected[uid]
+		if entry == nil {
+			entry = &selectedCopy{snapshot: found.snapshot, contentName: found.contentName}
+			selected[uid] = entry
+		} else if compareNamespacedName(found.snapshot, entry.snapshot) < 0 {
+			entry.snapshot = found.snapshot
+		}
+		// Policies are visited in name order, so the names stay sorted.
+		entry.policies = append(entry.policies, policyName)
+	}
 }
 
 // policyCopies returns the copies that one policy selects, by content UID.
@@ -129,7 +126,7 @@ func policySelectsSnapshot(policy *snapshotv1alpha1.SnapshotCachePolicy, snapsho
 	return false
 }
 
-func buildNodeCacheSelection(selected map[types.UID]*selectedCopy) nodeCacheSelection {
+func buildNodeCacheSelection(selected map[types.UID]*selectedCopy) snapshotv1alpha1.SnapshotNodeCacheSpec {
 	var entries []snapshotv1alpha1.NodeCacheSnapshot
 	for uid, found := range selected {
 		entry := snapshotv1alpha1.NodeCacheSnapshot{
@@ -148,10 +145,10 @@ func buildNodeCacheSelection(selected map[types.UID]*selectedCopy) nodeCacheSele
 	slices.SortFunc(entries, func(a, b snapshotv1alpha1.NodeCacheSnapshot) int {
 		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name), cmp.Compare(a.ContentUID, b.ContentUID))
 	})
-	selection := nodeCacheSelection{Snapshots: entries}
+	selection := snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: entries}
 	if extra := len(entries) - snapshotv1alpha1.NodeCacheMaxSnapshots; extra > 0 {
 		selection.Snapshots = entries[:snapshotv1alpha1.NodeCacheMaxSnapshots]
-		selection.Unlisted = int32(extra)
+		selection.UnlistedSnapshotCount = int32(extra)
 	}
 	return selection
 }

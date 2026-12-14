@@ -182,7 +182,7 @@ func TestSelectNodeCacheCopies(t *testing.T) {
 			got := selectNodeCacheCopies(tc.policies, tc.nodes, tc.snapshots, tc.contents)
 			lists := map[string][]snapshotv1alpha1.NodeCacheSnapshot{}
 			for node, selection := range got {
-				assert.Zero(t, selection.Unlisted)
+				assert.Zero(t, selection.UnlistedSnapshotCount)
 				lists[node] = selection.Snapshots
 			}
 			assert.Equal(t, tc.want, lists)
@@ -207,7 +207,7 @@ func TestSelectNodeCacheCopiesCountsWhatItDoesNotList(t *testing.T) {
 
 	selection := got["n1"]
 	require.Len(t, selection.Snapshots, snapshotv1alpha1.NodeCacheMaxSnapshots)
-	assert.EqualValues(t, 3, selection.Unlisted)
+	assert.EqualValues(t, 3, selection.UnlistedSnapshotCount)
 	assert.Equal(t, "snapshot-0000", selection.Snapshots[0].Name)
 	assert.Equal(t, "snapshot-0499", selection.Snapshots[len(selection.Snapshots)-1].Name)
 	assert.Equal(t, []string{"policy-0", "policy-1", "policy-2", "policy-3"}, selection.Snapshots[0].Policies)
