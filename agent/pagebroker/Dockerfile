@@ -100,10 +100,10 @@ COPY --from=model-streamer-install /opt/model-streamer-sdk/ /
 
 # Download an unmodified upstream executable. The Go stage collects notices
 # from the matching release's module graph; it does not rebuild or patch rclone.
-FROM golang:1.27.2@sha256:5bc7f572bbaa98885a3a1fd9c0aa76b59e3e14e8628bfc316bbfd0c701e4818c AS rclone-amd64
+FROM golang:1.27.5@sha256:6db9523eb7ed8157357b9730693b4f860d7b087b22b3beda68c31f222a90f3c4 AS rclone-amd64
 ARG RCLONE_SHA256=349ac8fba6ff65d6247043f1750cdcb518ec5d500ef91463a10d37c0ccdf3702
 
-FROM golang:1.27.2@sha256:5bc7f572bbaa98885a3a1fd9c0aa76b59e3e14e8628bfc316bbfd0c701e4818c AS rclone-arm64
+FROM golang:1.27.5@sha256:6db9523eb7ed8157357b9730693b4f860d7b087b22b3beda68c31f222a90f3c4 AS rclone-arm64
 ARG RCLONE_SHA256=7e1e8d69654941b7b7df84ee74c5f7fb09cce7d5496947fb7bf16b55ff427d10
 
 FROM rclone-${TARGETARCH} AS rclone-install
