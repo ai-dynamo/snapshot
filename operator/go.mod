@@ -1,6 +1,6 @@
 module github.com/ai-dynamo/snapshot/operator
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/ai-dynamo/snapshot/agent v0.0.0

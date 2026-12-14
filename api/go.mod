@@ -1,6 +1,6 @@
 module github.com/ai-dynamo/snapshot/api
 
-go 1.26.11
+go 1.26.12
 
 require (
 	k8s.io/api v0.36.3

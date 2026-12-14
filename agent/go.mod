@@ -1,6 +1,6 @@
 module github.com/ai-dynamo/snapshot/agent
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/ai-dynamo/snapshot/api v0.0.0
