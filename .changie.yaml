@@ -9,9 +9,9 @@ versionExt: md
 versionFormat: '## [{{.VersionNoPrefix}}] - {{.Time.Format "2006-01-02"}}'
 kindFormat: '### {{.Kind}}'
 # A body that is empty, starts like a list item or holds a heading would break
-# the list, so changie refuses it. Wrapped lines are indented into the item.
+# the list, so it fails the check. Wrapped lines are indented into the item.
 changeFormat: |-
-  {{- if or (not (trim .Body)) (regexMatch "^([-*+]\\s|\\s|<!--)|(?m)^#{1,6}(\\s|$)" .Body) }}{{ fail (print .Filename " is not plain entry text") }}{{ end -}}
+  {{- if or (not (trim .Body)) (regexMatch "^([-*+]\\s|\\s|<!--)|(?m)^#{1,6}(\\s|$)" .Body) }}{{ fail (print .Filename " is not plain entry text, see changelog.d/README.md") }}{{ end -}}
   - {{ regexReplaceAll "\n(.)" (trim .Body) "\n  ${1}" }}
 kinds:
   - label: Added
