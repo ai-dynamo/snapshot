@@ -1,0 +1,18 @@
+{
+  "combinedRecordCount": 327,
+  "expiresAt": "2026-12-28T19:13:08.362Z",
+  "formatVersion": 1,
+  "generatedAt": "2026-12-14T19:13:08.362Z",
+  "historyRecordCount": 323,
+  "key": "run-49359782352",
+  "previewRecordCount": 4,
+  "source": {
+    "branch": "main",
+    "commit": "428ee5f91a5d6b31c0e7483ab7db45470a5423d1",
+    "event": "workflow_dispatch",
+    "pullRequest": null,
+    "runAttempt": 1,
+    "runId": "49359782352",
+    "runUrl": "https://github.com/ai-dynamo/snapshot/actions/runs/49359782352"
+  }
+}
