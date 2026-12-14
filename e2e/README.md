@@ -79,11 +79,14 @@ mirrored automatically; any other needs a maintainer's `/ok to test <sha>`.
 
 On each mirror push the workflow first checks whether the pull request touches
 the images, chart, CRDs, harness, or these workflows, comparing against where it
-branched from `main`. If it does, the CPU suite runs while the operator, agent,
-and pagebroker images are built from the mirrored commit and pushed to GHCR as
-`v0.0.0-pull-request-<number>-g<sha8>`. The GPU suite in `e2e.yaml` and the
-framework suites in `e2e-frameworks.yaml` run only once both succeed, and
-install those images rather than main's. They install them under a tag that
+branched from `main`. If it does, the operator, agent, and pagebroker images
+are built from the mirrored commit and pushed to GHCR as
+`v0.0.0-pull-request-<number>-g<sha8>`. The CPU suite installs those images
+rather than main's. The GPU suite in `e2e.yaml` and the framework suites in
+`e2e-frameworks.yaml` run only once the CPU suite succeeds, and install the
+same images. The snapshot store tests in `e2e-cpu-stores.yaml` install the
+same images on a k3d cluster, and the GPU and framework suites also wait for
+them. The suites install them under a tag that
 the `Verify candidate images` job adds for each run attempt,
 `v0.0.0-pull-request-<number>-g<sha8>-<run_id>-<run_attempt>`. A re-run pushes
 new images under the per-commit tag, and a node that resolved that tag in an
@@ -99,9 +102,11 @@ pull request images seven days after they are pushed.
 
 ### CPU Mode (k3d)
 
-`e2e-cpu.yaml` builds the operator, agent, and PageBroker images while creating a k3d cluster. It pushes the images to the cluster's disposable registry and waits for all four tasks before installing the chart and running `pytest -m cpu`. Ordinary CPU tests use three workers; serial tests run alone. Older-runtime tests without the restore proxy run afterwards.
+On a pull request, `e2e-cpu.yaml` builds no image. The k3d node pulls the candidate agent and PageBroker images from GHCR, and the installer checks their digests. The CPU tests need an operator with the test hooks, which the candidate operator does not have. The `Build operator image with test hooks` job of `e2e-pr.yaml` builds it from the start of the run and passes it as a workflow artifact. The CPU job imports that image into the node. The `Verify agent restore bundle` job of `e2e-pr.yaml` checks the restore bundle against an older userspace.
 
-`hack/ci-prepare-cpu-e2e.sh` reports a failed worker's name and exit status, stops its peers, and retains logs on failure or cancellation. The phase summary counts preparation once and lists overlapping image builds separately. Image builds share `hack/ci-build-image.sh` with the build action and only read the standard image caches.
+A manual run of `e2e-cpu.yaml` builds the operator, agent, and PageBroker images while creating a k3d cluster. It pushes the images to the cluster's disposable registry and waits for all four tasks before installing the chart. `hack/ci-prepare-cpu-e2e.sh` reports a failed worker's name and exit status, stops its peers, and retains logs on failure or cancellation. The phase summary counts preparation once and lists overlapping image builds separately. Image builds share `hack/ci-build-image.sh` with the build action and only read the standard image caches.
+
+Both kinds of run then execute `pytest -m cpu`. Ordinary CPU tests use three workers; serial tests run alone. Older-runtime tests without the restore proxy run afterwards.
 
 The CPU workflow and local runner set `SNAPSHOT_E2E_CPU_ONLY=true`. This
 explicit mode requires direct setup and exactly one ready, schedulable node.
@@ -186,6 +191,52 @@ rejects non-CPU mode and invalid boolean values before capture. Do not use it
 against customer or shared checkpoint data. It does not add a second runner
 or change the normal restored-state assertions.
 
+### Snapshot store tests
+
+`tests/test_snapshot_stores.py` checks `SnapshotStore` objects on two claims.
+It needs an install that lists a second claim and binds new contents to stores.
+Set `SNAPSHOT_E2E_MULTI_STORE=true` for the `snapshot-install` phase and for
+the pytest run. The flag `--multi-store` of the installer creates the claim but
+does not set the variable, so pytest skips the tests unless you export it. The
+installer then creates a second claim,
+`snapshot-pvc-extra` (`SNAPSHOT_E2E_EXTRA_PVC_NAME`), with the same size,
+storage class and access mode as the first claim. It also sets
+`storage.pvc.claimNames`, `operator.bindNewContents=true` and
+`pageBroker.artifactAddressing=true`. The k3d helper creates the volume of the
+second claim. The installer waits for the second claim to be `Bound` and fails
+when its storage class has `volumeBindingMode: WaitForFirstConsumer`. Without
+the variable, the tests skip. The `e2e-cpu-stores.yaml` workflow and the GPU
+workflow set it.
+
+On a pull request, the `CPU / Snapshot stores` job runs these tests. It is the
+`e2e-cpu-stores.yaml` workflow. The job creates the same k3d cluster as the CPU
+checkpoint/restore job, but it builds no image and starts no registry. The node
+pulls the candidate images of the commit from GHCR, and the installer checks
+their digests. The job runs the tests that are not `serial` with three workers,
+then the `serial` tests alone. It lists every test of the file as required. The
+CPU checkpoint/restore job does not set the variable, so the tests skip there.
+
+The tests create their own stores, named after the test run, each in its own
+directory of a claim. They remove them at the end. The tests that change chart
+values with `helm upgrade --reuse-values` (the default store, binding off) or
+wait for the operator's sweep are `serial`. The default store
+is `default`; set `SNAPSHOT_E2E_DEFAULT_STORE_NAME` when the install names it
+differently. `SNAPSHOT_E2E_CHART_REF` and `SNAPSHOT_E2E_CHART_VERSION` name the
+chart that those upgrades use, the same as for the installer. When the installer
+ran with `--chart-ref`, the upgrades use that chart.
+
+No test checks that an agent rollout stops at the first pod when a listed claim
+cannot mount. The check needs a cluster with more than one agent node, because
+on one node the first pod is the only pod.
+
+The E2E install sets `operator.artifactCleanup.scanInterval=5s`. A content
+deletion removes the recorded artifacts and leaves the rest of the directory to
+the next sweep, so the tests that wait for a directory to go allow for a sweep.
+
+On a cluster with more than one agent node, the second store's restore runs on
+another node than its checkpoint. The k3d cluster has one node, so both run on
+it.
+
 ### Framework tests over S3 (GPU)
 
 The `vllm-s3` job of `e2e-frameworks.yaml` runs the vLLM guide workload on the
@@ -206,6 +257,26 @@ the node address. The job derives `SNAPSHOT_E2E_S3_PORT` and
 `SNAPSHOT_E2E_S3_CONSOLE_PORT` from the run id, so two runs on one node do not collide. In S3 mode
 the test needs no S3 client of its own: it checks the descriptor in the
 PodSnapshotContent status and that nothing was written to the checkpoint volume.
+
+### Snapshot store tests over S3 (GPU)
+
+The `e2e-s3-stores` job of `e2e.yaml` installs Snapshot against the in-cluster S3
+store, like the `vllm-s3` job, and also sets `SNAPSHOT_E2E_MULTI_STORE=true`.
+It runs `tests/test_snapshot_stores_s3.py`, which skips unless
+`SNAPSHOT_E2E_STORAGE=s3`. The test creates stores in prefixes of the bucket of
+the default store. The job lists it as required.
+
+- `test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore`: two S3 stores
+  and a PVC store on the second claim. One S3 store uses the bucket and the
+  Secret of the install. The other uses a bucket and a MinIO user of its own, so
+  its restores need another session of the native reader. Each store takes a
+  checkpoint and restores on another node when the cluster has one. Then each
+  snapshot is deleted, and the test waits until its data is gone from its store.
+
+The S3 store of the fixture has no workload identity and no credential endpoint,
+so a store without a Secret is not tested here. The CA bundle check does not
+need the fixture: `test_an_s3_store_whose_ca_bundle_differs_from_the_startup_bundle_is_refused`
+runs in the CPU job.
 
 ### Local Direct Mode
 
@@ -377,6 +448,19 @@ A run has three phases:
 3. **PostUpgrade:** `test_global_invariants` checks every pre-upgrade snapshot
    is still Ready and still has its artifacts on the PVC. Then each scenario
    validates its own state in `test_post_upgrade[<scenario>]`.
+
+The store scenarios check the default store and the snapshot stores:
+
+| Scenario | Profile | What it checks after the upgrade |
+| --- | --- | --- |
+| `default-store-after-upgrade` | `basic` | The default store exists, is `Ready`, and names the claim of the old install. The operator sets the default store name, no listed claims, and no store binding |
+| `pre-upgrade-snapshot-gets-origin` | `basic` | A snapshot from before the upgrade gets `.origin`, restores, and its directory stays after its content is deleted when a `.retained` file made by hand exists |
+| `named-store-after-upgrade` | `all` | After a full upgrade, a store in a directory of the default claim takes a snapshot that restores. The scenario turns on `operator.bindNewContents` and `pageBroker.artifactAddressing` first |
+| `old-agent-fails-closed-on-a-store` | `all` | With the agent held back (`operator-first`), a snapshot for a named store does not become `Ready` and writes nothing to the default store. After the agents roll, a new attempt works. It needs an agent from `v0.3.0` or later |
+
+`reset-then-reuse-values` runs `default-store-after-upgrade`, so it checks that
+a release upgraded with its old values gets the new chart defaults. The last two
+scenarios run after all others, because they turn on store binding.
 
 Optional settings:
 

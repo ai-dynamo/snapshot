@@ -32,6 +32,7 @@ func main() {
 		"Container runtime backend: containerd or crio")
 	runtimeSocket := flag.String("runtime-socket", os.Getenv("RUNTIME_SOCKET"),
 		"Path to the container runtime socket (defaults to per-runtime convention)")
+	podGroups := bindPodGroupFlags(flag.CommandLine)
 	flag.Parse()
 
 	rootLog := logging.ConfigureLogger("stdout")
@@ -55,6 +56,9 @@ func main() {
 		agentLog.Error(err, "Failed to read the host CPU features; checkpoints taken here will not record them")
 	} else {
 		cfg.HostCPUFeatures = cpuFeatures
+	}
+	if err := criu.ExposeSELinuxForCheckpoint(agentLog); err != nil {
+		agentLog.Error(err, "Failed to make SELinux visible to CRIU; checkpoints taken here will not record SELinux labels")
 	}
 
 	rt, err := snapshotruntime.New(*runtimeType, *runtimeSocket)
@@ -95,6 +99,14 @@ func main() {
 	nodeController, err := controller.NewNodeController(cfg, rt, rootLog.WithName("controller"))
 	if err != nil {
 		fatal(agentLog, err, "Failed to create snapshot node controller")
+	}
+	if podGroups.enabled {
+		discovery, err := podGroups.discovery(rootLog.WithName("podgroups"))
+		if err != nil {
+			fatal(agentLog, err, "Invalid pod group configuration")
+		}
+		nodeController.EnablePodGroups(discovery)
+		agentLog.Info("Pod groups enabled", "coordinator_port", discovery.Port)
 	}
 	// The controller, and the plugin when it registers, run until shutdown. If
 	// either stops early, the agent exits and the DaemonSet restarts it.

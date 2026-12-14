@@ -33,6 +33,7 @@ from snapshot_e2e.workloads import OBSERVATIONS
 from snapshot_e2e.workloads import RELEASE_MARKER
 from snapshot_e2e.workloads import RESTORE_DONE
 from snapshot_e2e.workloads import RESTORE_PROXY
+from snapshot_e2e.workloads import RESTORE_TOKEN_ENV
 from snapshot_e2e.workloads import SIGTERM_EXIT
 from snapshot_e2e.workloads import SOURCE_READY
 from snapshot_e2e.workloads import TestRun
@@ -90,6 +91,7 @@ def create_podsnapshot(
     *,
     containers: list[dict[str, Any]] | None = None,
     retry_limit: int | None = None,
+    store_name: str | None = None,
 ) -> dict[str, Any]:
     body = {
         "apiVersion": f"{GROUP}/{VERSION}",
@@ -109,6 +111,8 @@ def create_podsnapshot(
         body["spec"]["containers"] = containers
     if retry_limit is not None:
         body["spec"]["checkpointRetryLimit"] = retry_limit
+    if store_name:
+        body["spec"]["snapshotStoreName"] = store_name
     return client.CustomObjectsApi().create_namespaced_custom_object(
         GROUP,
         VERSION,
@@ -1170,14 +1174,39 @@ def create_artifact_staging_file(
     config: k8s.E2EConfig,
     node: str,
     content_uid: str,
+    *,
+    origin_cluster_id: str | None = None,
 ) -> None:
+    """Creates a partial file in a content directory.
+
+    With `origin_cluster_id`, the directory also gets an `.origin` of that
+    cluster, as the operator writes at binding. The sweep deletes only a
+    directory with such a record.
+    """
+    root = checkpoint_artifact_root(content_uid)
+    command = f"mkdir -p {root}/.tmp && printf orphan > {root}/.tmp/partial"
+    if origin_cluster_id:
+        record = json.dumps(
+            {
+                "version": 1,
+                "clusterID": origin_cluster_id,
+                "time": datetime.now(timezone.utc).isoformat(),
+                "namespace": config.namespace,
+                "name": "e2e-orphan",
+            }
+        )
+        command += f" && printf %s {shlex.quote(record)} > {root}/.origin"
     k8s.exec_command(
         config.namespace,
         checkpoint_agent_pod(config, node),
-        f"mkdir -p {checkpoint_artifact_root(content_uid)}/.tmp && "
-        f"printf orphan > {checkpoint_artifact_root(content_uid)}/.tmp/partial",
+        command,
         container=AGENT_CONTAINER,
     )
+
+
+def cluster_id() -> str:
+    """The cluster ID that the operator and the agent write in `.origin`: the UID of `kube-system`."""
+    return client.CoreV1Api().read_namespace("kube-system").metadata.uid
 
 
 NODE_CACHE_VOLUME = "node-cache"

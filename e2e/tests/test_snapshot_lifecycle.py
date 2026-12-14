@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import time
+import uuid
 from typing import Any
 
 import pytest
@@ -614,6 +615,25 @@ def test_one_cpu_snapshot_restores_into_two_containers(
             snap.assert_restored_workload_mounts(
                 config.namespace, run.restore_pod, container=destination
             )
+            # Each destination gets its own container's environment, with this
+            # restore Pod's values.
+            environment = k8s.exec_command(
+                config.namespace,
+                run.restore_pod,
+                f"tr '\\000' '\\n' < {snap.CONTROL_DIR}/refresh-environment",
+                container=destination,
+            ).splitlines()
+            assert (
+                f"{snap.RESTORE_TOKEN_ENV}={restore_tokens[destination]}" in environment
+            ), environment
+            # The file is in memory: this Pod's control volume is a tmpfs.
+            control_mount = k8s.exec_command(
+                config.namespace,
+                run.restore_pod,
+                f"grep ' {snap.CONTROL_DIR} tmpfs ' /proc/mounts",
+                container=destination,
+            )
+            assert control_mount.strip(), "the control volume is not a tmpfs"
 
         assert_restore_events(
             config.namespace,
@@ -1332,8 +1352,11 @@ def test_orphan_sweep_reclaims_uid_root(
 ) -> None:
     try:
         _, source_node = create_ready_source(config, run, gpu=False)
-        orphan_uid = f"e2e-orphan-{run.suffix}"
-        snap.create_artifact_staging_file(config, source_node, orphan_uid)
+        # The sweep deletes only a directory that is named by a content UID.
+        orphan_uid = str(uuid.uuid4())
+        snap.create_artifact_staging_file(
+            config, source_node, orphan_uid, origin_cluster_id=snap.cluster_id()
+        )
         assert snap.artifact_root_exists(config, source_node, orphan_uid)
         snap.wait_for_artifact_root_absent(
             config, source_node, orphan_uid, timeout=60
