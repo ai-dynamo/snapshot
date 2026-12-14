@@ -11,5 +11,6 @@
 // Control keys use a separate file store so a full memory cap does not
 // prevent ending a session. The file store does not outlive the process.
 //
+// [Server.FailUncommitted] fails a session that has not finished admission.
 // [Server.Remove] ends the session and releases its reservation.
 package server

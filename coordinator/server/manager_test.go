@@ -376,18 +376,32 @@ func TestOldConnectionDoesNotStartGrace(t *testing.T) {
 	}
 }
 
-// TestRemove covers removing a session: one still open fails with Cancelled,
-// and its buckets go. What a member makes of that is sessiontest's to test: a
-// member may find the buckets gone before it receives the end.
+// TestRemove checks that an open session fails with Cancelled before its
+// deadline and DeadlineExceeded at or after it, and an ended session keeps
+// its outcome. Removal also cleans up buckets left without a session.
 func TestRemove(t *testing.T) {
 	h := newHarness(t)
 	for _, tt := range []struct {
 		name    string
 		prepare func(*harness) Spec
-		outcome string
+		reason  string
 	}{
 		{"an open session is cancelled, then deleted", func(h *harness) Spec { return h.ensure(2) },
-			"failed " + session.ReasonCancelled},
+			session.ReasonCancelled},
+		{"removal reaches the deadline before the timer runs", func(h *harness) Spec {
+			spec := h.ensure(2)
+			a := h.srv.lookup(spec.UID)
+			require.NotNil(h.t, a)
+			require.True(h.t, a.deadline.Stop(), "keep the deadline callback from recording the outcome first")
+			h.clock.SetTime(spec.Deadline)
+			return spec
+		}, session.ReasonDeadlineExceeded},
+		{"an ended session keeps its outcome", func(h *harness) Spec {
+			spec := h.ensure(2)
+			require.NoError(h.t, h.srv.FailUncommitted(testclock.Within(h.t), spec.UID, session.ReasonRefused))
+			h.clock.SetTime(spec.Deadline)
+			return spec
+		}, session.ReasonRefused},
 		{"buckets left by a failed rollback", failedRollback, ""},
 		{"an unknown attempt", func(*harness) Spec { return Spec{UID: "unknown"} }, ""},
 	} {
@@ -395,11 +409,21 @@ func TestRemove(t *testing.T) {
 			h := h.sub(t)
 			spec := tt.prepare(h)
 			ctx := testclock.Within(t)
-			require.NoError(t, h.srv.Remove(ctx, spec.UID))
-			if tt.outcome != "" {
+			if tt.reason != "" {
+				base := h.srv.js
+				injected := errors.New("control delete failed")
+				h.srv.js = &bucketDeletionFailure{
+					JetStream: base, name: session.ControlBucket(string(spec.UID)), err: injected,
+				}
+				require.ErrorIs(t, h.srv.Remove(ctx, spec.UID), injected)
+				h.srv.js = base
+				reason, recorded := h.ended(spec)
+				require.True(t, recorded)
+				assert.Equal(t, tt.reason, reason)
 				require.Eventually(t, func() bool { return len(h.events(spec)) == 2 }, 5*time.Second, 5*time.Millisecond)
-				assert.Equal(t, tt.outcome, h.events(spec)[1])
+				assert.Equal(t, []string{"opened", "failed " + tt.reason}, h.events(spec))
 			}
+			require.NoError(t, h.srv.Remove(ctx, spec.UID))
 			h.requireNoBuckets(ctx, spec)
 			require.Nil(t, h.srv.lookup(spec.UID))
 			require.NoError(t, h.srv.Remove(ctx, spec.UID), "removing twice")
@@ -421,6 +445,197 @@ func failedRollback(h *harness) Spec {
 	_, err := base.KeyValue(ctx, control)
 	require.NoError(h.t, err, "the failed rollback left the control bucket")
 	return spec
+}
+
+// TestFailUncommitted covers failing a session before the commit, as the host
+// does once its group resource's deletion starts, or once a member fails: the
+// session fails with the reason unless every member has arrived at the
+// admitted barrier, or did when FailUncommitted last looked, and a session
+// that ended keeps its end. What a member makes of it is sessiontest's to
+// test.
+func TestFailUncommitted(t *testing.T) {
+	h := newHarness(t)
+	ctx := testclock.Within(t)
+
+	for _, tc := range []struct {
+		name          string
+		barrier       string
+		deleteArrival bool
+	}{
+		{name: "an arrival at another barrier does not count", barrier: "other"},
+		{name: "a deleted arrival does not count", barrier: session.BarrierAdmitted, deleteArrival: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := h.sub(t)
+			spec := h.ensure(3)
+			members := []wireMember{h.wireMember(spec, 0), h.wireMember(spec, 1), h.wireMember(spec, 2)}
+			require.NoError(t, members[0].arrive(ctx, session.BarrierAdmitted))
+			require.NoError(t, members[1].arrive(ctx, session.BarrierAdmitted))
+			require.NoError(t, members[2].arrive(ctx, tc.barrier))
+			if tc.deleteArrival {
+				require.NoError(t, members[2].control.Delete(ctx, session.BarrierKey(session.BarrierAdmitted, members[2].id)))
+			}
+			require.NoError(t, h.srv.FailUncommitted(ctx, spec.UID, "PodIPChanged"))
+			value, ok := h.ended(spec)
+			require.True(t, ok)
+			assert.Equal(t, "PodIPChanged", value)
+		})
+	}
+
+	t.Run("a session every member has arrived in stays open", func(t *testing.T) {
+		h := h.sub(t)
+		spec := h.ensure(2)
+		members := []wireMember{h.wireMember(spec, 0), h.wireMember(spec, 1)}
+		for _, m := range members {
+			require.NoError(t, m.arrive(ctx, session.BarrierAdmitted))
+		}
+		require.NoError(t, h.srv.FailUncommitted(ctx, spec.UID, session.ReasonCancelled))
+		_, ok := h.ended(spec)
+		assert.False(t, ok)
+		assert.Equal(t, []string{"opened"}, h.events(spec))
+	})
+
+	t.Run("a commit once seen keeps the session open", func(t *testing.T) {
+		h := h.sub(t)
+		spec := h.ensure(2)
+		members := []wireMember{h.wireMember(spec, 0), h.wireMember(spec, 1)}
+		for _, m := range members {
+			require.NoError(t, m.arrive(ctx, session.BarrierAdmitted))
+		}
+		require.NoError(t, h.srv.FailUncommitted(ctx, spec.UID, session.ReasonCancelled))
+		require.NoError(t, members[1].control.Delete(ctx, session.BarrierKey(session.BarrierAdmitted, members[1].id)),
+			"an arrival deleted after the commit")
+		require.NoError(t, h.srv.FailUncommitted(ctx, spec.UID, session.ReasonCancelled))
+		_, ok := h.ended(spec)
+		assert.False(t, ok)
+		assert.Equal(t, []string{"opened"}, h.events(spec))
+	})
+
+	t.Run("a session that ended keeps its end", func(t *testing.T) {
+		h := h.sub(t)
+		spec := h.ensure(1)
+		m := h.wireMember(spec, 0)
+		_, err := m.control.Create(ctx, session.KeyEnded, []byte(session.ReasonRefused))
+		require.NoError(t, err)
+		require.NoError(t, h.srv.FailUncommitted(ctx, spec.UID, session.ReasonCancelled))
+		value, _ := h.ended(spec)
+		assert.Equal(t, "Refused", value)
+	})
+
+	t.Run("a reason that is no condition reason", func(t *testing.T) {
+		h := h.sub(t)
+		spec := h.ensure(1)
+		for _, reason := range []string{"", "not a reason", strings.Repeat("A", 1025)} {
+			require.ErrorIs(t, h.srv.FailUncommitted(ctx, spec.UID, reason), session.ErrInvalid, "%q", reason)
+		}
+		_, ok := h.ended(spec)
+		assert.False(t, ok, "the session must stay open")
+	})
+
+	t.Run("an unknown attempt", func(t *testing.T) {
+		require.ErrorIs(t, h.srv.FailUncommitted(ctx, "unknown", session.ReasonCancelled), session.ErrNotFound)
+	})
+}
+
+// TestFailUncommittedAtDeadline checks the reason written when the deadline
+// arrives during the read, before the deadline callback can end the session.
+func TestFailUncommittedAtDeadline(t *testing.T) {
+	h := newHarness(t)
+	for _, tt := range []struct {
+		reason string
+		want   string
+	}{
+		{session.ReasonCancelled, session.ReasonDeadlineExceeded},
+		{session.ReasonRefused, session.ReasonRefused},
+	} {
+		t.Run(tt.reason, func(t *testing.T) {
+			h := h.sub(t)
+			spec := h.ensure(2)
+			a := h.srv.lookup(spec.UID)
+			require.True(t, a.deadline.Stop(), "hold the deadline callback")
+			js := h.srv.js
+			h.srv.js = &deadlineDuringStreamRead{JetStream: js, clock: h.clock, deadline: spec.Deadline}
+			defer func() { h.srv.js = js }()
+
+			require.True(t, h.clock.Now().Before(spec.Deadline))
+			require.NoError(t, h.srv.FailUncommitted(testclock.Within(t), spec.UID, tt.reason))
+			value, ok := h.ended(spec)
+			require.True(t, ok)
+			assert.Equal(t, tt.want, value)
+		})
+	}
+}
+
+type deadlineDuringStreamRead struct {
+	jetstream.JetStream
+	clock    *testclock.Clock
+	deadline time.Time
+}
+
+func (js *deadlineDuringStreamRead) Stream(ctx context.Context, name string) (jetstream.Stream, error) {
+	stream, err := js.JetStream.Stream(ctx, name)
+	js.clock.SetTime(js.deadline)
+	return stream, err
+}
+
+// TestFailUncommittedRechecksAnInterveningArrival verifies the final
+// arrival invalidates a conditional failure computed before that arrival.
+func TestFailUncommittedRechecksAnInterveningArrival(t *testing.T) {
+	h := newHarness(t)
+	ctx := testclock.Within(t)
+	spec := h.ensure(2)
+	first, last := h.wireMember(spec, 0), h.wireMember(spec, 1)
+	require.NoError(t, first.arrive(ctx, session.BarrierAdmitted))
+	commit := &arriveBeforeFailure{
+		JetStream: h.srv.js,
+		member:    last,
+		subject:   session.Subject(last.control.Bucket(), session.KeyEnded),
+	}
+	h.srv.js = commit
+
+	require.NoError(t, h.srv.FailUncommitted(ctx, spec.UID, session.ReasonCancelled))
+	require.True(t, commit.arrived)
+	assert.Equal(t, SessionLive, h.srv.State(spec.UID))
+	_, err := last.control.Get(ctx, session.KeyEnded)
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
+}
+
+type arriveBeforeFailure struct {
+	jetstream.JetStream
+	member  wireMember
+	subject string
+	arrived bool
+}
+
+func (js *arriveBeforeFailure) Publish(
+	ctx context.Context, subject string, data []byte, opts ...jetstream.PublishOpt,
+) (*jetstream.PubAck, error) {
+	if subject == js.subject && !js.arrived {
+		if err := js.member.arrive(ctx, session.BarrierAdmitted); err != nil {
+			return nil, err
+		}
+		js.arrived = true
+	}
+	return js.JetStream.Publish(ctx, subject, data, opts...)
+}
+
+// TestState checks the coordinator's view of an attempt's lifecycle.
+func TestState(t *testing.T) {
+	h := newHarness(t)
+	ctx := testclock.Within(t)
+	spec := h.spec(1)
+
+	assert.Equal(t, SessionAbsent, h.srv.State(spec.UID))
+	require.NoError(t, h.srv.Ensure(ctx, spec))
+	assert.Equal(t, SessionLive, h.srv.State(spec.UID))
+	m := h.wireMember(spec, 0)
+	_, err := m.control.Create(ctx, session.KeyEnded, []byte(session.ReasonRefused))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		return h.srv.State(spec.UID) == SessionEnded
+	}, 5*time.Second, 5*time.Millisecond)
+	require.NoError(t, h.srv.Remove(ctx, spec.UID))
+	assert.Equal(t, SessionAbsent, h.srv.State(spec.UID))
 }
 
 // TestMemberConnectionsBeyondConnzLimitAreClosed checks that removal sees
