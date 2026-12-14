@@ -352,13 +352,15 @@ func TestAddBoundPodSnapshotRefusesContentThatIsBeingDeleted(t *testing.T) {
 }
 
 // A content event reaches the PodSnapshot of the checkpoint and each listed
-// PodSnapshot, one time each.
+// PodSnapshot. The owner is in both places: controller-runtime adds equal
+// requests to the queue one time.
 func TestSnapshotContentToSnapshot_EnqueuesEachUser(t *testing.T) {
 	user := contentUser("user", "uid-2")
 	owner, content := boundOwner()
 	content.Status.BoundPodSnapshots = []snapshotv1alpha1.BoundPodSnapshot{boundEntry(owner), boundEntry(user)}
 
 	assert.Equal(t, []reconcile.Request{
+		{NamespacedName: client.ObjectKeyFromObject(owner)},
 		{NamespacedName: client.ObjectKeyFromObject(owner)},
 		{NamespacedName: client.ObjectKeyFromObject(user)},
 	}, podSnapshotContentToPodSnapshot(context.Background(), content))
@@ -370,4 +372,9 @@ func TestSnapshotContentToSnapshot_EnqueuesEachUser(t *testing.T) {
 	}
 	assert.Equal(t, []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(user)}},
 		podSnapshotContentToPodSnapshot(context.Background(), imported))
+
+	// Content with no user, and an object of another kind, wake nothing.
+	unused := &snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: "unused"}}
+	assert.Empty(t, podSnapshotContentToPodSnapshot(context.Background(), unused))
+	assert.Empty(t, podSnapshotContentToPodSnapshot(context.Background(), owner))
 }

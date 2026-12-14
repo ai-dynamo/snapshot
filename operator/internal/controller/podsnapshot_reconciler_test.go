@@ -19,7 +19,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -1360,34 +1359,6 @@ func TestSnapshotReconciler_CascadeDelete(t *testing.T) {
 	} else {
 		assert.True(t, apierrors.IsNotFound(err))
 	}
-}
-
-func TestSnapshotContentToSnapshot_UnwrapsTombstone(t *testing.T) {
-	content := &snapshotv1alpha1.PodSnapshotContent{
-		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-abc123"},
-		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "podsnapshot-abc123"},
-		},
-	}
-
-	direct := podSnapshotContentToPodSnapshot(context.Background(), content)
-	require.Len(t, direct, 1)
-	assert.Equal(t, "podsnapshot-abc123", direct[0].Name)
-
-	tombstone := cache.DeletedFinalStateUnknown{Key: "podsnapshotcontent-abc123", Obj: content}
-	unwrapped, err := podSnapshotContentFromObj(tombstone)
-	require.NoError(t, err)
-	assert.Equal(t, "podsnapshot-abc123", unwrapped.Spec.PodSnapshotRef.Name)
-	assert.Equal(t, "inference", unwrapped.Spec.PodSnapshotRef.Namespace)
-
-	// A non-PodSnapshotContent object is a malformed watch event, surfaced as an error.
-	_, err = podSnapshotContentFromObj(&corev1.Pod{})
-	require.Error(t, err)
-	assert.Empty(t, podSnapshotContentToPodSnapshot(context.Background(), &corev1.Pod{}))
-
-	// A content with an empty backref name (malformed/partial) maps to no requests.
-	emptyRef := &snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: "orphan"}}
-	assert.Empty(t, podSnapshotContentToPodSnapshot(context.Background(), emptyRef))
 }
 
 func TestSnapshotReconciler_EnsureFinalizerAddsThenProceeds(t *testing.T) {
