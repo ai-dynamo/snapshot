@@ -1,0 +1,7 @@
+kind: Changed
+body: |-
+  PageBroker defaults to a 512 MiB S3 read window per client, increased from
+  128 MiB. Explicit `s3Reader.maxInflightMiB` and
+  `RUNAI_STREAMER_S3_MAX_INFLIGHT_MIB` overrides still take precedence.
+  See [Model Streamer configuration](agent/pagebroker/MODEL_STREAMER.md).
+time: 2026-12-14T00:00:33Z

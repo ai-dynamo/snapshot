@@ -1,0 +1,7 @@
+kind: Added
+body: |-
+  `storage.pvc.claimNames` lists claims that the operator and the agents mount,
+  so that PVC stores can use claims other than the default one. Do not list the
+  snapshot volume: it is mounted already, and the chart refuses it in the list. A
+  store whose claim is not listed is not `Ready`.
+time: 2026-12-14T00:00:11Z

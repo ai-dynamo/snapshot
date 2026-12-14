@@ -1,0 +1,7 @@
+kind: Changed
+body: |-
+  `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` now limits
+  the S3 restore batches of PageBroker as a whole, not of each restore. Restores
+  that run at the same time share the slots, so raise the value if they slow
+  each other down.
+time: 2026-12-14T00:00:28Z

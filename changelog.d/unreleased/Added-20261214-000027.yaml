@@ -1,0 +1,7 @@
+kind: Added
+body: |-
+  `snapshotctl checkpoint --apply-seccomp-profile=false` and
+  `snapshotctl restore --apply-seccomp-profile=false` leave the manifest's
+  seccomp settings unchanged. The default, `true`, is unchanged (#1002). See
+  [`snapshotctl` CLI](docs/reference/cli.md#checkpoint).
+time: 2026-12-14T00:00:27Z
