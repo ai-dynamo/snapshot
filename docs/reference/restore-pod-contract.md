@@ -235,7 +235,10 @@ the restore of the next container, unless the file is still on the volume from
 an earlier container. To restore such a container again, put the file
 in the container's own filesystem, or delete it after the application reads it.
 A container that ends before the application deletes the file leaves it on the
-volume. See [Lifecycle Hooks](workload-contract.md#lifecycle-hooks).
+volume. To restore that Pod again, delete it and create it again, which also
+deletes its `emptyDir`. On a volume that outlives the Pod, such as a
+`PersistentVolumeClaim`, also remove the file. See
+[Lifecycle Hooks](workload-contract.md#lifecycle-hooks).
 
 ## Cold start
 
