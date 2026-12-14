@@ -548,6 +548,10 @@ func TestSetRestoreInProgressLeavesAnEndedContainerAndAStatedConditionAlone(t *t
 
 func TestSetRestoreInProgressRestoresAgainASiblingWithoutThePostRestoreFile(t *testing.T) {
 	w, pod, ended, _ := restartedWithFile(t, []string{"engine-0", "engine-1"}, []string{"engine-0"})
+	for _, name := range []string{"engine-0", "engine-1"} {
+		w.finishedRestoreDestinations.Store(restoreContainerKey(pod.UID, name),
+			restoreResult{destination: name, state: restoreResultSucceeded, containerID: name + "-first"})
+	}
 
 	require.NoError(t, w.setRestoreInProgress(context.Background(), pod))
 
@@ -557,6 +561,26 @@ func TestSetRestoreInProgressRestoresAgainASiblingWithoutThePostRestoreFile(t *t
 	assert.Contains(t, payload, "container(s) engine-1 started after the restore ended")
 	assert.True(t, sawEventReason(w.clientset.(*fake.Clientset), restoreRepeatedReason))
 	assert.False(t, w.restoreHandled(pod))
+	for _, name := range []string{"engine-0", "engine-1"} {
+		_, kept := w.finishedRestoreDestinations.Load(restoreContainerKey(pod.UID, name))
+		assert.False(t, kept, "the next pass reports %s from its new container", name)
+	}
+}
+
+// A write whose response is lost may still set the restore in progress, and
+// the pass that follows must not report the ended restore's result.
+func TestSetRestoreInProgressForgetsTheEndedResultBeforeItWrites(t *testing.T) {
+	w, pod, _, _ := restartedWithFile(t, []string{"main"}, nil)
+	key := restoreContainerKey(pod.UID, "main")
+	w.finishedRestoreDestinations.Store(key, restoreResult{destination: "main", state: restoreResultSucceeded, containerID: "main-first"})
+	w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(clientgotesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("connection reset")
+	})
+
+	require.Error(t, w.setRestoreInProgress(context.Background(), pod))
+
+	_, kept := w.finishedRestoreDestinations.Load(key)
+	assert.False(t, kept)
 }
 
 func TestSetRestoreInProgressRestoresAgainAContainerWhoseFileCannotBeChecked(t *testing.T) {
