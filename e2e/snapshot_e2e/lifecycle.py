@@ -1133,13 +1133,15 @@ def corrupt_checkpoint_image(
     repair_checkpoint_image.
     """
     path = f"{checkpoint_artifact_path(content_uid)}/{shlex.quote(image)}"
-    k8s.exec_command(
+    marker = "__snapshot_checkpoint_image_corrupted__"
+    output = k8s.exec_command(
         config.namespace,
         checkpoint_agent_pod(config, node),
-        f"cp -p {path} {intact_image_path(content_uid, image)}; "
-        f"printf 'not-a-criu-image' > {path}",
+        f"cp -p {path} {intact_image_path(content_uid, image)} && "
+        f"printf 'not-a-criu-image' > {path} && printf '%s' {marker}",
         container=AGENT_CONTAINER,
     )
+    assert marker in output, f"corrupting {image} of {content_uid} failed: {output}"
 
 
 def repair_checkpoint_image(
