@@ -64,15 +64,6 @@ func queueNodeCacheFills(plans []nodeCachePlan, readyNodes map[string]bool, now 
 	return filling
 }
 
-func sourceIndex(snapshots []snapshotv1alpha1.NodeCacheSnapshot) int {
-	for i := range snapshots {
-		if snapshots[i].Source != nil {
-			return i
-		}
-	}
-	return -1
-}
-
 func statusIsFresh(status *snapshotv1alpha1.SnapshotNodeCacheStatus, now time.Time) bool {
 	return status.UpdatedAt != nil && now.Sub(status.UpdatedAt.Time) <= nodeCacheStatusMaxAge
 }

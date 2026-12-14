@@ -245,3 +245,30 @@ func TestSnapshotNodeCacheAliasesPreserveSourceAndStatus(t *testing.T) {
 	assert.Empty(t, stored.Spec.Snapshots)
 	require.Len(t, stored.Status.Snapshots, 1)
 }
+
+func TestSnapshotNodeCacheContentReplacementLosesOldSource(t *testing.T) {
+	node := cacheNode("n1", nil)
+	policy := cachePolicy("p", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"})
+	snapshot := boundSnapshot("team-a", "first", "c1", nil)
+	content := readyContent("c1")
+	cl := nodeCacheClient(t, &node, &policy, &snapshot, &content).Build()
+	reconciler := nodeCacheReconciler(cl, 2)
+	_, err := reconciler.Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	stored, err := getNodeCache(t, cl, "n1")
+	require.NoError(t, err)
+	stored.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+	require.NoError(t, cl.Update(t.Context(), stored))
+	require.NoError(t, cl.Delete(t.Context(), &content))
+	replacement := readyContent("c1")
+	replacement.UID = "uid-replacement"
+	require.NoError(t, cl.Create(t.Context(), &replacement))
+	_, err = reconciler.Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	stored, err = getNodeCache(t, cl, "n1")
+	require.NoError(t, err)
+	require.Len(t, stored.Spec.Snapshots, 1)
+	assert.Equal(t, "first", stored.Spec.Snapshots[0].Name)
+	assert.Equal(t, "uid-replacement", stored.Spec.Snapshots[0].ContentUID)
+	assert.Nil(t, stored.Spec.Snapshots[0].Source)
+}

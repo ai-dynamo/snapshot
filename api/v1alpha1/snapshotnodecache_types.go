@@ -137,7 +137,7 @@ type SnapshotNodeCacheStatus struct {
 	// +optional
 	MaxSize *resource.Quantity `json:"maxSize,omitempty"`
 
-	// Snapshots has one entry for each copy that the node tried to fill.
+	// Snapshots reports the state of each copy tracked by the node.
 	// +kubebuilder:validation:MaxItems=500
 	// +listType=map
 	// +listMapKey=contentUID

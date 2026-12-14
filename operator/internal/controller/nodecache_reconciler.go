@@ -87,7 +87,7 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 	plans := make([]nodeCachePlan, 0, len(caches.Items))
 	for i := range caches.Items {
 		cache := &caches.Items[i]
-		selection, isSelected := selected[cache.Name]
+		spec, isSelected := selected[cache.Name]
 		delete(selected, cache.Name)
 		if !cache.DeletionTimestamp.IsZero() {
 			continue
@@ -101,7 +101,8 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 			}
 			continue
 		}
-		plans = append(plans, nodeCachePlan{cache: cache, spec: nodeCacheSpec(selection, cache.Spec.Snapshots)})
+		preserveNodeCacheSource(spec.Snapshots, cache.Spec.Snapshots)
+		plans = append(plans, nodeCachePlan{cache: cache, spec: spec})
 	}
 	filling := queueNodeCacheFills(plans, readyNodes, r.Now(), available)
 	for i := range plans {
@@ -120,7 +121,7 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 		selection := selected[name]
 		cache := &snapshotv1alpha1.SnapshotNodeCache{
 			ObjectMeta: metav1.ObjectMeta{Name: name},
-			Spec:       nodeCacheSpec(selection, nil),
+			Spec:       selection,
 		}
 		if err := r.Create(ctx, cache); err != nil {
 			return ctrl.Result{}, fmt.Errorf("create SnapshotNodeCache %s: %w", name, err)
@@ -141,24 +142,27 @@ func nodeIsReady(node *corev1.Node) bool {
 	return false
 }
 
-// nodeCacheSpec builds the spec for a selection. An entry that stays in the
-// list keeps its source.
-func nodeCacheSpec(selection nodeCacheSelection, current []snapshotv1alpha1.NodeCacheSnapshot) snapshotv1alpha1.SnapshotNodeCacheSpec {
-	spec := snapshotv1alpha1.SnapshotNodeCacheSpec{
-		Snapshots:             selection.Snapshots,
-		UnlistedSnapshotCount: selection.Unlisted,
+// preserveNodeCacheSource keeps the one grant only while its content UID stays selected.
+func preserveNodeCacheSource(desired, current []snapshotv1alpha1.NodeCacheSnapshot) {
+	i := sourceIndex(current)
+	if i < 0 {
+		return
 	}
-	for i := range current {
-		if current[i].Source == nil {
-			continue
-		}
-		for j := range spec.Snapshots {
-			if spec.Snapshots[j].ContentUID == current[i].ContentUID {
-				spec.Snapshots[j].Source = current[i].Source.DeepCopy()
-			}
+	for j := range desired {
+		if desired[j].ContentUID == current[i].ContentUID {
+			desired[j].Source = current[i].Source.DeepCopy()
+			return
 		}
 	}
-	return spec
+}
+
+func sourceIndex(snapshots []snapshotv1alpha1.NodeCacheSnapshot) int {
+	for i := range snapshots {
+		if snapshots[i].Source != nil {
+			return i
+		}
+	}
+	return -1
 }
 
 // SetupWithManager maps every change of a policy, a Node, a PodSnapshot, a
