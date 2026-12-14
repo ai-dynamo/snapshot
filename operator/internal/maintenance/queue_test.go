@@ -321,6 +321,8 @@ func (b stubBackend) WriteMarker(context.Context, string, string, []byte) (bool,
 	return false, nil
 }
 
+func (b stubBackend) PublicationExists(context.Context, string) (bool, error) { return false, nil }
+
 func (b stubBackend) Delete(ctx context.Context, _ string) error { return b.delete(ctx) }
 
 func (b stubBackend) DeleteHandles(ctx context.Context, _ string, _ []string) error {

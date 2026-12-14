@@ -5,6 +5,7 @@ package maintenance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime/debug"
 	"strings"
@@ -98,6 +99,23 @@ func NewQueue(ctx context.Context, kubeClient client.Client, apiReader client.Re
 // configured one. Call it before the queue starts.
 func (q *Queue) UseStores(factory StoreBackendFactory) {
 	q.stores = newStoreBackends(q.apiReader, factory)
+}
+
+// PublicationExists reports whether the store holds a complete publication at
+// the artifact handle. It reaches the store as cleanup does, with the Backend
+// of that store. The caller decides whether the store can be used; this
+// method only reads its location. Pass the store as it was just read: an old
+// copy builds the Backend again, from the location in that copy. It fails
+// when the operator does not serve SnapshotStores.
+func (q *Queue) PublicationExists(ctx context.Context, store *snapshotv1alpha1.SnapshotStore, handle string) (bool, error) {
+	if q.stores == nil {
+		return false, errors.New("the operator does not serve SnapshotStores")
+	}
+	backend, err := q.stores.backend(ctx, store)
+	if err != nil {
+		return false, err
+	}
+	return backend.PublicationExists(ctx, handle)
 }
 
 // backend returns the installation's one configured Backend.
