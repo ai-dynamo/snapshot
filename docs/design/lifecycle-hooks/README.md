@@ -82,8 +82,10 @@ The agent runs the action for each destination container:
    It retries every failure, since a `404` or a missing directory may be an
    application that is still starting. Before each retry, it checks the cached
    Pod status. When the destination runs another container, it stops without
-   failing the restore or killing the container, and the next run restores the
-   new container.
+   failing the restore or killing the container. The next run restores the new
+   container, unless a check in
+   [Restoring Again](../../reference/restore-pod-contract.md#restoring-again)
+   stops it.
 
 Nothing checks the file between CRIU and `restore-complete`, so the release of
 the restored process is not delayed. Two cases follow:

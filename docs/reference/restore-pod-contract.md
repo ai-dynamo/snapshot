@@ -192,13 +192,16 @@ the longest restore you expect.
 
 ## Restoring Again
 
+This section applies to Pods with `nvidia.com/restore-from`. A group restore
+target is not restored again; see
+[Group Restore Targets](#group-restore-targets).
+
 A destination container that starts again after the Pod's restore ended is
 restored again from the same `PodSnapshot`, in the same Pod. This happens when
 the restored process exits under `restartPolicy: Always`, or exits with an error
 under `OnFailure`. It also happens under both when a restore fails and its
-container ends. Each start gets a new
-restore, with no limit. To give a Pod one restore only, use
-`restartPolicy: Never`.
+container ends. Each start gets a new restore, with no limit, except in the
+cases that follow. To give a Pod one restore only, use `restartPolicy: Never`.
 
 The agent sets the `nvidia.com/Restored` condition back to `RestoreInProgress`,
 with a `RestoreRepeated` event that names the containers that started again.
@@ -210,8 +213,10 @@ restored in, in the `nvidia.com/restore-container-ids` annotation. After an
 agent restart, the agent reads it to find the containers that started again.
 Do not set or change it.
 
-A restore again reads the same `PodSnapshot` and its `PodSnapshotContent`. If
-either was deleted, the restore fails and is not tried again. A destination
+A restore again reads the same `PodSnapshot` and its `PodSnapshotContent`. A
+restore that fails before it reaches a destination container, for example
+because one of them was deleted, records no container and is not tried again.
+To restore that Pod, delete it and create it again. A destination
 container with a volume at `/tmp` is not restored again. Its next container
 finds the earlier result on the volume, and its restore proxy exits with code
 112.
