@@ -1,0 +1,12 @@
+kind: Added
+body: |-
+  S3 stores work without static keys. With `storage.s3.credentialsSecretRef`
+  empty, PageBroker and the operator use the workload identity of their service
+  accounts, and credentials refresh without a restart. Instance metadata is
+  excluded, so the node's role is never used.
+  `operator.serviceAccount.annotations` is new, and
+  `storage.s3.credentialEndpoint` covers platforms that issue credentials from an
+  endpoint in exchange for a service-account token. Nothing changes when a
+  Secret is set. See
+  [Use Workload Identity for S3](docs/operate/configure-storage.md#use-workload-identity-for-s3).
+time: 2026-12-14T00:00:08Z

@@ -1,0 +1,11 @@
+kind: Added
+body: |-
+  Checkpoint retries, off by default. `config.checkpoint.defaultRetryLimit`
+  (default `0`) sets how many times a failed checkpoint is retried beyond the
+  first attempt, and an attempt a retry follows emits a
+  `CheckpointAttemptFailed` event on the source Pod. A `PodSnapshot` sets its
+  own with `spec.checkpointRetryLimit`: unset defers to the cluster default, and
+  an explicit `0` asks for no retry. Neither may exceed 10. CRD change: deploy
+  the matching CRDs, operator and node agent together. See
+  [Checkpoint retries](docs/troubleshooting/checkpoints.md#a-checkpoint-fails-with-retriesexhausted).
+time: 2026-12-14T00:00:20Z

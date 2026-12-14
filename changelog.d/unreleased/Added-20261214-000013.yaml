@@ -1,0 +1,13 @@
+kind: Added
+body: |-
+  The node agent retries a checkpoint whose store is unavailable, with the
+  retries of its `PodSnapshot`. A restore in progress waits five minutes for the
+  store, and fails with `StoreUnavailable` if the store is still unusable then.
+  The agent reads the Secret and the CA bundle of
+  an S3 store from the Snapshot namespace and sends them to PageBroker with each
+  request, so several S3 stores can differ in endpoint, region and credentials.
+  The chart adds a Role for this, and the operator lists in it only the Secrets
+  and ConfigMaps that stores name. An install with `rbac.create: false` must add
+  the rules that [Install with `rbac.create: false`](docs/operate/configure-storage.md#install-with-rbaccreate-false)
+  lists.
+time: 2026-12-14T00:00:13Z

@@ -1,0 +1,10 @@
+kind: Added
+body: |-
+  S3 connection and transfer settings for `storage.type: s3`:
+  `storage.s3.addressing`, `storage.s3.allowHttp`, a CA bundle
+  (`storage.s3.caBundleConfigMapRef`), `pageBroker.s3.limits` and
+  `pageBroker.transferEngine.modelStreamer`. Changing one restarts PageBroker.
+  An install that sets none of them is unchanged. The last two also apply with
+  `storage.type: pvc`, to the S3 stores that requests name. See
+  [Storage](docs/operate/configure-storage.md#other-backends).
+time: 2026-12-14T00:00:23Z
