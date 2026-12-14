@@ -80,10 +80,10 @@ The agent runs the action for each destination container:
 2. **After `restore-complete`.** The agent creates the file, or sends the POST,
    every `periodSeconds`, with `timeoutSeconds` per attempt, until it succeeds.
    It retries every failure, since a `404` or a missing directory may be an
-   application that is still starting. Before each retry, it checks the cached
-   Pod status. When the destination runs another container, it stops without
-   failing the restore or killing the container. The next run restores the new
-   container, unless a check in
+   application that is still starting. After each attempt that fails, it checks
+   the cached Pod status. When the destination runs another container, it stops
+   without failing the restore or killing the container. The next run restores
+   the new container, unless a check in
    [Restoring Again](../../reference/restore-pod-contract.md#restoring-again)
    stops it.
 
