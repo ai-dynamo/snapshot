@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# changie collects the changelog entry files in changelog.d/unreleased/ into
+# a Keep a Changelog version section.
+changesDir: changelog.d
+unreleasedDir: unreleased
+versionExt: md
+versionFormat: '## [{{.VersionNoPrefix}}] - {{.Time.Format "2006-01-02"}}'
+kindFormat: '### {{.Kind}}'
+# A body that is empty, starts like a list item or holds a heading would break
+# the list, so changie refuses it. Wrapped lines are indented into the item.
+changeFormat: |-
+  {{- if or (not (trim .Body)) (regexMatch "^([-*+]\\s|\\s|<!--)|(?m)^#{1,6}(\\s|$)" .Body) }}{{ fail (print .Filename " is not plain entry text") }}{{ end -}}
+  - {{ regexReplaceAll "\n(.)" (trim .Body) "\n  ${1}" }}
+kinds:
+  - label: Added
+  - label: Changed
+  - label: Deprecated
+  - label: Removed
+  - label: Fixed
+  - label: Security
+newlines:
+  beforeKind: 1
+  afterKind: 1
+  endOfVersion: 1
