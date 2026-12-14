@@ -320,11 +320,12 @@ commit-level history for each release is on its
   fails rather than leaving a cold-started workload running beside the
   restored one. See
   [Restore troubleshooting](docs/troubleshooting/restores.md#restoring-with-criu).
-- Standalone restore recovery verifies which snapshot content the destination
-  restored. If the request changed, the agent reports failure for the new
-  request and leaves the existing workload running. No upgrade action is
-  required. See
-  [Restore Pod Contract](docs/reference/restore-pod-contract.md).
+- The agent binds a standalone restore Pod to one snapshot content. If the
+  request changes to different content, the agent reports `RestoreFailed` for
+  the new snapshot and leaves the running workload alone. Restores that were
+  already in progress at upgrade use a per-destination check and still accept
+  legacy PID-only markers without a content UID check. No upgrade action is
+  required. See [Restore Pod Contract](docs/reference/restore-pod-contract.md).
 - A node agent that restarts during a checkpoint no longer takes it again,
   which could publish a damaged snapshot. It fails the checkpoint with
   `CheckpointInterrupted` and stops only the source container, which the new

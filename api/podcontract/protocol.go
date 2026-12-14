@@ -47,6 +47,12 @@ const (
 	// The claim names the only attempt that may act or report on the Pod.
 	RestoreGroupUIDAnnotation = "nvidia.com/restore-group-uid"
 
+	// RestoreBindingAnnotation binds a standalone restore Pod to one snapshot content.
+	// Only the agent writes it as <Pod UID>/<PodSnapshotContent UID>, in the fenced
+	// patch that adds restore protection. The agent ignores a binding for another
+	// Pod UID and fails the restore if the value is malformed.
+	RestoreBindingAnnotation = "nvidia.com/restore-binding"
+
 	// SkipCompatCheckAnnotation disables compatibility checks for one restore.
 	SkipCompatCheckAnnotation = "nvidia.com/snapshot-skip-compat-check"
 

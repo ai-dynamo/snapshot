@@ -845,19 +845,35 @@ func TestIsRestoreTerminalRequiresKnownTerminalOutcome(t *testing.T) {
 func TestRestorePodContainersKeepsAggregateInProgressWhileDestinationIsPending(t *testing.T) {
 	for _, tc := range []struct {
 		name, change, wantMessage string
+		restart, keepBinding      bool
+		wantDestinations          []string
+		wantReason                string
 	}{
 		{name: "publishes partial progress", wantMessage: "1 pending"},
 		{name: "Pod replaced during execution", change: "replace"},
 		{name: "kubelet update during execution", change: "kubelet", wantMessage: "Restoring 2 destination container(s)"},
+		{name: "request changes after one destination restored", restart: true, keepBinding: true, wantMessage: "1 pending", wantReason: podcontract.RestoreReasonFailed},
+		{name: "request changes on an unbound in-progress Pod", restart: true, wantMessage: "1 pending", wantDestinations: []string{"engine-1"}, wantReason: podcontract.RestoreReasonPartiallySucceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				t.Log("Observe one running and one pending restore destination")
 				pod := multiRestorePod()
 				pod.ResourceVersion = "10"
-				pod.Status.ContainerStatuses = pod.Status.ContainerStatuses[:1]
+				runningContainers := pod.Status.ContainerStatuses
+				pod.Status.ContainerStatuses = runningContainers[:1]
 				pod.Finalizers = []string{restorePodFinalizer}
+				const firstContentUID = "content-uid"
+				if tc.restart {
+					pod.Annotations[podcontract.RestoreBindingAnnotation] = string(pod.UID) + "/" + firstContentUID
+				}
 				w := makeTestController(t, pod)
+				var completionMarker []byte
+				w.writeControlSentinelFn = func(_ int, name string, data []byte) error {
+					assert.Equal(t, podcontract.RestoreCompleteFile, name)
+					completionMarker = slices.Clone(data)
+					return nil
+				}
 				clientset := w.clientset.(*fake.Clientset)
 				tracker := clientset.Tracker()
 				applyPatch := clientgotesting.ObjectReaction(tracker)
@@ -902,7 +918,8 @@ func TestRestorePodContainersKeepsAggregateInProgressWhileDestinationIsPending(t
 					return executor.RestoreResult{PlaceholderHostPID: 100, RestoredPID: 1}, nil
 				}
 				plan := &restorePlan{
-					artifact: &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"},
+					artifact:        &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: firstContentUID, SourceContainerName: "main"},
+					expectedBinding: pod.Annotations[podcontract.RestoreBindingAnnotation],
 					mappings: []podcontract.ContainerMapping{
 						{Source: "main", Destination: "engine-0"},
 						{Source: "main", Destination: "engine-1"},
@@ -926,6 +943,64 @@ func TestRestorePodContainersKeepsAggregateInProgressWhileDestinationIsPending(t
 				} else if assert.NotNil(t, condition) {
 					assert.Contains(t, condition.Message, tc.wantMessage)
 				}
+				if !tc.restart {
+					return
+				}
+
+				t.Log("Restart the agent and reconcile the changed request with both containers running")
+				require.NotEmpty(t, completionMarker)
+				live.Status.ContainerStatuses = runningContainers
+				live.Annotations[podcontract.RestoreFromAnnotation] = "snapshot-b"
+				if !tc.keepBinding {
+					delete(live.Annotations, podcontract.RestoreBindingAnnotation)
+				}
+				snapshot, content := readySnapshotObjects()
+				snapshot.Name, snapshot.UID = "snapshot-b", "second-snapshot-uid"
+				content.Name, content.UID = "podsnapshotcontent-second-snapshot-uid", "second-content-uid"
+				snapshot.Status.BoundPodSnapshotContentName = &content.Name
+				content.Spec.PodSnapshotRef.Name, content.Spec.PodSnapshotRef.UID = snapshot.Name, snapshot.UID
+				content.Spec.Containers = []snapshotv1alpha1.ContainerSnapshotConfig{{
+					Name: "main", Lifecycle: &snapshotv1alpha1.SnapshotLifecycle{PostRestore: filePostRestoreSpec("restored")},
+				}}
+				restarted := makeTestController(t, live, snapshot, content)
+				path, err := nsmount.ResolveArtifactPath(restarted.config.Storage.BasePath, string(content.UID), "main")
+				require.NoError(t, err)
+				require.NoError(t, os.MkdirAll(path, 0o700))
+				restarted.runtime = &fakeRuntime{resolveContainerPID: 100, resolveContainerPIDs: map[string]int{"engine-0-id": 100, "engine-1-id": 200}}
+				restarted.readControlSentinelFn = func(pid int, name string) ([]byte, error) {
+					assert.Equal(t, podcontract.RestoreCompleteFile, name)
+					if pid == 100 {
+						return completionMarker, nil
+					}
+					return nil, nil
+				}
+				var destinations []string
+				var mu sync.Mutex
+				restarted.restoreFn = func(_ context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+					assert.Equal(t, string(content.UID), req.ContentUID)
+					mu.Lock()
+					destinations = append(destinations, req.DestinationContainerName)
+					mu.Unlock()
+					return executor.RestoreResult{PlaceholderHostPID: 200, RestoredPID: 1}, nil
+				}
+				notification := &postRestoreFileCalls{}
+				restarted.hookExec = notification
+				restarted.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error {
+					t.Error("neither destination should be stopped")
+					return nil
+				}
+
+				processQueuedRestorePod(t, restarted, live)
+				assert.Equal(t, tc.wantDestinations, destinations)
+				if tc.keepBinding {
+					assert.Zero(t, notification.calls)
+				}
+				written, err := restarted.clientset.CoreV1().Pods(live.Namespace).Get(t.Context(), live.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				condition = restoredPodCondition(written)
+				require.NotNil(t, condition)
+				assert.Equal(t, tc.wantReason, condition.Reason)
+				assert.Contains(t, condition.Message, firstContentUID)
 			})
 		})
 	}
@@ -1888,6 +1963,8 @@ func TestRestoreFinalizerIsNotAddedWhilePreflightIsPending(t *testing.T) {
 func TestRestoreFinalizerProtectsExecutionAndIsRemovedAfterSuccess(t *testing.T) {
 	for _, tc := range []struct {
 		name, stage, change  string
+		binding, wantFailure string
+		protected            bool
 		wantProtectionErrors int
 	}{
 		{name: "continues from the finalizer response"},
@@ -1899,16 +1976,28 @@ func TestRestoreFinalizerProtectsExecutionAndIsRemovedAfterSuccess(t *testing.T)
 		{name: "admission changes the progress response", stage: "progress admission"},
 		{name: "admission removes protection from the finalizer response", stage: "finalizer admission", change: "finalizer", wantProtectionErrors: 1},
 		{name: "admission removes protection from the progress response", stage: "progress admission", change: "finalizer", wantProtectionErrors: 1},
+		{name: "binding copied from another Pod", binding: "other-pod-uid/other-content-uid"},
+		{name: "admission drops the binding from the finalizer response", stage: "finalizer admission", change: "binding", wantProtectionErrors: 1},
+		{name: "admission drops the binding from the progress response", stage: "progress admission", change: "binding", wantProtectionErrors: 1},
+		{name: "malformed binding", binding: "not-a-binding", wantFailure: "invalid nvidia.com/restore-binding"},
+		{name: "finalizer without binding before progress", protected: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Log("Prepare a ready standalone restore and a versioned Pod")
 			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
 			pod.ResourceVersion = "10"
+			if tc.binding != "" {
+				pod.Annotations[podcontract.RestoreBindingAnnotation] = tc.binding
+			}
+			if tc.protected {
+				pod.Finalizers = []string{restorePodFinalizer}
+			}
 			current := pod.DeepCopy()
 			if tc.stage == "before finalizer" {
 				current.UID, current.ResourceVersion = "replacement-pod", "11"
 			}
 			snapshot, content := readySnapshotObjects()
+			wantBinding := string(pod.UID) + "/" + string(content.UID)
 			w := makeTestController(t, current, snapshot, content)
 			w.config.PageBroker = types.PageBrokerSpec{ControlSocketPath: "/pagebroker/control/pagebroker.sock"}
 			path, err := nsmount.ResolveArtifactPath(w.config.Storage.BasePath, string(content.UID), "main")
@@ -1928,6 +2017,9 @@ func TestRestoreFinalizerProtectsExecutionAndIsRemovedAfterSuccess(t *testing.T)
 				condition := restoredPodCondition(submitted)
 				adding := patch.GetSubresource() == "" && hasFinalizer(submitted, restorePodFinalizer)
 				progress := condition != nil && condition.Reason == podcontract.RestoreReasonInProgress
+				if adding {
+					assert.Equal(t, string(submitted.UID)+"/"+string(content.UID), submitted.Annotations[podcontract.RestoreBindingAnnotation])
+				}
 				if adding || progress {
 					startWrites = append(startWrites, string(submitted.UID)+"/"+submitted.ResourceVersion)
 				}
@@ -1942,9 +2034,12 @@ func TestRestoreFinalizerProtectsExecutionAndIsRemovedAfterSuccess(t *testing.T)
 				}
 				written.ResourceVersion = strconv.Itoa(version + 1)
 				if adding && tc.stage == "finalizer admission" || progress && tc.stage == "progress admission" {
-					if tc.change == "finalizer" {
+					switch tc.change {
+					case "finalizer":
 						written.Finalizers = nil
-					} else {
+					case "binding":
+						delete(written.Annotations, podcontract.RestoreBindingAnnotation)
+					default:
 						written.Annotations[podcontract.RestoreFromAnnotation] = "snapshot-b"
 					}
 				}
@@ -1985,6 +2080,16 @@ func TestRestoreFinalizerProtectsExecutionAndIsRemovedAfterSuccess(t *testing.T)
 			assert.Len(t, logs.fieldsOf("Cannot start restore on an unprotected Pod"), tc.wantProtectionErrors)
 			live, err := pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
 			require.NoError(t, err)
+			if tc.wantFailure != "" {
+				assert.False(t, requeue)
+				assert.Empty(t, startWrites)
+				assert.Zero(t, restoreCalls)
+				condition := restoredPodCondition(live)
+				require.NotNil(t, condition)
+				assert.Equal(t, podcontract.RestoreReasonFailed, condition.Reason)
+				assert.Contains(t, condition.Message, tc.wantFailure)
+				return
+			}
 			if tc.stage != "" {
 				assert.True(t, requeue)
 				assert.Zero(t, restoreCalls)
@@ -2017,6 +2122,7 @@ func TestRestoreFinalizerProtectsExecutionAndIsRemovedAfterSuccess(t *testing.T)
 			live, err = pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
 			require.NoError(t, err)
 			assert.False(t, hasFinalizer(live, restorePodFinalizer))
+			assert.Equal(t, wantBinding, live.Annotations[podcontract.RestoreBindingAnnotation])
 			assert.Contains(t, string(lastPodStatusApply(t, w).GetPatch()), `"reason":"RestoreSucceeded"`)
 		})
 	}
@@ -2047,6 +2153,7 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 		annotation, value   string
 		failed, wantWarning bool
 		committed, discard  bool
+		unbound             bool
 	}{
 		{name: "status error", wantWarning: true},
 		{name: "conflicts", fault: "conflicts", failed: true},
@@ -2056,6 +2163,7 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 		{name: "changed skip setting at conflict", skipBefore: "false", annotation: podcontract.SkipCompatCheckAnnotation, value: "true", discard: true},
 		{name: "unrelated annotation at conflict", annotation: "example.com/unrelated", value: "set"},
 		{name: "changed snapshot at conflict", annotation: podcontract.RestoreFromAnnotation, value: "snapshot-b", discard: true},
+		{name: "changed snapshot on an unbound Pod", annotation: podcontract.RestoreFromAnnotation, value: "snapshot-b", discard: true, unbound: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Log("Prepare one restore and fail its terminal status write")
@@ -2144,6 +2252,9 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 						}
 						updated := live.DeepCopy()
 						updated.Annotations[tc.annotation] = tc.value
+						if tc.unbound {
+							delete(updated.Annotations, podcontract.RestoreBindingAnnotation)
+						}
 						updated.ResourceVersion = "11"
 						if err := clientset.Tracker().Update(patch.GetResource(), updated, pod.Namespace); err != nil {
 							return true, nil, err
