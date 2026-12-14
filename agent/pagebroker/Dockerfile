@@ -101,16 +101,16 @@ COPY --from=model-streamer-install /opt/model-streamer-sdk/ /
 # Download an unmodified upstream executable. The Go stage collects notices
 # from the matching release's module graph; it does not rebuild or patch rclone.
 FROM golang:1.27.5@sha256:6db9523eb7ed8157357b9730693b4f860d7b087b22b3beda68c31f222a90f3c4 AS rclone-amd64
-ARG RCLONE_SHA256=349ac8fba6ff65d6247043f1750cdcb518ec5d500ef91463a10d37c0ccdf3702
+ARG RCLONE_SHA256=76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31
 
 FROM golang:1.27.5@sha256:6db9523eb7ed8157357b9730693b4f860d7b087b22b3beda68c31f222a90f3c4 AS rclone-arm64
-ARG RCLONE_SHA256=7e1e8d69654941b7b7df84ee74c5f7fb09cce7d5496947fb7bf16b55ff427d10
+ARG RCLONE_SHA256=3eef4b7ed3f71f9d8c37ab63939caafb35f61441819bb91c53b4ce5c1181c698
 
 FROM rclone-${TARGETARCH} AS rclone-install
 ARG TARGETARCH
-ARG PAGEBROKER_RCLONE_VERSION=1.75.2
+ARG PAGEBROKER_RCLONE_VERSION=1.76.1
 ADD --checksum=sha256:${RCLONE_SHA256} https://downloads.rclone.org/v${PAGEBROKER_RCLONE_VERSION}/rclone-v${PAGEBROKER_RCLONE_VERSION}-linux-${TARGETARCH}.zip /tmp/rclone.zip
-ADD --checksum=sha256:68afd7f68c84bd978966feae2116339aa7bf454b39c573910c462e87c3774d5a https://codeload.github.com/rclone/rclone/tar.gz/refs/tags/v${PAGEBROKER_RCLONE_VERSION} /tmp/rclone.tar.gz
+ADD --checksum=sha256:5fc4291ed3323bf39ea073b030b02afecf0b016d9e465b66d59f03781877cdaf https://codeload.github.com/rclone/rclone/tar.gz/refs/tags/v${PAGEBROKER_RCLONE_VERSION} /tmp/rclone.tar.gz
 RUN apt-get update && apt-get install -y --no-install-recommends unzip \
     && rm -rf /var/lib/apt/lists/* \
     && unzip -q /tmp/rclone.zip -d /tmp \
