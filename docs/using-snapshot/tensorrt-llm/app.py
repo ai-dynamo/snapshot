@@ -50,7 +50,7 @@ def generate_text(llm: LLM, prompts: list[str]) -> list[str]:
         return texts
 
 
-def serve_api(llm: LLM, restored_text: str) -> None:
+def serve_api(llm: LLM, restored_text: str | None) -> None:
     class GenerateHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             if self.path != "/generate":
@@ -86,16 +86,22 @@ def serve_api(llm: LLM, restored_text: str) -> None:
             self.wfile.write(body)
 
     server = HTTPServer(("0.0.0.0", 8000), GenerateHandler)
-    CONTROL_DIR.joinpath("trtllm-restore-ready").write_text(
-        restored_text + "\n",
-        encoding="utf-8",
-    )
+    if restored_text is not None:
+        CONTROL_DIR.joinpath("trtllm-restore-ready").write_text(
+            restored_text + "\n",
+            encoding="utf-8",
+        )
     print("TensorRT-LLM API listening on port 8000", flush=True)
     server.serve_forever()
 
 
 def main() -> None:
-    CONTROL_DIR.joinpath("ready-for-snapshot").unlink(missing_ok=True)
+    # A pod that Snapshot did not prepare has no control directory. Some
+    # platforms start the first replica this way and capture a copy of it.
+    # That replica serves right away, like the plain engine.
+    snapshot_mode = CONTROL_DIR.is_dir()
+    if snapshot_mode:
+        CONTROL_DIR.joinpath("ready-for-snapshot").unlink(missing_ok=True)
 
     engine_args = {
         "backend": "pytorch",
@@ -149,6 +155,10 @@ def main() -> None:
             )
             if expected not in answer.lower():
                 raise RuntimeError("Source inference check failed: " + repr(answer))
+
+    if not snapshot_mode:
+        serve_api(llm, None)
+        return
 
     with phase("sleep"):
         llm._collective_rpc("sleep", args=(["kv_cache"],))

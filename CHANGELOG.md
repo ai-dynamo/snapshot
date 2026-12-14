@@ -227,6 +227,11 @@ commit-level history for each release is on its
 
 ### Changed
 
+- The vLLM and TensorRT-LLM guide `app.py` now serves right away in a pod with
+  no control volume, instead of exiting. A platform that starts the first
+  replica without Snapshot and captures a copy of it can mount the same
+  `app.py`. See
+  [Coordinating with the Agent](docs/reference/workload-contract.md#coordinating-with-the-agent).
 - `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` now limits
   the S3 restore batches of PageBroker as a whole, not of each restore. Restores
   that run at the same time share the slots, so raise the value if they slow

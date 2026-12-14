@@ -63,7 +63,7 @@ async def generate_text(
         return text
 
 
-async def serve_api(engine: AsyncLLM, restored_text: str) -> None:
+async def serve_api(engine: AsyncLLM, restored_text: str | None) -> None:
     app = FastAPI()
 
     @app.post("/generate")
@@ -92,16 +92,22 @@ async def serve_api(engine: AsyncLLM, restored_text: str) -> None:
             raise RuntimeError("API stopped before startup")
         await asyncio.sleep(0.1)
 
-    CONTROL_DIR.joinpath("vllm-restore-ready").write_text(
-        restored_text + "\n",
-        encoding="utf-8",
-    )
+    if restored_text is not None:
+        CONTROL_DIR.joinpath("vllm-restore-ready").write_text(
+            restored_text + "\n",
+            encoding="utf-8",
+        )
     print("vLLM API listening on port 8000", flush=True)
     await server_task
 
 
 async def main() -> None:
-    CONTROL_DIR.joinpath("ready-for-snapshot").unlink(missing_ok=True)
+    # A pod that Snapshot did not prepare has no control directory. Some
+    # platforms start the first replica this way and capture a copy of it.
+    # That replica serves right away, like the plain engine.
+    snapshot_mode = CONTROL_DIR.is_dir()
+    if snapshot_mode:
+        CONTROL_DIR.joinpath("ready-for-snapshot").unlink(missing_ok=True)
 
     engine_args = {
         "max_model_len": MAX_MODEL_LEN,
@@ -140,6 +146,10 @@ async def main() -> None:
             )
             if expected not in answer.lower():
                 raise RuntimeError("Source inference check failed: " + repr(answer))
+
+    if not snapshot_mode:
+        await serve_api(engine, None)
+        return
 
     with phase("pause_generation"):
         await engine.pause_generation()
