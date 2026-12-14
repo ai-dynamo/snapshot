@@ -40,7 +40,6 @@ import re
 import secrets
 
 import pytest
-from kubernetes import client
 
 from snapshot_e2e import benchmark as benchmark_result
 from snapshot_e2e import framework_workloads as fw
@@ -172,7 +171,7 @@ def test_framework_checkpoint_restore_serves_inference(
             if multi_gpu == "enabled"
             else None
         )
-        parallelism, inference_check = _prepare_inference_check(config, run, framework, source)
+        parallelism, inference_check = _prepare_inference_check(config, run, framework)
         result.update_environment(comparisonDimensions={
             "multiGpu": multi_gpu or "disabled",
             "tensorParallelSize": parallelism,
@@ -372,16 +371,15 @@ def _prepare_inference_check(
     config: k8s.E2EConfig,
     run: snap.TestRun,
     framework: frameworks.FrameworkSpec,
-    source: client.V1Pod,
 ) -> tuple[int, dict[str, str]]:
     """Reads from the Ready source Pod what _verify_restored_inference needs.
 
-    Returns the tensor parallel size and the chat prompts the guide program's
-    model's tokenizer formats.
+    Returns the tensor parallel size and the chat prompts the model's cached
+    tokenizer formats.
     """
-    main = next(c for c in source.spec.containers if c.name == frameworks.CONTAINER)
-    model, revision, parallelism = frameworks.guide_model(main.args)
-    return parallelism, inference.chat_prompts(config.namespace, run.source_pod, model, revision)
+    return framework.tensor_parallel_size, inference.chat_prompts(
+        config.namespace, run.source_pod, framework.model, framework.revision
+    )
 
 
 def _verify_restored_inference(
