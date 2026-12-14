@@ -446,5 +446,6 @@ jobs:
             .changes.result == "success" and
             ([.check, .cpu, .cpu_stores, .images, .agent_bundle, .operator_test_hooks, .candidate, .gpu, .frameworks] | if $e2e == "true"
                then all(.result == "success")
-               else all(.result == "skipped") end)
+               elif $e2e == "false" then all(.result == "skipped")
+               else false end)
           ' <<< "${RESULTS}"

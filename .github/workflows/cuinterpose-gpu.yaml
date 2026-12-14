@@ -6,11 +6,8 @@ name: CuInterpose GPU tests
 # GPU infrastructure accepts trusted mirror pushes, not pull_request events.
 on:
   push:
+    # Evaluate the whole PR diff, including when copy-pr-bot creates the branch.
     branches: ['pull-request/[0-9]+']
-    paths:
-      - 'agent/cmd/cuinterpose/**'
-      - 'agent/Dockerfile'
-      - '.github/workflows/cuinterpose-gpu.yaml'
   schedule:
     - cron: '0 11 * * *'
   workflow_dispatch:
@@ -22,8 +19,32 @@ concurrency:
   cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/pull-request/') }}
 
 jobs:
+  changes:
+    name: Detect CuInterpose changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      cuinterpose: ${{ github.event_name != 'push' && 'true' || steps.filter.outputs.cuinterpose }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push'
+        with:
+          persist-credentials: false
+      - name: Filter paths
+        id: filter
+        if: github.event_name == 'push'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            cuinterpose:
+              - 'agent/cmd/cuinterpose/**'
+              - 'agent/Dockerfile'
+              - '.github/workflows/cuinterpose-gpu.yaml'
+
   check:
     name: Validate repository
+    needs: changes
+    if: needs.changes.outputs.cuinterpose == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -162,3 +183,25 @@ jobs:
           path: results/
           if-no-files-found: error
           retention-days: 14
+
+  pr-cuinterpose-gpu:
+    name: PR CuInterpose GPU
+    needs: [changes, check, artifacts, gpu]
+    # A skipped required check counts as passing, so report an explicit result.
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require GPU tests when needed
+        env:
+          CUINTERPOSE: ${{ needs.changes.outputs.cuinterpose }}
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          jq -e --arg selected "${CUINTERPOSE}" '
+            .changes.result == "success" and
+            ([.check, .artifacts, .gpu] |
+              if $selected == "true" then all(.result == "success")
+              elif $selected == "false" then all(.result == "skipped")
+              else false end)
+          ' <<< "${RESULTS}"

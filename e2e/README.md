@@ -100,6 +100,18 @@ The `PR E2E` check passes only when every suite the change needed passed, or
 when the change needed none of them. The scheduled registry prune deletes
 pull request images seven days after they are pushed.
 
+The separate `PR CuInterpose GPU` check uses the same mirror push. It requires
+the two-GPU CuInterpose tests when the pull request changes their code, the
+agent Dockerfile, or the workflow. Other changes report a pass without starting
+a GPU job.
+
+To enforce these checks, add `PR E2E` and `PR CuInterpose GPU` as required
+GitHub Actions status checks in the `main` ruleset after both report on a
+pull request. Require the final checks, not the individual jobs that can skip.
+A pull request that needs `/ok to test <sha>` still needs that approval to
+report both checks, even if neither workflow selects GPU tests. Nightly and
+manual runs do not replace a result on the pull request's head commit.
+
 ### CPU Mode (k3d)
 
 On a pull request, `e2e-cpu.yaml` builds no image. The k3d node pulls the candidate agent and PageBroker images from GHCR, and the installer checks their digests. The CPU tests need an operator with the test hooks, which the candidate operator does not have. The `Build operator image with test hooks` job of `e2e-pr.yaml` builds it from the start of the run and passes it as a workflow artifact. The CPU job imports that image into the node. The `Verify agent restore bundle` job of `e2e-pr.yaml` checks the restore bundle against an older userspace.

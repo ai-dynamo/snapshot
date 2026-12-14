@@ -140,6 +140,53 @@ def test_pr_e2e_requires_every_other_job(jobs):
         assert selector in script, f"PR E2E does not check {job}"
 
 
+def test_cuinterpose_runs_on_the_first_mirror_push():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/cuinterpose-gpu.yaml").read_text())
+    assert workflow[True]["push"] == {"branches": ["pull-request/[0-9]+"]}
+    changes = workflow["jobs"]["changes"]
+    assert "base" not in step(changes, "Filter paths")["with"]
+    assert "changes" == workflow["jobs"]["check"]["needs"]
+
+
+@pytest.mark.parametrize(
+    ("filename", "gate", "selected_env", "gate_step", "suite"),
+    [
+        ("e2e-pr.yaml", "pr-e2e", "E2E", "Require every needed suite to pass", "frameworks"),
+        ("cuinterpose-gpu.yaml", "pr-cuinterpose-gpu", "CUINTERPOSE", "Require GPU tests when needed", "gpu"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("selected", "default", "suite_result", "changes_result", "passes"),
+    [
+        ("true", "success", "success", "success", True),
+        ("true", "success", "failure", "success", False),
+        ("true", "success", "cancelled", "success", False),
+        ("true", "success", "skipped", "success", False),
+        ("false", "skipped", "skipped", "success", True),
+        ("false", "skipped", "success", "success", False),
+        ("false", "skipped", "skipped", "failure", False),
+        ("", "skipped", "skipped", "success", False),
+    ],
+)
+def test_pr_gate_verdict(filename, gate, selected_env, gate_step, suite,
+                         selected, default, suite_result, changes_result, passes):
+    jobs = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())["jobs"]
+    verdict = jobs[gate]
+    assert set(verdict["needs"]) == set(jobs) - {gate}
+    assert verdict["if"] == "${{ always() }}"
+    results = {job: {"result": default} for job in verdict["needs"]}
+    results["changes"]["result"] = changes_result
+    results[suite]["result"] = suite_result
+    result = subprocess.run(
+        ["bash", "-c", step(verdict, gate_step)["run"]],
+        env={**os.environ, selected_env: selected, "RESULTS": json.dumps(results)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == (0 if passes else 1), result.stderr
+
+
 @pytest.mark.parametrize("failed_phase", ["", "not serial", "serial"])
 def test_native_parallel_and_serial_phases_preserve_failures(tmp_path, failed_phase):
     workflow = yaml.safe_load((ROOT / ".github/workflows/e2e.yaml").read_text())
