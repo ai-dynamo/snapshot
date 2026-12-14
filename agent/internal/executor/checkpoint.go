@@ -357,7 +357,6 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	}
 	var admitDuration time.Duration
 	if req.Group != nil {
-		criu.SkipNetworkLock(criuOpts)
 		admitStart := time.Now()
 		fabricPeers, err := admitCapture(ctx, req.Group, req.PodIP, req.PodUID, req.ContainerName,
 			req.HostNetwork, cfg.CRIU.TcpEstablished, state, checkProcesses)
@@ -807,7 +806,10 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 			if err != nil {
 				return nil, failStep(StepHoldSourceTraffic, err)
 			}
-			defer releaseAfterSourceEnd(state.HostCgroupPath, release)
+			defer releaseAfterSourceEnd(log, state.HostCgroupPath, release)
+			// The hold takes the place of CRIU's network lock. A member that
+			// holds nothing keeps CRIU's lock for its dump.
+			criu.SkipNetworkLock(criuOpts)
 			if err := suspendSelectedFunc(ctx, state.HostCgroupPath, state.PID, selected.sockets); err != nil {
 				return nil, failStep(StepHoldSourceTraffic, err)
 			}

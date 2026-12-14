@@ -17,6 +17,7 @@ import (
 
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/go-logr/logr/testr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -111,7 +112,7 @@ func stubSourceHold(t *testing.T, steps chan<- string) *sourceHoldStub {
 		record("fix images")
 		return stub.fixErr
 	}
-	sourceEndedFunc = func(string) { <-stub.sourceEnds }
+	sourceEndedFunc = func(logr.Logger, string) { <-stub.sourceEnds }
 	return stub
 }
 
@@ -285,6 +286,29 @@ func TestGroupCheckpointThatEndsAsNetHeldReleasesNeverDumps(t *testing.T) {
 	assert.Equal(t, 1, stub.hold.lifts)
 }
 
+// A member that keeps no TCP connection holds nothing, so its dump keeps
+// CRIU's network lock.
+func TestGroupCheckpointThatHoldsNothingKeepsCRIUsNetworkLock(t *testing.T) {
+	member, peer := joinMembers(t)
+	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze, group.NetHeld)
+	socket := serveCheckpointStaging(t, t.TempDir())
+	steps := make(chan string, 8)
+	stubSourceHold(t, steps)
+	lock := stubDump(t, steps, nil)
+	cfg := &types.AgentConfig{
+		Storage:    types.StorageSpec{BasePath: t.TempDir()},
+		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+	}
+	req := CheckpointRequest{ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+	_, err := checkpoint(groupTestContext(t), checkpointImageRuntime{}, testr.New(t), req, cfg, inspectNothing(t))
+
+	require.NoError(t, err)
+	require.NoError(t, member.Leave(groupTestContext(t)))
+	require.NoError(t, (<-peerEnded).err)
+	assert.Equal(t, []string{"dump"}, received(steps))
+	assert.NotEqual(t, criurpc.CriuNetworkLockMethod_SKIP, *lock, "the dump's network lock")
+}
+
 // A member whose source cannot be frozen fails before anything holds its
 // traffic, and never dumps. The failed freeze has left the source running.
 func TestGroupCheckpointFailsWhenItCannotFreezeItsSource(t *testing.T) {
@@ -435,9 +459,11 @@ func TestAwaitSourceEnd(t *testing.T) {
 	cgroup := t.TempDir()
 	events := filepath.Join(cgroup, "cgroup.events")
 	require.NoError(t, os.WriteFile(events, []byte("populated 1\nfrozen 0\n"), 0o600))
+	var reports atomic.Int32
+	log := funcr.New(func(string, string) { reports.Add(1) }, funcr.Options{})
 	ended := make(chan struct{})
 	go func() {
-		awaitSourceEnd(cgroup)
+		awaitSourceEnd(log, cgroup)
 		close(ended)
 	}()
 	select {
@@ -451,6 +477,7 @@ func TestAwaitSourceEnd(t *testing.T) {
 		t.Fatal("the hold ended while the source cgroup still existed and its state was unknown")
 	case <-time.After(3 * sourceEndPollInterval):
 	}
+	assert.Equal(t, int32(1), reports.Load(), "reports of the unreadable cgroup within one interval")
 	require.NoError(t, os.WriteFile(events, []byte("populated 0\nfrozen 0\n"), 0o600))
 	select {
 	case <-ended:
@@ -459,5 +486,5 @@ func TestAwaitSourceEnd(t *testing.T) {
 	}
 
 	// A cgroup that is gone has no process either.
-	awaitSourceEnd(filepath.Join(cgroup, "removed"))
+	awaitSourceEnd(logr.Discard(), filepath.Join(cgroup, "removed"))
 }
