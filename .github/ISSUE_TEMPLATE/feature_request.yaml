@@ -2,32 +2,33 @@
 # SPDX-License-Identifier: Apache-2.0
 
 name: Feature Request
-description: Suggest a feature or an enhancement for Snapshot
+description: Request a change to Snapshot
 labels: ["enhancement"]
 
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for taking the time to propose a feature.
+        Describe one problem. Use an example from a real workflow.
+        See [Writing an Issue](https://github.com/ai-dynamo/snapshot/blob/main/CONTRIBUTING.md#writing-an-issue)
+        for the ASD-STE100 guidance.
 
-        A maintainer labels accepted proposals `approved`. A pull request has to
-        pass a check confirming that it references an issue carrying that label,
-        so please wait for approval before starting significant work.
+        Wait for a maintainer to apply the `approved` label before you start
+        significant work. A pull request must link to an approved issue.
 
   - type: textarea
     id: feature
     attributes:
-      label: What would you like to be added?
-      description: A clear and concise description of the feature you want in Snapshot.
+      label: What should Snapshot do?
+      description: Describe the result you need and how to tell when the change works.
     validations:
       required: true
 
   - type: textarea
     id: rationale
     attributes:
-      label: Why is this needed?
-      description: The problem this solves and who it affects.
+      label: What problem does this solve?
+      description: Describe who is affected, what they need to do, and what makes it difficult today.
     validations:
       required: true
 
