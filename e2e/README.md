@@ -106,17 +106,20 @@ On a pull request, `e2e-cpu.yaml` builds no image. The k3d node pulls the candid
 
 A manual run of `e2e-cpu.yaml` builds the operator, agent, and PageBroker images while creating a k3d cluster. It pushes the images to the cluster's disposable registry and waits for all four tasks before installing the chart. `hack/ci-prepare-cpu-e2e.sh` reports a failed worker's name and exit status, stops its peers, and retains logs on failure or cancellation. The phase summary counts preparation once and lists overlapping image builds separately. Image builds share `hack/ci-build-image.sh` with the build action and only read the standard image caches.
 
-Both kinds of run then execute `pytest -m cpu`. Ordinary CPU tests use three workers; serial tests run alone. Older-runtime tests without the restore proxy run afterwards.
+The single-node job runs `pytest -m cpu`. Ordinary CPU tests use three workers; serial tests run alone. Older-runtime tests without the restore proxy run afterwards.
 
 The CPU workflow and local runner set `SNAPSHOT_E2E_CPU_ONLY=true`. This
-explicit mode requires direct setup and exactly one ready, schedulable node.
+mode requires direct setup and ready, schedulable nodes.
 Workloads do not select GPU-labelled nodes, and the chart overrides clear the
 agent's GPU-node selector. GPU workloads are rejected in this mode.
 
-The installer creates a `ReadWriteOnce` checkpoint claim, backed by the k3d
-helper's hostPath PV. Source and restore stay on the single node; this does not
-provide cross-node shared storage. Without CPU-only mode, the installer and
-environment checks retain their `ReadWriteMany` requirement and GPU placement.
+The single-node job uses a `ReadWriteOnce` claim. The two-node job sets
+`SNAPSHOT_E2E_POD_GROUPS=true`, enables pod groups in the chart, and uses a
+`ReadWriteMany` claim. Its hostPath PV points at the same host directory on both
+k3d nodes. To run this job manually, select `pod_groups` in the CPU workflow.
+The job restores both members on swapped nodes. It also checks coordinator
+reconnection after kubelet token rotation, and refusal of wrong-node,
+wrong-audience, and expired tokens. Allow about ten minutes for token expiry.
 
 The agent chart still defaults to `RuntimeClass/nvidia`, so the disposable k3d
 helper maps that class to `runc`. Removing this runtime-class shim is separate

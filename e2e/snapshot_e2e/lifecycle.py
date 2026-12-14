@@ -347,13 +347,20 @@ def file_present(
     return marker in k8s.exec_command(namespace, pod, command, container=container)
 
 
-def wait_for_file(namespace: str, pod: str, path: str, timeout: int = 180) -> None:
+def wait_for_file(
+    namespace: str,
+    pod: str,
+    path: str,
+    timeout: int = 180,
+    *,
+    container: str = CONTAINER,
+) -> None:
     last_error: str | None = None
 
     def exists() -> bool | None:
         nonlocal last_error
         try:
-            present = file_present(namespace, pod, path)
+            present = file_present(namespace, pod, path, container=container)
             last_error = None
             return True if present else None
         except Exception as exc:

@@ -84,18 +84,23 @@ def test_cpu_mode_rejects_incompatible_nodes(monkeypatch, count, ready, unschedu
         lambda self: client.V1NodeList(items=[node] * count),
     )
     with pytest.raises(ValueError, match="CPU-only E2E requires"):
-        k8s.require_single_cpu_node()
+        k8s.require_cpu_nodes(1)
 
 
-def test_cpu_mode_accepts_one_ready_node(monkeypatch):
+@pytest.mark.parametrize("pod_groups,count", [(False, 1), (True, 2)])
+def test_cpu_mode_accepts_its_required_nodes(monkeypatch, pod_groups, count):
     node = client.V1Node(
         spec=client.V1NodeSpec(),
         status=client.V1NodeStatus(
             conditions=[client.V1NodeCondition(type="Ready", status="True")]
         ),
     )
-    monkeypatch.setattr(client.CoreV1Api, "list_node", lambda self: client.V1NodeList(items=[node]))
-    k8s.require_single_cpu_node()
+    monkeypatch.setenv("SNAPSHOT_E2E_CPU_ONLY", "true")
+    monkeypatch.setenv("SNAPSHOT_E2E_POD_GROUPS", str(pod_groups).lower())
+    monkeypatch.setattr(
+        client.CoreV1Api, "list_node", lambda self: client.V1NodeList(items=[node] * count)
+    )
+    k8s.E2EConfig.from_env().check_cpu_nodes()
 
 
 @pytest.mark.parametrize("effect", ["NoSchedule", "NoExecute", "PreferNoSchedule"])
@@ -106,10 +111,10 @@ def test_cpu_mode_checks_ready_node_taints(monkeypatch, effect):
     )
     monkeypatch.setattr(client.CoreV1Api, "list_node", lambda self: client.V1NodeList(items=[node]))
     if effect == "PreferNoSchedule":
-        k8s.require_single_cpu_node()
+        k8s.require_cpu_nodes(1)
     else:
         with pytest.raises(ValueError, match=f"blocking taints: dedicated=gpu:{effect}"):
-            k8s.require_single_cpu_node()
+            k8s.require_cpu_nodes(1)
 
 
 @pytest.mark.parametrize("name", ["SNAPSHOT_E2E_CPU_ONLY", "SNAPSHOT_E2E_RESTORE_FAILURE_PROBE"])
