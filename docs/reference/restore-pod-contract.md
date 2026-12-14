@@ -199,10 +199,13 @@ A standalone restore Pod restores one PodSnapshotContent. Before the restore
 starts, the agent sets `nvidia.com/restore-binding` to
 `<Pod UID>/<PodSnapshotContent UID>`. Don't set, change or remove it. The agent
 ignores a value written for another Pod and fails the restore if the value is
-malformed. While the Pod keeps its binding, if `nvidia.com/restore-from` later
-resolves to different content, the agent reports `RestoreFailed` without
-restoring it and leaves the running workload alone. Create a new Pod to restore
-the other snapshot.
+malformed.
+
+Before the restore finishes, the agent reports `RestoreFailed` if a request
+passes preflight and resolves to content different from the Pod's binding. The
+agent leaves the running workload alone. After the restore finishes, editing
+`nvidia.com/restore-from` leaves the recorded `nvidia.com/Restored` condition
+in place. Create a new Pod to restore a different snapshot.
 
 The agent also writes the content UID as `contentUID` in each destination's
 `restore-complete` and checks it during recovery. A restore in progress without
