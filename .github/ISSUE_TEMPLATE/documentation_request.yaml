@@ -2,14 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 name: Documentation Request or Correction
-description: Request new Snapshot documentation, or a correction to existing documentation
+description: Request new Snapshot documentation or a correction
 title: "[DOC]: "
 labels: ["documentation"]
 
 body:
   - type: markdown
     attributes:
-      value: Thanks for taking the time to improve our documentation!
+      value: |
+        Describe one problem. Include the details a maintainer needs to find it.
+        See [Writing an Issue](https://github.com/ai-dynamo/snapshot/blob/main/CONTRIBUTING.md#writing-an-issue)
+        for the ASD-STE100 guidance.
 
   - type: dropdown
     id: request_type
@@ -24,15 +27,17 @@ body:
   - type: input
     id: location
     attributes:
-      label: Link to the relevant docs, or where you looked for them
-      placeholder: "ex: https://github.com/ai-dynamo/snapshot/blob/main/README.md"
+      label: Where did you look?
+      description: Link to the page and section, or say where you expected to find the information.
+      placeholder: https://github.com/ai-dynamo/snapshot/blob/main/README.md
     validations:
       required: true
 
   - type: textarea
     id: problem
     attributes:
-      label: Describe the problem or the missing documentation
+      label: What is wrong or missing?
+      description: Quote the relevant text if it is wrong. Say what the reader could not do or understand.
       placeholder: The docs say to put the restore-from annotation on the namespace, but it belongs on the pod.
     validations:
       required: true
@@ -40,12 +45,13 @@ body:
   - type: textarea
     id: correction
     attributes:
-      label: (Optional) Propose a correction or an outline of the new content
+      label: What should the documentation say?
+      description: If you have a suggestion, give the correction or list the points to cover.
 
   - type: dropdown
     id: criticality
     attributes:
-      label: How would you describe the impact of this documentation gap?
+      label: How much does the problem affect the reader?
       description: Maintainers set the final priority label during triage.
       options:
         - Critical (currently preventing usage)
