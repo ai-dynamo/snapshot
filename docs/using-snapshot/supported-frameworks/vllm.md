@@ -64,9 +64,9 @@ recipe manifests already mount it. If you write your own manifest, see
 [Pod Requirements](../../reference/workload-contract.md#pod-requirements).
 
 In a pod with no control volume, `app.py` serves the API right away and writes
-no files, like the plain engine. Some platforms start the first replica of a
-workload this way and capture a copy of it, so the same `app.py` runs there
-unchanged.
+no files, like the plain engine. Some platforms start the replicas of a
+workload this way until a snapshot exists, and capture a copy of one of them,
+so the same `app.py` runs there unchanged.
 
 ## Create the app.py ConfigMap
 

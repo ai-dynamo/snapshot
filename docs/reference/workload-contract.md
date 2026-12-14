@@ -40,8 +40,8 @@ through an environment variable and signals across it with sentinel files.
 | `<framework>-restore-ready` | workload writes | A workload-chosen sentinel meaning "restored and serving." The restore pod's readiness probe gates on it. |
 
 A pod that Snapshot did not prepare has no control directory. Some platforms
-start the first replica of a workload that way and capture a copy of it. A
-workload that can start in such a pod should serve normally when the directory
+start the replicas of a workload that way until a snapshot exists, and capture
+a copy of one of them. A workload that can start in such a pod should serve normally when the directory
 is missing, and write no sentinels.
 
 The agent-owned side of this shared directory (and its `cuda-checkpoint-job`

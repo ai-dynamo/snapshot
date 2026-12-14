@@ -97,8 +97,9 @@ def serve_api(llm: LLM, restored_text: str | None) -> None:
 
 def main() -> None:
     # A pod that Snapshot did not prepare has no control directory. Some
-    # platforms start the first replica this way and capture a copy of it.
-    # That replica serves right away, like the plain engine.
+    # platforms start replicas this way until a snapshot exists, and capture
+    # a copy of one of them. Those replicas serve right away, like the plain
+    # engine.
     snapshot_mode = CONTROL_DIR.is_dir()
     if snapshot_mode:
         CONTROL_DIR.joinpath("ready-for-snapshot").unlink(missing_ok=True)
