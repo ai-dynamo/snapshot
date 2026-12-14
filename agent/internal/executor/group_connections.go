@@ -493,8 +493,11 @@ func (k *keptConnections) serve(ctx context.Context) (err error) {
 	if err := tcphold.RestoreKeepalive(ctx, k.cgroup, k.connections); err != nil {
 		return fmt.Errorf("turn keepalive back on: %w", err)
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	// Stopping the close orders a cancellation against the write. If the close
+	// has started, or the context ended before stop, the byte is not sent. A
+	// cancellation after stop finds the byte already committed.
+	if !stop() || ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if _, err := k.agent.Write([]byte{0}); err != nil {
 		return fmt.Errorf("let nsrestore continue: %w", err)

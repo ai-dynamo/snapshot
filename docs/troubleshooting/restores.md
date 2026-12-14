@@ -373,7 +373,7 @@ source and restore Pods on the Pod network with `hostNetwork` disabled.
 The agent protects an established IPv4 TCP connection when both socket ends
 belong to target containers. For a connection between Pods, each member
 publishes its image's endpoint tuples. Both members must report the same two
-addresses and ports in opposite directions. A sidecar can share a captured
+addresses and ports in opposite directions. A sidecar can share a source
 Pod's IP. Its connection is excluded when the target container's image has
 no matching socket. For a pair inside one image, nsrestore reports both final
 tuples after reserving any replacement ports and before it starts CRIU.
