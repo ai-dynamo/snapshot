@@ -64,19 +64,12 @@ changie reads only the files that end in `.yaml`.
 ## Change a Released Entry
 
 The header of `CHANGELOG.md` is in `header.tpl.md`. Each released version is in
-`<version>.md`. The links at the bottom are at the end of `0.1.0-alpha.1.md`,
-the oldest version. Edit these files, and then run this command:
-
-```sh
-changie merge --dry-run > CHANGELOG.md
-```
-
-Do not run `changie merge` without `--dry-run`. It adds the link of the newest
-version again.
+`<version>.md`. Edit these files, and then run `changie merge` to write
+`CHANGELOG.md` again.
 
 ## Release the Entries
 
 `make changelog VERSION=X.Y.Z` moves the entry files into a new `X.Y.Z` section
-of `CHANGELOG.md`, with the date of today. It adds the link of the version at
-the bottom, and then it deletes the entry files.
+of `CHANGELOG.md`, with the date of today, and then it deletes the entry files.
+The heading of the section links to the GitHub release of the version.
 [Release Process](../RELEASE.md) says when to run it.

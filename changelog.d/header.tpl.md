@@ -34,4 +34,4 @@ New entries are files in `changelog.d/unreleased/`, as
 [Changelog Entries](changelog.d/README.md) describes, until the next release
 adds them here.
 
-## [Unreleased]
+## [Unreleased](https://github.com/ai-dynamo/snapshot/tree/main/changelog.d/unreleased)
