@@ -326,8 +326,9 @@ commit-level history for each release is on its
   records each destination's container in the new
   `nvidia.com/restore-container-ids` annotation. Restore Pods no longer need
   `restartPolicy: Never`. A file `postRestore` action must write in the
-  container's own filesystem, not on a volume. A container whose file is on a
-  volume is not restored again, and exits with code 112. See
+  container's own filesystem, or the workload deletes the file after it reads
+  it. A container that starts again and finds the file is not restored again,
+  and exits with code 112. See
   [Restoring Again](docs/reference/restore-pod-contract.md#restoring-again).
   When a container of a Pod restored before the upgrade starts again, the
   restore fails with a message that says to delete the Pod. See

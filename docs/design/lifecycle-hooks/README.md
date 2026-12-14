@@ -93,8 +93,9 @@ the restored process is not delayed. Two cases follow:
   no notification. The workload contract forbids such a file. It can come from
   the restore container, or from a volume that kept it from an earlier
   container. A checkpoint leaves the action's file out of the rootfs diff, so
-  it does not come with the restored files. The agent does not restore again a
-  container whose file is on a volume. See
+  it does not come with the restored files. Before it restores a container
+  again, the agent looks for the file, and does not restore a container that
+  already has it. See
   [Restoring Again](../../reference/restore-pod-contract.md#restoring-again).
 - **A file that can't be created** fails each attempt with the reason, such as
   a missing directory or a read-only mount, until the deadline.
