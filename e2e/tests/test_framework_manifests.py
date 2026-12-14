@@ -319,13 +319,33 @@ def test_auto_mode_fails_when_the_agent_says_neither(monkeypatch: pytest.MonkeyP
         pods(frameworks.FRAMEWORKS["vllm"])
 
 
+MULTI_GPU_RECIPES = [
+    ("vllm", "glm-5.3"),
+    ("sglang", "glm-5.3"),
+    ("tensorrt-llm", "glm-5.3"),
+    ("vllm", "deepseek-v4.1-flash"),
+    ("sglang", "deepseek-v4.1-flash"),
+]
+
+
 @pytest.mark.workload
-def test_guide_deploys_the_expected_model(spec: frameworks.FrameworkSpec) -> None:
+@pytest.mark.parametrize(
+    "engine,recipe", [(name, "") for name in sorted(frameworks.FRAMEWORKS)] + MULTI_GPU_RECIPES
+)
+def test_guide_deploys_the_expected_model(
+    monkeypatch: pytest.MonkeyPatch, engine: str, recipe: str,
+) -> None:
+    monkeypatch.setenv("SNAPSHOT_E2E_RECIPE", recipe)
+    spec = frameworks.framework_spec(engine)
     source, restore, _ = pods(spec)
-    assert frameworks.guide_model(fw.main_container(source)["args"])[0] == spec.model
-    for container in source["spec"].get("initContainers", []):
-        if container["name"] == fw.GUIDE_CACHE_INIT_CONTAINER:
-            assert container["args"][1] == spec.model
+    download = next(
+        c for c in source["spec"]["initContainers"] if c["name"] == fw.GUIDE_CACHE_INIT_CONTAINER
+    )
+    assert download["args"][1:] == [spec.model] + ([spec.revision] if spec.revision else [])
+    main = fw.main_container(source)
+    for value in filter(None, (spec.model, spec.revision)):
+        assert any(value in arg for arg in main["args"]), f"the server is not given {value}"
+    assert str(main["resources"]["limits"]["nvidia.com/gpu"]) == str(spec.tensor_parallel_size)
     for pod in (source, restore):
         for container in pod["spec"].get("initContainers", []) + pod["spec"]["containers"]:
             assert fw.env_value(container, "SNAPSHOT_MODEL") is None
@@ -413,13 +433,7 @@ def test_control_file_names_match_the_guide_program(spec: frameworks.FrameworkSp
 
 
 @pytest.mark.workload
-@pytest.mark.parametrize("engine,recipe", [
-    ("vllm", "glm-5.3"),
-    ("sglang", "glm-5.3"),
-    ("tensorrt-llm", "glm-5.3"),
-    ("vllm", "deepseek-v4.1-flash"),
-    ("sglang", "deepseek-v4.1-flash"),
-])
+@pytest.mark.parametrize("engine,recipe", MULTI_GPU_RECIPES)
 def test_multi_gpu_recipe_preserves_capture_restore_contract(
     monkeypatch: pytest.MonkeyPatch, engine: str, recipe: str,
 ) -> None:
@@ -433,9 +447,6 @@ def test_multi_gpu_recipe_preserves_capture_restore_contract(
     assert source["metadata"]["annotations"][fw.MULTI_GPU_ANNOTATION] == "enabled"
     installer = next(c for c in source["spec"]["initContainers"] if c["name"] == "snapshot-cuda-install")
     assert installer["image"] == AGENT_IMAGE
-    model, revision, parallelism = frameworks.guide_model(fw.main_container(source)["args"])
-    assert (model, parallelism) == (spec.model, 8)
-    assert revision
     for pod in (source, restore):
         main = fw.main_container(pod)
         assert main["image"] == IMAGE

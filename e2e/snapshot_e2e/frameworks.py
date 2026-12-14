@@ -11,7 +11,6 @@ each phase may take, and which model it serves.
 
 from __future__ import annotations
 
-import json
 import os
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -48,7 +47,11 @@ POD_DELETE_TIMEOUT_SECONDS = 180
 @dataclass(frozen=True)
 class FrameworkSpec:
     name: str
+    # The model the guide downloads and serves. test_guide_deploys_the_expected_model
+    # holds every guide to these three.
     model: str
+    revision: str | None = None
+    tensor_parallel_size: int = 1
     # Written by the guide program's restored process once its API is
     # listening; holds the first post-restore generation. Unused when the guide
     # runs a stock server: the restored Pod's readiness is then the traffic
@@ -167,36 +170,14 @@ def guide_main_container(manifest: Path) -> dict:
     return next(c for c in deployment["spec"]["template"]["spec"]["containers"] if c["name"] == CONTAINER)
 
 
-def guide_model(args: list[str]) -> tuple[str, str | None, int]:
-    """Model, revision, and tensor-parallel size, read from the guide's own
-    command line.
-
-    These are read from the guide rather than stored on FrameworkSpec, so the
-    guide stays the one place that says what a recipe runs and the test cannot
-    disagree with it. FrameworkSpec.model names only the default recipe's
-    model, and test_guide_deploys_the_expected_model holds it to this reader.
-    framework_spec reads a multi-GPU recipe's model here, and
-    _prepare_inference_check reads all three from the running source Pod.
-
-    A guide program takes its engine kwargs as one JSON object in the last
-    argument. A stock server takes `--flag value` words: each flag is paired
-    with the word after it, so a flag without a value picks up its neighbour,
-    which is harmless because only these three keys are read. `--flag=value`
-    is not read.
-    """
-    if args[-1].lstrip().startswith("{"):
-        kwargs = json.loads(args[-1])
-    else:
-        kwargs = {
-            flag.removeprefix("--").replace("-", "_"): value
-            for flag, value in zip(args, args[1:])
-            if flag.startswith("--")
-        }
-    return (
-        kwargs.get("model", kwargs.get("model_path")),
-        kwargs.get("revision"),
-        int(kwargs.get("tensor_parallel_size", kwargs.get("tp_size", 1))),
-    )
+# The model, revision and tensor-parallel size of each multi-GPU recipe, the
+# same in every framework's guide that has the recipe.
+RECIPE_MODELS: dict[str, tuple[str, str, int]] = {
+    "glm-5.3": ("RadixArk/GLM-5.3-NVFP4", "363e8f086905afd83db356a620f9aa401c23800a", 8),
+    "deepseek-v4.1-flash": (
+        "deepseek-ai/DeepSeek-V4.1-Flash", "2cba9e42aa026125f3ed06c6d98c1db82f7ca027", 8,
+    ),
+}
 
 
 def framework_spec(name: str) -> FrameworkSpec:
@@ -204,14 +185,17 @@ def framework_spec(name: str) -> FrameworkSpec:
     recipe = os.environ.get("SNAPSHOT_E2E_RECIPE", "")
     if not recipe:
         return spec
-    if recipe not in {"glm-5.3", "deepseek-v4.1-flash"}:
+    if recipe not in RECIPE_MODELS:
         raise ValueError(f"unknown SNAPSHOT_E2E_RECIPE: {recipe}")
     spec = replace(spec, recipe=recipe)
     if not spec.deployment_manifest.is_file():
         raise ValueError(f"{name} has no {recipe} recipe")
+    model, revision, tensor_parallel_size = RECIPE_MODELS[recipe]
     return replace(
         spec,
-        model=guide_model(guide_main_container(spec.deployment_manifest)["args"])[0],
+        model=model,
+        revision=revision,
+        tensor_parallel_size=tensor_parallel_size,
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
         source_ready_timeout_seconds=3600,
         checkpoint_timeout_seconds=1800,
