@@ -899,12 +899,11 @@ func (w *NodeController) getPodSnapshotContentFromSnapshot(ctx context.Context, 
 		w.log.Error(err, "Failed to read PodSnapshotContent during restore preflight", "snapshot", client.ObjectKeyFromObject(snapshot).String(), "content", contentName)
 		return nil, newRestorePendingError("ContentPending", fmt.Sprintf("Unable to read bound PodSnapshotContent %s; retrying", contentName))
 	}
-	ref := content.Spec.PodSnapshotRef
-	if ref == nil {
-		return nil, fmt.Errorf("PodSnapshotContent %s has no backlink to a PodSnapshot", content.Name)
-	}
-	if ref.Namespace != snapshot.Namespace || ref.Name != snapshot.Name || ref.UID == "" || ref.UID != snapshot.UID {
-		return nil, fmt.Errorf("PodSnapshotContent %s has a stale backlink to %s/%s uid %q", content.Name, ref.Namespace, ref.Name, ref.UID)
+	// status.boundPodSnapshots of the content decides who can restore from it.
+	// The status of the PodSnapshot, which names the content, is not proof.
+	if !content.AdmitsPodSnapshot(snapshot) {
+		return nil, fmt.Errorf("PodSnapshotContent %s does not list PodSnapshot %s/%s uid %q as bound",
+			content.Name, snapshot.Namespace, snapshot.Name, snapshot.UID)
 	}
 	return content, nil
 }

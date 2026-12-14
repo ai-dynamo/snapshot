@@ -209,6 +209,15 @@ With `rbac.create`, the agent has `patch` on `PodSnapshotContent` for the
 source-cleanup finalizer. The grant stays when pod groups are off so the agent
 can finish recovery for a member that already started.
 
+With `rbac.create`, the chart also creates a ValidatingAdmissionPolicy and its
+binding, both named `<fullname>-agent-content-users`. The agent writes the
+checkpoint result to the status of a `PodSnapshotContent`. The policy refuses
+a status write from the agent's service account that changes
+`status.boundPodSnapshots` or `status.sharedSnapshots`. These two lists decide
+who can restore from the content, and only the operator writes them. With
+`rbac.create: false`, create an equal policy yourself, or the agent's service
+account can change the lists.
+
 With pod groups enabled and no external TLS settings, the operator issues the
 coordinator's certificate under a private CA. It writes three resources in
 the release namespace:

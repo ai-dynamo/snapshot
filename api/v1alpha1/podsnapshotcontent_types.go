@@ -26,6 +26,41 @@ func (c *PodSnapshotContent) IsImported() bool {
 	return c.Spec.Source == nil
 }
 
+// IsCheckpointOf reports whether the content records the PodSnapshot as the
+// one that asked for the checkpoint. It compares spec.snapshotRef by namespace,
+// name, and UID.
+func (c *PodSnapshotContent) IsCheckpointOf(snap *PodSnapshot) bool {
+	ref := c.Spec.PodSnapshotRef
+	return ref != nil && snap.UID != "" &&
+		ref.Namespace == snap.Namespace && ref.Name == snap.Name && ref.UID == snap.UID
+}
+
+// ListsPodSnapshot reports whether status.boundPodSnapshots names the
+// PodSnapshot by namespace, name, and UID.
+func (c *PodSnapshotContent) ListsPodSnapshot(snap *PodSnapshot) bool {
+	if snap.UID == "" {
+		return false
+	}
+	for _, bound := range c.Status.BoundPodSnapshots {
+		if bound.UID == snap.UID && bound.Namespace == snap.Namespace && bound.Name == snap.Name {
+			return true
+		}
+	}
+	return false
+}
+
+// AdmitsPodSnapshot reports whether the PodSnapshot can use the content. The
+// operator and the agent share this check. status.boundPodSnapshots decides.
+// Content from before the list existed has an empty list until the operator
+// fills it. For such content, the PodSnapshot that asked for the checkpoint is
+// admitted.
+func (c *PodSnapshotContent) AdmitsPodSnapshot(snap *PodSnapshot) bool {
+	if len(c.Status.BoundPodSnapshots) == 0 {
+		return c.IsCheckpointOf(snap)
+	}
+	return c.ListsPodSnapshot(snap)
+}
+
 // PodSnapshotContentSpec defines the desired state of PodSnapshotContent. The
 // operator writes it at creation and it is immutable thereafter.
 // +kubebuilder:validation:XValidation:rule="has(self.snapshotRef) == has(self.source)",message="snapshotRef and source are set together"

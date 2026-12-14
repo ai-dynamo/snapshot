@@ -97,7 +97,7 @@ checkpoint. Imported content requires `storage` with a `snapshotStoreName` and
 | `storage.artifacts`                             | []PublishedContainerArtifact | Optional confirmed publications, keyed by `containerName`. Requires `spec.storage`; container names must be checkpointed containers. Does not replace Ready/Failed conditions.                                                                    |
 | `storage.artifacts[].containerName`             | string                       | Required container name; entries must be unique.                                                                                                                                                                                           |
 | `storage.artifacts[].artifactHandle`            | string                       | Required opaque publication locator within the bound store, up to 4096 characters. Callers must not interpret it as a filesystem path.                                                                                                     |
-| `boundPodSnapshots` | []{namespace, name, uid} | The `PodSnapshot` objects that can restore from this content. At most 64 entries. Only the operator writes it. |
+| `boundPodSnapshots` | []{namespace, name, uid} | The `PodSnapshot` objects that can restore from this content. At most 64 entries. Only the operator writes it. A `PodSnapshot` that is not in the list cannot restore from the content, except the one in `spec.snapshotRef` while the list is empty. |
 | `sharedSnapshots` | []{name, uid} | The `SharedSnapshot` objects that resolve to this content. At most 64 entries. Only the operator writes it. |
 
 For group members, the node agent adds `nvidia.com/snapshot-source-cleanup`
