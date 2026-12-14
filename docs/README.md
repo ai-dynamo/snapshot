@@ -26,6 +26,7 @@ This page lists every page in the Snapshot documentation, grouped by section.
 
 - [Using Snapshot](using-snapshot/README.md) - The checkpoint and restore flow, with a recipe for each inference framework.
 - [Prepare a vLLM Workload](using-snapshot/supported-frameworks/vllm.md) - Make a vLLM workload snapshot-ready.
+- [Prepare a vLLM Workload with ModelExpress](using-snapshot/supported-frameworks/vllm-modelexpress.md) - Make a vLLM workload snapshot-ready without its weights in the snapshot.
 - [Prepare an SGLang Workload](using-snapshot/supported-frameworks/sglang.md) - Make an SGLang workload snapshot-ready.
 - [Prepare a TensorRT-LLM Workload](using-snapshot/supported-frameworks/tensorrt-llm.md) - Make a TensorRT-LLM workload snapshot-ready.
 - [Prepare a Triton Inference Server Workload](using-snapshot/supported-frameworks/triton.md) - Make a Triton Inference Server workload snapshot-ready from its stock image.
@@ -54,7 +55,7 @@ This page lists every page in the Snapshot documentation, grouped by section.
 - [Troubleshoot Checkpoints](troubleshooting/checkpoints.md) - A checkpoint does not finish.
 - [Troubleshoot Restores](troubleshooting/restores.md) - A restore is slow or fails.
 - [Troubleshoot Slow Restores](troubleshooting/slow-restores.md) - Check timings, NFS clients, mount options, and fio results.
-- [Troubleshoot the Agent](troubleshooting/agent.md) - The node agent or a component it runs fails.
+- [Troubleshoot the Agent](troubleshooting/agent.md) - The node agent, a component it runs, or the pod group coordinator fails.
 
 ## Development
 

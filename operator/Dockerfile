@@ -6,7 +6,7 @@
 # copied, used or not, or the workspace fails to load.
 # Tracks the toolchain pinned in go.work, every go.mod file, hack/tools.mk,
 # agent/Dockerfile, and the workflows. Move them together, never this one alone.
-FROM golang:1.27-alpine@sha256:eb61c3873c97416fff0116553fff65d67a3549f72e11d9758849a689cdd8b523 AS builder
+FROM golang:1.27.5-alpine3.24@sha256:b06f2e2c1335c73a9a528db388690cf5190e2d93d1352bfe962ddd2cfc21b968 AS builder
 ARG GO_BUILD_TAGS
 WORKDIR /workspace
 COPY go.work go.work.sum ./

@@ -66,8 +66,8 @@ ARG MODEL_STREAMER_ARCH=aarch64
 # Docker and the SDK use different architecture names.
 FROM model-streamer-${TARGETARCH} AS model-streamer-install
 ARG TARGETARCH
-ARG MODEL_STREAMER_VERSION=0.17.0
-ARG MODEL_STREAMER_REF=dd9e5d34f966cc2667c9f0505262050b4bedc35a
+ARG MODEL_STREAMER_VERSION=0.18.1
+ARG MODEL_STREAMER_REF=8d1b8c0d74908117e6a53af98d50351a0f43a5ab
 WORKDIR /opt/model-streamer-sdk
 COPY model-streamer-sdk.${TARGETARCH}.sha256 /tmp/model-streamer-sdk.sha256
 ADD https://github.com/dsx-ai-factory/model-streamer/releases/download/${MODEL_STREAMER_VERSION}/runai-model-streamer-cpp-sdk-${MODEL_STREAMER_VERSION}-linux-${MODEL_STREAMER_ARCH}.tar.gz ./sdk.tar.gz
@@ -90,7 +90,7 @@ RUN sha256sum -c /tmp/model-streamer-sdk.sha256 \
 # I/O dependencies. These archives are attribution inputs, not build inputs.
 # Dependency versions and checksums follow Model Streamer's pinned build (see
 # legal/UPSTREAM.txt); changing these archives does not change the prebuilt SDK.
-ADD --checksum=sha256:c344e2ee677a3c3e4cb65fc7ab1e04918d85c2f7268e9d4465a895cea2082499 https://codeload.github.com/dsx-ai-factory/model-streamer/tar.gz/${MODEL_STREAMER_REF} /opt/model-streamer-sdk/legal/source/model-streamer.tar.gz
+ADD --checksum=sha256:7de5f6ee554c5dd2013ad255cab1dc7da7f0e8dad9e9fa9908902b840a70705d https://codeload.github.com/dsx-ai-factory/model-streamer/tar.gz/${MODEL_STREAMER_REF} /opt/model-streamer-sdk/legal/source/model-streamer.tar.gz
 ADD --checksum=sha256:2c44d1c5fd0d43752287c9ae1eb9c023f04ef848ea8d4aafa46e9aedb678200b https://deb.debian.org/debian/pool/main/liba/libaio/libaio_0.3.113.orig.tar.gz /opt/model-streamer-sdk/legal/source/libaio.tar.gz
 ADD --checksum=sha256:5f80964108981c6ad979c735f0b4877d5f49914c2a062f8e88282f26bf61de0c https://github.com/axboe/liburing/archive/refs/tags/liburing-2.14.tar.gz /opt/model-streamer-sdk/legal/source/liburing.tar.gz
 
@@ -100,10 +100,10 @@ COPY --from=model-streamer-install /opt/model-streamer-sdk/ /
 
 # Download an unmodified upstream executable. The Go stage collects notices
 # from the matching release's module graph; it does not rebuild or patch rclone.
-FROM golang:1.27.2@sha256:5bc7f572bbaa98885a3a1fd9c0aa76b59e3e14e8628bfc316bbfd0c701e4818c AS rclone-amd64
+FROM golang:1.27.5@sha256:6db9523eb7ed8157357b9730693b4f860d7b087b22b3beda68c31f222a90f3c4 AS rclone-amd64
 ARG RCLONE_SHA256=349ac8fba6ff65d6247043f1750cdcb518ec5d500ef91463a10d37c0ccdf3702
 
-FROM golang:1.27.2@sha256:5bc7f572bbaa98885a3a1fd9c0aa76b59e3e14e8628bfc316bbfd0c701e4818c AS rclone-arm64
+FROM golang:1.27.5@sha256:6db9523eb7ed8157357b9730693b4f860d7b087b22b3beda68c31f222a90f3c4 AS rclone-arm64
 ARG RCLONE_SHA256=7e1e8d69654941b7b7df84ee74c5f7fb09cce7d5496947fb7bf16b55ff427d10
 
 FROM rclone-${TARGETARCH} AS rclone-install
