@@ -158,7 +158,13 @@ func (sr *PodSnapshotReconciler) mirrorBoundContent(ctx context.Context, snap *s
 	// watch event runs the reconcile again. Until the write succeeds, content
 	// with an empty list still admits this PodSnapshot.
 	if content.IsCheckpointOf(snap) && !content.ListsPodSnapshot(snap) {
-		if err := sr.listCheckpointPodSnapshot(ctx, snap, content); err != nil {
+		if err := sr.addBoundPodSnapshot(ctx, snap, content); err != nil {
+			// A list with other entries does not admit this PodSnapshot until
+			// the write succeeds. Return the error and try again: the check
+			// below would fail the PodSnapshot for good.
+			if !content.AdmitsPodSnapshot(snap) {
+				return ctrl.Result{}, err
+			}
 			log.FromContext(ctx).V(1).Info("PodSnapshot is not listed on its content yet",
 				"content", content.Name, "error", err.Error())
 		}
@@ -622,7 +628,7 @@ func (sr *PodSnapshotReconciler) buildPodSnapshotContent(snap *snapshotv1alpha1.
 // reverse order could leave a bound PodSnapshot that the content does not list. Mirroring the content's status is the bound path's
 // job (mirrorBoundContent), driven by the content watch.
 func (sr *PodSnapshotReconciler) bindContent(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) (ctrl.Result, error) {
-	if err := sr.listCheckpointPodSnapshot(ctx, snap, content); err != nil {
+	if err := sr.addBoundPodSnapshot(ctx, snap, content); err != nil {
 		return ctrl.Result{}, err
 	}
 	snap.Status.BoundPodSnapshotContentName = ptr.To(content.Name)
