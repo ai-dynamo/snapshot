@@ -190,9 +190,6 @@ storage:
     # Create the directory on a node that does not have it. With false, the
     # agent Pod does not start on such a node.
     createIfMissing: true
-    # Number of nodes that fill a copy from the snapshot store at the same
-    # time. Restores that read the snapshot store are not counted.
-    maxStoreFills: 2
 
 # PageBroker sidecar: stages CRIU images in memory and publishes them to
 # the snapshot volume it shares with the agent. See docs/operate/configure-storage.md.

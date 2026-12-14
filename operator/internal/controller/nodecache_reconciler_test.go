@@ -36,7 +36,7 @@ func nodeCacheClient(t *testing.T, objects ...client.Object) *ctrlfake.ClientBui
 var nodeCacheNow = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 
 func nodeCacheReconciler(cl client.Client, maxStoreFills int) *SnapshotNodeCacheReconciler {
-	return &SnapshotNodeCacheReconciler{Client: cl, MaxStoreFills: maxStoreFills, Now: func() time.Time { return nodeCacheNow }}
+	return &SnapshotNodeCacheReconciler{Client: cl, NonCacheReadClient: cl, MaxStoreFills: maxStoreFills, Now: func() time.Time { return nodeCacheNow }}
 }
 
 func getNodeCache(t *testing.T, cl client.Client, name string) (*snapshotv1alpha1.SnapshotNodeCache, error) {
@@ -194,7 +194,7 @@ func TestSnapshotNodeCacheDeleteConflictsWithNewStatus(t *testing.T) {
 			return cl.Delete(ctx, obj, opts...)
 		},
 	}).Build()
-	reconciler := &SnapshotNodeCacheReconciler{Client: cl}
+	reconciler := nodeCacheReconciler(cl, 2)
 	_, err := reconciler.Reconcile(t.Context(), nodeCachePass)
 	require.True(t, apierrors.IsConflict(err), "got %v", err)
 	stored, err := getNodeCache(t, cl, "n1")
@@ -219,13 +219,14 @@ func TestSnapshotNodeCacheAliasesPreserveSourceAndStatus(t *testing.T) {
 	second := boundSnapshot("team-a", "second", "c1", nil)
 	content := readyContent("c1")
 	cl := nodeCacheClient(t, &node, &policy, &first, &second, &content).Build()
-	reconciler := &SnapshotNodeCacheReconciler{Client: cl}
+	reconciler := nodeCacheReconciler(cl, 2)
 	_, err := reconciler.Reconcile(t.Context(), nodeCachePass)
 	require.NoError(t, err)
 	stored, err := getNodeCache(t, cl, "n1")
 	require.NoError(t, err)
 	stored.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
 	require.NoError(t, cl.Update(t.Context(), stored))
+	stored.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow}
 	stored.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyPending}}
 	require.NoError(t, cl.Status().Update(t.Context(), stored))
 	require.NoError(t, cl.Delete(t.Context(), &first))

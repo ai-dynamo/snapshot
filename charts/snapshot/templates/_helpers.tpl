@@ -532,15 +532,3 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- end -}}
 {{- $path -}}
 {{- end -}}
-
-{{/*
-Number of nodes that fill a node cache copy from the snapshot store at the
-same time. Fails on a value that is not a whole number of 1 or more.
-*/}}
-{{- define "snapshot.nodeCacheMaxStoreFills" -}}
-{{- $fills := .Values.storage.nodeCache.maxStoreFills -}}
-{{- if not (regexMatch "^[1-9][0-9]*$" (toString $fills)) -}}
-{{- fail (printf "storage.nodeCache.maxStoreFills must be a whole number of 1 or more, got %q" (toString $fills)) -}}
-{{- end -}}
-{{- $fills -}}
-{{- end -}}

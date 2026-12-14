@@ -25,12 +25,10 @@ type nodeCachePlan struct {
 	spec  snapshotv1alpha1.SnapshotNodeCacheSpec
 }
 
-// queueNodeCacheFills removes the sources that are no longer needed, then
-// gives a source to waiting nodes while fewer than limit nodes have one. It
-// returns the number of nodes that have a source. The plans are in node name
-// order, so a pass over an old read picks the same nodes and its writes are
-// refused, not added to the ones of the pass before.
-func queueNodeCacheFills(plans []nodeCachePlan, readyNodes map[string]bool, now time.Time, limit int) int {
+// queueNodeCacheFills releases obsolete sources and spends only slots that
+// were free in the live list. Planned releases cannot fund grants until a
+// later pass observes them persisted. Plans are in node-name order.
+func queueNodeCacheFills(plans []nodeCachePlan, readyNodes map[string]bool, now time.Time, available int) int {
 	filling := 0
 	for i := range plans {
 		plan := &plans[i]
@@ -47,17 +45,18 @@ func queueNodeCacheFills(plans []nodeCachePlan, readyNodes map[string]bool, now 
 		filling++
 	}
 	for i := range plans {
-		if filling >= limit {
+		if available == 0 {
 			break
 		}
 		plan := &plans[i]
-		if sourceIndex(plan.spec.Snapshots) >= 0 || !readyNodes[plan.cache.Name] || !statusIsFresh(&plan.cache.Status, now) {
+		if sourceIndex(plan.cache.Spec.Snapshots) >= 0 || !readyNodes[plan.cache.Name] || !statusIsFresh(&plan.cache.Status, now) {
 			continue
 		}
 		for j := range plan.spec.Snapshots {
 			if !copyIsDone(&plan.cache.Status, plan.spec.Snapshots[j].ContentUID) {
 				plan.spec.Snapshots[j].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
 				filling++
+				available--
 				break
 			}
 		}

@@ -6,8 +6,8 @@ package controller
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -38,6 +38,8 @@ var nodeCachePass = reconcile.Request{NamespacedName: types.NamespacedName{Name:
 // objects.
 type SnapshotNodeCacheReconciler struct {
 	client.Client
+	// NonCacheReadClient reads persisted grants without informer lag.
+	NonCacheReadClient client.Reader
 	// MaxStoreFills is the number of nodes that fill from the snapshot store
 	// at the same time.
 	MaxStoreFills int
@@ -59,11 +61,21 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 		contents  snapshotv1alpha1.PodSnapshotContentList
 		caches    snapshotv1alpha1.SnapshotNodeCacheList
 	)
-	for _, list := range []client.ObjectList{&policies, &nodes, &snapshots, &contents, &caches} {
+	for _, list := range []client.ObjectList{&policies, &nodes, &snapshots, &contents} {
 		if err := r.List(ctx, list); err != nil {
 			return ctrl.Result{}, fmt.Errorf("list %T: %w", list, err)
 		}
 	}
+	if err := r.NonCacheReadClient.List(ctx, &caches); err != nil {
+		return ctrl.Result{}, fmt.Errorf("list SnapshotNodeCaches: %w", err)
+	}
+	storedSources := 0
+	for i := range caches.Items {
+		if sourceIndex(caches.Items[i].Spec.Snapshots) >= 0 {
+			storedSources++
+		}
+	}
+	available := max(0, r.MaxStoreFills-storedSources)
 	selected := selectNodeCacheCopies(policies.Items, nodes.Items, snapshots.Items, contents.Items)
 	// readyNodes has an entry for every Node, true when the Node is Ready.
 	readyNodes := make(map[string]bool, len(nodes.Items))
@@ -72,24 +84,26 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 	}
 	slices.SortFunc(caches.Items, func(a, b snapshotv1alpha1.SnapshotNodeCache) int { return cmp.Compare(a.Name, b.Name) })
 
-	var failures []error
 	plans := make([]nodeCachePlan, 0, len(caches.Items))
 	for i := range caches.Items {
 		cache := &caches.Items[i]
 		selection, isSelected := selected[cache.Name]
 		delete(selected, cache.Name)
+		if !cache.DeletionTimestamp.IsZero() {
+			continue
+		}
 		_, hasNode := readyNodes[cache.Name]
 		// The object goes with its Node, or when no policy selects the node
 		// and the node has removed its copies.
 		if !hasNode || (!isSelected && len(cache.Status.Snapshots) == 0) {
 			if err := r.Delete(ctx, cache, client.Preconditions{UID: &cache.UID, ResourceVersion: &cache.ResourceVersion}); client.IgnoreNotFound(err) != nil {
-				failures = append(failures, fmt.Errorf("delete SnapshotNodeCache %s: %w", cache.Name, err))
+				return ctrl.Result{}, fmt.Errorf("delete SnapshotNodeCache %s: %w", cache.Name, err)
 			}
 			continue
 		}
 		plans = append(plans, nodeCachePlan{cache: cache, spec: nodeCacheSpec(selection, cache.Spec.Snapshots)})
 	}
-	filling := queueNodeCacheFills(plans, readyNodes, r.Now(), r.MaxStoreFills)
+	filling := queueNodeCacheFills(plans, readyNodes, r.Now(), available)
 	for i := range plans {
 		cache := plans[i].cache
 		if apiequality.Semantic.DeepEqual(plans[i].spec, cache.Spec) {
@@ -97,24 +111,22 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 		}
 		updated := cache.DeepCopy()
 		updated.Spec = plans[i].spec
-		// The resource version of the cached object refuses a write over a newer list.
+		// The live resource version refuses a write over a newer spec or status.
 		if err := r.Update(ctx, updated); err != nil {
-			failures = append(failures, fmt.Errorf("update SnapshotNodeCache %s: %w", cache.Name, err))
+			return ctrl.Result{}, fmt.Errorf("update SnapshotNodeCache %s: %w", cache.Name, err)
 		}
 	}
-	for name, selection := range selected {
+	for _, name := range slices.Sorted(maps.Keys(selected)) {
+		selection := selected[name]
 		cache := &snapshotv1alpha1.SnapshotNodeCache{
 			ObjectMeta: metav1.ObjectMeta{Name: name},
 			Spec:       nodeCacheSpec(selection, nil),
 		}
 		if err := r.Create(ctx, cache); err != nil {
-			failures = append(failures, fmt.Errorf("create SnapshotNodeCache %s: %w", name, err))
+			return ctrl.Result{}, fmt.Errorf("create SnapshotNodeCache %s: %w", name, err)
 		}
 	}
-	if err := errors.Join(failures...); err != nil {
-		return ctrl.Result{}, err
-	}
-	if filling > 0 {
+	if storedSources > 0 || filling > 0 {
 		return ctrl.Result{RequeueAfter: nodeCacheQueueInterval}, nil
 	}
 	return ctrl.Result{}, nil

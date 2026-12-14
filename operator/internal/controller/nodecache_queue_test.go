@@ -102,22 +102,22 @@ func TestSnapshotNodeCacheReconcilerQueuesTheFills(t *testing.T) {
 			want:  map[string]string{"n2": "c1"},
 		},
 		{
-			name:  "a Ready copy frees the place, and the node goes on to its next copy",
+			name:  "a Ready copy releases its source before replacement",
 			limit: 1,
 			nodes: []queuedNode{{name: "n1", source: "c1", states: states{"c1": ready}}, {name: "n2"}},
-			want:  map[string]string{"n1": "c2"},
+			want:  map[string]string{},
 		},
 		{
 			name:  "a Failed copy frees the place for another node",
 			limit: 1,
 			nodes: []queuedNode{{name: "n1", source: "c2", states: states{"c1": ready, "c2": failed}}, {name: "n2"}},
-			want:  map[string]string{"n2": "c1"},
+			want:  map[string]string{},
 		},
 		{
 			name:  "a node that stopped reporting loses its source",
 			limit: 1,
 			nodes: []queuedNode{{name: "n1", source: "c1", statusAge: 6 * time.Minute}, {name: "n2"}},
-			want:  map[string]string{"n2": "c1"},
+			want:  map[string]string{},
 		},
 		{
 			name:  "a node with nothing to fill gets no source",
@@ -153,7 +153,11 @@ func TestSnapshotNodeCacheReconcilerQueuesTheFills(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 			// The next pass comes by itself only while a node has a source.
 			wantRequeue := time.Duration(0)
-			if len(tc.want) > 0 {
+			hadSource := false
+			for _, node := range tc.nodes {
+				hadSource = hadSource || node.source != ""
+			}
+			if len(tc.want) > 0 || hadSource {
 				wantRequeue = time.Minute
 			}
 			assert.Equal(t, wantRequeue, result.RequeueAfter)

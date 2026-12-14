@@ -60,7 +60,7 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 		}},
 	})
 	require.NoError(t, err)
-	require.NoError(t, (&SnapshotNodeCacheReconciler{Client: mgr.GetClient(), MaxStoreFills: 1, Now: time.Now}).SetupWithManager(mgr))
+	require.NoError(t, (&SnapshotNodeCacheReconciler{Client: mgr.GetClient(), NonCacheReadClient: mgr.GetAPIReader(), MaxStoreFills: 1, Now: time.Now}).SetupWithManager(mgr))
 	managerCtx, stop := context.WithCancel(ctx)
 	t.Cleanup(stop)
 	go func() { _ = mgr.Start(managerCtx) }()
@@ -159,10 +159,18 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 	})
 
 	t.Run("a Ready node that reports gets a source until its copy is Ready", func(t *testing.T) {
-		hasSource := func() bool {
+		hasSource := func(name string) bool {
 			nodeCache := &snapshotv1alpha1.SnapshotNodeCache{}
-			return cl.Get(ctx, types.NamespacedName{Name: "node-a"}, nodeCache) == nil &&
-				len(nodeCache.Spec.Snapshots) == 1 && nodeCache.Spec.Snapshots[0].Source != nil
+			err := cl.Get(ctx, types.NamespacedName{Name: name}, nodeCache)
+			require.NoError(t, err)
+			sources := 0
+			for _, entry := range nodeCache.Spec.Snapshots {
+				if entry.Source != nil {
+					sources++
+				}
+			}
+			require.LessOrEqual(t, sources, 1)
+			return sources == 1
 		}
 		ready := node("node-a", nil)
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-a"}, ready))
@@ -172,14 +180,24 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-a"}, nodeCache))
 		nodeCache.Status.UpdatedAt = &metav1.Time{Time: time.Now()}
 		require.NoError(t, cl.Status().Update(ctx, nodeCache))
-		require.Eventually(t, hasSource, storeEventually, storeTick)
+		require.Eventually(t, func() bool { return hasSource("node-a") }, storeEventually, storeTick)
+
+		waiting := node("node-b", nil)
+		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-b"}, waiting))
+		waiting.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+		require.NoError(t, cl.Status().Update(ctx, waiting))
+		waitingCache := &snapshotv1alpha1.SnapshotNodeCache{}
+		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-b"}, waitingCache))
+		waitingCache.Status.UpdatedAt = &metav1.Time{Time: time.Now()}
+		require.NoError(t, cl.Status().Update(ctx, waitingCache))
+		require.False(t, hasSource("node-b"))
 
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-a"}, nodeCache))
 		nodeCache.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{
 			ContentUID: string(content.UID), State: snapshotv1alpha1.NodeCacheCopyReady,
 		}}
 		require.NoError(t, cl.Status().Update(ctx, nodeCache))
-		require.Eventually(t, func() bool { return !hasSource() && len(listed("node-a")) == 1 }, storeEventually, storeTick)
+		require.Eventually(t, func() bool { return !hasSource("node-a") && hasSource("node-b") && len(listed("node-a")) == 1 }, storeEventually, storeTick)
 	})
 
 	t.Run("the list follows the policies", func(t *testing.T) {
