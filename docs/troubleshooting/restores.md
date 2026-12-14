@@ -592,4 +592,7 @@ it as the notification, so the restore succeeds and the application is never
 notified. Use a path that only Snapshot writes, such as one on an `emptyDir`
 that the restore Pod mounts for this purpose. A file on a volume that outlives
 the Pod, such as a `PersistentVolumeClaim`, stays there from an earlier restore
-until the application removes it.
+until the application removes it. After a successful restore, a file on an
+`emptyDir` stays when the container starts again, so that container is not
+restored again. See
+[Restoring Again](../reference/restore-pod-contract.md#restoring-again).

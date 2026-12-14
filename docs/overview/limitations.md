@@ -39,8 +39,9 @@ Snapshot currently focuses on inference cold-start; further use cases are on the
 - A restored container that starts again is restored again each time, with no
   limit. A restore that always fails repeats at each start, at kubelet's
   restart back-off. To give a Pod one restore only, use `restartPolicy: Never`.
-  A retry limit is on the [roadmap](../roadmap.md). A container whose
-  `lifecycle.postRestore` file is on a volume is not restored again. See
+  A retry limit is on the [roadmap](../roadmap.md). A container that starts
+  again and finds its `lifecycle.postRestore` file, such as on a volume, is not
+  restored again. See
   [Restoring Again](../reference/restore-pod-contract.md#restoring-again).
 - Several Snapshot installations whose clusters share nodes, such as vCluster
   tenants, work only when each sets `daemonset.nriHostNamespace` to its own host

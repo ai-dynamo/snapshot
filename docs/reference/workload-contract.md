@@ -196,13 +196,13 @@ A workload that uses them:
   container's user, so the file can be anywhere that user can reach, volumes
   included.
 - **MUST** put the `postRestore` file in the container's own filesystem, such
-  as under `/tmp`, not on a volume, and **MUST NOT** create it before the
-  restore. Snapshot takes an existing file as the notification, so the
-  application is never notified. A file on a volume, such as an `emptyDir`,
-  stays there for the next restore. A container that starts again gets a new
+  as under `/tmp`, or delete it after it reads it, and **MUST NOT** create it
+  before the restore. Snapshot takes an existing file as the notification, so
+  the application is never notified. A container that starts again gets a new
   filesystem with no file, and the checkpoint leaves the file out of the
-  snapshot. A container whose file is on a volume is not restored again when it
-  starts again, and exits with code 112. See
+  snapshot. A file on a volume, such as an `emptyDir`, stays there after the
+  restore. A container that starts again and finds the file is not restored
+  again, and exits with code 112. See
   [Restoring Again](restore-pod-contract.md#restoring-again).
 - **MUST** answer HTTP on all of the container's addresses, not only the source
   Pod's IP: requests go to the Pod IP, which changes on restore. A NetworkPolicy

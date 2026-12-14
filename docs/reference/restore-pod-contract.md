@@ -214,17 +214,19 @@ either was deleted, the restore fails and is not tried again. A destination
 container with a volume at `/tmp` is not restored again. Its next container
 finds the earlier result on the volume, and exits with code 112.
 
-A destination container whose `lifecycle.postRestore` file is on a volume, such
-as an `emptyDir`, is not restored again. The volume keeps the file from the
-earlier restore, and the restored process would resume before its restore ends.
-The agent writes `restore-failed` in each new container of that destination,
-which then exits with code 112. The agent sets `nvidia.com/Restored` to `False`
-with a message that names the file. The reason is `RestoreFailed`, or
-`RestorePartiallySucceeded` when another destination is restored again. The
-agent compares the file's path with the container's volume mounts, and does not
-follow a link from the container's filesystem to a volume. To restore such a
-container again, put the file in the container's own filesystem. See
-[Lifecycle Hooks](workload-contract.md#lifecycle-hooks).
+A destination container that already has its `lifecycle.postRestore` file
+when it starts again is not restored again. A file on a volume, such as an
+`emptyDir`, stays there after a successful restore, and the restored process
+would resume before its restore ends. Before the agent restores a destination
+again, it looks for the file in the new container, as the container's user.
+When the file is there, or when the agent cannot look for it, the agent writes
+`restore-failed` in the container, which then exits with code 112. The agent
+sets `nvidia.com/Restored` to `False` with a message that names the file. The
+reason is `RestoreFailed`, or `RestorePartiallySucceeded` when another
+destination is restored again. A failed restore does not create the file, so
+the next container is restored. To restore such a container again, delete the
+file after the application reads it, or put the file in the container's own
+filesystem. See [Lifecycle Hooks](workload-contract.md#lifecycle-hooks).
 
 ## Cold start
 

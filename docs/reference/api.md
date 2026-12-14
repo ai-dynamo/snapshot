@@ -424,9 +424,10 @@ the node agent and not set by the caller:
 
 When a destination container starts again after the restore ended, the node
 agent sets the condition back to `RestoreInProgress` and emits a
-`RestoreRepeated` event. When the container's `lifecycle.postRestore` file is
-on a volume, the node agent does not restore it again and sets the condition to
-`False`. See [Restoring Again](restore-pod-contract.md#restoring-again).
+`RestoreRepeated` event. When the new container already has its
+`lifecycle.postRestore` file, the node agent does not restore it again and sets
+the condition to `False`. See
+[Restoring Again](restore-pod-contract.md#restoring-again).
 
 The node agent also writes this annotation. Callers do not set or change it:
 
