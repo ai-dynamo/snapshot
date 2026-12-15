@@ -40,39 +40,58 @@ import (
 
 type fakeCacheCall struct {
 	operation, id, uid string
+	at                 time.Time
 	request            cacheFillRequest
 }
 type fakeCacheBroker struct {
-	calls  chan fakeCacheCall
-	stage  func(context.Context, cacheFillRequest) (uint64, error)
-	commit func(context.Context, string) error
-	clean  func(context.Context) error
-	abort  func(context.Context) error
+	now     func() time.Time
+	mu      sync.Mutex
+	history []fakeCacheCall
+	calls   chan fakeCacheCall
+	stage   func(context.Context, cacheFillRequest) (uint64, error)
+	commit  func(context.Context, string) error
+	clean   func(context.Context) error
+	abort   func(context.Context) error
+}
+
+func (b *fakeCacheBroker) record(call fakeCacheCall) {
+	if b.now != nil {
+		call.at = b.now()
+	}
+	b.mu.Lock()
+	b.history = append(b.history, call)
+	b.mu.Unlock()
+	b.calls <- call
+}
+func (b *fakeCacheBroker) recorded() []fakeCacheCall {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]fakeCacheCall(nil), b.history...)
 }
 
 func (b *fakeCacheBroker) Clean(ctx context.Context, id string) error {
-	b.calls <- fakeCacheCall{operation: "clean", id: id}
+	b.record(fakeCacheCall{operation: "clean", id: id})
 	if b.clean != nil {
 		return b.clean(ctx)
 	}
 	return nil
 }
 func (b *fakeCacheBroker) Stage(ctx context.Context, r cacheFillRequest) (uint64, error) {
-	b.calls <- fakeCacheCall{operation: "stage", id: r.transactionID, uid: r.contentUID, request: r}
+	b.record(fakeCacheCall{operation: "stage", id: r.transactionID, uid: r.contentUID, request: r})
 	if b.stage != nil {
 		return b.stage(ctx, r)
 	}
 	return 10, nil
 }
 func (b *fakeCacheBroker) Commit(ctx context.Context, id string) error {
-	b.calls <- fakeCacheCall{operation: "commit", id: id}
+	b.record(fakeCacheCall{operation: "commit", id: id})
 	if b.commit != nil {
 		return b.commit(ctx, id)
 	}
 	return nil
 }
 func (b *fakeCacheBroker) Abort(ctx context.Context, id string) error {
-	b.calls <- fakeCacheCall{operation: "abort", id: id}
+	b.record(fakeCacheCall{operation: "abort", id: id})
 	if b.abort != nil {
 		return b.abort(ctx)
 	}
@@ -80,6 +99,7 @@ func (b *fakeCacheBroker) Abort(ctx context.Context, id string) error {
 }
 
 type cacheHarness struct {
+	stopOnce     sync.Once
 	parent       context.Context
 	progress     chan struct{}
 	queryContext context.Context
@@ -160,7 +180,7 @@ func newCacheHarness(t *testing.T, obj *snapshotv1alpha1.SnapshotNodeCache, cont
 	u["apiVersion"] = snapshotv1alpha1.GroupVersion.String()
 	u["kind"] = "SnapshotNodeCache"
 	h.dynamic = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{snapshotv1alpha1.GroupVersion.WithResource("snapshotnodecaches"): "SnapshotNodeCacheList"}, &unstructured.Unstructured{Object: u})
-	h.broker = &fakeCacheBroker{calls: make(chan fakeCacheCall, 100)}
+	h.broker = &fakeCacheBroker{now: h.clock.Now, calls: make(chan fakeCacheCall, 100)}
 	eventClient := kubefake.NewClientset()
 	h.events = make(chan *corev1.Event, 100)
 	eventClient.PrependReactor("create", "events", func(action clienttesting.Action) (bool, runtime.Object, error) {
@@ -179,8 +199,11 @@ func (h *cacheHarness) start() {
 	ctx, cancel := context.WithCancel(parent)
 	h.cancel = cancel
 	go func() { h.done <- h.controller.run(ctx) }()
-	h.t.Cleanup(func() {
-		cancel()
+	h.t.Cleanup(h.stop)
+}
+func (h *cacheHarness) stop() {
+	h.stopOnce.Do(func() {
+		h.cancel()
 		select {
 		case err := <-h.done:
 			require.NoError(h.t, err)
@@ -189,6 +212,7 @@ func (h *cacheHarness) start() {
 		}
 	})
 }
+
 func (h *cacheHarness) tick(d time.Duration) { h.clock.Step(d); h.controller.notify() }
 func (h *cacheHarness) status(predicate func(*snapshotv1alpha1.SnapshotNodeCache) bool) *snapshotv1alpha1.SnapshotNodeCache {
 	h.t.Helper()
@@ -214,7 +238,6 @@ func (h *cacheHarness) status(predicate func(*snapshotv1alpha1.SnapshotNodeCache
 			if obj := read(); predicate(obj) {
 				return obj
 			}
-			h.tick(time.Second)
 		case <-timeout.C:
 			h.t.Fatal("expected status transition did not arrive")
 			return nil
@@ -232,7 +255,9 @@ func (h *cacheHarness) call(operation string) fakeCacheCall {
 				return call
 			}
 		case <-h.patches:
-			h.tick(time.Second)
+			h.controller.notify()
+		case <-h.progress:
+			h.controller.notify()
 		case <-timeout.C:
 			h.t.Fatalf("expected broker %s", operation)
 			return fakeCacheCall{}

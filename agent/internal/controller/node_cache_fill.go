@@ -6,7 +6,6 @@ package controller
 import (
 	"context"
 	"errors"
-	"math"
 	"time"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -32,15 +31,16 @@ type cacheBroker interface {
 }
 
 type cacheFill struct {
-	invalid           bool
-	stop              context.Context
-	cacheUID          ktypes.UID
-	snapshot          snapshotv1alpha1.NodeCacheSnapshot
-	previous, started *snapshotv1alpha1.NodeCacheSnapshotStatus
-	transactionID     string
-	deadline          time.Time
-	freeBytes         uint64
-	cancel            context.CancelCauseFunc
+	invalid            bool
+	expectedContainers []string
+	stop               context.Context
+	cacheUID           ktypes.UID
+	snapshot           snapshotv1alpha1.NodeCacheSnapshot
+	previous, started  *snapshotv1alpha1.NodeCacheSnapshotStatus
+	transactionID      string
+	deadline           time.Time
+	freeBytes          uint64
+	cancel             context.CancelCauseFunc
 }
 
 type cacheWorkKind int
@@ -65,6 +65,7 @@ func (c *nodeCacheAgent) startFill(ctx context.Context, fill *cacheFill) {
 	fillCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
 	fill.cancel = cancel
 	fill.stop = ctx
+	fill.deadline = c.clock.Now().Add(c.attemptTimeout)
 	if deadline, ok := ctx.Deadline(); ok && deadline.Before(fill.deadline) {
 		fill.deadline = deadline
 	}
@@ -110,7 +111,9 @@ func (c *nodeCacheAgent) runFill(ctx context.Context, f *cacheFill) cacheWorkRes
 			err = errCacheWithdrawn
 		} else {
 			free, sizeErr := cacheFreeBytes(live, c.maxSize)
-			if sizeErr != nil || result.size > free || result.size > math.MaxInt64 {
+			if sizeErr != nil {
+				err = errCacheAccounting
+			} else if result.size > free {
 				err = errCacheSizeLimit
 			}
 		}
@@ -161,12 +164,13 @@ func (c *nodeCacheAgent) runFill(ctx context.Context, f *cacheFill) cacheWorkRes
 		timer.Stop()
 	}
 	if result.uncertain || errors.Is(err, errCacheConflict) {
-		result.inspection = c.inspectCopy(context.WithoutCancel(ctx), f.snapshot)
+		result.uncertain = true
+		result.inspection = c.inspectCopy(context.WithoutCancel(ctx), f.snapshot, f.expectedContainers)
 		if result.inspection.err == nil && !result.inspection.absent {
 			result.published = true
 			result.size = result.inspection.size
 			result.uncertain = false
-		} else if result.inspection.absent {
+		} else if result.inspection.absent || errors.Is(result.inspection.err, errCacheInvalidCopy) {
 			result.uncertain = false
 		}
 	}
@@ -215,12 +219,13 @@ func (c *nodeCacheAgent) fillRequest(ctx context.Context, f *cacheFill) (cacheFi
 	if len(publications) > 0 {
 		return request, errCacheUnavailable
 	}
+	f.expectedContainers = append([]string(nil), content.Spec.Source.PodRef.Containers...)
 	request.binding = content.Spec.Storage.DeepCopy()
 	return request, nil
 }
 
 func cacheSafeFailure(err error) error {
-	for _, safe := range []error{errCacheSizeLimit, errCacheConflict, errCacheWithdrawn, errCacheLegacy, errCacheInvalidCopy, context.DeadlineExceeded} {
+	for _, safe := range []error{errCacheSizeLimit, errCacheConflict, errCacheWithdrawn, errCacheLegacy, errCacheInvalidCopy, errCacheDiskFull, errCacheStorageRead, errCacheInterrupted, errCacheAccounting, context.DeadlineExceeded} {
 		if errors.Is(err, safe) {
 			return safe
 		}
@@ -244,11 +249,13 @@ func (c *nodeCacheAgent) acceptWork(ctx context.Context, r cacheWorkResult) {
 			return
 		}
 		if recovery := r.probe.recovery; recovery != nil {
-			if r.inspection.err != nil {
+			if cacheProbeInconclusive(r.inspection) {
+				recovery.inspection = r.inspection
+				recovery.inspection.retryAt = c.clock.Now().Add(cacheProbeRetryInterval)
 				return
 			}
 			c.unresolved = nil
-			if !r.inspection.absent {
+			if r.inspection.err == nil && !r.inspection.absent {
 				c.queueReady(recovery.fill.snapshot, recovery.fill.started, r.inspection.size, !errors.Is(recovery.err, errCacheConflict))
 			} else if errors.Is(recovery.cause, errCacheWithdrawn) || !cacheGrantMatches(c.object, recovery.fill.snapshot) {
 				c.changes[recovery.fill.snapshot.ContentUID] = &cacheStatusChange{cacheUID: c.identity, uid: recovery.fill.snapshot.ContentUID, before: recovery.fill.started, after: recovery.fill.previous}
@@ -264,13 +271,14 @@ func (c *nodeCacheAgent) acceptWork(ctx context.Context, r cacheWorkResult) {
 		if !cacheRowsEqual(cacheRow(c.object, selected.ContentUID), r.probe.before) {
 			return
 		}
-		if r.inspection.err != nil && !errors.Is(r.inspection.err, errCacheInvalidCopy) {
-			return
+		r.inspection.at = c.clock.Now()
+		if cacheProbeInconclusive(r.inspection) {
+			r.inspection.retryAt = c.clock.Now().Add(cacheProbeRetryInterval)
 		}
 		c.probes[selected.ContentUID] = r.inspection
 		if r.inspection.err == nil && !r.inspection.absent {
 			c.queueReady(*selected, r.probe.before, r.inspection.size, false)
-		} else if r.probe.before != nil && r.probe.before.State == snapshotv1alpha1.NodeCacheCopyPending && r.probe.before.LastFailureTime == nil {
+		} else if !cacheProbeInconclusive(r.inspection) && r.probe.before != nil && r.probe.before.State == snapshotv1alpha1.NodeCacheCopyPending && r.probe.before.LastFailureTime == nil {
 			c.queueFailure(*selected, r.probe.before, errCacheInterrupted, false)
 		}
 	case cacheWorkFill:
@@ -285,6 +293,7 @@ func (c *nodeCacheAgent) acceptWork(ctx context.Context, r cacheWorkResult) {
 			// Preserve the durable start and recover only this UID. No new stage can
 			// begin until a conclusive inspection resolves its outcome.
 			delete(c.probes, r.fill.snapshot.ContentUID)
+			r.inspection.retryAt = c.clock.Now().Add(cacheProbeRetryInterval)
 			c.unresolved = &r
 			return
 		}

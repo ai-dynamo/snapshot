@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
@@ -22,58 +23,51 @@ import (
 )
 
 type cacheProbeResult struct {
-	size   uint64
-	absent bool
-	err    error
-	at     time.Time
+	size    uint64
+	absent  bool
+	err     error
+	at      time.Time
+	retryAt time.Time
 }
 type cacheProbe struct {
 	recovery *cacheWorkResult
+	expected []string
 	cacheUID ktypes.UID
 	snapshot snapshotv1alpha1.NodeCacheSnapshot
 	before   *snapshotv1alpha1.NodeCacheSnapshotStatus
 	cancel   context.CancelFunc
 }
 
-func (c *nodeCacheAgent) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot) cacheProbeResult {
+func (c *nodeCacheAgent) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, expected []string) cacheProbeResult {
 	result := cacheProbeResult{at: c.clock.Now()}
 	root, err := artifact.ResolveContentRoot(c.basePath, s.ContentUID)
 	if err != nil {
 		result.err = errCacheInvalidCopy
 		return result
 	}
-	// Only the content root's absence proves a missing copy. A missing manifest
-	// or child is an invalid existing tree, never a missing managed directory.
-	if _, err = os.Lstat(root); err != nil {
-		result.absent = errors.Is(err, os.ErrNotExist)
-		if !result.absent {
+	// Check lexical ancestors before interpreting absence. A dangling root or
+	// ancestor symlink is an invalid target, not an empty destination.
+	result.absent, result.err = cacheDirectoryAbsent(root)
+	if result.absent || result.err != nil {
+		return result
+	}
+	if expected == nil {
+		content := &snapshotv1alpha1.PodSnapshotContent{}
+		readCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
+		err = c.client.Get(readCtx, client.ObjectKey{Name: s.ContentName}, content)
+		cancel()
+		if err != nil {
 			result.err = err
+			return result
 		}
-		return result
-	}
-	resolved, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		result.err = err
-		return result
-	}
-	if resolved != root {
-		result.err = errCacheInvalidCopy
-		return result
-	}
-	content := &snapshotv1alpha1.PodSnapshotContent{}
-	readCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
-	err = c.client.Get(readCtx, client.ObjectKey{Name: s.ContentName}, content)
-	cancel()
-	if err != nil {
-		result.err = err
-		return result
-	}
-	if string(content.UID) != s.ContentUID || len(content.Spec.Source.PodRef.Containers) == 0 {
-		result.err = errCacheInvalidCopy
-		return result
+		if string(content.UID) != s.ContentUID || len(content.Spec.Source.PodRef.Containers) == 0 {
+			result.err = errCacheInvalidCopy
+			return result
+		}
+		expected = content.Spec.Source.PodRef.Containers
 	}
 	seen := make(map[string]bool)
-	for _, container := range content.Spec.Source.PodRef.Containers {
+	for _, container := range expected {
 		if err := ctx.Err(); err != nil {
 			result.err = err
 			return result
@@ -135,12 +129,41 @@ func (c *nodeCacheAgent) inspectCopy(ctx context.Context, s snapshotv1alpha1.Nod
 	result.err = err
 	return result
 }
+
+// cacheDirectoryAbsent rejects a link at any component, including a dangling
+// link. Callers construct this absolute path through the artifact layout API.
+func cacheDirectoryAbsent(path string) (bool, error) {
+	current := string(filepath.Separator)
+	for _, part := range strings.Split(strings.TrimPrefix(path, current), string(filepath.Separator)) {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return false, errCacheInvalidCopy
+		}
+	}
+	return false, nil
+}
+func cacheProbeInconclusive(result cacheProbeResult) bool {
+	return result.err != nil && !errors.Is(result.err, errCacheInvalidCopy)
+}
 func (c *nodeCacheAgent) startProbe(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, row *snapshotv1alpha1.NodeCacheSnapshotStatus) {
+	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *s.DeepCopy(), before: cacheCloneRow(row)})
+}
+func (c *nodeCacheAgent) startRecoveryProbe(ctx context.Context, recovery *cacheWorkResult) {
+	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *recovery.fill.snapshot.DeepCopy(), before: cacheCloneRow(recovery.fill.started), recovery: recovery, expected: append([]string(nil), recovery.fill.expectedContainers...)})
+}
+func (c *nodeCacheAgent) launchProbe(ctx context.Context, p *cacheProbe) {
 	probeCtx, cancel := context.WithCancel(ctx)
-	p := &cacheProbe{cacheUID: c.identity, snapshot: *s.DeepCopy(), before: cacheCloneRow(row), cancel: cancel}
+	p.cancel = cancel
 	c.probe = p
 	go func() {
-		result := c.inspectCopy(probeCtx, p.snapshot)
+		result := c.inspectCopy(probeCtx, p.snapshot, p.expected)
 		select {
 		case c.results <- cacheWorkResult{kind: cacheWorkProbe, probe: p, inspection: result}:
 		case <-ctx.Done():

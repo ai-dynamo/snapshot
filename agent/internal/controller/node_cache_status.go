@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"sync/atomic"
 	"time"
@@ -86,14 +87,33 @@ func cacheUsed(obj *snapshotv1alpha1.SnapshotNodeCache) (resource.Quantity, erro
 			continue
 		}
 		seen[row.ContentUID] = true
-		if row.Size == nil || row.Size.Sign() < 0 {
+		if row.Size == nil {
+			return used, errCacheAccounting
+		}
+		if _, err := cacheWholeBytes(*row.Size); err != nil {
 			return used, fmt.Errorf("invalid Ready copy size")
 		}
 		used.Add(*row.Size)
 	}
+	if used.CmpInt64(math.MaxInt64) > 0 {
+		return used, errCacheAccounting
+	}
 	return used, nil
 }
+func cacheWholeBytes(q resource.Quantity) (uint64, error) {
+	if q.Sign() < 0 || q.CmpInt64(math.MaxInt64) > 0 {
+		return 0, errCacheAccounting
+	}
+	value := q.Value()
+	if q.CmpInt64(value) != 0 {
+		return 0, errCacheAccounting
+	}
+	return uint64(value), nil
+}
 func cacheFreeBytes(obj *snapshotv1alpha1.SnapshotNodeCache, limit resource.Quantity) (uint64, error) {
+	if _, err := cacheWholeBytes(limit); err != nil {
+		return 0, err
+	}
 	used, err := cacheUsed(obj)
 	if err != nil {
 		return 0, err
@@ -103,15 +123,12 @@ func cacheFreeBytes(obj *snapshotv1alpha1.SnapshotNodeCache, limit resource.Quan
 	if remaining.Sign() <= 0 {
 		return 0, nil
 	}
-	// AsInt64 refuses fractional and overflowing quantities. Never round a bad
-	// size upward or let a signed subtraction become an unsigned allowance.
-	value, ok := remaining.AsInt64()
-	if !ok || value < 0 {
-		return 0, fmt.Errorf("invalid cache byte allowance")
-	}
-	return uint64(value), nil
+	return cacheWholeBytes(remaining)
 }
 func cacheNormalize(obj *snapshotv1alpha1.SnapshotNodeCache, limit resource.Quantity) error {
+	if _, err := cacheWholeBytes(limit); err != nil {
+		return err
+	}
 	used, err := cacheUsed(obj)
 	if err != nil {
 		return err
@@ -149,6 +166,14 @@ func (c *nodeCacheAgent) persistChange(ctx context.Context, change *cacheStatusC
 			return true, false
 		}
 		actual := cacheRow(live, change.uid)
+		if change.start != nil && cacheRowsEqual(actual, change.after) && !cacheGrantMatches(live, change.start.snapshot) {
+			// A confirmed start without permission to launch is undone through the
+			// same conditional writer. Keep the saved backoff row and its timestamp.
+			change.before = change.after
+			change.after = change.start.previous
+			change.start = nil
+			continue
+		}
 		if !cacheRowsEqual(actual, change.after) {
 			if !cacheRowsEqual(actual, change.before) {
 				c.object = live

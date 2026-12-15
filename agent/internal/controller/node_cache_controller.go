@@ -25,11 +25,12 @@ import (
 )
 
 const (
-	cacheHeartbeat     = time.Minute
-	cacheContactWindow = 5 * time.Minute
-	cacheReadTimeout   = 5 * time.Second
-	cacheRetryInterval = time.Second
-	cacheProbeMaxAge   = time.Minute
+	cacheHeartbeat          = time.Minute
+	cacheContactWindow      = 5 * time.Minute
+	cacheReadTimeout        = 5 * time.Second
+	cacheRetryInterval      = time.Second
+	cacheProbeMaxAge        = time.Minute
+	cacheProbeRetryInterval = 5 * time.Second
 )
 
 // nodeCacheAgent is separate from NodeController. Construction starts no work;
@@ -259,11 +260,9 @@ func (c *nodeCacheAgent) reconcile(ctx context.Context) {
 		return
 	}
 	if c.unresolved != nil {
-		if c.probe == nil {
-			c.startProbe(ctx, c.unresolved.fill.snapshot, c.unresolved.fill.started)
-			c.probe.recovery = c.unresolved
+		if c.probe == nil && !now.Before(c.unresolved.inspection.retryAt) {
+			c.startRecoveryProbe(ctx, c.unresolved)
 		}
-		return
 	}
 	// Probe selected copies once, and interrupted attempts before charging them.
 	if c.probe == nil {
@@ -272,16 +271,20 @@ func (c *nodeCacheAgent) reconcile(ctx context.Context) {
 			if row != nil && row.State != snapshotv1alpha1.NodeCacheCopyPending {
 				continue
 			}
+			if c.unresolved != nil && c.unresolved.fill.snapshot.ContentUID == snapshot.ContentUID {
+				continue
+			}
 			if c.fill != nil && c.fill.snapshot.ContentUID == snapshot.ContentUID {
 				continue
 			}
-			if _, ok := c.probes[snapshot.ContentUID]; !ok && (row != nil || len(c.object.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots) {
+			result, ok := c.probes[snapshot.ContentUID]
+			if (!ok || cacheProbeInconclusive(result) && !now.Before(result.retryAt)) && (row != nil || len(c.object.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots) {
 				c.startProbe(ctx, snapshot, row)
 				return
 			}
 		}
 	}
-	if c.fill != nil {
+	if c.fill != nil || c.unresolved != nil {
 		return
 	}
 	var granted *snapshotv1alpha1.NodeCacheSnapshot
@@ -305,7 +308,7 @@ func (c *nodeCacheAgent) reconcile(ctx context.Context) {
 		return
 	}
 	probe, ok := c.probes[granted.ContentUID]
-	if !ok {
+	if !ok || cacheProbeInconclusive(probe) {
 		return
 	}
 	if now.Sub(probe.at) >= cacheProbeMaxAge {
@@ -320,13 +323,16 @@ func (c *nodeCacheAgent) reconcile(ctx context.Context) {
 		return
 	}
 	free, err := cacheFreeBytes(c.object, c.maxSize)
-	if err != nil || free == 0 {
+	if err != nil {
+		return
+	}
+	if free == 0 {
 		c.queueFailure(*granted, row, errCacheSizeLimit, true)
 		return
 	}
 
 	started := cachePending(*granted, row)
-	fill := &cacheFill{cacheUID: c.identity, snapshot: *granted.DeepCopy(), previous: cacheCloneRow(row), started: started, transactionID: uuid.NewString(), deadline: now.Add(c.attemptTimeout), freeBytes: free, invalid: probe.err != nil}
+	fill := &cacheFill{cacheUID: c.identity, snapshot: *granted.DeepCopy(), previous: cacheCloneRow(row), started: started, transactionID: uuid.NewString(), freeBytes: free, invalid: probe.err != nil}
 	c.changes[granted.ContentUID] = &cacheStatusChange{cacheUID: c.identity, uid: granted.ContentUID, before: cacheCloneRow(row), after: started, start: fill}
 	c.nextRead = now
 }
@@ -364,6 +370,9 @@ var (
 	errCacheSizeLimit   = errors.New("copy exceeds the node cache size limit")
 	errCacheConflict    = errors.New("copy publication outcome is uncertain")
 	errCacheUnavailable = errors.New("copy transfer unavailable")
+	errCacheDiskFull    = errors.New("not enough local disk space")
+	errCacheStorageRead = errors.New("snapshot storage read failed")
+	errCacheAccounting  = errors.New("node cache byte accounting is invalid")
 	errCacheInvalidCopy = errors.New("existing local copy is unusable")
 	errCacheLegacy      = errors.New("remote fill requires published artifacts")
 )
@@ -382,6 +391,11 @@ func (c *nodeCacheAgent) drainShutdown(ctx context.Context) {
 		}
 	}
 	for uid, change := range c.changes {
+		if change.start != nil {
+			change.before = change.after
+			change.after = change.start.previous
+			change.start = nil
+		}
 		if done, _ := c.persistChange(cleanup, change); done {
 			delete(c.changes, uid)
 		}
