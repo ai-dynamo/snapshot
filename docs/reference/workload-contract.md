@@ -307,14 +307,17 @@ reference images this is why the build starts from the framework's tested runtim
 image and sets a few environment variables. A packaging method that skips the
 custom image still has to meet these:
 
-- **glibc floor and architecture.** CRIU, `tar`, and `ip` from the restore
-  bundle run inside the workload under the bundle's own loader and glibc, so
-  the workload's glibc does not limit them. A GPU workload needs glibc 2.34 or
-  newer, because `cuda-checkpoint-helper` and the cuinterpose libraries use the
+- **glibc floor and architecture.** A GPU workload needs glibc 2.34 or newer,
+  because `cuda-checkpoint-helper` and the cuinterpose libraries use the
   workload's own glibc. Ubuntu 22.04 (glibc 2.35) and the reference runtime
-  images clear it. A workload image whose `/etc/ld.so.preload` lists a library
-  built for an older glibc can still break the bundled tools. The workload
-  image must match the node architecture (x86_64 or arm64).
+  images clear it. To check an image, run `ldd --version` in it. Below 2.34, a
+  GPU workload checkpoints, but its restore fails after CRIU, when
+  `cuda-checkpoint-helper` stops with a loader error naming the missing
+  `GLIBC_` version. A workload that opts into cuinterpose fails earlier, when
+  it starts. CRIU, `tar`, and `ip` run under the restore bundle's own glibc,
+  so they set no floor. A library in the workload's `/etc/ld.so.preload` that
+  needs a glibc newer than the bundle's (2.39) stops them from starting. The
+  workload image must match the node architecture (x86_64 or arm64).
 - **A target CPU with every instruction set the source had.** A process picks
   its code paths for the CPU it starts on. If the restored process runs on a CPU
   without one of those instructions, it dies with `SIGILL`. The agent records
