@@ -62,7 +62,19 @@ fn only_lost_successful_load_allocations_reply_aborts_process() {
 }
 
 #[test]
-fn reconstruction_failure_after_load_aborts_process() {
+fn reconstruction_failure_reports_error_before_abort() {
+    fail_reconstruction(|pid, restore| {
+        let error = shim::request(pid, restore).unwrap_err();
+        assert!(error.contains("RestoreUnicast: peer export:"), "{error}");
+    });
+}
+
+#[test]
+fn reconstruction_failure_aborts_even_if_reply_is_lost() {
+    fail_reconstruction(shim::request_without_reply);
+}
+
+fn fail_reconstruction(request: impl FnOnce(u32, &Request)) {
     match process::role().as_deref() {
         Some("owner") => return export_allocation(),
         Some("importer") => return import_beside_shared_allocation(),
@@ -94,7 +106,7 @@ fn reconstruction_failure_after_load_aborts_process() {
             replacements: vec![],
         },
     };
-    shim::request_without_reply(importer.pid(), &restore);
+    request(importer.pid(), &restore);
     let stderr = importer.wait_for_signal(libc::SIGABRT);
     assert!(stderr.contains("unrecoverable state change"), "{stderr}");
 }
