@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"sync/atomic"
 	"time"
@@ -28,7 +29,6 @@ import (
 type cacheStatusChange struct {
 	selectedContentName string
 	cacheUID            ktypes.UID
-	uid                 string
 	before, after       *snapshotv1alpha1.NodeCacheSnapshotStatus
 	start               *cacheFill
 	event               string
@@ -62,17 +62,13 @@ func cacheRetryAt(row *snapshotv1alpha1.NodeCacheSnapshotStatus) time.Time {
 
 // Display aliases do not define a transition's predecessor.
 func cacheRowsEqual(a, b *snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
-	a = a.DeepCopy()
-	b = b.DeepCopy()
-	if a != nil {
-		a.Namespace = ""
-		a.Name = ""
+	if a == nil || b == nil {
+		return a == b
 	}
-	if b != nil {
-		b.Namespace = ""
-		b.Name = ""
-	}
-	return apiequality.Semantic.DeepEqual(a, b)
+	left, right := *a, *b
+	left.Namespace, left.Name = "", ""
+	right.Namespace, right.Name = "", ""
+	return apiequality.Semantic.DeepEqual(left, right)
 }
 
 func cacheUsed(obj *snapshotv1alpha1.SnapshotNodeCache) (resource.Quantity, error) {
@@ -140,16 +136,12 @@ func cacheNormalize(obj *snapshotv1alpha1.SnapshotNodeCache, limit resource.Quan
 	return nil
 }
 func cacheClearSizeLimits(obj *snapshotv1alpha1.SnapshotNodeCache) {
-	rows := obj.Status.Snapshots[:0]
-	for _, row := range obj.Status.Snapshots {
-		if row.Reason != snapshotv1alpha1.NodeCacheCopySizeLimit {
-			rows = append(rows, row)
-		}
-	}
-	obj.Status.Snapshots = rows
+	obj.Status.Snapshots = slices.DeleteFunc(obj.Status.Snapshots, func(row snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
+		return row.Reason == snapshotv1alpha1.NodeCacheCopySizeLimit
+	})
 }
 
-func (c *Controller) persistChange(ctx context.Context, change *cacheStatusChange) (done, accepted bool) {
+func (c *Controller) persistChange(ctx context.Context, uid string, change *cacheStatusChange) (done, accepted bool) {
 	for range 3 {
 		live, err := c.readStatusObject(ctx)
 		if err != nil {
@@ -158,8 +150,9 @@ func (c *Controller) persistChange(ctx context.Context, change *cacheStatusChang
 		if live.UID != change.cacheUID || !live.DeletionTimestamp.IsZero() {
 			return true, false
 		}
-		actual := cacheRow(live, change.uid)
-		if change.start != nil && cacheRowsEqual(actual, change.after) && !cacheGrantMatches(live, change.start.snapshot) {
+		actual := cacheRow(live, uid)
+		confirmed := cacheRowsEqual(actual, change.after)
+		if change.start != nil && confirmed && !cacheGrantMatches(live, change.start.snapshot) {
 			// A confirmed start without permission to launch is undone through the
 			// same conditional writer. Keep the saved backoff row and its timestamp.
 			change.before = change.after
@@ -167,7 +160,7 @@ func (c *Controller) persistChange(ctx context.Context, change *cacheStatusChang
 			change.start = nil
 			continue
 		}
-		if !cacheRowsEqual(actual, change.after) {
+		if !confirmed {
 			if !cacheRowsEqual(actual, change.before) {
 				c.object = live
 				return true, false
@@ -177,34 +170,24 @@ func (c *Controller) persistChange(ctx context.Context, change *cacheStatusChang
 				return true, false
 			}
 			if change.selectedContentName != "" {
-				selected := cacheSelection(live, change.uid)
+				selected := cacheSelection(live, uid)
 				if selected == nil || selected.ContentName != change.selectedContentName {
 					c.object = live
 					return true, false
 				}
 			}
 			before := live.DeepCopy()
-			rows := live.Status.Snapshots[:0]
-			for _, row := range live.Status.Snapshots {
-				if row.ContentUID != change.uid {
-					rows = append(rows, row)
-				}
-			}
-			live.Status.Snapshots = rows
+			live.Status.Snapshots = slices.DeleteFunc(live.Status.Snapshots, func(row snapshotv1alpha1.NodeCacheSnapshotStatus) bool { return row.ContentUID == uid })
 			if change.after != nil {
-				if len(rows) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
+				if len(live.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
 					return false, false
 				}
-				live.Status.Snapshots = append(rows, *change.after.DeepCopy())
+				live.Status.Snapshots = append(live.Status.Snapshots, *change.after.DeepCopy())
 			}
 			if err := cacheNormalize(live, c.maxSize); err != nil {
 				return false, false
 			}
-			now := metav1.NewTime(c.clock.Now())
-			live.Status.UpdatedAt = &now
-			writeCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
-			live, err = c.patchStatus(writeCtx, live, before)
-			cancel()
+			live, err = c.patchStatus(ctx, live, before)
 			if err != nil {
 				continue
 			}
@@ -256,11 +239,7 @@ func (c *Controller) refreshStatus(ctx context.Context) error {
 		changed = false
 	}
 	if changed || heartbeat {
-		now := metav1.NewTime(c.clock.Now())
-		live.Status.UpdatedAt = &now
-		writeCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
-		defer cancel()
-		written, err := c.patchStatus(writeCtx, live, before)
+		written, err := c.patchStatus(ctx, live, before)
 		if err != nil {
 			return err
 		}
@@ -293,7 +272,7 @@ func (c *Controller) queueFailure(s snapshotv1alpha1.NodeCacheSnapshot, before *
 			after.Reason = snapshotv1alpha1.NodeCacheCopyRetriesExhausted
 		}
 	}
-	c.changes[s.ContentUID] = &cacheStatusChange{cacheUID: c.identity, uid: s.ContentUID, before: before.DeepCopy(), after: after, event: "CopyFailed"}
+	c.changes[s.ContentUID] = &cacheStatusChange{cacheUID: c.identity, before: before.DeepCopy(), after: after, event: "CopyFailed"}
 	c.nextRead = c.clock.Now()
 }
 
@@ -386,8 +365,12 @@ func (c *Controller) readStatusObject(ctx context.Context) (*snapshotv1alpha1.Sn
 }
 func (c *Controller) patchStatus(ctx context.Context, obj, before *snapshotv1alpha1.SnapshotNodeCache) (*snapshotv1alpha1.SnapshotNodeCache, error) {
 	copy := obj.DeepCopy()
-	return c.statusCall(ctx, func() (*snapshotv1alpha1.SnapshotNodeCache, error) {
-		err := c.client.Status().Patch(ctx, copy, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+	now := metav1.NewTime(c.clock.Now())
+	copy.Status.UpdatedAt = &now
+	writeCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
+	defer cancel()
+	return c.statusCall(writeCtx, func() (*snapshotv1alpha1.SnapshotNodeCache, error) {
+		err := c.client.Status().Patch(writeCtx, copy, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 		return copy, err
 	})
 }

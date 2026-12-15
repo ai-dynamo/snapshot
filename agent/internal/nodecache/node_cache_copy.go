@@ -40,7 +40,7 @@ type cacheProbe struct {
 }
 
 func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, expected []string) cacheProbeResult {
-	result := cacheProbeResult{at: c.clock.Now()}
+	result := cacheProbeResult{}
 	root, err := artifact.ResolveContentRoot(c.basePath, s.ContentUID)
 	if err != nil {
 		result.err = errCacheInvalidCopy
@@ -166,7 +166,7 @@ func (c *Controller) startProbe(ctx context.Context, s snapshotv1alpha1.NodeCach
 	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *s.DeepCopy(), before: row.DeepCopy(), attempt: attempt})
 }
 func (c *Controller) startRecoveryProbe(ctx context.Context, recovery *cacheWorkResult) {
-	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *recovery.fill.snapshot.DeepCopy(), before: recovery.fill.started.DeepCopy(), recovery: recovery, expected: append([]string(nil), recovery.fill.expectedContainers...)})
+	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *recovery.fill.snapshot.DeepCopy(), recovery: recovery, expected: append([]string(nil), recovery.fill.expectedContainers...)})
 }
 func (c *Controller) launchProbe(ctx context.Context, p *cacheProbe) {
 	probeCtx, cancel := context.WithCancel(ctx)
@@ -188,7 +188,7 @@ func (c *Controller) queueReady(s snapshotv1alpha1.NodeCacheSnapshot, before *sn
 	if filled {
 		event = "CopyReady"
 	}
-	change := &cacheStatusChange{cacheUID: c.identity, uid: s.ContentUID, before: before.DeepCopy(), after: row, event: event}
+	change := &cacheStatusChange{cacheUID: c.identity, before: before.DeepCopy(), after: row, event: event}
 	if !filled {
 		change.selectedContentName = s.ContentName
 	}

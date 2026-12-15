@@ -233,7 +233,8 @@ func cacheSafeFailure(err error) error {
 	return errCacheUnavailable
 }
 
-func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
+func (c *Controller) acceptWork(r cacheWorkResult) {
+	r.inspection.at = c.clock.Now()
 	switch r.kind {
 	case cacheWorkClean:
 		c.cleaning = false
@@ -258,7 +259,7 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 			if r.inspection.err == nil && !r.inspection.absent {
 				c.queueReady(recovery.fill.snapshot, recovery.fill.started, r.inspection.size, !errors.Is(recovery.err, errCacheConflict))
 			} else if errors.Is(recovery.cause, errCacheWithdrawn) || !cacheGrantMatches(c.object, recovery.fill.snapshot) {
-				c.changes[recovery.fill.snapshot.ContentUID] = &cacheStatusChange{cacheUID: c.identity, uid: recovery.fill.snapshot.ContentUID, before: recovery.fill.started, after: recovery.fill.previous}
+				c.changes[recovery.fill.snapshot.ContentUID] = &cacheStatusChange{cacheUID: c.identity, before: recovery.fill.started, after: recovery.fill.previous}
 			} else {
 				c.queueFailure(recovery.fill.snapshot, recovery.fill.started, recovery.err, false)
 			}
@@ -272,7 +273,6 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 			return
 		}
 		r.inspection.attemptChecked = r.probe.attempt && cacheGrantMatches(c.object, r.probe.snapshot)
-		r.inspection.at = c.clock.Now()
 		if cacheProbeInconclusive(r.inspection) {
 			r.inspection.retryAt = c.clock.Now().Add(cacheProbeRetryInterval)
 		}
@@ -307,7 +307,7 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 			return
 		}
 		if errors.Is(r.cause, errCacheWithdrawn) || errors.Is(r.err, errCacheWithdrawn) {
-			c.changes[r.fill.snapshot.ContentUID] = &cacheStatusChange{cacheUID: c.identity, uid: r.fill.snapshot.ContentUID, before: before, after: r.fill.previous}
+			c.changes[r.fill.snapshot.ContentUID] = &cacheStatusChange{cacheUID: c.identity, before: before, after: r.fill.previous}
 			return
 		}
 		c.queueFailure(r.fill.snapshot, before, r.err, errors.Is(r.err, errCacheSizeLimit))

@@ -54,7 +54,6 @@ type Controller struct {
 	identity           ktypes.UID
 	lastRead, nextRead time.Time
 	reading            bool
-	readCancel         context.CancelFunc
 	cleaned            bool
 	cleaning           bool
 	cleanRetry         time.Time
@@ -120,22 +119,15 @@ func (c *Controller) Run(ctx context.Context) error {
 			if c.probe != nil {
 				c.probe.cancel()
 			}
-			if c.readCancel != nil {
-				c.readCancel()
-			}
 			c.drainShutdown(ctx)
 			return nil
 		case <-c.wake:
 			c.nextRead = c.clock.Now()
 		case result := <-c.reads:
 			c.reading = false
-			if c.readCancel != nil {
-				c.readCancel()
-				c.readCancel = nil
-			}
 			c.acceptRead(workerCtx, result)
 		case result := <-c.results:
-			c.acceptWork(workerCtx, result)
+			c.acceptWork(result)
 			c.nextRead = c.clock.Now()
 		case <-timer.C():
 		}
@@ -169,8 +161,8 @@ func (c *Controller) startRead(ctx context.Context) {
 		timeout = min(timeout, max(time.Nanosecond, cacheContactWindow-c.clock.Now().Sub(c.lastRead)))
 	}
 	readCtx, cancel := context.WithTimeout(ctx, timeout)
-	c.readCancel = cancel
 	go func() {
+		defer cancel()
 		obj := &snapshotv1alpha1.SnapshotNodeCache{}
 		err := c.client.Get(readCtx, client.ObjectKey{Name: c.node}, obj)
 		select {
@@ -237,7 +229,7 @@ func (c *Controller) reconcile(ctx context.Context) {
 	// Retry a settled result before admitting another operation. No transfer is
 	// replayed when its status patch conflicts or loses its response.
 	for uid, change := range c.changes {
-		done, accepted := c.persistChange(ctx, change)
+		done, accepted := c.persistChange(ctx, uid, change)
 		if !done {
 			return
 		}
@@ -283,16 +275,7 @@ func (c *Controller) prepareCacheFill(ctx context.Context, now time.Time) bool {
 	if c.fill != nil {
 		return false
 	}
-	var granted *snapshotv1alpha1.NodeCacheSnapshot
-	for i := range c.object.Spec.Snapshots {
-		s := &c.object.Spec.Snapshots[i]
-		if s.Source != nil {
-			if granted != nil || s.Source.From != snapshotv1alpha1.NodeCacheSourceFromStore {
-				return false
-			}
-			granted = s
-		}
-	}
+	granted := cacheGrant(c.object)
 	if granted == nil {
 		return false
 	}
@@ -309,9 +292,16 @@ func (c *Controller) prepareCacheFill(ctx context.Context, now time.Time) bool {
 	// denial into a failed fill. Optional/backoff probes cannot spend an attempt,
 	// and a started attempt must retain its possible publication ownership.
 	deniedAttempt := ordinaryAttempt && probe.permissionDenied && probe.attemptChecked && now.Sub(probe.at) < cacheProbeMaxAge && (row == nil || !probe.at.Before(cacheRetryAt(row)))
-	needsProbe := !ok || cacheProbeInconclusive(probe) && !now.Before(probe.retryAt) || !cacheProbeInconclusive(probe) && now.Sub(probe.at) >= cacheProbeMaxAge
-	if ordinaryAttempt && probe.permissionDenied {
+	var needsProbe bool
+	switch {
+	case !ok:
+		needsProbe = true
+	case ordinaryAttempt && probe.permissionDenied:
 		needsProbe = !deniedAttempt
+	case cacheProbeInconclusive(probe):
+		needsProbe = !now.Before(probe.retryAt)
+	default:
+		needsProbe = now.Sub(probe.at) >= cacheProbeMaxAge
 	}
 	if needsProbe {
 		if c.probe == nil {
@@ -323,7 +313,7 @@ func (c *Controller) prepareCacheFill(ctx context.Context, now time.Time) bool {
 	if cacheProbeInconclusive(probe) && !deniedAttempt {
 		return false
 	}
-	if row != nil && row.LastFailureTime == nil {
+	if !ordinaryAttempt {
 		c.queueFailure(*granted, row, errCacheInterrupted, false)
 		return true
 	}
@@ -342,7 +332,7 @@ func (c *Controller) prepareCacheFill(ctx context.Context, now time.Time) bool {
 	}
 	started := cachePending(*granted, row)
 	fill := &cacheFill{cacheUID: c.identity, snapshot: *granted.DeepCopy(), previous: row.DeepCopy(), started: started, transactionID: uuid.NewString(), freeBytes: free, invalid: probe.err != nil}
-	c.changes[granted.ContentUID] = &cacheStatusChange{cacheUID: c.identity, uid: granted.ContentUID, before: row.DeepCopy(), after: started, start: fill}
+	c.changes[granted.ContentUID] = &cacheStatusChange{cacheUID: c.identity, before: row.DeepCopy(), after: started, start: fill}
 	c.nextRead = now
 	return true
 }
@@ -391,21 +381,27 @@ func cacheSelection(obj *snapshotv1alpha1.SnapshotNodeCache, uid string) *snapsh
 	return nil
 }
 
-func cacheGrantMatches(obj *snapshotv1alpha1.SnapshotNodeCache, s snapshotv1alpha1.NodeCacheSnapshot) bool {
+// cacheGrant validates the single store grant on the object just read.
+func cacheGrant(obj *snapshotv1alpha1.SnapshotNodeCache) *snapshotv1alpha1.NodeCacheSnapshot {
 	if obj == nil || !obj.DeletionTimestamp.IsZero() {
-		return false
+		return nil
 	}
-	selected := cacheSelection(obj, s.ContentUID)
-	if selected == nil || selected.ContentName != s.ContentName || selected.Source == nil || selected.Source.From != snapshotv1alpha1.NodeCacheSourceFromStore {
-		return false
-	}
-	grants := 0
-	for _, entry := range obj.Spec.Snapshots {
-		if entry.Source != nil {
-			grants++
+	var granted *snapshotv1alpha1.NodeCacheSnapshot
+	for i := range obj.Spec.Snapshots {
+		entry := &obj.Spec.Snapshots[i]
+		if entry.Source == nil {
+			continue
 		}
+		if granted != nil || entry.Source.From != snapshotv1alpha1.NodeCacheSourceFromStore {
+			return nil
+		}
+		granted = entry
 	}
-	return grants == 1
+	return granted
+}
+func cacheGrantMatches(obj *snapshotv1alpha1.SnapshotNodeCache, s snapshotv1alpha1.NodeCacheSnapshot) bool {
+	grant := cacheGrant(obj)
+	return grant != nil && grant.ContentUID == s.ContentUID && grant.ContentName == s.ContentName
 }
 
 var (
@@ -430,7 +426,7 @@ func (c *Controller) drainShutdown(ctx context.Context) {
 	for c.fill != nil {
 		select {
 		case result := <-c.results:
-			c.acceptWork(cleanup, result)
+			c.acceptWork(result)
 		case <-cleanup.Done():
 			return
 		}
@@ -441,7 +437,7 @@ func (c *Controller) drainShutdown(ctx context.Context) {
 			change.after = change.start.previous
 			change.start = nil
 		}
-		if done, _ := c.persistChange(cleanup, change); done {
+		if done, _ := c.persistChange(cleanup, uid, change); done {
 			delete(c.changes, uid)
 		}
 	}

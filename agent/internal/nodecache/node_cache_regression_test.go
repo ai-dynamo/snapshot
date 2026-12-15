@@ -1266,3 +1266,68 @@ func TestCachePermissionFailurePreservesWithdrawalFromFillRequest(t *testing.T) 
 	assert.Equal(t, []string{"clean", "abort"}, cacheOperations(h.broker))
 	assert.Empty(t, h.events)
 }
+
+func TestCacheGrantValidationRejectsAmbiguousSources(t *testing.T) {
+	for _, mode := range []string{"multiple", "unsupported"} {
+		t.Run(mode, func(t *testing.T) {
+			obj, content := cacheFixture(true)
+			if mode == "multiple" {
+				second := *obj.Spec.Snapshots[0].DeepCopy()
+				second.ContentUID = "second"
+				second.ContentName = "second"
+				obj.Spec.Snapshots = append(obj.Spec.Snapshots, second)
+			} else {
+				obj.Spec.Snapshots[0].Source.From = "Unsupported"
+			}
+			h, witness := cachePermissionHarness(t, obj, content)
+			h.start()
+			waitCachePermissionInspection(t, h, witness, "grant-invalid")
+			h.stop()
+			assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+			assert.Empty(t, h.events)
+		})
+	}
+}
+
+func TestCacheGrantContentIdentityChangeCancelsFill(t *testing.T) {
+	for _, field := range []string{"uid", "name"} {
+		t.Run(field, func(t *testing.T) {
+			obj, content := cacheFixture(true)
+			h, witness := cachePermissionHarness(t, obj, content)
+			entered := make(chan struct{})
+			released := make(chan struct{})
+			var once sync.Once
+			release := func() { once.Do(func() { close(released) }) }
+			defer release()
+			h.broker.stage = func(ctx context.Context, _ FillRequest) (uint64, error) {
+				close(entered)
+				select {
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				case <-released:
+					return 10, nil
+				}
+			}
+			h.start()
+			select {
+			case <-entered:
+			case <-time.After(10 * time.Second):
+				t.Fatal("Stage did not start")
+			}
+			h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
+				if field == "uid" {
+					o.Spec.Snapshots[0].ContentUID = "changed"
+				} else {
+					o.Spec.Snapshots[0].ContentName = "changed"
+				}
+				o.Spec.Snapshots[0].Source = nil
+			})
+			h.call("abort")
+			release()
+			waitCachePermissionInspection(t, h, witness, "grant-identity")
+			h.stop()
+			assert.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
+			assert.Empty(t, h.events)
+		})
+	}
+}
