@@ -63,10 +63,11 @@ func (w *NodeController) containerRestarted(pod *corev1.Pod) bool {
 
 // setRestoreInProgress sets the Pod's ended restore back in progress, so the
 // next run restores the restarted destinations. A restarted destination whose
-// new container already has the postRestore file is ended instead, and when
-// no other destination restarted, Restored says why. Until the cached Pod
-// shows the restore in progress, it still shows the ended restore and its
-// record, so the Pod is read from the API server and checked again there.
+// new container already has the postRestore file or an earlier restore result
+// is ended instead, and when no other destination restarted, Restored says
+// why. Until the cached Pod shows the restore in progress, it still shows the
+// ended restore and its record, so the Pod is read from the API server and
+// checked again there.
 func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev1.Pod) error {
 	pod, err := w.clientset.CoreV1().Pods(cached.Namespace).Get(ctx, cached.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -88,7 +89,10 @@ func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev
 		return nil
 	}
 	record, _ := w.restoreRecord(pod)
-	restarted, notAgain := w.splitNotRestoredAgain(ctx, pod, record, restarted)
+	restarted, notAgain, err := w.splitNotRestoredAgain(ctx, pod, record, restarted)
+	if err != nil {
+		return err
+	}
 	var endErr error
 	for _, destination := range notAgain {
 		if err := w.endContainerNotRestoredAgain(ctx, pod, destination.name, record[destination.name], destination.running, destination.reason); err != nil {
@@ -97,6 +101,11 @@ func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev
 	}
 	if len(restarted) == 0 {
 		return errors.Join(endErr, w.failNotRestoredAgain(ctx, pod, notAgain))
+	}
+	// Without restore-failed, the siblings' restore pass takes an earlier
+	// restore-complete in that container as its own result.
+	if endErr != nil {
+		return endErr
 	}
 	// Siblings repeat their postRestore action, and a write whose response is
 	// lost still sets the restore in progress.
@@ -118,11 +127,11 @@ func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev
 			"recorded_container_id", record[container], "running_container_id", restoreContainerIDFromStatus(pod, container))
 	}
 	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeNormal, restoreRepeatedReason, message)
-	return endErr
+	return nil
 }
 
 // destinationNotRestoredAgain is a restarted destination whose new container
-// already has the postRestore file.
+// already has the postRestore file or an earlier restore result.
 type destinationNotRestoredAgain struct {
 	name, running, reason string
 }
@@ -150,14 +159,41 @@ func (w *NodeController) notRestoredAgain(ctx context.Context, action *snapshotv
 	return fmt.Sprintf("not restored again: its new container already has the postRestore file %s", file), true, nil
 }
 
+// earlierRestoreResult reports a destination that runs a container other than
+// recorded, the one its restore ran in, when that container already has one of
+// results in RestoreSentinelDirPath, as one on a volume keeps from the
+// container the restore ran in. Such a destination is not restored again.
+func (w *NodeController) earlierRestoreResult(ctx context.Context, recorded, containerID string, results ...string) (string, bool, error) {
+	containerID = snapshotruntime.StripCRIScheme(containerID)
+	if recorded == "" || recorded == containerID {
+		return "", false, nil
+	}
+	hostPID, _, err := w.runtime.ResolveContainer(ctx, containerID)
+	if err != nil {
+		return "", false, fmt.Errorf("cannot check for an earlier restore result: resolve container %q: %w", containerID, err)
+	}
+	for _, name := range results {
+		exists, err := w.restoreSentinelExistsFn(hostPID, name)
+		if err != nil {
+			return "", false, fmt.Errorf("cannot check for an earlier restore result: %w", err)
+		}
+		if exists {
+			return fmt.Sprintf("not restored again: its new container already has an earlier restore result in %s", podcontract.RestoreSentinelDirPath), true, nil
+		}
+	}
+	return "", false, nil
+}
+
 // splitNotRestoredAgain takes the destinations that are not restored again
-// out of restarted. When the snapshot cannot be read, it takes none, and the
-// restore pass checks each destination again once its preflight read it. A
-// destination whose file cannot be checked stays too, for the same reason.
-func (w *NodeController) splitNotRestoredAgain(ctx context.Context, pod *corev1.Pod, record map[string]string, restarted []string) ([]string, []destinationNotRestoredAgain) {
+// out of restarted. When the snapshot cannot be read, it does not check the
+// postRestore file, and the restore pass checks it once its preflight read
+// the snapshot. A destination whose file cannot be checked stays too, for the
+// same reason. When a destination's earlier restore result cannot be checked,
+// it returns an error, so the restore is not set back in progress.
+func (w *NodeController) splitNotRestoredAgain(ctx context.Context, pod *corev1.Pod, record map[string]string, restarted []string) ([]string, []destinationNotRestoredAgain, error) {
 	action, err := w.postRestoreActionOf(ctx, pod)
-	if err != nil || postRestoreFilePath(action) == "" {
-		return restarted, nil
+	if err != nil {
+		action = nil
 	}
 	var again []string
 	var notAgain []destinationNotRestoredAgain
@@ -168,13 +204,19 @@ func (w *NodeController) splitNotRestoredAgain(ctx context.Context, pod *corev1.
 			w.log.Error(err, "Cannot tell whether to restore a container again; the restore pass checks it again",
 				"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "container", destination)
 		}
+		if !skip {
+			reason, skip, err = w.earlierRestoreResult(ctx, record[destination], running, podcontract.RestoreCompleteFile, podcontract.RestoreFailedFile)
+			if err != nil {
+				return nil, nil, fmt.Errorf("container %s: %w", destination, err)
+			}
+		}
 		if skip {
 			notAgain = append(notAgain, destinationNotRestoredAgain{name: destination, running: running, reason: reason})
 		} else {
 			again = append(again, destination)
 		}
 	}
-	return again, notAgain
+	return again, notAgain, nil
 }
 
 // postRestoreActionOf returns the snapshot's lifecycle.postRestore action, or
