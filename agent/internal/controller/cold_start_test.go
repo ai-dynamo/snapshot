@@ -1330,29 +1330,57 @@ func TestARestartBeforeTheResultSaysWhenItCannotReadTheRecord(t *testing.T) {
 
 func TestSkipRequestDoesNotReopenAPodThatColdStarted(t *testing.T) {
 	refused := "Refused restore; this node cannot run the checkpoint: memory-limit: source 2Gi, target 1Gi"
+	status := func(state types.ColdStartState) string {
+		return fmt.Sprintf(`{"main":{"state":%q,"containerID":"c","podUID":"uid-1"}}`, state)
+	}
 	cases := []struct {
-		name    string
-		reason  string
-		message string
-		skip    bool
-		want    bool
+		name string
+		// coldStartStatus is the cold start status annotation of the Pod, if any.
+		coldStartStatus string
+		reason          string
+		message         string
+		skip            bool
+		want            bool
 	}{
-		{name: "refused, and asked to skip", reason: podcontract.RestoreReasonIncompatible, message: refused, skip: true, want: true},
-		{name: "refused, and did not ask", reason: podcontract.RestoreReasonIncompatible, message: refused},
+		{name: "refused and asked to skip", reason: podcontract.RestoreReasonIncompatible, message: refused, skip: true, want: true},
+		{name: "refused and did not ask", reason: podcontract.RestoreReasonIncompatible, message: refused},
 		{
-			name:    "refused and cold started",
+			name:            "refused and cold started",
+			coldStartStatus: status(types.ColdStartHeld),
+			reason:          podcontract.RestoreReasonIncompatible,
+			message:         refused + ". " + fallbackSentence + ".",
+			skip:            true,
+		},
+		{
+			name:            "refused and the cold start ran after a restart check",
+			coldStartStatus: status(types.ColdStartStarted),
+			reason:          podcontract.RestoreReasonIncompatible,
+			message:         refused,
+			skip:            true,
+		},
+		{
+			name:            "refused and the cold start ended",
+			coldStartStatus: status(types.ColdStartEnded),
+			reason:          podcontract.RestoreReasonIncompatible,
+			message:         refused + ". " + fallbackFailedSentence + ": no space left.",
+			skip:            true,
+			want:            true,
+		},
+		{
+			name:            "refused and the status of the cold start cannot be read",
+			coldStartStatus: "not json",
+			reason:          podcontract.RestoreReasonIncompatible,
+			message:         refused,
+			skip:            true,
+		},
+		{
+			name:    "refused and the text only says so",
 			reason:  podcontract.RestoreReasonIncompatible,
 			message: refused + ". " + fallbackSentence + ".",
 			skip:    true,
-		},
-		{
-			name:    "refused, and the cold start could not start",
-			reason:  podcontract.RestoreReasonIncompatible,
-			message: refused + ". " + fallbackFailedSentence + ": no space left.",
-			skip:    true,
 			want:    true,
 		},
-		{name: "failed, and asked to skip", reason: podcontract.RestoreReasonFailed, message: "boom", skip: true},
+		{name: "failed and asked to skip", reason: podcontract.RestoreReasonFailed, message: "boom", skip: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1360,6 +1388,9 @@ func TestSkipRequestDoesNotReopenAPodThatColdStarted(t *testing.T) {
 			pod.Annotations = map[string]string{}
 			if tc.skip {
 				pod.Annotations[podcontract.SkipCompatCheckAnnotation] = "true"
+			}
+			if tc.coldStartStatus != "" {
+				pod.Annotations[coldstartstatus.Annotation] = tc.coldStartStatus
 			}
 			pod.Status.Conditions = []corev1.PodCondition{{
 				Type:    corev1.PodConditionType(podcontract.RestoredCondition),
