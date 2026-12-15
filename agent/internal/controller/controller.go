@@ -43,6 +43,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/coldstartstatus"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
@@ -149,6 +150,9 @@ type NodeController struct {
 	// records, and retryStatusStore keeps that status.
 	retryStatusQueue workqueue.TypedRateLimitingInterface[retrystatus.PodRef]
 	retryStatusStore retryStatusStore
+	// coldStartStatus keeps on each restore Pod which destinations the agent held
+	// for a cold start, where a restarted agent reads it back.
+	coldStartStatus *coldstartstatus.AnnotationStore
 
 	// stores reads the SnapshotStore informer initialized in Run.
 	stores  snapshotstore.Source
@@ -272,8 +276,12 @@ const (
 	controlVolumeOnDiskReason          = "ControlVolumeOnDisk"
 	restorePodFinalizer                = "snapshot/restore-protection"
 	restoreStatusFieldManager          = targetstatus.RestoreFieldManager
-	snapshotEventComponent             = "snapshot"
-	restoreSafetyRequeueInterval       = 30 * time.Second
+	// coldStartStatusFieldManager owns the cold start status annotation. It is not
+	// restoreStatusFieldManager, which owns the retry status annotation: an apply
+	// that leaves out an annotation of the same manager removes it.
+	coldStartStatusFieldManager  = "snapshot-agent-restore-cold-start"
+	snapshotEventComponent       = "snapshot"
+	restoreSafetyRequeueInterval = 30 * time.Second
 	// restoreStoreWaitTimeout is how long a restore in progress is retried
 	// while its store cannot be used.
 	restoreStoreWaitTimeout = 5 * time.Minute
@@ -358,6 +366,7 @@ func newDefaultController(
 		),
 		retryStatusQueue: newRetryStatusQueue(retryStatusRetryDelay),
 		retryStatusStore: retrystatus.NewAnnotationStore(clientset, restoreStatusFieldManager),
+		coldStartStatus:  coldstartstatus.NewAnnotationStore(clientset, coldStartStatusFieldManager),
 
 		restoreFn:                 executor.Restore,
 		writeControlSentinelFn:    snapshotruntime.WriteControlSentinel,
@@ -602,6 +611,7 @@ func (w *NodeController) forgetRestorePod(obj interface{}) {
 	forgetPodContainers(&w.restoreAttemptRecords, pod.UID)
 	w.attemptSeeds.Delete(pod.UID)
 	w.retryStatusStore.Forget(pod.UID)
+	w.coldStartStatus.Forget(pod.UID)
 }
 
 // forgetPodContainers deletes every restoreContainerKey of one Pod.
@@ -779,8 +789,12 @@ func (w *NodeController) handleTerminalRestorePod(ctx context.Context, pod *core
 	condition := findRestoredCondition(pod)
 	eventType := corev1.EventTypeWarning
 	reason := restoreAlreadyFailedReason
-	// After a restart, finish a cold start that it cut off.
-	message := w.recoverColdStarts(ctx, pod, condition)
+	message := condition.Message
+	// After a restart, finish the check of a cold start that it cut off. A Pod
+	// that is deleted does not wait for it.
+	if w.checkColdStartsAfterRestart(ctx, pod) && pod.DeletionTimestamp == nil {
+		return true
+	}
 
 	switch {
 	case isRestoreSucceeded(pod):
