@@ -24,6 +24,7 @@ SPDX-License-Identifier: Apache-2.0
   - [Several destination containers](#several-destination-containers)
   - [If the agent restarts midway](#if-the-agent-restarts-midway)
   - [How the rest of the system reads the condition](#how-the-rest-of-the-system-reads-the-condition)
+    - [What the reason of the condition tells the reader](#what-the-reason-of-the-condition-tells-the-reader)
     - [Gaps in how the condition is read](#gaps-in-how-the-condition-is-read)
   - [Probes](#probes)
   - [API](#api)
@@ -418,19 +419,42 @@ today, and what it does with a cold start.
 | 8 | Operator, Pod cache | Keeps the `Restored` condition. | The same. | None |
 | 9 | Users, the CLI, and tools that wait for `Restored` | `Restored=False` with a terminal reason means that the restore failed, and the container is ended. | The reason is the same. The container is running its own command. Only the message tells the two cases apart. | **Yes.** See [Gaps](#gaps-in-how-the-condition-is-read). |
 
+#### What the reason of the condition tells the reader
+
+The reason of `nvidia.com/Restored` says how many destinations restored from
+the checkpoint. A cold start does not change this. The message says what
+happened to each destination that did not restore.
+
+| Outcome | Reason | Message |
+| --- | --- | --- |
+| Every destination restored | `RestoreSucceeded` | No fallback sentence. |
+| At least one restored, at least one did not | `RestorePartiallySucceeded` | Names each destination that did not restore, and whether it cold started. |
+| None restored | `RestoreFailed` | Names each destination that cold started. |
+| None restored, and the node refused them | `RestoreIncompatible` | Names each destination that cold started. |
+
+A reader that must know whether a container runs its own command reads the
+fallback sentence, not the reason.
+
 #### Gaps in how the condition is read
+
+Each gap comes from `Restored=False` while a container runs its own command.
+The reason does not cause it, so a different reason for a mixed Pod would
+not close any of them.
 
 - **Skip request on a refused Pod (row 5).** A Pod that cold started must not
   open its restore again, because the container is not the container that the
-  restore expects. The agent ignores `nvidia.com/skip-compat-check` for a Pod
-  whose message has the fallback sentence. A test covers this.
+  restore expects.
+  - *How we solve it:* the agent ignores `nvidia.com/skip-compat-check` for a
+    Pod whose message has the fallback sentence. A test covers this.
 - **Group restore (row 6).** Cold start is for a restore Pod that restores
-  alone. Group restore is a non-goal. A group member that has the annotation is
-  not changed, as today.
+  alone.
+  - *How we solve it:* group restore is a non-goal. A group member never cold
+    starts, and the annotation does not change it, as today.
 - **Readers outside the agent (row 9).** `Restored=False` does not mean that
-  the container is down. The restore Pod contract and the troubleshooting page
-  must say so, and give the fallback sentence as the way to tell the two cases
-  apart.
+  the container is down.
+  - *How we solve it:* the restore Pod contract and the troubleshooting page
+    say so, and give the fallback sentence as the way to tell the two cases
+    apart.
 
 ### Probes
 
