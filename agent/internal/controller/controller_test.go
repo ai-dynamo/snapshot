@@ -694,6 +694,7 @@ func TestStandaloneRestoreRefusesGroupMembership(t *testing.T) {
 			payload := string(lastPodStatusApply(t, w).GetPatch())
 			assert.Contains(t, payload, podcontract.RestoreReasonIncompatible)
 			assert.Contains(t, payload, "Member leader of PodGroupSnapshotContent captured-pair restores only with its group")
+			assertNoContainerRecorded(t, w, pod)
 		})
 	}
 }
@@ -721,9 +722,6 @@ func TestStandaloneGroupMemberRefusalDoesNotReachAReplacementPod(t *testing.T) {
 		return nil
 	})
 	clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
-		if action.GetSubresource() != "status" {
-			return false, nil, nil
-		}
 		var patch corev1.Pod
 		require.NoError(t, json.Unmarshal(action.(clientgotesting.PatchAction).GetPatch(), &patch))
 		if patch.UID != "" && patch.UID != replacement.UID {
@@ -732,12 +730,13 @@ func TestStandaloneGroupMemberRefusalDoesNotReachAReplacementPod(t *testing.T) {
 		return false, nil, nil
 	})
 
-	assert.True(t, w.reconcileRestorePod(t.Context(), pod), "a conflict requeues through the normal routing check")
+	assert.False(t, w.reconcileRestorePod(t.Context(), pod), "the conflict's read finds another request and drops this one")
 
 	live, err := pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, replacement.UID, live.UID)
 	assert.Nil(t, findRestoredCondition(live), "the stale preflight must not report on the replacement")
+	assert.NotContains(t, live.Annotations, podcontract.RestoreContainerIDsAnnotation)
 	assert.Empty(t, eventsForReason(clientset, podcontract.RestoreReasonIncompatible))
 }
 
