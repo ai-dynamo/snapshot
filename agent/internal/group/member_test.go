@@ -22,6 +22,7 @@ import (
 	"k8s.io/utils/clock"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
+	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/coordinator"
 	"github.com/ai-dynamo/snapshot/coordinator/coordinatortest"
 	"github.com/ai-dynamo/snapshot/coordinator/server"
@@ -38,7 +39,8 @@ func TestAdmissionGathersEveryMember(t *testing.T) {
 	admissions := make([]Admission, 3)
 	for rank := range admissions {
 		admissions[rank] = Admission{
-			PodIP: netip.MustParseAddr(fmt.Sprintf("10.1.0.%d", rank+1)), PodUID: fmt.Sprintf("pod-%d", rank),
+			Protocol: snapshotv1alpha1.PodGroupProtocolVersion,
+			PodIP:    netip.MustParseAddr(fmt.Sprintf("10.1.0.%d", rank+1)), PodUID: fmt.Sprintf("pod-%d", rank),
 			Containers: []string{"main"}, CaptureID: "capture-1",
 		}
 	}
@@ -93,6 +95,16 @@ func TestExchangeConnectionsEndsWithTheAttempt(t *testing.T) {
 	// The peer can fail before this member publishes or while it reads, so
 	// the step that learns of it differs. How the attempt ended does not.
 	require.ErrorIs(t, err, &session.AbortError{Reason: session.ReasonRefused})
+}
+
+func TestAdmissionRefusesIncompatibleAgents(t *testing.T) {
+	for _, value := range []string{`{"podIP":"10.1.0.2"}`, `{"podIP":"10.1.0.2","protocol":"v1"}`} {
+		members := joinAll(t, 2)
+		require.NoError(t, members[1].agent.Insert(within(t), admitKey(1), []byte(value)))
+		err := members[0].Admit(within(t), Admission{PodIP: netip.MustParseAddr("10.1.0.1")})
+		require.ErrorContains(t, err, "member member-1 uses group protocol")
+		require.Empty(t, members[0].Admissions())
+	}
 }
 
 func TestAdmissionRefusesMembersRestoringDifferentCaptures(t *testing.T) {
@@ -388,7 +400,7 @@ func (s *countingStore) Get(_ context.Context, _ string, wait time.Duration) ([]
 	s.mu.Lock()
 	s.waiting--
 	s.mu.Unlock()
-	return []byte(`{"podIP":"10.1.0.2"}`), nil
+	return json.Marshal(Admission{Protocol: snapshotv1alpha1.PodGroupProtocolVersion, PodIP: netip.MustParseAddr("10.1.0.2")})
 }
 
 func within(t *testing.T) context.Context {

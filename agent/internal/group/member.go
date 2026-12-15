@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
+	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/coordinator"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 )
@@ -42,6 +43,8 @@ const (
 // admit.<rank> in the snapshot namespace. Encoding one twice gives the same
 // bytes, so publishing it again is harmless.
 type Admission struct {
+	// Protocol catches a node agent replaced after the operator checked its Pod.
+	Protocol string `json:"protocol,omitempty"`
 	// PodIP is the member's Pod IP now.
 	PodIP netip.Addr `json:"podIP"`
 	// PodUID and Containers are set at capture: the UID of the member's Pod
@@ -135,6 +138,7 @@ func (m *Member) Admit(ctx context.Context, own Admission) error {
 	if !own.PodIP.Is4() {
 		return fmt.Errorf("the Pod's IP %s is not an IPv4 address, which a pod group needs", own.PodIP)
 	}
+	own.Protocol = snapshotv1alpha1.PodGroupProtocolVersion
 	value, err := json.Marshal(own)
 	if err != nil {
 		return err
@@ -153,6 +157,9 @@ func (m *Member) Admit(ctx context.Context, own Admission) error {
 	}
 	meta := m.session.Meta()
 	for rank, a := range admissions {
+		if a.Protocol != own.Protocol {
+			return fmt.Errorf("member %s uses group protocol %q, expected %q", meta.Members[rank].ID, a.Protocol, own.Protocol)
+		}
 		if a.CaptureID != own.CaptureID {
 			return fmt.Errorf("member %s restores capture %q, but member %s restores capture %q",
 				m.id, own.CaptureID, meta.Members[rank].ID, a.CaptureID)

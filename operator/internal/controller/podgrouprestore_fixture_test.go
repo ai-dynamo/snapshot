@@ -84,7 +84,7 @@ func withRunningRestorePods(t *testing.T, f *restoreFixture, ids []string) {
 			Name: pod.Name, UID: pod.UID, MemberID: id, Claimed: true,
 			ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
 		})
-		agent := testNodeAgent(pod.Spec.NodeName, true, ptr.To("v1"))
+		agent := testNodeAgent(pod.Spec.NodeName, true, ptr.To(podGroupProtocolVersion))
 		f.pods = append(f.pods, pod)
 		f.agents = append(f.agents, agent)
 	}
