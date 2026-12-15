@@ -365,10 +365,15 @@ This wait uses the Snapshot coordinator session. It has the same members and
 deadline as GPU preparation, so a peer failure can abort CRIU while it waits
 at its post-restore hook.
 
-When the checkpoint kept TCP connections (`tcpEstablished`), admission
-checks that the source and restore Pod IPs can be mapped one to one and that
-the agent can attach a filter to the restore container's cgroup. Run the
-source and restore Pods on the Pod network with `hostNetwork` disabled.
+With `tcpEstablished` enabled, admission checks that the source and restore
+Pod IPs map one to one. Run the source and restore Pods on the Pod network
+with `hostNetwork` disabled.
+
+Admission also checks that the agent can attach a filter to the destination
+container's cgroup, unless the snapshot uses `manageCgroupsMode: ignore`.
+In that mode, the restore fails after staging if the member must keep a TCP
+connection, including one inside the same container. To keep these connections,
+take a new snapshot with `manageCgroupsMode: soft`.
 
 The agent protects an established IPv4 TCP connection when both socket ends
 belong to target containers. For a connection between Pods, each member
@@ -387,6 +392,7 @@ peer's socket address. A headless Service gives clients the Pod IPs directly.
 - Another member failed (`MemberFailed`), or the attempt's deadline passed before every member restored its sockets (`DeadlineExceeded`)
 - Another member failed before it told the group of its connections (`read the connections of rank`), and its agent's log carries the step
 - The member's encoded TCP inventory exceeds the 1 MiB per-member limit (`over the limit`). The number of connections that fit depends on the encoded addresses and ports
+- The agent cannot inspect the inherited ingress or egress filter, or attaching the hold would override a filter with `BPF_F_ALLOW_OVERRIDE`. Keep the node's filter policy stable during the hold.
 - The agent could not attach the hold's filter to the restore container's cgroup. The node needs cgroup v2 and Linux 5.9 or newer, and the agent needs `CAP_BPF` and `CAP_NET_ADMIN`
 - nsrestore exited before CRIU restored the sockets, and then the agent log also names the step nsrestore failed at
 

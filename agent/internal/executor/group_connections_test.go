@@ -6,10 +6,10 @@ package executor
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -18,12 +18,14 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/cgrouphold"
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
 
@@ -206,6 +208,22 @@ func TestCancelledRestoreDoesNotLiftAfterAReleasedBarrier(t *testing.T) {
 	}
 }
 
+func TestCancellationDuringLiftStopsNSRestore(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	k := newTestKept(t, func(context.Context) error { return nil })
+	hold := &fakeHold{onLift: cancel}
+	k.hold = hold
+	k.start(ctx)
+	peer := nsrestoreSide(k)
+	if err := await(t, k.served); !errors.Is(err, context.Canceled) || hold.lifts != 1 {
+		t.Fatalf("serve = %v after %d lifts, want cancellation during the first lift", err, hold.lifts)
+	}
+	if err := await(t, peer); !errors.Is(err, io.EOF) {
+		t.Fatalf("nsrestore's post-restore hook = %v, want EOF without a continue byte", err)
+	}
+}
+
 func TestFailedRealHoldInstallationCanBeCleanedUp(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -237,6 +255,7 @@ type fakeHold struct {
 	added  []cgrouphold.Connection
 	addErr error
 	files  []*os.File
+	onLift func()
 	// liftErrs fails the lifts, in order.
 	liftErrs []error
 	lifts    int
@@ -255,6 +274,9 @@ func (h *fakeHold) Dropped() (ingress, egress uint64, err error) { return 3, 5, 
 
 func (h *fakeHold) Lift() error {
 	h.lifts++
+	if h.onLift != nil {
+		h.onLift()
+	}
 	if h.lifts <= len(h.liftErrs) {
 		return h.liftErrs[h.lifts-1]
 	}
@@ -364,6 +386,40 @@ func TestKeepPlanFileHoldsThePlanForNSRestore(t *testing.T) {
 	}
 }
 
+func TestGroupRestoreWithIgnoredCgroupsNeedsNoFilterForUnpairedSockets(t *testing.T) {
+	member, peer := joinMembers(t)
+	ctx := groupTestContext(t)
+	peerEnded := runPeer(t, peer, group.Admission{
+		PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1",
+	}, group.SocketsRestored)
+	const podIP = "10.0.0.1"
+	require.NoError(t, member.Admit(ctx, group.Admission{PodIP: netip.MustParseAddr(podIP), CaptureID: "capture-1"}))
+	manifest := &types.CheckpointManifest{PodGroup: capturedAs("member-0", "member-0", "member-1")}
+	manifest.K8s.PodIP = podIP
+	manifest.CRIUDump.CRIU.TcpEstablished = true
+	manifest.CRIUDump.CRIU.ManageCgroupsMode = "invalid"
+	require.ErrorContains(t, checkKeptConnections(member, manifest, podIP, false, ""), "invalid manageCgroupsMode")
+	manifest.CRIUDump.CRIU.ManageCgroupsMode = "ignore"
+	require.ErrorContains(t, checkKeptConnections(member, manifest, podIP, true, ""), "hostNetwork")
+	require.NoError(t, checkKeptConnections(member, manifest, podIP, false, ""))
+	require.NoError(t, member.Barrier(ctx, group.Admitted))
+
+	// The peer shares its IP with a sidecar and publishes no reciprocal socket.
+	staging := t.TempDir()
+	writeConnectionsImage(t, staging, [2]netip.AddrPort{
+		netip.MustParseAddrPort("10.0.0.1:40000"), netip.MustParseAddrPort("10.0.0.2:6001"),
+	})
+	k, err := keepConnections(ctx, logr.Discard(), member, manifest, podIP, &types.RestoreContainerSnapshot{}, staging)
+	require.NoError(t, err)
+	defer k.close()
+	require.Nil(t, k.hold)
+	require.Empty(t, passedPlan(t, k).Connections)
+	require.NoError(t, await(t, nsrestoreSide(k)))
+	require.NoError(t, k.wait(nil))
+	require.NoError(t, member.Leave(ctx))
+	require.NoError(t, (<-peerEnded).err)
+}
+
 func TestKeptConnectionsHoldEveryConnectionOnThePlaceholdersCgroup(t *testing.T) {
 	const cgroupRoot = "/kubepods.slice/kubepods-pod0f2c.slice/cri-containerd-5256.scope"
 	manifest := &types.CheckpointManifest{}
@@ -391,16 +447,23 @@ func TestKeptConnectionsHoldEveryConnectionOnThePlaceholdersCgroup(t *testing.T)
 	})
 	for name, tc := range map[string]struct {
 		cgroupRoot, mode, want string
+		localCount             int
 	}{
 		"a placeholder whose cgroup is not known": {want: "check that the node uses cgroup v2"},
 		"a capture that leaves the restored processes in the agent's cgroup": {
 			cgroupRoot: cgroupRoot, mode: "ignore", want: `manageCgroupsMode "ignore"`,
 		},
+		"only same-container connections with ignored cgroups": {
+			cgroupRoot: cgroupRoot, mode: "ignore", localCount: 2, want: `manageCgroupsMode "ignore"`,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			stubInstallHold(t, &fakeHold{})
 			k := newTestKept(t, nil)
-			k.connections = connections
+			k.localCount = tc.localCount
+			if tc.localCount == 0 {
+				k.connections = connections
+			}
 			manifest := &types.CheckpointManifest{}
 			manifest.CRIUDump.CRIU.ManageCgroupsMode = tc.mode
 			if err := k.install(manifest, tc.cgroupRoot); err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -436,72 +499,65 @@ func TestNSRestoreInheritsEachDescriptorAtItsOwnNumber(t *testing.T) {
 	}
 	hostProc := file("host-proc")
 
-	cmd := exec.Command("nsrestore")
-	// As CommandInNamespaces leaves it: the mount namespace, the binary and
-	// the root.
-	cmd.ExtraFiles = []*os.File{file("mount-namespace"), file("nsrestore-binary"), file("root")}
-	k.inherit(cmd)
-	inheritRelay(cmd, relay)
-	closeFiles, err := addCustomStorageFiles(context.Background(), cmd, execution, hostProc)
+	cmd, closeNamespaces, err := snapshotruntime.CommandInNamespaces(t.Context(), os.Getpid(), file("mount-namespace"), t.TempDir(), os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeNamespaces()
+	namespaceFiles := len(cmd.ExtraFiles)
+	closeFiles, err := addNSRestoreFiles(t.Context(), cmd, k, relay, execution, hostProc)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer closeFiles()
 
-	// Each flag's file, in the order of the flags.
-	want := []struct {
-		flag string
-		file *os.File
-	}{
-		{"--peer-sync-fd", k.nsrestore},
-		{"--keep-plan-fd", k.plan},
-		{"--hold-fd", k.hold.Files()[0]},
-		{"--hold-fd", k.hold.Files()[1]},
-		{"--relay-session-fd", relay.File},
-		{"--pagebroker-socket-directory-fd", execution.SocketDirectory},
-		{"--host-proc-fd", hostProc},
-		{"--pagebroker-execution-fd", execution.Socket},
-		// The cancellation pipe is made by addCustomStorageFiles.
-		{"--cancel-fd", nil},
-		{"--pagebroker-process-fd", execution.BrokerProcess},
+	want := map[*os.File]string{
+		k.nsrestore:               "--peer-sync-fd",
+		k.plan:                    "--keep-plan-fd",
+		k.hold.Files()[0]:         "--hold-fd",
+		k.hold.Files()[1]:         "--hold-fd",
+		relay.File:                "--relay-session-fd",
+		execution.SocketDirectory: "--pagebroker-socket-directory-fd",
+		hostProc:                  "--host-proc-fd",
+		execution.Socket:          "--pagebroker-execution-fd",
+		execution.BrokerProcess:   "--pagebroker-process-fd",
 	}
-	numbers := make(map[int]string)
-	next := 0
-	for i := 1; i < len(cmd.Args)-1; i++ {
-		if !strings.HasSuffix(cmd.Args[i], "-fd") {
+	// The launcher also creates the cancellation pipe.
+	if got := len(cmd.ExtraFiles) - namespaceFiles; got != len(want)+1 {
+		t.Fatalf("nsrestore inherits %d extra files, want %d", got, len(want)+1)
+	}
+	cancelPipe := false
+	for i, flag := range cmd.Args {
+		if !strings.HasSuffix(flag, "-fd") {
 			continue
 		}
-		if next == len(want) {
-			t.Fatalf("nsrestore gets the descriptor flag %s, which the test does not know", cmd.Args[i])
-		}
-		expected := want[next]
-		next++
-		if cmd.Args[i] != expected.flag {
-			t.Fatalf("descriptor flag %d is %s, want %s", next, cmd.Args[i], expected.flag)
+		if i+1 == len(cmd.Args) {
+			t.Fatalf("%s has no descriptor", flag)
 		}
 		number, err := strconv.Atoi(cmd.Args[i+1])
-		if err != nil {
-			t.Fatalf("%s %q is not a number", expected.flag, cmd.Args[i+1])
-		}
-		if other, taken := numbers[number]; taken {
-			t.Errorf("%s and %s both name descriptor %d", other, expected.flag, number)
-		}
-		numbers[number] = expected.flag
 		index := number - firstExtraFileDescriptor
-		if index < 3 || index >= len(cmd.ExtraFiles) {
-			t.Fatalf("%s names descriptor %d, which is none of the %d files that nsrestore inherits after the namespace files",
-				expected.flag, number, len(cmd.ExtraFiles)-3)
+		if err != nil || index < namespaceFiles || index >= len(cmd.ExtraFiles) {
+			t.Fatalf("%s names an invalid descriptor %q", flag, cmd.Args[i+1])
 		}
-		if expected.file != nil && cmd.ExtraFiles[index] != expected.file {
-			t.Errorf("%s names descriptor %d, which is %s, want %s",
-				expected.flag, number, cmd.ExtraFiles[index].Name(), expected.file.Name())
+		f := cmd.ExtraFiles[index]
+		if flag == "--cancel-fd" {
+			info, err := f.Stat()
+			if cancelPipe || err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+				t.Fatalf("want one cancellation pipe, got %s (%v)", f.Name(), err)
+			}
+			cancelPipe = true
+			continue
 		}
+		if want[f] != flag {
+			t.Fatalf("%s names %s at descriptor %d, want flag %q", flag, f.Name(), number, want[f])
+		}
+		delete(want, f)
 	}
-	if next != len(want) {
-		t.Errorf("nsrestore gets %d descriptor flags, want %d", next, len(want))
+	for f, flag := range want {
+		t.Errorf("missing %s for %s", flag, f.Name())
 	}
-	if len(numbers) != len(cmd.ExtraFiles)-3 {
-		t.Errorf("the flags name %d descriptors, and nsrestore inherits %d files after the namespace files", len(numbers), len(cmd.ExtraFiles)-3)
+	if !cancelPipe {
+		t.Error("missing --cancel-fd")
 	}
 }
 
