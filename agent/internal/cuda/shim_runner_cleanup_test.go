@@ -33,20 +33,24 @@ func writeFakeHelper(t *testing.T, script string) (helper, childPIDFile string) 
 	return helper, childPIDFile
 }
 
-func waitForChildPID(t *testing.T, path string) int {
-	t.Helper()
+func waitForChildPID(path string) (int, error) {
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		if data, err := os.ReadFile(path); err == nil {
 			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
-				return pid
+				return pid, nil
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("fake helper did not record its child PID")
+			return 0, fmt.Errorf("fake helper did not record its child PID in %s", path)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+type childPIDResult struct {
+	pid int
+	err error
 }
 
 // processExited reports whether pid is gone or only waiting to be reaped. A killed
@@ -78,11 +82,11 @@ func TestHelperParentCancellationKillsChild(t *testing.T) {
 			helper, childPIDFile := writeFakeHelper(t, hangingHelperScript)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			childPID := make(chan int, 1)
+			childPID := make(chan childPIDResult, 1)
 			go func() {
-				pid := waitForChildPID(t, childPIDFile)
+				pid, err := waitForChildPID(childPIDFile)
 				cancel()
-				childPID <- pid
+				childPID <- childPIDResult{pid: pid, err: err}
 			}()
 
 			started := time.Now()
@@ -94,7 +98,11 @@ func TestHelperParentCancellationKillsChild(t *testing.T) {
 			if elapsed > helperWaitDelay+time.Second {
 				t.Fatalf("canceled %s helper took %s", action, elapsed)
 			}
-			requireChildExits(t, <-childPID)
+			result := <-childPID
+			if result.err != nil {
+				t.Fatal(result.err)
+			}
+			requireChildExits(t, result.pid)
 		})
 	}
 }
@@ -114,7 +122,11 @@ func TestCheckpointTimeoutKillsChild(t *testing.T) {
 	if elapsed > helperWaitDelay+time.Second {
 		t.Fatalf("timed-out checkpoint helper took %s", elapsed)
 	}
-	requireChildExits(t, waitForChildPID(t, childPIDFile))
+	childPID, err := waitForChildPID(childPIDFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireChildExits(t, childPID)
 }
 
 // Restore and unlock keep the caller's deadline only: no extra timeout, no process group.
@@ -122,11 +134,11 @@ func TestRestoreCancellationIsBounded(t *testing.T) {
 	helper, childPIDFile := writeFakeHelper(t, "#!/bin/sh\necho \"$$\" > \"$CHILD_PID_FILE\"\nexec sleep 300\n")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	helperPID := make(chan int, 1)
+	helperPID := make(chan childPIDResult, 1)
 	go func() {
-		pid := waitForChildPID(t, childPIDFile)
+		pid, err := waitForChildPID(childPIDFile)
 		cancel()
-		helperPID <- pid
+		helperPID <- childPIDResult{pid: pid, err: err}
 	}()
 
 	started := time.Now()
@@ -138,7 +150,11 @@ func TestRestoreCancellationIsBounded(t *testing.T) {
 	if elapsed > helperWaitDelay+time.Second {
 		t.Fatalf("canceled restore helper took %s", elapsed)
 	}
-	requireChildExits(t, <-helperPID)
+	result := <-helperPID
+	if result.err != nil {
+		t.Fatal(result.err)
+	}
+	requireChildExits(t, result.pid)
 }
 
 // A helper that exits while a descendant still holds its output pipes must not block
