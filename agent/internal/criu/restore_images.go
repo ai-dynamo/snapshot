@@ -130,10 +130,12 @@ func (t *TCPTuple) UnmarshalText(text []byte) error {
 }
 
 // MemberSockets lists established connections whose other end might belong to
-// another captured container. LocalCount is private to this member.
+// another captured container. The local count and keepalive settings stay
+// with this member when it publishes its candidates.
 type MemberSockets struct {
 	Candidates []TCPTuple `json:"candidates,omitempty"`
 	LocalCount int        `json:"-"`
+	keepAlive  map[TCPTuple]bool
 }
 
 // ReadMemberSockets returns what the image in checkpointPath tells the other
@@ -146,7 +148,7 @@ func ReadMemberSockets(checkpointPath string, ownIP netip.Addr, ipMap IPMap) (Me
 	}
 	sockets := inetSockets(image)
 	ends := indexTCPEnds(sockets)
-	var member MemberSockets
+	member := MemberSockets{keepAlive: make(map[TCPTuple]bool)}
 	for _, socket := range sockets {
 		tuple, ok := tcpTupleOf(socket)
 		if !ok || !tuple.src.Is4() || !tuple.dst.Is4() {
@@ -158,7 +160,11 @@ func ReadMemberSockets(checkpointPath string, ownIP netip.Addr, ipMap IPMap) (Me
 		}
 		_, remoteMoves := ipMap[tuple.dst]
 		if tuple.src == ownIP && tuple.dst != ownIP && remoteMoves {
-			member.Candidates = append(member.Candidates, tuple.atCapture())
+			candidate := tuple.atCapture()
+			member.Candidates = append(member.Candidates, candidate)
+			if socket.GetOpts().GetSoKeepalive() {
+				member.keepAlive[candidate] = true
+			}
 		}
 	}
 	return member, nil
@@ -188,29 +194,18 @@ type TCPConnection struct {
 	KeepAlive bool
 }
 
-// PreservedConnections returns the connections that a restore from
-// checkpointPath keeps, as they will be once ipMap, the restore's IP map, has
-// moved their addresses. kept are their tuples at capture: see KeepPlan.
-func PreservedConnections(checkpointPath string, ipMap IPMap, kept []TCPTuple) ([]TCPConnection, error) {
-	image, err := decodeFilesImage(checkpointPath)
-	if err != nil {
-		return nil, err
-	}
-	selected := tupleSet(kept)
+// PreservedConnections moves this member's selected candidates to their
+// restore addresses and supplies the keepalive settings read at inventory.
+func (m MemberSockets) PreservedConnections(ipMap IPMap, kept []TCPTuple) []TCPConnection {
 	connections := make([]TCPConnection, 0, len(kept))
-	for _, socket := range inetSockets(image) {
-		tuple, ok := tcpTupleOf(socket)
-		if !ok || !selected[tuple.atCapture()] {
-			continue
-		}
-		local, remote := tuple.src, tuple.dst
+	for _, tuple := range kept {
 		connections = append(connections, TCPConnection{
-			Local:     netip.AddrPortFrom(ipMap.moved(local), uint16(socket.GetSrcPort())),
-			Remote:    netip.AddrPortFrom(ipMap.moved(remote), uint16(socket.GetDstPort())),
-			KeepAlive: socket.GetOpts().GetSoKeepalive(),
+			Local:     netip.AddrPortFrom(ipMap.moved(tuple.Local.Addr()), tuple.Local.Port()),
+			Remote:    netip.AddrPortFrom(ipMap.moved(tuple.Remote.Addr()), tuple.Remote.Port()),
+			KeepAlive: m.keepAlive[tuple],
 		})
 	}
-	return connections, nil
+	return connections
 }
 
 func decodeFilesImage(checkpointPath string) (*crit.CriuImage, error) {

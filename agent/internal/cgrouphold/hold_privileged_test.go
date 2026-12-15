@@ -19,6 +19,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"golang.org/x/sys/unix"
 )
 
 // These tests attach programs to cgroups that they make below the cgroup of the
@@ -189,6 +190,79 @@ func TestCheckLeavesNoHold(t *testing.T) {
 	}
 }
 
+func TestHoldPreservesInheritedFilters(t *testing.T) {
+	requirePrivileges(t)
+	for _, tc := range []struct {
+		name   string
+		attach ebpf.AttachType
+		flags  uint32
+	}{
+		{"overridable ingress", ebpf.AttachCGroupInetIngress, unix.BPF_F_ALLOW_OVERRIDE},
+		{"overridable egress", ebpf.AttachCGroupInetEgress, unix.BPF_F_ALLOW_OVERRIDE},
+		{"stacked egress", ebpf.AttachCGroupInetEgress, unix.BPF_F_ALLOW_MULTI},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ancestor := testCgroup(t)
+			// Leave a gap so checking only the immediate parent would miss the filter.
+			child := childCgroup(t, childCgroup(t, ancestor))
+			p := connect(t, child)
+			directory, err := os.Open(ancestor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer directory.Close()
+			var objects holdObjects
+			if err := loadHoldObjects(&objects, nil); err != nil {
+				t.Fatal(err)
+			}
+			defer objects.Close()
+			if err := objects.Held.Put(key(p.connection), uint8(0)); err != nil {
+				t.Fatal(err)
+			}
+			program, sender, receiver := objects.HoldEgress, p.client, p.server
+			if tc.attach == ebpf.AttachCGroupInetIngress {
+				program, sender, receiver = objects.HoldIngress, p.server, p.client
+			}
+			opts := link.RawAttachProgramOptions{
+				Target: int(directory.Fd()), Attach: tc.attach, Program: program, Flags: tc.flags,
+			}
+			if err := link.RawAttachProgram(opts); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := link.RawDetachProgram(link.RawDetachProgramOptions{
+					Target: opts.Target, Attach: tc.attach, Program: program,
+				}); err != nil {
+					t.Error(err)
+				}
+			}()
+
+			checkErr := Check(child)
+			hold, installErr := Install(child, []Connection{connection("10.0.0.1:40000", "10.0.0.2:6001")})
+			if hold != nil {
+				defer hold.Close()
+			}
+			if tc.flags == unix.BPF_F_ALLOW_OVERRIDE {
+				for name, err := range map[string]error{"Check": checkErr, "Install": installErr} {
+					if err == nil || !strings.Contains(err.Error(), "BPF_F_ALLOW_OVERRIDE") {
+						t.Errorf("%s = %v, want refusal for BPF_F_ALLOW_OVERRIDE", name, err)
+					}
+				}
+				if n := attached(t, child); n != 0 {
+					t.Errorf("the child has %d programs after refusal, want none", n)
+				}
+			} else if checkErr != nil || installErr != nil {
+				t.Fatalf("Check = %v, Install = %v, want both to succeed", checkErr, installErr)
+			}
+			// Only the ancestor's program drops this packet.
+			send(t, sender)
+			if arrives(t, receiver, stallTime) {
+				t.Error("the ancestor's filter stopped applying to the child")
+			}
+		})
+	}
+}
+
 // The set has one key for a connection, as the cgroup's socket has it, and each
 // program builds that key from a packet: the egress program from a packet that
 // the socket sends, the ingress program from one that it receives. This runs
@@ -290,7 +364,12 @@ func ownCgroup(t *testing.T) string {
 // testCgroup makes a cgroup below the test's own.
 func testCgroup(t *testing.T) string {
 	t.Helper()
-	cgroup, err := os.MkdirTemp(ownCgroup(t), "cgrouphold-test-")
+	return childCgroup(t, ownCgroup(t))
+}
+
+func childCgroup(t *testing.T, parent string) string {
+	t.Helper()
+	cgroup, err := os.MkdirTemp(parent, "cgrouphold-test-")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -889,16 +889,13 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 	}
 
 	cmd.Args = append(cmd.Args, args...)
-	if kept != nil {
-		kept.inherit(cmd)
-	}
+	var relay *group.Relay
 	if req.Group != nil {
-		relay, err := req.Group.OpenRelay(ctx)
+		relay, err = req.Group.OpenRelay(ctx)
 		if err != nil {
 			return nil, err
 		}
 		if relay != nil {
-			inheritRelay(cmd, relay)
 			defer func() {
 				if err := relay.Close(); err != nil {
 					log.Error(err, "The cuInterpose relay's session socket failed")
@@ -906,22 +903,19 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 			}()
 		}
 	}
+	var hostProc *os.File
 	if gpu != nil {
-		hostProc, err := os.Open(snapshotruntime.HostProcPath)
+		hostProc, err = os.Open(snapshotruntime.HostProcPath)
 		if err != nil {
 			return nil, fmt.Errorf("open host proc for GPU PID resolution: %w", err)
 		}
 		defer hostProc.Close()
-		closeGPUFiles, err := addCustomStorageFiles(ctx, cmd, gpu, hostProc)
-		if err != nil {
-			return nil, err
-		}
-		defer closeGPUFiles()
-		// addCustomStorageFiles replaces process-group SIGKILL with cooperative
-		// cancellation. Wait for nsrestore to drain GPU work instead of abandoning
-		// it after the default wait delay.
-		cmd.WaitDelay = 0
 	}
+	closeExtra, err := addNSRestoreFiles(ctx, cmd, kept, relay, gpu, hostProc)
+	if err != nil {
+		return nil, err
+	}
+	defer closeExtra()
 	log.V(1).Info("Executing nsenter + nsrestore", "cmd", cmd.String())
 
 	output := newNSRestoreOutput(os.Stderr)
@@ -947,7 +941,21 @@ func inheritRelay(cmd *exec.Cmd, relay *group.Relay) {
 	cmd.ExtraFiles = append(cmd.ExtraFiles, relay.File)
 }
 
-func addCustomStorageFiles(ctx context.Context, cmd *exec.Cmd, execution *pagebroker.CustomStorageExecution, hostProc *os.File) (func(), error) {
+// addNSRestoreFiles adds nsrestore's descriptors after the namespace files.
+// The caller owns the supplied files and closes the cancellation pipe with
+// the returned function once nsrestore exits.
+func addNSRestoreFiles(ctx context.Context, cmd *exec.Cmd, kept *keptConnections, relay *group.Relay,
+	execution *pagebroker.CustomStorageExecution, hostProc *os.File,
+) (func(), error) {
+	if kept != nil {
+		kept.inherit(cmd)
+	}
+	if relay != nil {
+		inheritRelay(cmd, relay)
+	}
+	if execution == nil {
+		return func() {}, nil
+	}
 	gpuContext, err := json.Marshal(execution.GPUContext)
 	if err != nil {
 		return nil, fmt.Errorf("encode GPU context: %w", err)
@@ -963,6 +971,9 @@ func addCustomStorageFiles(ctx context.Context, cmd *exec.Cmd, execution *pagebr
 		_ = cancelWrite.Close()
 		return nil
 	}
+	// Cooperative cancellation lets nsrestore drain GPU work. Do not kill
+	// it after the default wait delay.
+	cmd.WaitDelay = 0
 	inherited := []struct {
 		flag string
 		file *os.File

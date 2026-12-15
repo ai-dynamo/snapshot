@@ -1941,7 +1941,7 @@ func TestCustomStorageFilesReachChild(t *testing.T) {
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCustomStorageFilesReachChild$", "--")
 	cmd.Env = append(os.Environ(), "SNAPSHOT_TEST_CUSTOM_STORAGE_CHILD=1")
 	cmd.ExtraFiles = []*os.File{openDirectory("mount-namespace"), openDirectory("nsrestore-binary")}
-	closeFiles, err := addCustomStorageFiles(ctx, cmd, execution, hostProc)
+	closeFiles, err := addNSRestoreFiles(ctx, cmd, nil, nil, execution, hostProc)
 	if err != nil {
 		t.Fatal(err)
 	}

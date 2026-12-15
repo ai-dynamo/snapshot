@@ -14,10 +14,10 @@
 // container or a host process that uses the same addresses and ports. Holds do
 // not affect each other, on one cgroup or on several.
 //
-// The programs are attached with BPF links, which stack with the programs that
-// Cilium, systemd or anything else has on the cgroup: a packet passes when
-// every program passes it. Links on a cgroup need Linux 5.7, and Lift needs
-// 5.9.
+// BPF links stack with other programs that allow multiple attachments. A
+// packet passes when every program passes it. Even an empty hold could mask
+// an inherited ALLOW_OVERRIDE filter, so both the probe and the hold check
+// the filters before attaching. Links need Linux 5.7, and Lift needs 5.9.
 //
 // A hold ends in one of two ways. Lift detaches the programs. Otherwise the
 // kernel detaches them, and frees them and their maps, once no process has the
@@ -52,6 +52,7 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"unsafe"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -170,16 +171,24 @@ func install(cgroupPath string, held []ebpf.MapKV, additional int) (_ *Hold, err
 			hold.close()
 		}
 	}()
-	// Egress comes first: what the cgroup does not send, a peer without a
-	// socket cannot answer with a reset.
-	for _, program := range []struct {
+	programs := []struct {
 		name    string
 		program *ebpf.Program
 		attach  ebpf.AttachType
 	}{
 		{"hold-egress", objects.HoldEgress, ebpf.AttachCGroupInetEgress},
 		{"hold-ingress", objects.HoldIngress, ebpf.AttachCGroupInetIngress},
-	} {
+	}
+	// Check both directions before attaching either. The owner of the
+	// hierarchy must keep its filter policy stable during the operation.
+	for _, program := range programs {
+		if err := checkInheritedFilters(int(cgroup.Fd()), program.attach); err != nil {
+			return nil, fmt.Errorf("check inherited filters for %s: %w", program.name, explainRefusal(err))
+		}
+	}
+	// Egress comes first: what the cgroup does not send, a peer without a
+	// socket cannot answer with a reset.
+	for _, program := range programs {
 		// Only a link goes away with its last descriptor, so a kernel without
 		// cgroup links, before Linux 5.7, fails here.
 		attached, err := link.AttachRawLink(link.RawLinkOptions{
@@ -198,6 +207,55 @@ func install(cgroupPath string, held []ebpf.MapKV, additional int) (_ *Hold, err
 		hold.files = append(hold.files, os.NewFile(uintptr(fd), program.name))
 	}
 	return hold, nil
+}
+
+// Linux runs the nearest cgroup's filters plus ALLOW_MULTI filters from
+// higher ancestors. Only the nearest set can yield to a new attachment.
+// An effective query sees even filters outside the agent's cgroup mount,
+// but only a direct query at their cgroup returns the attachment flags.
+func checkInheritedFilters(target int, attach ebpf.AttachType) error {
+	count, _, err := queryFilters(target, attach, unix.BPF_F_QUERY_EFFECTIVE)
+	if err != nil || count == 0 {
+		return err
+	}
+	fd := target
+	for {
+		count, flags, err := queryFilters(fd, attach, 0)
+		if err != nil || count != 0 {
+			if fd != target {
+				_ = unix.Close(fd)
+			}
+			if flags&unix.BPF_F_ALLOW_OVERRIDE != 0 {
+				return errors.New("a hold would override a cgroup filter with BPF_F_ALLOW_OVERRIDE")
+			}
+			return err
+		}
+		parent, err := unix.Openat2(fd, "..", &unix.OpenHow{
+			Flags: unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_XDEV,
+		})
+		if fd != target {
+			_ = unix.Close(fd)
+		}
+		if err != nil {
+			return fmt.Errorf("cannot inspect the cgroup that supplies an inherited filter: %w", err)
+		}
+		fd = parent
+	}
+}
+
+// link.QueryPrograms omits attach_flags. This prefix of bpf_attr.query
+// asks only for the count and flags, leaving the program ID pointer null.
+func queryFilters(fd int, attach ebpf.AttachType, flags uint32) (uint32, uint32, error) {
+	query := struct {
+		targetFD, attachType, queryFlags, attachFlags uint32
+		progIDs                                       uint64
+		count                                         uint32
+	}{targetFD: uint32(fd), attachType: uint32(attach), queryFlags: flags}
+	_, _, errno := unix.Syscall(unix.SYS_BPF, unix.BPF_PROG_QUERY, uintptr(unsafe.Pointer(&query)), unsafe.Sizeof(query))
+	if errno != 0 {
+		return 0, 0, fmt.Errorf("query cgroup filters: %w", errno)
+	}
+	return query.count, query.attachFlags, nil
 }
 
 // explainRefusal adds, to an error with which the kernel refused the agent,

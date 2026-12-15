@@ -755,19 +755,20 @@ func TestPreservedConnectionsMovesBothEnds(t *testing.T) {
 		netip.MustParseAddr("100.65.1.10"): netip.MustParseAddr("100.66.1.10"),
 		netip.MustParseAddr("100.65.2.20"): netip.MustParseAddr("100.66.2.20"),
 	}
-	// The plan keeps the two that the peer opened or accepted first, and
-	// leaves the third out.
-	kept := []TCPTuple{tupleOf(t, toPeer), tupleOf(t, fromPeer)}
-	got, err := PreservedConnections(checkpointPath, ipMap, kept)
+	own, err := ReadMemberSockets(checkpointPath, netip.MustParseAddr("100.65.1.10"), ipMap)
 	if err != nil {
-		t.Fatalf("PreservedConnections: %v", err)
+		t.Fatal(err)
 	}
+	// The plan leaves the third candidate out. Each kept socket has its
+	// own keepalive setting, regardless of the order in the plan.
+	kept := []TCPTuple{tupleOf(t, fromPeer), tupleOf(t, toPeer)}
+	got := own.PreservedConnections(ipMap, kept)
 	connection := func(local, remote string, keepAlive bool) TCPConnection {
 		return TCPConnection{Local: netip.MustParseAddrPort(local), Remote: netip.MustParseAddrPort(remote), KeepAlive: keepAlive}
 	}
 	want := []TCPConnection{
-		connection("100.66.1.10:40000", "100.66.2.20:6001", true),
 		connection("100.66.1.10:6000", "100.66.2.20:50000", false),
+		connection("100.66.1.10:40000", "100.66.2.20:6001", true),
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("PreservedConnections = %v, want %v", got, want)

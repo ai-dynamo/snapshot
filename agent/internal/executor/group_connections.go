@@ -62,7 +62,7 @@ const maxConnectionsValue = session.DefaultMemberBytes / 2
 
 // keptConnections is the agent's side of a group member's restore, which keeps
 // the member's TCP connections to the other members: those whose other end
-// another member restores from its own image, as planKeptConnections tells.
+// another member restores from its own image, as exchangeKeptConnections tells.
 //
 // A kept connection comes back in each member's own restore, and the members
 // finish seconds apart. A packet that reaches a peer before the peer's socket
@@ -140,15 +140,17 @@ func keepConnections(ctx context.Context, log logr.Logger, g *group.Member, mani
 	if err != nil {
 		return nil, err
 	}
-	plan, err := planKeptConnections(ctx, g, manifest, checkpointPath, ipMap)
+	var own criu.MemberSockets
+	if manifest.CRIUDump.CRIU.TcpEstablished {
+		ownIP, _ := netip.ParseAddr(manifest.K8s.PodIP)
+		own, err = criu.ReadMemberSockets(checkpointPath, ownIP, ipMap)
+		if err != nil {
+			return nil, fmt.Errorf("list the image's TCP sockets: %w", err)
+		}
+	}
+	plan, err := exchangeKeptConnections(ctx, g, own)
 	if err != nil {
 		return nil, err
-	}
-	var connections []criu.TCPConnection
-	if len(plan.Connections) > 0 {
-		if connections, err = criu.PreservedConnections(checkpointPath, ipMap, plan.Connections); err != nil {
-			return nil, fmt.Errorf("list the preserved connections: %w", err)
-		}
 	}
 	planFile, err := keepPlanFile(plan)
 	if err != nil {
@@ -165,7 +167,7 @@ func keepConnections(ctx context.Context, log logr.Logger, g *group.Member, mani
 		peers:           peers,
 		plan:            planFile,
 		socketsRestored: func(ctx context.Context) error { return g.Barrier(ctx, group.SocketsRestored) },
-		connections:     connections,
+		connections:     own.PreservedConnections(ipMap, plan.Connections),
 		localCount:      plan.LocalCount,
 		ipMap:           ipMap,
 		agent:           agent,
@@ -182,32 +184,9 @@ func keepConnections(ctx context.Context, log logr.Logger, g *group.Member, mani
 	return k, nil
 }
 
-// planKeptConnections agrees with g's other members on what the restore from
-// checkpointPath keeps. The member tells the others what its image has of TCP
-// sockets, as criu.ReadMemberSockets lists it with ipMap, the restore's IP
-// map, and reads what theirs have. It keeps a candidate of its own when
-// another member has the same connection as a candidate, from the other end.
-// Every member reads the same lists, so the two members that have the ends of
-// a connection both keep it or both restore it closed, as they do with a
-// candidate whose other end no member's image has, which was something else
-// that had a member's IP.
-//
-// The image is on the node only once the restore has staged it, which is after
-// the admitted barrier, so a failure here fails the attempt for every member.
-func planKeptConnections(ctx context.Context, g *group.Member, manifest *types.CheckpointManifest,
-	checkpointPath string, ipMap criu.IPMap,
-) (criu.KeepPlan, error) {
-	if !manifest.CRIUDump.CRIU.TcpEstablished {
-		return exchangeKeptConnections(ctx, g, criu.MemberSockets{})
-	}
-	ownIP, _ := netip.ParseAddr(manifest.K8s.PodIP)
-	own, err := criu.ReadMemberSockets(checkpointPath, ownIP, ipMap)
-	if err != nil {
-		return criu.KeepPlan{}, fmt.Errorf("list the image's TCP sockets: %w", err)
-	}
-	return exchangeKeptConnections(ctx, g, own)
-}
-
+// Every member reads the same candidate lists, so the two ends of a
+// connection agree on whether to keep it. Even a member that closed all TCP
+// connections must publish an empty list.
 func exchangeKeptConnections(ctx context.Context, g *group.Member, own criu.MemberSockets) (criu.KeepPlan, error) {
 	value, err := json.Marshal(own)
 	if err != nil {
@@ -300,6 +279,11 @@ func (k *keptConnections) install(manifest *types.CheckpointManifest, cgroupRoot
 	if k.cgroup, err = heldCgroup(manifest, cgroupRoot); err != nil {
 		return err
 	}
+	if k.cgroup == "" {
+		return fmt.Errorf("the capture's manageCgroupsMode %q leaves the restored processes out of the "+
+			"container's cgroup, where a pod group holds the kept TCP connections: capture with manageCgroupsMode soft",
+			manifest.CRIUDump.CRIU.ManageCgroupsMode)
+	}
 	var hold connectionHold
 	if k.localCount > 0 {
 		hold, err = cgrouphold.Prepare(k.cgroup, packetTuples(k.connections), k.localCount)
@@ -319,28 +303,24 @@ func (k *keptConnections) install(manifest *types.CheckpointManifest, cgroupRoot
 	return nil
 }
 
-// heldCgroup returns the directory of the cgroup on which a restore from
-// manifest holds its kept connections: the one at cgroupRoot, the
-// placeholder's, where CRIU puts the restored processes, and with them their
-// sockets, in every manageCgroupsMode but ignore.
+// heldCgroup returns the placeholder's cgroup, or "" when CRIU leaves the
+// restored processes in its own cgroup. Only a restore that needs a filter
+// requires the processes to move into the placeholder's cgroup.
 func heldCgroup(manifest *types.CheckpointManifest, cgroupRoot string) (string, error) {
+	moves, err := criu.RestoresIntoCgroupRoot(manifest.CRIUDump.CRIU.ManageCgroupsMode)
+	if err != nil || !moves {
+		return "", err
+	}
 	if cgroupRoot == "" {
 		return "", errors.New("the cgroup of the restore Pod's container is not known, and a pod group holds " +
 			"the kept TCP connections on it: check that the node uses cgroup v2")
 	}
-	if mode := manifest.CRIUDump.CRIU.ManageCgroupsMode; !criu.RestoresIntoCgroupRoot(mode) {
-		return "", fmt.Errorf("the capture's manageCgroupsMode %q leaves the restored processes out of the "+
-			"container's cgroup, where a pod group holds the kept TCP connections: capture with manageCgroupsMode soft", mode)
-	}
 	return filepath.Join(snapshotruntime.HostCgroupPath, cgroupRoot), nil
 }
 
-// checkKeptConnections refuses, before g's attempt commits, a restore that
-// could not keep its connections to g's other members: one whose IP map moves
-// two Pods to one IP or maps an IP that is not IPv4, or, for a capture that
-// kept its established connections, one into a hostNetwork Pod or one where a
-// hold of no connection cannot be installed on the placeholder's cgroup, at
-// cgroupRoot, and lifted.
+// checkKeptConnections checks the Pod network and probes the cgroup CRIU
+// will use. In ignore mode there is no such target to probe. Only after
+// staging can install tell whether this member needs a filter at all.
 func checkKeptConnections(g *group.Member, manifest *types.CheckpointManifest, targetPodIP string, hostNetwork bool,
 	cgroupRoot string,
 ) error {
@@ -354,7 +334,7 @@ func checkKeptConnections(g *group.Member, manifest *types.CheckpointManifest, t
 		return nil
 	}
 	cgroupPath, err := heldCgroup(manifest, cgroupRoot)
-	if err != nil {
+	if err != nil || cgroupPath == "" {
 		return err
 	}
 	return cgrouphold.Check(cgroupPath)
