@@ -46,6 +46,7 @@ func main() {
 	bindNewContents := flag.Bool("bind-new-contents", false,
 		"Bind new content to the configured store after all agents support artifact addressing")
 	podGroups := bindPodGroupFlags(flag.CommandLine)
+	nodeCache := bindNodeCacheFlags(flag.CommandLine)
 	defaultSnapshotStore := flag.String("default-snapshot-store", "default",
 		"Name of the SnapshotStore that is reconciled while new contents are not bound to a store")
 	pageBrokerS3ConfigNamespace := flag.String("pagebroker-s3-config-namespace", "",
@@ -184,6 +185,8 @@ func main() {
 		ctrl.Log.Error(err, "unable to set up PodSnapshot controller")
 		os.Exit(1)
 	}
+
+	mustSetupNodeCacheController(mgr, nodeCache)
 
 	mustSetupSnapshotStoreController(mgr, &controller.SnapshotStoreReconciler{
 		Prober:           storageprobe.Default{},
