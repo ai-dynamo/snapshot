@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Temporary until v0.5.0: tests for legacy_restore_probe.go. Delete this file
+// Temporary until v0.7.0: tests for legacy_restore_probe.go. Delete this file
 // with it.
 
 package podcontract
