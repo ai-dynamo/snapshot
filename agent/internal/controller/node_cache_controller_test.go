@@ -32,6 +32,7 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/util/retry"
 	clocktesting "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -266,12 +267,18 @@ func (h *cacheHarness) call(operation string) fakeCacheCall {
 }
 func (h *cacheHarness) edit(edit func(*snapshotv1alpha1.SnapshotNodeCache)) {
 	h.t.Helper()
-	obj := &snapshotv1alpha1.SnapshotNodeCache{}
-	require.NoError(h.t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, obj))
-	edit(obj)
-	require.NoError(h.t, h.client.Update(context.Background(), obj))
+	// The agent may publish a heartbeat while the test changes selection.
+	require.NoError(h.t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		obj := &snapshotv1alpha1.SnapshotNodeCache{}
+		if err := h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, obj); err != nil {
+			return err
+		}
+		edit(obj)
+		return h.client.Update(context.Background(), obj)
+	}))
 	h.controller.notify()
 }
+
 func cacheHasState(state snapshotv1alpha1.NodeCacheCopyState) func(*snapshotv1alpha1.SnapshotNodeCache) bool {
 	return func(obj *snapshotv1alpha1.SnapshotNodeCache) bool {
 		row := cacheRow(obj, "content-uid")
