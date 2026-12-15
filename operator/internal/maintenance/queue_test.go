@@ -79,10 +79,10 @@ func TestStartRunsImmediateSweepAndShutsDownCleanly(t *testing.T) {
 func TestProcessNextItemSkipsItemsAfterCancellation(t *testing.T) {
 	base, root := prepareTestArtifactRoot(t, "uid-1")
 	now := metav1.Now()
-	content := &snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{
+	content := tookCheckpoint(&snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{
 		Name: "content", UID: "uid-1", ResourceVersion: "1", DeletionTimestamp: &now,
 		Finalizers: []string{PodSnapshotContentArtifactCleanupFinalizer},
-	}}
+	}})
 	q, _ := newTestQueue(t, base, content)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -109,10 +109,10 @@ func (c *cancellingPatchClient) Patch(ctx context.Context, _ client.Object, _ cl
 func TestProcessNextItemDoesNotRequeueItemCancelledInFlight(t *testing.T) {
 	base, _ := prepareTestArtifactRoot(t, "uid-1")
 	now := metav1.Now()
-	content := &snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{
+	content := tookCheckpoint(&snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{
 		Name: "content", UID: "uid-1", ResourceVersion: "1", DeletionTimestamp: &now,
 		Finalizers: []string{PodSnapshotContentArtifactCleanupFinalizer},
-	}}
+	}})
 	q, _ := newTestQueue(t, base, content)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -224,10 +224,10 @@ func TestSweepRecoversDeleteContentAfterRetryExhaustion(t *testing.T) {
 			ctx := context.Background()
 			base, root := prepareTestArtifactRoot(t, "pending-uid")
 			now := metav1.Now()
-			content := &snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{
+			content := tookCheckpoint(&snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{
 				Name: "pending", UID: "pending-uid", ResourceVersion: "1", DeletionTimestamp: &now,
 				Finalizers: []string{PodSnapshotContentArtifactCleanupFinalizer},
-			}}
+			}})
 			withHandle(content)
 			q, recorder := newTestQueue(t, base, content)
 			patchClient := &failingPatchClient{Client: q.client, fail: failure == "finalizer patch failure"}
@@ -336,10 +336,10 @@ func (b stubBackend) Candidates(context.Context, logr.Logger) (map[string]struct
 func queueWithPendingDelete(t *testing.T, backend Backend) (*Queue, WorkItemKey) {
 	t.Helper()
 	now := metav1.Now()
-	content := &snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{
+	content := tookCheckpoint(&snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{
 		Name: "content", UID: "uid-1", ResourceVersion: "1", DeletionTimestamp: &now,
 		Finalizers: []string{PodSnapshotContentArtifactCleanupFinalizer},
-	}}
+	}})
 	withHandle(content)
 	q, _ := newTestQueue(t, t.TempDir(), content)
 	q.registry = BackendRegistry{backends: map[string]Backend{backends.NamePVC: backend}}

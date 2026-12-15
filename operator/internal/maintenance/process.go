@@ -52,6 +52,13 @@ func (q *Queue) processDeleteContent(ctx context.Context, key WorkItemKey) error
 	if !controllerutil.ContainsFinalizer(content, PodSnapshotContentArtifactCleanupFinalizer) {
 		return nil
 	}
+	// Imported content has no directory of its own in the store: its handles are
+	// below the directory of the content that took the checkpoint. The operator
+	// adds no finalizer to it. One that has the finalizer is released here, and
+	// nothing is read from the store or written to it.
+	if content.IsImported() {
+		return q.removeFinalizer(ctx, content)
+	}
 
 	backend, err := q.backendForContent(ctx, content)
 	if err != nil {
