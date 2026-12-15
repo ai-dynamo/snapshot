@@ -461,19 +461,18 @@ workload and the node agent share.
 
 Sentinel files inside the volume:
 
-| File                  | Written by | Meaning                                                                                     |
-|-----------------------|------------|---------------------------------------------------------------------------------------------|
-| `ready-for-snapshot`  | Workload   | The model is loaded and it is safe to checkpoint. The source readiness probe gates on this. |
-| `refresh-environment` | Node agent | [Refreshing the Environment](workload-contract.md#refreshing-the-environment).              |
-| `cuda-checkpoint-job` | Node agent | The persisted CUDA checkpoint job file.                                                     |
+| File                  | Written by | Meaning                                                                        |
+|-----------------------|------------|--------------------------------------------------------------------------------|
+| `refresh-environment` | Node agent | [Refreshing the Environment](workload-contract.md#refreshing-the-environment). |
+| `cuda-checkpoint-job` | Node agent | The persisted CUDA checkpoint job file.                                        |
 
-The node agent writes the restore sentinel files outside the volume, in each
-destination container's own filesystem, so a container that starts again finds
-none:
+The other sentinel files are outside the volume, in `/tmp/snapshot` in the
+container's own filesystem, so a container that starts again finds none:
 
-| File                                     | Written by | Meaning                                                                                                                                 |
-|------------------------------------------|------------|-----------------------------------------------------------------------------------------------------------------------------------------|
-| `/tmp/snapshot-restore/restore-complete` | Node agent | The restore finished and the workload may resume. Deprecated as a signal to the workload: use a `lifecycle.postRestore` action instead. |
+| File                               | Written by | Meaning                                                                                                                                                                                                           |
+|------------------------------------|------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `/tmp/snapshot/ready-for-snapshot` | Workload   | The model is loaded and it is safe to checkpoint. The source readiness probe gates on this. Until v0.7.0, the probe that a `SnapshotJob` adds also accepts the deprecated `/snapshot-control/ready-for-snapshot`. |
+| `/tmp/snapshot/restore-complete`   | Node agent | The restore finished and the workload may resume. Deprecated as a signal to the workload: use a `lifecycle.postRestore` action instead.                                                                           |
 
 A checkpoint always terminates the source process, so there is no
 `snapshot-complete` sentinel. Checkpointing also requires a seccomp profile that

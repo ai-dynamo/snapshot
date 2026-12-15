@@ -135,7 +135,7 @@ type ControlFileAction struct {
 	// ".." parts and no trailing slash, so two paths name the same file only
 	// if they are equal. Any path the container's user can reach works,
 	// volumes included, except the files Snapshot itself writes in
-	// /tmp/snapshot-restore or the snapshot-control volume. A file on a volume
+	// /tmp/snapshot or the snapshot-control volume. A file on a volume
 	// that outlives the Pod stays there for the next checkpoint or restore
 	// unless the application removes it.
 	// +kubebuilder:validation:Required

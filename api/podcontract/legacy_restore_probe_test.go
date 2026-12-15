@@ -41,21 +41,21 @@ func TestValidateRefusesLegacyRestoreProbe(t *testing.T) {
 				c.StartupProbe = execProbe("cat", "/snapshot-control/restore-complete")
 			},
 			want: `container "main" has a startup probe that reads /snapshot-control/restore-complete, ` +
-				`which Snapshot no longer writes; rebuild the restore Pod to read /tmp/snapshot-restore/restore-complete`,
+				`which Snapshot no longer writes; rebuild the restore Pod to read /tmp/snapshot/restore-complete`,
 		},
 		"readiness shell": {
 			mutate: func(c *corev1.Container) {
 				c.ReadinessProbe = execProbe("sh", "-c", "test -f /snapshot-control/restore-complete && curl -f localhost")
 			},
 			want: `container "main" has a readiness probe that reads /snapshot-control/restore-complete, ` +
-				`which Snapshot no longer writes; rebuild the restore Pod to read /tmp/snapshot-restore/restore-complete`,
+				`which Snapshot no longer writes; rebuild the restore Pod to read /tmp/snapshot/restore-complete`,
 		},
 		"liveness": {
 			mutate: func(c *corev1.Container) {
 				c.LivenessProbe = execProbe("cat", "/snapshot-control/restore-complete")
 			},
 			want: `container "main" has a liveness probe that reads /snapshot-control/restore-complete, ` +
-				`which Snapshot no longer writes; rebuild the restore Pod to read /tmp/snapshot-restore/restore-complete`,
+				`which Snapshot no longer writes; rebuild the restore Pod to read /tmp/snapshot/restore-complete`,
 		},
 	}
 	for name, tc := range tests {

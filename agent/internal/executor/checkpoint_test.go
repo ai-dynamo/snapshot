@@ -533,12 +533,12 @@ func TestConfigureCheckpointRecordsRootfsExclusions(t *testing.T) {
 	}{
 		{
 			name: "no postRestore file",
-			want: []string{"/var/cache", cuda.CuInterposeSocketPattern, podcontract.RestoreSentinelDirPath},
+			want: []string{"/var/cache", cuda.CuInterposeSocketPattern, podcontract.SentinelDirPath},
 		},
 		{
 			name:            "postRestore file",
 			postRestoreFile: "/run/app/resume",
-			want:            []string{"/var/cache", cuda.CuInterposeSocketPattern, podcontract.RestoreSentinelDirPath, "/run/app/resume"},
+			want:            []string{"/var/cache", cuda.CuInterposeSocketPattern, podcontract.SentinelDirPath, "/run/app/resume"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

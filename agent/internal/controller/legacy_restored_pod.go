@@ -29,9 +29,9 @@ const legacyRestoredPodMessage = "A node agent older than this one restored this
 // failLegacyRestoredPod fails a Pod whose restore an older agent ended, which
 // left its results on the control volume and no RestoreContainerIDsAnnotation.
 // Such a Pod is not restored again. It cannot continue when a destination's
-// startup gate reads RestoreSentinelDirPath, where the older agent wrote
+// startup gate reads SentinelDirPath, where the older agent wrote
 // nothing, or when a destination container started after the restore ended.
-// That container gets restore-failed in its own RestoreSentinelDirPath, so
+// That container gets restore-failed in its own SentinelDirPath, so
 // its restore proxy exits with code 112 as it did before the upgrade. It
 // returns whether the Pod needs another run.
 func (w *NodeController) failLegacyRestoredPod(ctx context.Context, pod *corev1.Pod) bool {
@@ -97,9 +97,9 @@ func (w *NodeController) failLegacyRestoredContainer(ctx context.Context, contai
 }
 
 // restoreGatedContainers lists the containers whose startup probe reads
-// restore-complete in RestoreSentinelDirPath.
+// restore-complete in SentinelDirPath.
 func restoreGatedContainers(pod *corev1.Pod) []string {
-	gate := path.Join(podcontract.RestoreSentinelDirPath, podcontract.RestoreCompleteFile)
+	gate := path.Join(podcontract.SentinelDirPath, podcontract.RestoreCompleteFile)
 	var gated []string
 	for _, container := range pod.Spec.Containers {
 		if probe := container.StartupProbe; probe != nil && probe.Exec != nil &&

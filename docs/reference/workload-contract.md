@@ -33,8 +33,8 @@ through an environment variable and signals across it with sentinel files.
 | Name | Direction | Meaning |
 |------|-----------|---------|
 | `SNAPSHOT_CONTROL_DIR` | agent → workload | Path to the shared directory (mounted at `/snapshot-control`). The workload reads it here rather than hard-coding the path. |
-| `ready-for-snapshot` | workload writes | The workload is quiesced and safe to checkpoint. Without a `checkpointReadinessProbe`, the source pod's readiness probe gates on this file. |
-| `restore-complete` | agent writes, workload waits | Deprecated: use a [`lifecycle.postRestore` action](#lifecycle-hooks). The workload's state is restored; it may resume. The agent writes it in the container's own filesystem, at `/tmp/snapshot-restore/restore-complete`, not in the shared directory. |
+| `ready-for-snapshot` | workload writes | The workload is quiesced and safe to checkpoint. Without a `checkpointReadinessProbe`, the source pod's readiness probe gates on this file. The workload writes it in the container's own filesystem, at `/tmp/snapshot/ready-for-snapshot`, not in the shared directory, and creates the directory when it is missing. Until v0.7.0, the readiness probe that a `SnapshotJob` adds also accepts the deprecated `/snapshot-control/ready-for-snapshot`. |
+| `restore-complete` | agent writes, workload waits | Deprecated: use a [`lifecycle.postRestore` action](#lifecycle-hooks). The workload's state is restored; it may resume. The agent writes it in the container's own filesystem, at `/tmp/snapshot/restore-complete`, not in the shared directory. |
 | `refresh-environment` | agent writes, workload reads | The destination container's environment, for the workload to refresh values that must follow the restore Pod. It exists before `restore-complete`; see [Refreshing the Environment](#refreshing-the-environment). |
 | `SNAPSHOT_RESTORE_STANDBY` | deprecated | Restore containers no longer run their own command, so nothing has to stay inert. Snapshot never set it. |
 | `<framework>-restore-ready` | workload writes | A workload-chosen sentinel meaning "restored and serving." The restore pod's readiness probe gates on it. |
@@ -62,8 +62,10 @@ workload useful and operable.
 
 ### Checkpoint (Source Workload)
 
-1. **MUST** clear any stale `ready-for-snapshot` before initializing. A leftover
-   file from a previous run would signal readiness before the engine is ready.
+1. **MUST** clear a stale `ready-for-snapshot` before initializing when the file
+   can stay from a previous run, for example when `/tmp` is a volume. A leftover
+   file would signal readiness before the engine is ready. A container that
+   starts again gets a new root filesystem, with no `ready-for-snapshot` in it.
 2. **SHOULD** initialize the engine before signaling readiness.
 3. **SHOULD** run at least one real generation to warm the engine up before
    signaling readiness. Lazy CUDA context, autotuning, and graph capture happen
@@ -98,7 +100,7 @@ workload useful and operable.
 9. **MUST** wait until the restore ends before touching the engine. Use an HTTP
    `lifecycle.postRestore` action, which tells the workload when the restore
    ends; see [Lifecycle Hooks](#lifecycle-hooks). Waiting on
-   `/tmp/snapshot-restore/restore-complete` also works, but is deprecated.
+   `/tmp/snapshot/restore-complete` also works, but is deprecated.
 10. **MUST** bring the engine back to a serving-ready state in this order: let
     `cuda-checkpoint` restore GPU memory (CUDA contexts, streams, and device
     allocations) before resuming generation, then validate the engine responds
@@ -229,7 +231,7 @@ fields are:
 - a seccomp profile that blocks io_uring (`profiles/block-iouring.json`), which
   CRIU cannot checkpoint (see [Security](../get-started/installation.md#allow-the-privileged-node-agent)); and
 - without a `checkpointReadinessProbe`, a readiness gate on
-  `/snapshot-control/ready-for-snapshot`, so the pod reports Ready only once it
+  `/tmp/snapshot/ready-for-snapshot`, so the pod reports Ready only once it
   is safe to checkpoint. With one, the probe decides when to checkpoint, and the
   pod keeps its own readiness probe; see [Lifecycle Hooks](#lifecycle-hooks).
 
@@ -371,9 +373,9 @@ restores it with no Snapshot-side change. To bring one:
    it meets the requirement; an engine with no explicit memory-park call can
    rely on a synchronous request returning idle, as TensorRT-LLM does.
 2. **Implement the checkpoint and restore steps over the shared directory.** Read
-   `SNAPSHOT_CONTROL_DIR`, clear then write `ready-for-snapshot` once quiesced,
-   wait until the restore ends as in step 9, and
-   write a `<framework>-restore-ready` sentinel once the API is serving.
+   `SNAPSHOT_CONTROL_DIR`, write `/tmp/snapshot/ready-for-snapshot` once
+   quiesced, wait until the restore ends as in step 9, and write a
+   `<framework>-restore-ready` sentinel once the API is serving.
 3. **Meet the requirements in [Runtime Compatibility](#runtime-compatibility)
    and [Pod Requirements](#pod-requirements)**, then package it by either
    method above.

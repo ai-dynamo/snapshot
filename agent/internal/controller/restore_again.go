@@ -161,7 +161,7 @@ func (w *NodeController) notRestoredAgain(ctx context.Context, action *snapshotv
 
 // earlierRestoreResult reports a destination that runs a container other than
 // recorded, the one its restore ran in, when that container already has one of
-// results in RestoreSentinelDirPath, as one on a volume keeps from the
+// results in SentinelDirPath, as one on a volume keeps from the
 // container the restore ran in. Such a destination is not restored again.
 func (w *NodeController) earlierRestoreResult(ctx context.Context, recorded, containerID string, results ...string) (string, bool, error) {
 	containerID = snapshotruntime.StripCRIScheme(containerID)
@@ -178,7 +178,7 @@ func (w *NodeController) earlierRestoreResult(ctx context.Context, recorded, con
 			return "", false, fmt.Errorf("cannot check for an earlier restore result: %w", err)
 		}
 		if exists {
-			return fmt.Sprintf("not restored again: its new container already has an earlier restore result in %s", podcontract.RestoreSentinelDirPath), true, nil
+			return fmt.Sprintf("not restored again: its new container already has an earlier restore result in %s", podcontract.SentinelDirPath), true, nil
 		}
 	}
 	return "", false, nil
@@ -267,7 +267,7 @@ func (w *NodeController) endDestinationNotRestoredAgain(ctx context.Context, pod
 }
 
 // endContainerNotRestoredAgain writes restore-failed in the container's
-// RestoreSentinelDirPath, so its restore proxy exits with code 112.
+// SentinelDirPath, so its restore proxy exits with code 112.
 func (w *NodeController) endContainerNotRestoredAgain(ctx context.Context, pod *corev1.Pod, destination, recorded, containerID, reason string) error {
 	containerID = snapshotruntime.StripCRIScheme(containerID)
 	hostPID, _, err := w.runtime.ResolveContainer(ctx, containerID)

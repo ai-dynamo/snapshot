@@ -89,7 +89,7 @@ spec:
           subPath: engine-0
       startupProbe:
         exec:
-          command: ["cat", "/tmp/snapshot-restore/restore-complete"]
+          command: ["cat", "/tmp/snapshot/restore-complete"]
         timeoutSeconds: 1
         periodSeconds: 1
         failureThreshold: 1800
@@ -110,7 +110,7 @@ spec:
           subPath: engine-1
       startupProbe:
         exec:
-          command: ["cat", "/tmp/snapshot-restore/restore-complete"]
+          command: ["cat", "/tmp/snapshot/restore-complete"]
         timeoutSeconds: 1
         periodSeconds: 1
         failureThreshold: 1800
@@ -221,7 +221,7 @@ To restore that Pod, first correct the cause: the `PodSnapshot` that
 Then delete the Pod and create it again.
 
 A destination container whose `/tmp` is a volume is not restored again. The
-volume keeps `restore-complete` or `restore-failed` in `/tmp/snapshot-restore`
+volume keeps `restore-complete` or `restore-failed` in `/tmp/snapshot`
 from the earlier container. The agent finds that result in the new container,
 writes `restore-failed` there, and sets `nvidia.com/Restored` to `False`. The
 message says that the new container already has an earlier restore result.
@@ -246,7 +246,7 @@ volume. To restore that Pod again, delete it and create it again, which also
 deletes its `emptyDir`. When the volume outlives the Pod, such as a
 `PersistentVolumeClaim`, do these steps in this order. First, delete the Pod.
 Then remove the file from the volume, and, when the volume is mounted at
-`/tmp`, the `/tmp/snapshot-restore` directory. Then create the Pod again. A
+`/tmp`, the `/tmp/snapshot` directory. Then create the Pod again. A
 Pod that starts before you remove them is not restored. See
 [Lifecycle Hooks](workload-contract.md#lifecycle-hooks).
 
@@ -254,7 +254,7 @@ Pod that starts before you remove them is not restored. See
 
 The agent can ask the proxy to give up on the restore and run the container's
 own command in its place, by writing an empty `cold-start` file in the
-container's `/tmp/snapshot-restore` directory. The proxy checks for it
+container's `/tmp/snapshot` directory. The proxy checks for it
 before `restore-complete` and `restore-failed`, so it wins over both. It removes
 the file, so a restarted container does not find it, then replaces itself with
 the command that follows the `--`, looked up in the container's `PATH`. That
@@ -271,7 +271,7 @@ The proxy reserves these exit codes:
 
 - 112 (`RestoreNotRepeatableExitCode`): the restore failed, the agent did not
   restore the container again ([Restoring Again](#restoring-again)), or the
-  proxy found a restore sentinel in `/tmp/snapshot-restore` when it started. A
+  proxy found a restore sentinel in `/tmp/snapshot` when it started. A
   sentinel is there at start only when a volume mounted at `/tmp` kept it from
   an earlier container.
 - 113 (`RestoreProxyErrorExitCode`): the proxy could not follow the restored

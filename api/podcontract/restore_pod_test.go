@@ -91,7 +91,7 @@ func TestBuildShapesSingleDestination(t *testing.T) {
 		main.StartupProbe.Exec == nil ||
 		!reflect.DeepEqual(
 			main.StartupProbe.Exec.Command,
-			[]string{"cat", "/tmp/snapshot-restore/restore-complete"},
+			[]string{"cat", "/tmp/snapshot/restore-complete"},
 		) {
 		t.Fatalf("unexpected restore startup gate: %#v", main.StartupProbe)
 	}
