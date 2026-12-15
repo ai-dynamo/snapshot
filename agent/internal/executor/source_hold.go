@@ -130,10 +130,9 @@ func selectSourceConnections(ctx context.Context, g *group.Member, keep bool, cg
 
 // CRIU kills a source on success. The agent terminates a started group member
 // on failure. Keep its streams held until either cleanup has finished, then
-// report what the hold dropped.
-func releaseAfterSourceEnd(log logr.Logger, cgroup string, hold sourceHold) {
+// report what the hold dropped and how long it held since it was installed.
+func releaseAfterSourceEnd(log logr.Logger, cgroup string, hold sourceHold, installed time.Time) {
 	ended := sourceEndedFunc
-	installed := time.Now()
 	go func() {
 		ended(log, cgroup)
 		// The source has ended, so these are the final counts.
