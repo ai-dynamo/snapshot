@@ -10,7 +10,8 @@ use Socket qw(SOL_SOCKET SO_KEEPALIVE SO_RCVBUF SO_SNDBUF sockaddr_in inet_ntoa)
 
 my ($role, $host) = @ARGV;
 my $control = '/snapshot-control';
-my $payload = pack('C*', 0..255) x 1024;
+# Consecutive words make missing or duplicated blocks visible.
+my $payload = pack('N*', 0..65535);
 $SIG{PIPE} = 'IGNORE';
 $| = 1;
 
@@ -100,6 +101,12 @@ if ($role eq 'sidecar') {
     queue_data($peer);
     queue_data($local);
     wait_for_restore();
+
+    for my $socket ($peer, $local) {
+        my $option = getsockopt($socket, SOL_SOCKET, SO_KEEPALIVE)
+            // die "read keepalive: $!";
+        die "keepalive was not restored" unless unpack('i', $option);
+    }
 
     # Read the kernel's addresses again. The objects in memory can cache
     # their old addresses across restore.
