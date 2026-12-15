@@ -807,7 +807,7 @@ func (h *groupHarness) marker(pod *corev1.Pod, name string) ([]byte, error) {
 	return h.volumes.Read(string(pod.UID), "engine", name)
 }
 
-// containerResults stands in for RestoreSentinelDirPath in each restore
+// containerResults stands in for SentinelDirPath in each restore
 // container, keyed by the container's host PID.
 type containerResults struct {
 	mu      sync.Mutex

@@ -173,7 +173,7 @@ restore time into:
    GPU engine or `cuda-checkpoint` depending on how the snapshot was taken.
 4. **Wake / remap.** Temporary mounts are released, the PageBroker transaction
    is committed, and the restored process is validated. The agent then writes
-   `restore-complete` into the container's `/tmp/snapshot-restore`, which is
+   `restore-complete` into the container's `/tmp/snapshot`, which is
    what the restored workload is blocked on; it leaves quiescence and resumes
    serving. A workload
    with a `lifecycle.postRestore` action waits for that action instead, which

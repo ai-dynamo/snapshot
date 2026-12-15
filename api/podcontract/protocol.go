@@ -84,10 +84,14 @@ const (
 	// Deprecated: use SnapshotControlDirEnv instead.
 	LegacySnapshotControlDirEnv = "DYN_SNAPSHOT_CONTROL_DIR"
 
-	// ReadyForSnapshotFile is written by the workload when the model is loaded
-	// and the workload is ready for capture. The source Pod's kubelet readiness
-	// probe observes it through the control volume.
+	// ReadyForSnapshotFile is written by the workload in SentinelDirPath when
+	// the model is loaded and the workload is ready for capture. The source
+	// Pod's kubelet readiness probe observes it there.
 	ReadyForSnapshotFile = "ready-for-snapshot"
+
+	// ReadyForSnapshotPath is ReadyForSnapshotFile as the source container sees
+	// it.
+	ReadyForSnapshotPath = SentinelDirPath + "/" + ReadyForSnapshotFile
 
 	// CUDAJobFileName is the stable name under which the
 	// cuda-checkpoint-helper launch-job wrapper persists the CUDA checkpoint job
@@ -119,25 +123,27 @@ const (
 	// release.
 	LegacyRestoreStandbyModeEnv = "DYN_SNAPSHOT_RESTORE_STANDBY"
 
-	// RestoreSentinelDirPath is the directory, in a destination container's own
-	// root filesystem, that holds RestoreCompleteFile, RestoreFailedFile and
-	// ColdStartFile. A container that starts again gets a new root filesystem,
-	// and with it no sentinel.
-	RestoreSentinelDirPath = "/tmp/snapshot-restore"
+	// SentinelDirPath is the directory, in a container's own root filesystem,
+	// that holds the sentinel files of checkpoint and restore:
+	// ReadyForSnapshotFile in a source container, and RestoreCompleteFile,
+	// RestoreFailedFile and ColdStartFile in a destination container. A
+	// container that starts again gets a new root filesystem, and with it no
+	// sentinel.
+	SentinelDirPath = "/tmp/snapshot"
 
 	// RestoreCompleteFile is written by the Snapshot agent in
-	// RestoreSentinelDirPath when restore has completed and the workload may
+	// SentinelDirPath when restore has completed and the workload may
 	// resume. Its contents are key=value lines built by FormatRestoreComplete;
 	// workloads that only gate on the file's existence may ignore them.
 	RestoreCompleteFile = "restore-complete"
 
-	// RestoreFailedFile is written by the Snapshot agent in RestoreSentinelDirPath
+	// RestoreFailedFile is written by the Snapshot agent in SentinelDirPath
 	// before it kills a destination container whose restore failed. The failing
 	// container never acts on it.
 	RestoreFailedFile = "restore-failed"
 
 	// ColdStartFile is an empty file the Snapshot agent writes in
-	// RestoreSentinelDirPath to tell a destination container's restore proxy to
+	// SentinelDirPath to tell a destination container's restore proxy to
 	// give up on the restore and run the container's own command in its place
 	// (an in-place cold start).
 	ColdStartFile = "cold-start"
@@ -180,7 +186,7 @@ const (
 )
 
 // IsReservedControlFile reports whether name is a file that Snapshot or its
-// helpers write in the snapshot-control volume or in RestoreSentinelDirPath.
+// helpers write in the snapshot-control volume or in SentinelDirPath.
 // A workload's post-restore file action must not name one: writing it would
 // act as Snapshot's own signal.
 func IsReservedControlFile(name string) bool {

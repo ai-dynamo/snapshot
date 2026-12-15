@@ -43,7 +43,7 @@ func legacyRestoredPod(status corev1.ConditionStatus, reason, message string, st
 
 const legacyRestoreGate = podcontract.SnapshotControlMountPath + "/" + podcontract.RestoreCompleteFile
 
-var restoreGate = path.Join(podcontract.RestoreSentinelDirPath, podcontract.RestoreCompleteFile)
+var restoreGate = path.Join(podcontract.SentinelDirPath, podcontract.RestoreCompleteFile)
 
 type legacyRestoredPodRun struct {
 	failed   []int

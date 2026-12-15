@@ -22,7 +22,8 @@ os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
 from tensorrt_llm import LLM, SamplingParams
 
 CONTROL_DIR = Path(os.environ.get("SNAPSHOT_CONTROL_DIR", "/snapshot-control"))
-RESTORE_COMPLETE = Path("/tmp/snapshot-restore/restore-complete")
+READY_FOR_SNAPSHOT = Path("/tmp/snapshot/ready-for-snapshot")
+RESTORE_COMPLETE = Path("/tmp/snapshot/restore-complete")
 # Small single-GPU sizing so the example fits alongside other GPU tenants and
 # keeps the checkpoint artifact small. Override through the Pod template.
 MAX_NUM_TOKENS = int(os.environ.get("TRTLLM_MAX_NUM_TOKENS", "1024"))
@@ -96,7 +97,7 @@ def serve_api(llm: LLM, restored_text: str) -> None:
 
 
 def main() -> None:
-    CONTROL_DIR.joinpath("ready-for-snapshot").unlink(missing_ok=True)
+    READY_FOR_SNAPSHOT.unlink(missing_ok=True)
 
     engine_args = {
         "backend": "pytorch",
@@ -154,7 +155,8 @@ def main() -> None:
     with phase("sleep"):
         llm._collective_rpc("sleep", args=(["kv_cache"],))
     gc.collect()
-    CONTROL_DIR.joinpath("ready-for-snapshot").write_text(
+    READY_FOR_SNAPSHOT.parent.mkdir(parents=True, exist_ok=True)
+    READY_FOR_SNAPSHOT.write_text(
         "ready\n",
         encoding="utf-8",
     )

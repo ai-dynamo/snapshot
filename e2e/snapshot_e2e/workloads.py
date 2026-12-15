@@ -16,14 +16,18 @@ from snapshot_e2e import k8s
 CONTAINER = "main"
 CONTROL_DIR = "/snapshot-control"
 CHECKPOINT_DIR = "/checkpoints"
-SOURCE_READY = f"{CONTROL_DIR}/ready-for-snapshot"
+# Sentinels live in the container's own filesystem.
+SENTINEL_DIR = "/tmp/snapshot"
+SOURCE_READY = f"{SENTINEL_DIR}/ready-for-snapshot"
+# Where workloads for releases before 0.4 write ready-for-snapshot. The upgrade
+# tests create a SnapshotJob with such an operator before the upgrade.
+# TODO: Temporary until no upgrade test starts from a release before v0.4.0.
+LEGACY_SOURCE_READY = f"{CONTROL_DIR}/ready-for-snapshot"
 # Legacy release sentinel: the agent no longer writes it (a capture always
 # terminates the source). Kept only so tests can assert workloads do NOT
 # depend on it.
 SNAPSHOT_COMPLETE = f"{CONTROL_DIR}/snapshot-complete"
-# Restore sentinels live in the restore container's own filesystem.
-RESTORE_SENTINEL_DIR = "/tmp/snapshot-restore"
-RESTORE_DONE = f"{RESTORE_SENTINEL_DIR}/restore-complete"
+RESTORE_DONE = f"{SENTINEL_DIR}/restore-complete"
 # Where agents before 0.4 write restore-complete. The upgrade tests restore
 # with such an agent before the upgrade.
 # TODO: Temporary until no upgrade test starts from a release before v0.4.0.
@@ -675,6 +679,7 @@ while true; do
   printf 'observation seq=%s cpu=%s file=%s gpu=disabled\\n' "$seq" "$cpu_token" "$file_token" >> {OBSERVATIONS}
   echo "[source] observation seq=$seq"
   if [ "$seq" -eq 0 ]; then
+    mkdir -p {SENTINEL_DIR}
     echo ready > {SOURCE_READY}
   fi
   seq=$((seq + 1))
@@ -693,6 +698,7 @@ cat >/tmp/cuda_hold.c <<'C_EOF'
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #define TOKEN_SIZE 256
 typedef int CUdevice;
@@ -782,6 +788,7 @@ int main(void) {{
       fclose(log);
     }}
     if (seq == 0) {{
+      mkdir("{SENTINEL_DIR}", 0755);
       FILE *ready = fopen("{SOURCE_READY}", "w");
       if (ready) {{ fprintf(ready, "ready\\n"); fclose(ready); }}
     }}
