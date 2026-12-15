@@ -2016,7 +2016,7 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 	// incompatible, and it always returns the refusal with the plan.
 	var refusal *preflightRefusalError
 	if errors.As(cause, &refusal) {
-		if requeue, handled := w.coldStartRefused(ctx, pod, refusal); handled {
+		if requeue, handled := w.coldStartAfterRefusal(ctx, pod, refusal); handled {
 			return requeue
 		}
 		return w.refuseRestore(ctx, pod, refusal.incompatible)

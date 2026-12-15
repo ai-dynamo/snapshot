@@ -318,9 +318,9 @@ func (w *NodeController) endHeldRestore(ctx context.Context, pod *corev1.Pod, de
 	}
 }
 
-// coldStartRefused cold starts the destinations of a refused Pod, if it asked.
+// coldStartAfterRefusal cold starts the destinations of a refused Pod, if it asked.
 // It returns handled=false when none can.
-func (w *NodeController) coldStartRefused(ctx context.Context, pod *corev1.Pod, refusal *preflightRefusalError) (requeue, handled bool) {
+func (w *NodeController) coldStartAfterRefusal(ctx context.Context, pod *corev1.Pod, refusal *preflightRefusalError) (requeue, handled bool) {
 	plan, incompatible := refusal.plan, refusal.incompatible
 	policy, err := podcontract.RestoreFailurePolicyFromAnnotations(pod.Annotations)
 	if err != nil {
