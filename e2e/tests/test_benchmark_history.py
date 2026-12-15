@@ -198,6 +198,7 @@ def test_framework_workflow_requires_pass_before_upload_without_hiding_failures(
         "vllm",
         "sglang",
         "tensorrt-llm",
+        "triton",
         "vllm-s3",
     }
     steps = job["steps"]
