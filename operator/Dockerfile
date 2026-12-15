@@ -27,7 +27,7 @@ COPY operator/compliance/gen-attribution.sh /tmp/gen-attribution.sh
 COPY hack/compliance/go-licenses.sh /tmp/go-licenses.sh
 RUN sh /tmp/gen-attribution.sh /sources/go/vendor /legal/THIRD-PARTY.txt /tmp/go-licenses.sh
 
-FROM nvcr.io/nvidia/distroless/go:v4.1.4@sha256:965c2a14a594d7d467bbe9a6517d958cee22ed035333097bdc216da68fd55ba5
+FROM nvcr.io/nvidia/distroless/go:v4.2.6@sha256:f3b845a60f1ccccffb8e13b05b89e8c9a7dd0d785a6295a7654f56106da0fce8
 COPY --from=builder /workspace/operator/bin/manager /manager
 COPY --from=builder /workspace/operator/bin/crd-installer /crd-installer
 COPY --from=sources /sources /legal/source
