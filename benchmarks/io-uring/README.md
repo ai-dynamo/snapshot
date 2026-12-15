@@ -5,83 +5,65 @@ SPDX-License-Identifier: Apache-2.0
 
 # io_uring Benchmark Analysis
 
-Use this package to inspect and recompute the comparisons in [Serving
-Performance with io_uring Restrictions and Restore](REPORT.md). It includes
-derived analysis for three model sweeps and the targeted Dynamo restore
-follow-up. Raw request exports are not included.
-
-## Contents
-
-The package contains the following reports, inputs, and validation records.
-
-| File or directory | Purpose |
-|---|---|
-| [Serving Performance with io_uring Restrictions and Restore](REPORT.md) | Complete methods, results, non-throughput analysis and limitations |
-| [analysis/all-model-paired-metrics.csv](analysis/all-model-paired-metrics.csv) | 3,736 paired metric comparisons across models, systems and workloads |
-| [analysis/all-model-paired-metrics.json](analysis/all-model-paired-metrics.json) | Same comparisons with methods and source hashes |
-| [analysis/validation.json](analysis/validation.json) | Consolidation validation, including 208 cross-checked primary estimates |
-| `analysis/0.6b/`, `analysis/8b/`, `analysis/27b/` | Original per-model summaries and frozen model/runtime metadata |
-| [analysis/metrics-comparison.json](analysis/metrics-comparison.json) | Recalculated 27B per-run latency and aligned CPU/request analysis |
-| [analysis/tail-results.json](analysis/tail-results.json) | Combined ten-pair restore follow-up, including windows and sensitivity checks |
-| `analysis/tail/initial-runs.json`, `analysis/tail/continuation-runs.json` | Saved per-run window metrics and execution metadata for the two segments |
-| [analysis/final-analysis-validation.json](analysis/final-analysis-validation.json) | Follow-up raw-export hash and recomputation verification receipt |
-| `analysis/tail/` | Follow-up experiment metadata and continuation provenance |
-| [SHA256SUMS.json](SHA256SUMS.json) | Package file-integrity manifest |
-
-The per-model `RESULTS.md` files retain the experiment summaries and numerical
-results, with package notes that clarify archive references and completed
-phases. These historical summaries support provenance; `REPORT.md` provides the
-combined interpretation.
+Use the packaged per-run metrics to reproduce the comparisons in
+[Serving Performance With io_uring Restrictions and Restore](REPORT.md).
 
 ## Recompute the Comparisons
 
-Use Python 3 to run these steps from the repository root. Both scripts rewrite
-the derived outputs with estimates from the packaged inputs.
+Run these steps from the repository root with Python 3.12 or newer.
 
-1. Recompute the consolidated comparisons.
+1. Generate the 3,736 paired comparisons for the three model sweeps.
 
    ```sh
    python3 benchmarks/io-uring/analysis/consolidate.py
    ```
 
-   This command recomputes paired estimates and confidence intervals and rewrites
-   the consolidated JSON and CSV files. Comparisons without five positive finite
-   metric pairs are omitted; absent token-spacing metrics are not zero.
+   The script writes `all-model-paired-metrics.csv` and
+   `all-model-paired-metrics.json` under `benchmarks/io-uring/analysis/`.
+   Both files contain the same comparisons. The JSON also records the method
+   and input hashes.
 
-2. Recompute the follow-up paired estimates.
+2. Generate the ten-pair Dynamo restore follow-up.
 
    ```sh
    python3 benchmarks/io-uring/analysis/tail_report.py
    ```
 
-   The script verifies both input hashes in
-   `analysis/tail/continuation-source.json` and rewrites
-   `analysis/tail-results.json`. It recomputes paired ratios, confidence
-   intervals, and sensitivity subsets from saved per-run window metrics.
-   Raw request exports are absent, so this command cannot independently
-   recalculate request-level windows or percentiles.
+   The script writes `tail-results.json` in the same directory. It checks
+   the input hashes in `analysis/tail/continuation-source.json` and computes
+   paired estimates from saved per-run window metrics. The output includes
+   the exploratory estimate for the final five pairs.
 
-Regenerate `SHA256SUMS.json` after intentional changes to packaged files. Paths
-and run identifiers in provenance files refer to the original experiment
-archives.
+## Verify Reproducibility
 
-## Follow-up Provenance
+Run this check by itself to regenerate all three files in a temporary directory.
+It checks that the CSV and JSON comparisons agree. It also verifies the
+headline throughput results and selected p99 estimates at the report's
+precision.
 
-The [frozen continuation plan](analysis/tail/formal-plan.json) covers repeats
-6–10. Its `measurement_cells: 40` counts only the continuation. The earlier five
-pairs contribute 40 cells, for 80 cells in the full ten-pair protocol. The
-segment index, `analysis/tail/continuation-source.json`, records this total. The
-frozen plan is preserved byte for byte, so its hash still matches `plan_sha256`
-in the freeze record.
+```sh
+python3 -m unittest discover -s benchmarks/tests -p test_io_uring_analysis.py
+```
 
-The segment index identifies and hashes both packaged per-run input files.
-`initial-runs.json` covers repeats 1–5 (`formal-tail-` cell names), and
-`continuation-runs.json` covers repeats 6–10 (`formal-tc2-` cell names). Each
-file retains its original execution directory and events. These inputs come from
-the saved `runs` and `execution_segments` in `tail-results.json`. Their hashes
-verify the packaged inputs, not the original raw requests.
+## What You Can Reproduce
+
+The model sweeps use per-run metrics and pairing records in the three
+`metrics-comparison.json` inputs. The follow-up uses metrics for repeats
+1–5 in `analysis/tail/initial-runs.json` and repeats 6–10 in
+`analysis/tail/continuation-runs.json`.
+
+The package omits raw request exports. You can recompute the paired estimates
+and confidence intervals, but you cannot recalculate the request windows or
+percentiles from the original requests.
+
+The `formal-plan.json` files record the planned endpoints and workload
+settings. The `formal-freeze.json` files record execution versions and plan
+hashes. The follow-up plan covers repeats 6–10. Its 40 cells combine with
+40 cells from repeats 1–5 for the 80-cell analysis.
 
 ## Next Steps
 
-- [Serving Performance with io_uring Restrictions and Restore](REPORT.md) - Read the results and limitations.
-- [Performance](../../docs/overview/performance.md) - Compare cold-start and restore times.
+- [Serving Performance With io_uring Restrictions and Restore](REPORT.md) - Read
+  the results and limitations.
+- [Performance](../../docs/overview/performance.md) - Compare cold-start and
+  restore times.

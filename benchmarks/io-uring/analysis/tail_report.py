@@ -19,16 +19,6 @@ PLANNED_PAIRS = 10
 RECOVERY_IDLE_REPEATS = (2, 5)
 
 
-def percentile(values, fraction):
-    """Linearly interpolate a sample percentile; reject an empty sample."""
-    values = sorted(values)
-    if not values:
-        raise ValueError('Empty percentile sample')
-    position = (len(values) - 1) * fraction
-    lower, upper = math.floor(position), math.ceil(position)
-    return values[lower] + (values[upper] - values[lower]) * (position - lower)
-
-
 def interval(ratios, *, confirmatory=False):
     """Estimate paired log-ratio uncertainty; confirmation requires ten pairs."""
     if not ratios or any(not math.isfinite(v) or v <= 0 for v in ratios):
@@ -44,42 +34,6 @@ def interval(ratios, *, confirmatory=False):
         result['interpretation'] = ('interval indicates more than 3% higher latency' if low > 1.03 else
                                     'interval excludes more than 3% higher latency' if high < 1.03 else
                                     'inconclusive for the 3% higher-latency margin')
-    return result
-
-
-def metric(record, name):
-    """Read a request metric, rejecting latency units other than milliseconds."""
-    value = record['metrics'][name]
-    if value['unit'] != 'ms':
-        raise ValueError('Unexpected latency units: ' + name)
-    return value['value']
-
-
-def window_metrics(records, low, high):
-    """Summarize request-relative windows and gaps only where observed.
-
-    The first profiling request approximates phase start. The packaged inputs
-    lack the actual phase-start timestamp, so the offset and its effect on
-    boundary membership cannot be determined from this package.
-    """
-    origin = min(r['metadata']['request_start_ns'] for r in records)
-    selected = [r for r in records
-                if low <= (r['metadata']['request_start_ns'] - origin) / 1e9 < high]
-    if not selected:
-        raise ValueError('No requests in prespecified window')
-    result = {'requests': len(selected), 'request_start_window_s': [low, high],
-              'sparse_p99': len(selected) < 1000,
-              'request_start_rate_per_second': len(selected) / (high - low)}
-    for name in ('request_latency', 'time_to_first_token', 'decode_duration'):
-        values = [metric(r, name) for r in selected]
-        result[name + '_p99_ms'] = percentile(values, .99)
-        if name == 'request_latency':
-            result[name + '_p95_ms'] = percentile(values, .95)
-    gaps = [max(metric(r, 'inter_chunk_latency')) for r in selected
-            if r['metrics'].get('inter_chunk_latency', {}).get('value')]
-    result['largest_chunk_gap_p99_ms'] = percentile(gaps, .99) if gaps else None
-    result['requests_with_observed_chunk_gaps'] = len(gaps)
-    result['requests_without_observed_chunk_gaps'] = len(selected) - len(gaps)
     return result
 
 
@@ -162,6 +116,18 @@ def generate():
         if unaffected else None)
     if result['excluding_recovery_pairs_steady_p99_exploratory'] is not None:
         result['excluding_recovery_pairs_steady_p99_exploratory'].pop('interpretation')
+    final_pairs = [p for p in pairs if p['blocked']['repeat'] > PLANNED_PAIRS - 5]
+    final_ratios = [
+        p['restored-blocked']['windows']['steady']['request_latency_p99_ms'] /
+        p['blocked']['windows']['steady']['request_latency_p99_ms']
+        for p in final_pairs
+        if p['restored-blocked']['windows']['steady']['request_latency_p99_ms'] is not None
+        and p['blocked']['windows']['steady']['request_latency_p99_ms'] is not None
+    ]
+    final_estimate = interval(final_ratios) if len(final_ratios) == 5 else None
+    if final_estimate is not None:
+        final_estimate.pop('interpretation')
+    result['final_five_pairs_steady_p99_exploratory'] = final_estimate
     temporary = ROOT / 'tail-results.json.tmp'
     temporary.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8', newline='\n')
     temporary.replace(ROOT / 'tail-results.json')

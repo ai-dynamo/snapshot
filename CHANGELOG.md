@@ -34,6 +34,10 @@ commit-level history for each release is on its
 
 ### Added
 
+- Warmed-serving benchmarks compare io_uring restrictions and restored serving
+  across three model sizes. See [Serving Performance With io_uring Restrictions
+  and Restore](benchmarks/io-uring/REPORT.md).
+
 - vLLM with ModelExpress recipes, for one GPU and for eight GPUs: checkpoint
   vLLM without its model weights. A restored replica reloads them through
   ModelExpress, from a running replica over RDMA or from the model cache. See

@@ -3,49 +3,49 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# Serving Performance with io_uring Restrictions and Restore
+# Serving Performance With io_uring Restrictions and Restore
 
-Use these results to assess serving throughput and latency when io_uring is
-blocked and after Snapshot restores a workload. The benchmarks cover warmed
-serving on NVIDIA H100 GPUs from October 21–29, 2026.
+Snapshot's
+[Workload Contract](../../docs/reference/workload-contract.md#pod-requirements)
+requires blocking io_uring because CRIU cannot checkpoint its state. We measured
+how that restriction and a subsequent restore affect inference throughput and
+latency after warmup.
 
 ## Abstract
 
-We evaluated whether blocking io_uring system calls affects large language model
-(LLM) inference performance and whether restore adds serving overhead. The
-benchmark covered vLLM, SGLang, and Dynamo-vLLM across three model sizes, three
-request-length combinations, and four concurrency levels.
+We measured throughput in completed requests per second on vLLM, SGLang, and
+Dynamo-vLLM.
 
-Across the main sweeps, blocking io_uring and restoring with blocking enabled
-produced no consistent throughput regression. Primary throughput point estimates
-were all within approximately 1% of their baselines. Average request latency,
-time to first token, inter-token latency, and CPU cost per completed request
-also showed no consistent blocking penalty.
+We compared blocked serving with allowed serving, then restored-blocked
+serving with blocked serving. All 18 primary throughput estimates were
+within about 1% of their respective baselines. The 95% confidence intervals
+could not rule out a loss greater than 3% in three blocking comparisons and
+two restore comparisons. Average latency, token spacing, and CPU cost per
+request showed no consistent blocking penalty.
 
-Tail metrics were less precise. Here, p99 is the 99th percentile. An initial
-Dynamo-vLLM p99 request-latency increase after restore motivated a separate
-ten-pair experiment. That follow-up did not establish a repeatable p99 penalty,
-but its confidence interval remained too wide to exclude a 3% degradation. The
-findings describe warmed serving under the tested configurations and do not
-establish zero overhead for all workloads.
+An initial Dynamo-vLLM p99 request-latency increase after restore prompted a
+ten-pair follow-up. Here, p99 is the 99th percentile. The follow-up estimated
+a 2.95% increase in p99 latency, with a 95% confidence interval of −4.14% to
++10.56%. The interval includes zero and latency increases greater than 3%.
 
 ## Experimental Design
 
-The main sweeps use the following configurations.
+We ran the benchmarks from October 21 to 29, 2026. The main sweeps used the
+following configurations.
 
-| Dimension | Configuration |
-|---|---|
-| Models | Qwen3-0.6B, Qwen3-8B, Qwen3.8-27B-FP8 |
-| Serving systems | vLLM 0.27.1; SGLang 0.5.22; Dynamo-vLLM using vLLM 0.28.0 |
-| Hardware | One full NVIDIA H100 80 GB per serving workload; MIG disabled |
-| Load generator | AIPerf 0.13.0 |
-| Input/output lengths | 128/16, 2048/128 and 128/512 tokens |
-| Concurrent requests | 1, 8, 32 and 128 |
-| Repetitions | Five launch/restore blocks per model and serving system |
-| Timing | 30-second warmup, 90-second profiling, up to 60 seconds of drain |
-| Client | Eight-CPU limit, 16 GiB RAM, up to eight AIPerf workers, one record processor |
+| Dimension            | Configuration                                                                 |
+| -------------------- | ----------------------------------------------------------------------------- |
+| Models               | Qwen3-0.6B, Qwen3-8B, Qwen3.8-27B-FP8                                         |
+| Serving systems      | vLLM 0.27.1; SGLang 0.5.22; Dynamo-vLLM using vLLM 0.28.0                     |
+| Hardware             | One full NVIDIA H100 80 GB per serving workload; MIG disabled                 |
+| Load generator       | AIPerf 0.13.0                                                                 |
+| Input/output lengths | 128/16, 2048/128, and 128/512 tokens                                          |
+| Concurrent requests  | 1, 8, 32, and 128                                                             |
+| Repetitions          | Five launch/restore blocks per model and serving system                       |
+| Timing               | 30-second warmup, 90-second profiling, up to 60 seconds of drain              |
+| Client               | Eight-CPU limit, 16 GiB RAM, up to eight AIPerf workers, one record processor |
 
-Each main sweep compared three conditions:
+Each main sweep compared three conditions.
 
 1. **Allowed:** ordinary serving with io_uring permitted.
 2. **Blocked:** ordinary serving with `io_uring_setup`, `io_uring_enter`, and
@@ -60,9 +60,8 @@ io_uring-specific restore effect.
 
 For standalone vLLM and SGLang, the restriction applied to the native HTTP
 server and engine processes. For Dynamo-vLLM, it applied to the GPU worker. The
-frontend retained its allowed policy and matched configuration and resources.
-Native sleep or memory-saver support was enabled in every condition. Ingress and
-mesh configuration remained matched.
+frontend kept its allowed policy. All conditions used native sleep or
+memory-saver support and matched frontend resources, ingress, and mesh settings.
 
 A measurement cell is one run at a specified model, system, condition, request
 length, concurrency, and repetition. Each model sweep completed 540 accepted
@@ -94,22 +93,21 @@ they are not pooled-request percentiles.
 The following table reports primary-workload percentage changes and 95%
 confidence intervals. Negative values indicate lower throughput.
 
-| Model | Serving system | Blocked versus allowed | Restored-blocked versus blocked |
-|---|---|---:|---:|
-| 0.6B | vLLM | +0.40% [−1.02%, +1.84%] | −0.13% [−2.16%, +1.93%] |
-| 0.6B | SGLang | −0.53% [−5.59%, +4.79%] | +0.84% [−3.79%, +5.69%] |
-| 0.6B | Dynamo-vLLM | −0.13% [−4.12%, +4.03%] | +0.35% [−2.44%, +3.22%] |
-| 8B | vLLM | −0.20% [−1.07%, +0.66%] | +0.40% [−0.27%, +1.08%] |
-| 8B | SGLang | +0.34% [−0.32%, +1.01%] | −0.24% [−1.04%, +0.57%] |
-| 8B | Dynamo-vLLM | −0.71% [−5.32%, +4.13%] | +0.01% [−3.82%, +3.99%] |
-| 27B FP8 | vLLM | −0.16% [−0.61%, +0.29%] | +0.03% [−2.49%, +2.62%] |
-| 27B FP8 | SGLang | −0.66% [−1.92%, +0.61%] | +0.30% [−0.65%, +1.26%] |
-| 27B FP8 | Dynamo-vLLM | +0.41% [−0.41%, +1.23%] | −0.16% [−0.98%, +0.67%] |
+| Model   | Serving system | Blocked versus allowed  | Restored-blocked versus blocked |
+| ------- | -------------- | ----------------------: | ------------------------------: |
+| 0.6B    | vLLM           | +0.40% [−1.02%, +1.84%] | −0.13% [−2.16%, +1.93%]         |
+| 0.6B    | SGLang         | −0.53% [−5.59%, +4.79%] | +0.84% [−3.79%, +5.69%]         |
+| 0.6B    | Dynamo-vLLM    | −0.13% [−4.12%, +4.03%] | +0.35% [−2.44%, +3.22%]         |
+| 8B      | vLLM           | −0.20% [−1.07%, +0.66%] | +0.40% [−0.27%, +1.08%]         |
+| 8B      | SGLang         | +0.34% [−0.32%, +1.01%] | −0.24% [−1.04%, +0.57%]         |
+| 8B      | Dynamo-vLLM    | −0.71% [−5.32%, +4.13%] | +0.01% [−3.82%, +3.99%]         |
+| 27B FP8 | vLLM           | −0.16% [−0.61%, +0.29%] | +0.03% [−2.49%, +2.62%]         |
+| 27B FP8 | SGLang         | −0.66% [−1.92%, +0.61%] | +0.30% [−0.65%, +1.26%]         |
+| 27B FP8 | Dynamo-vLLM    | +0.41% [−0.41%, +1.23%] | −0.16% [−0.98%, +0.67%]         |
 
-All primary point estimates were within approximately 1% of the corresponding
-baseline throughput. All six primary 27B comparisons individually excluded a
-throughput loss greater than 3%. Some smaller-model comparisons, particularly
-Dynamo-vLLM, remained inconclusive against that threshold.
+All six primary 27B intervals excluded a throughput loss greater than 3%. Five
+smaller-model comparisons remained inconclusive: both 0.6B SGLang comparisons,
+0.6B Dynamo-vLLM blocking, and both 8B Dynamo-vLLM comparisons.
 
 The broader 27B matrix showed the same general pattern across all 12
 request-length/concurrency combinations per serving system. Blocking throughput
@@ -120,46 +118,43 @@ individually excluded a loss greater than 3%.
 
 ## Request Latency and Time to First Token
 
-Blocking showed no consistent average-responsiveness penalty across the nine
-primary model/system combinations. Mean request-latency changes ranged from
-**−0.34% to +0.77%**. Mean time-to-first-token (TTFT) changes ranged from
-**−1.07% to +1.29%**. The table reports primary-workload point estimates.
+Across the nine primary blocking comparisons, mean request-latency changes
+ranged from **−0.34% to +0.77%**. Mean time-to-first-token (TTFT) changes ranged
+from **−1.07% to +1.29%**. The table reports primary-workload point estimates.
 
-| Model | Serving system | Mean request latency, blocked/allowed | p99 request latency, blocked/allowed | Mean request latency, restored/blocked | p99 request latency, restored/blocked |
-|---|---|---:|---:|---:|---:|
-| 0.6B | vLLM | −0.34% | −1.16% | −0.01% | −0.27% |
-| 0.6B | SGLang | +0.52% | −0.16% | −0.82% | −0.69% |
-| 0.6B | Dynamo-vLLM | +0.22% | +1.18% | −0.34% | −5.16% |
-| 8B | vLLM | +0.20% | +0.34% | −0.44% | −0.54% |
-| 8B | SGLang | −0.34% | −1.89% | +0.23% | +2.06% |
-| 8B | Dynamo-vLLM | +0.77% | +7.50% | −0.17% | −1.22% |
-| 27B FP8 | vLLM | +0.22% | +1.66% | −0.08% | −0.77% |
-| 27B FP8 | SGLang | +0.61% | +0.62% | −0.24% | −0.30% |
-| 27B FP8 | Dynamo-vLLM | −0.34% | −2.63% | +0.17% | +6.10% |
+| Model   | Serving system | Mean request latency, blocked/allowed | p99 request latency, blocked/allowed | Mean request latency, restored/blocked | p99 request latency, restored/blocked |
+| ------- | -------------- | ------------------------------------: | -----------------------------------: | -------------------------------------: | ------------------------------------: |
+| 0.6B    | vLLM           | −0.34%                                | −1.16%                               | −0.01%                                 | −0.27%                                |
+| 0.6B    | SGLang         | +0.52%                                | −0.16%                               | −0.82%                                 | −0.69%                                |
+| 0.6B    | Dynamo-vLLM    | +0.22%                                | +1.18%                               | −0.34%                                 | −5.16%                                |
+| 8B      | vLLM           | +0.20%                                | +0.34%                               | −0.44%                                 | −0.54%                                |
+| 8B      | SGLang         | −0.34%                                | −1.89%                               | +0.23%                                 | +2.06%                                |
+| 8B      | Dynamo-vLLM    | +0.77%                                | +7.50%                               | −0.17%                                 | −1.22%                                |
+| 27B FP8 | vLLM           | +0.22%                                | +1.66%                               | −0.08%                                 | −0.77%                                |
+| 27B FP8 | SGLang         | +0.61%                                | +0.62%                               | −0.24%                                 | −0.30%                                |
+| 27B FP8 | Dynamo-vLLM    | −0.34%                                | −2.63%                               | +0.17%                                 | +6.10%                                |
 
-These entries are point estimates; the accompanying analysis files contain the
-individual confidence intervals. Positive latency changes indicate slower
-responses.
+Positive latency changes indicate slower responses. To see the confidence
+intervals, generate `all-model-paired-metrics.csv` as described in
+[io_uring Benchmark Analysis](README.md#recompute-the-comparisons).
 
-For mean and p99 request latency and TTFT, no primary blocking comparison had an
-individual 95% interval entirely above zero. Some intervals were wide. The 8B
-Dynamo-vLLM +7.50% p99 request-latency estimate had an interval of −16.48% to
-+38.37%. Its +11.66% p99 TTFT estimate had an interval of −25.30% to +66.90%.
+No primary blocking comparison had a 95% interval entirely above zero for mean
+or p99 request latency or TTFT. Some intervals were wide. The 8B Dynamo-vLLM
++7.50% p99 request-latency estimate had an interval of −16.48% to +38.37%. Its
++11.66% p99 TTFT estimate had an interval of −25.30% to +66.90%.
 
-The original 27B Dynamo-vLLM restore comparison was a notable secondary signal:
-p99 request latency increased **6.10% [2.33%, 10.02%]**. This motivated the
-separate follow-up below.
+In the original 27B Dynamo-vLLM restore comparison, p99 request latency
+increased **6.10% [2.33%, 10.02%]**. This prompted the separate follow-up below.
 
 ## Token Spacing and Streaming Gaps
 
 Across primary blocking comparisons, mean inter-token latency (ITL) changes
 ranged from **−1.92% to +2.12%**, with no individual 95% interval entirely above
-zero. Mean ITL therefore showed no consistent blocking penalty.
+zero.
 
 Tail ITL estimates were substantially noisier. For example, the 0.6B Dynamo-vLLM
 blocking comparison had a p99 ITL estimate of **+68.23%**, with an interval of
-**−28.58% to +296.25%**. This large point estimate did not establish a
-reproducible increase.
+**−28.58% to +296.25%**.
 
 Some restore comparisons showed improvements, including 8B vLLM mean ITL at
 **−2.11% [−3.47%, −0.73%]**. Such secondary findings should not be generalized
@@ -173,35 +168,33 @@ gaps.
 
 ## CPU Efficiency
 
-CPU efficiency is cgroup CPU time divided by request completions within each
-component's profiling-sample interval. Serving CPU cost includes the worker and,
-for Dynamo, the frontend. It excludes ingress and mesh sidecars. This
-approximates steady-state CPU cost rather than whole-system resource use.
+CPU efficiency is control group (cgroup) CPU time divided by request completions
+within each component's profiling-sample interval. Serving CPU cost includes the
+worker and, for Dynamo, the frontend. It excludes ingress and mesh sidecars.
+This approximates steady-state CPU cost rather than whole-system resource use.
 
-The saved 27B per-run metrics use this same method. All CPU comparisons use
-completed requests as the denominator rather than comparing CPU utilization
-alone. The table reports primary-workload point estimates.
+All CPU comparisons, including the saved 27B metrics, use completed requests as
+the denominator. The table reports primary-workload point estimates.
 
-| Model | Serving system | CPU time/request, blocked versus allowed | CPU time/request, restored-blocked versus blocked |
-|---|---|---:|---:|
-| 0.6B | vLLM | −0.45% | +0.21% |
-| 0.6B | SGLang | +0.94% | −0.70% |
-| 0.6B | Dynamo-vLLM | +0.45% | −3.07% |
-| 8B | vLLM | +0.16% | −0.29% |
-| 8B | SGLang | −1.27% | +1.14% |
-| 8B | Dynamo-vLLM | +0.10% | −3.79% |
-| 27B FP8 | vLLM | −1.67% | −0.17% |
-| 27B FP8 | SGLang | +1.20% | −0.36% |
-| 27B FP8 | Dynamo-vLLM | −1.91% | −2.24% |
+| Model   | Serving system | CPU time/request, blocked versus allowed | CPU time/request, restored-blocked versus blocked |
+| ------- | -------------- | ---------------------------------------: | ------------------------------------------------: |
+| 0.6B    | vLLM           | −0.45%                                   | +0.21%                                            |
+| 0.6B    | SGLang         | +0.94%                                   | −0.70%                                            |
+| 0.6B    | Dynamo-vLLM    | +0.45%                                   | −3.07%                                            |
+| 8B      | vLLM           | +0.16%                                   | −0.29%                                            |
+| 8B      | SGLang         | −1.27%                                   | +1.14%                                            |
+| 8B      | Dynamo-vLLM    | +0.10%                                   | −3.79%                                            |
+| 27B FP8 | vLLM           | −1.67%                                   | −0.17%                                            |
+| 27B FP8 | SGLang         | +1.20%                                   | −0.36%                                            |
+| 27B FP8 | Dynamo-vLLM    | −1.91%                                   | −2.24%                                            |
 
 Primary blocking estimates ranged from **−1.91% to +1.20%**. No individual
 interval established increased serving CPU cost from blocking.
 
 Dynamo's restore comparisons showed reduced CPU cost for 0.6B, **−3.07% [−5.39%,
 −0.70%]**, and 8B, **−3.79% [−5.42%, −2.14%]**. The 27B estimate was also
-negative, **−2.24%**, but its interval crossed zero. These exploratory
-observations suggest no consistent added CPU cost; they do not establish a
-general efficiency benefit from restore.
+negative, **−2.24%**, but its interval crossed zero. These exploratory results
+do not establish an efficiency benefit across configurations.
 
 ## Targeted Dynamo Restore Experiment
 
@@ -216,13 +209,10 @@ seconds of profiling.
 
 The prespecified primary endpoint was p99 request latency for requests starting
 **120–300 seconds into profiling**. Early and full-profile windows were
-secondary. The saved analysis anchors these windows to the first profiling
-request as an approximation of profiling-phase start. The actual phase-start
-timestamp is unavailable in the packaged inputs, so the offset cannot be
-quantified. Requests near window boundaries may be assigned differently. The
-package preserves these request-relative windows; it does not realign them to
-phase start. These windows are not time since restore; the experiment assesses
-serving after the preceding conditioning sequence.
+secondary. The saved analysis uses the first profiling request to approximate
+phase start. The package lacks the actual phase-start timestamp, so the offset
+and its effect on window membership are unknown. The windows measure serving
+after conditioning, rather than time since restore.
 
 The experiment completed **80 accepted cells**, including **518,327
 concurrency-128 profiling requests**. The primary steady window included 310,037
@@ -230,30 +220,28 @@ requests. Effects used paired log ratios with 95% Student-t intervals across ten
 repetitions. The table reports restored-blocked changes relative to ordinary
 blocked serving.
 
-| Metric | Restored versus ordinary | 95% confidence interval |
-|---|---:|---:|
-| Full-profile throughput | +0.50% | −0.16% to +1.17% |
-| Steady-window p99 request latency (primary) | +2.95% | −4.14% to +10.56% |
-| Full-profile p99 request latency | +0.52% | −4.05% to +5.30% |
-| Steady-window p95 request latency | −2.07% | −6.66% to +2.75% |
-| Steady-window p99 TTFT | +0.22% | −0.68% to +1.12% |
-| Steady-window p99 decode duration | +5.21% | −1.54% to +12.43% |
-| Steady-window p99 largest observed chunk gap | +3.20% | −15.74% to +26.39% |
+| Metric                                       | Restored versus ordinary | 95% confidence interval |
+| -------------------------------------------- | -----------------------: | ----------------------: |
+| Full-profile throughput                      | +0.50%                   | −0.16% to +1.17%        |
+| Steady-window p99 request latency (primary)  | +2.95%                   | −4.14% to +10.56%       |
+| Full-profile p99 request latency             | +0.52%                   | −4.05% to +5.30%        |
+| Steady-window p95 request latency            | −2.07%                   | −6.66% to +2.75%        |
+| Steady-window p99 TTFT                       | +0.22%                   | −0.68% to +1.12%        |
+| Steady-window p99 decode duration            | +5.21%                   | −1.54% to +12.43%       |
+| Steady-window p99 largest observed chunk gap | +3.20%                   | −15.74% to +26.39%      |
 
 The effect varied between pairs. Two pairs showed approximately 26% and 20%
 higher steady-window p99 after restore. The final five pairs averaged 2.45%
 lower p99. The table reports exploratory subsets.
 
-| Exploratory subset | Steady-window p99 change | 95% confidence interval |
-|---|---:|---:|
-| Excluding two pairs with recovery-related idle periods | +1.19% | −5.04% to +7.84% |
-| Four pairs using the same physical GPU | −1.64% | −9.17% to +6.51% |
-| Final five pairs | −2.45% | −6.74% to +2.04% |
+| Exploratory subset                                     | Steady-window p99 change | 95% confidence interval |
+| ------------------------------------------------------ | -----------------------: | ----------------------: |
+| Excluding two pairs with recovery-related idle periods | +1.19%                   | −5.04% to +7.84%        |
+| Four pairs using the same physical GPU                 | −1.64%                   | −9.17% to +6.51%        |
+| Final five pairs                                       | −2.45%                   | −6.74% to +2.04%        |
 
-The original tail-latency signal did not reproduce consistently. The primary
-interval includes degradation above the prespecified 3% latency margin. The
-follow-up therefore cannot exclude tail-latency degradation greater than 3%.
-Decode-duration and chunk-gap results also remain uncertain.
+The primary interval crosses the prespecified 3% latency margin. Decode-duration
+and chunk-gap intervals also include degradation above 3%.
 
 ## Observed io_uring Activity
 
@@ -265,10 +253,9 @@ Dynamo's sampled allowed worker and frontend observations showed no
 queue-counter advances. Its results therefore provide weaker evidence about
 applications that actively depend on io_uring.
 
-Queue counters do not identify submitted operation types, quantify system-call
-execution time, or establish a particular fallback mechanism. The benchmark
-supports endpoint performance conclusions rather than an explanation of why
-performance remained similar.
+Queue counters do not identify operation types, measure system-call execution
+time, or identify a fallback mechanism. These observations cannot explain the
+performance results.
 
 ## Validation and Limitations
 
@@ -283,10 +270,12 @@ a pressure flag is not a claim of zero throttling.
 The consolidated secondary analysis contains **3,736 paired metric
 comparisons**, including 312 primary-workload metric rows. The analysis omits
 comparisons without five positive finite metric pairs; it does not treat missing
-token-spacing observations as zero. Cross-checks compared 208 primary estimates
-from the two smaller-model analyses with their previously published results.
+token-spacing observations as zero. The
+[validation record](analysis/validation.json)
+documents agreement with previously published results for 208 primary
+estimates from the two smaller models.
 
-The following constraints affect interpretation:
+The following constraints affect interpretation.
 
 - **Warmed serving:** cold model loading, checkpoint creation time, restore
   duration, and disk-heavy workloads are outside the serving-performance
@@ -316,51 +305,25 @@ The following constraints affect interpretation:
 - **Unmeasured outcomes:** the analysis does not establish model-output
   accuracy, whole-system energy cost, or capacity beyond concurrency 128.
 
-## Conclusion
+## Reproduce the Comparisons
 
-Blocking io_uring produced no consistent throughput regression across the tested
-vLLM, SGLang, and Dynamo-vLLM configurations. Average request latency, TTFT,
-ITL, and CPU cost per request likewise showed no consistent blocking penalty.
+Use [io_uring Benchmark Analysis](README.md#recompute-the-comparisons) to
+generate the consolidated CSV and JSON and the follow-up results. The scripts
+use saved per-run metrics. The package omits raw request exports, so the
+scripts cannot independently recalculate request windows or percentiles.
 
-Restored serving with blocking enabled maintained throughput close to ordinary
-serving and showed no consistent average-performance or CPU-efficiency penalty.
-Tail metrics were more variable. The targeted Dynamo-vLLM follow-up did not
-establish a repeatable p99 penalty. Its uncertainty prevents a claim that
-restore-related latency degradation is below 3%.
+The original archive validation receipt is
+[`final-analysis-validation.json`](analysis/final-analysis-validation.json).
+Model revisions and execution versions are recorded in the freeze files for
+the [0.6B](analysis/0.6b/formal-freeze.json),
+[8B](analysis/8b/formal-freeze.json), [27B](analysis/27b/formal-freeze.json),
+and [follow-up](analysis/tail/formal-freeze.json) experiments.
 
-The evidence supports limited throughput and average-performance impact for
-these warmed serving workloads. It does not establish tighter tail-latency
-guarantees, cold-start behavior, or performance for workloads with heavier I/O
-dependence.
-
-## Reproducibility Artifacts
-
-The report package includes per-model analysis, consolidated secondary-metric
-comparisons, follow-up results, validation receipts, and a file-integrity
-manifest. Detailed CPU provenance and per-run values are preserved in the
-analysis JSON files. Raw request exports and complete run directories are not
-included in the package. Use the following artifacts to inspect the analysis.
-
-- Main sweeps: 540 accepted cells per model; five paired repetitions per
-  comparison.
-- Consolidated metrics: [CSV](analysis/all-model-paired-metrics.csv) and
-  [JSON](analysis/all-model-paired-metrics.json).
-- Targeted follow-up: [results](analysis/tail-results.json) and the [receipt of
-  validation in the original archive](analysis/final-analysis-validation.json).
-  The [segment index](analysis/tail/continuation-source.json) hashes both
-  packaged per-run input files. `analysis/tail_report.py` recomputes the paired
-  estimates and sensitivity tables from these saved window metrics. The inputs
-  were extracted from the saved results; raw request exports are absent, so the
-  package cannot independently recalculate request-level windows or percentiles.
-- Model revisions and frozen execution versions:
-  [0.6B](analysis/0.6b/formal-freeze.json),
-  [8B](analysis/8b/formal-freeze.json), [27B](analysis/27b/formal-freeze.json),
-  and [follow-up](analysis/tail/formal-freeze.json).
-
-All reported percentages are rounded for presentation. Machine-readable
-artifacts retain full precision.
+Tables round percentages for presentation. The generated outputs retain full
+precision.
 
 ## Next Steps
 
 - [io_uring Benchmark Analysis](README.md) - Recompute the packaged comparisons.
-- [Performance](../../docs/overview/performance.md) - Compare cold-start and restore times.
+- [Performance](../../docs/overview/performance.md) - Compare cold-start and
+  restore times.

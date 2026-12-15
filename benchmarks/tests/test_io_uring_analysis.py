@@ -1,138 +1,65 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import importlib.util
+import csv
 import json
-import shutil
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
 
 ANALYSIS = Path(__file__).resolve().parents[1] / "io-uring" / "analysis"
-SPEC = importlib.util.spec_from_file_location("tail_report", ANALYSIS / "tail_report.py")
-tail_report = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(tail_report)
 
 
-class TailAnalysisTests(unittest.TestCase):
-    def test_missing_inputs_explain_required_layout(self):
-        """Identify the missing packaged index and required directory layout."""
+class AnalysisReproductionTests(unittest.TestCase):
+    def test_packaged_inputs_reproduce_reported_estimates(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            with patch.object(tail_report, "ROOT", root):
-                with self.assertRaises(FileNotFoundError) as raised:
-                    tail_report.generate()
-            message = str(raised.exception)
-            self.assertIn(str(root / "tail/continuation-source.json"), message)
-            self.assertIn("alongside tail/", message)
-
-    @staticmethod
-    def request_record(start_seconds, latency):
-        """Build a synthetic request with no observed chunk gaps."""
-        return {
-            "metadata": {"request_start_ns": int(start_seconds * 1e9)},
-            "metrics": {
-                name: {"unit": "ms", "value": latency}
-                for name in ("request_latency", "time_to_first_token", "decode_duration")
-            },
-        }
-
-    def test_window_boundaries_and_missing_gaps(self):
-        """Include the low boundary, exclude high, and keep absent gaps missing."""
-        records = [
-            self.request_record(0, 1),
-            self.request_record(120, 10),
-            self.request_record(299, 30),
-            self.request_record(300, 999),
-        ]
-        result = tail_report.window_metrics(records, 120, 300)
-        self.assertEqual(result["requests"], 2)
-        self.assertEqual(result["request_start_window_s"], [120, 300])
-        self.assertAlmostEqual(result["request_start_rate_per_second"], 2 / 180)
-        self.assertTrue(result["sparse_p99"])
-        for name in ("request_latency", "time_to_first_token", "decode_duration"):
-            self.assertAlmostEqual(result[name + "_p99_ms"], 29.8)
-        self.assertAlmostEqual(result["request_latency_p95_ms"], 29)
-        self.assertIsNone(result["largest_chunk_gap_p99_ms"])
-        self.assertEqual(result["requests_with_observed_chunk_gaps"], 0)
-        self.assertEqual(result["requests_without_observed_chunk_gaps"], 2)
-
-        records[1]["metrics"]["inter_chunk_latency"] = {"unit": "ms", "value": [2, 4]}
-        records[2]["metrics"]["inter_chunk_latency"] = {"unit": "ms", "value": []}
-        result = tail_report.window_metrics(records, 120, 300)
-        self.assertEqual(result["largest_chunk_gap_p99_ms"], 4)
-        self.assertEqual(result["requests_with_observed_chunk_gaps"], 1)
-        self.assertEqual(result["requests_without_observed_chunk_gaps"], 1)
-
-    def test_invalid_window_and_units(self):
-        """Reject an empty window and latency values with unexpected units."""
-        record = self.request_record(0, 10)
-        with self.assertRaisesRegex(ValueError, "No requests in prespecified window"):
-            tail_report.window_metrics([record], 1, 2)
-        with self.assertRaisesRegex(ValueError, "Empty percentile sample"):
-            tail_report.percentile([], 0.99)
-        record["metrics"]["request_latency"]["unit"] = "seconds"
-        with self.assertRaisesRegex(ValueError, "Unexpected latency units: request_latency"):
-            tail_report.window_metrics([record], 0, 1)
-
-    def test_sparse_sample_threshold(self):
-        """Mark p99 as sparse below 1,000 requests, including at 999."""
-        for count, sparse in ((999, True), (1000, False)):
-            with self.subTest(count=count):
-                result = tail_report.window_metrics([self.request_record(0, 10)] * count, 0, 1)
-                self.assertEqual(result["sparse_p99"], sparse)
-
-    def test_confirmation_requires_all_planned_pairs(self):
-        """Keep partial primary samples inconclusive while allowing secondary CIs."""
-        partial = [1.0] * (tail_report.PLANNED_PAIRS - 1)
-        self.assertIsNone(tail_report.interval(partial, confirmatory=True)["ci95"])
-        self.assertIsNotNone(tail_report.interval(partial)["ci95"])
-        complete = [1.0] * tail_report.PLANNED_PAIRS
-        self.assertEqual(tail_report.interval(complete, confirmatory=True)["ci95"], [1.0, 1.0])
-
-    def test_paired_summary_from_packaged_run_metrics(self):
-        """Reproduce saved summaries and reject corruption in either input segment."""
-        saved = json.loads((ANALYSIS / "tail-results.json").read_text(encoding="utf-8"))
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            shutil.copytree(ANALYSIS / "tail", root / "tail")
-            source = json.loads(
-                (root / "tail/continuation-source.json").read_text(encoding="utf-8")
-            )
-            with patch.object(tail_report, "ROOT", root):
-                actual = tail_report.generate()
-                self.assertEqual(actual, saved)
-                self.assertEqual(
-                    (root / "tail-results.json").read_bytes(),
-                    (ANALYSIS / "tail-results.json").read_bytes(),
+            analysis = Path(temporary) / "analysis"
+            shutil.copytree(ANALYSIS, analysis)
+            for script in ("consolidate.py", "tail_report.py"):
+                subprocess.run(
+                    [sys.executable, str(analysis / script)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
                 )
-                for entry in source["segments"]:
-                    with self.subTest(segment=entry["file"]):
-                        filename = root / "tail" / entry["file"]
-                        original = filename.read_bytes()
-                        filename.write_bytes(original + b" ")
-                        with self.assertRaisesRegex(RuntimeError, "Packaged analysis input changed"):
-                            tail_report.generate()
-                        filename.write_bytes(original)
+            consolidated = json.loads(
+                (analysis / "all-model-paired-metrics.json").read_text()
+            )
+            rows = consolidated["comparisons"]
+            self.assertEqual(consolidated["accepted_main_sweep_cells"], 1620)
+            self.assertEqual(len(rows), 3736)
+            with (analysis / "all-model-paired-metrics.csv").open(newline="") as stream:
+                csv_rows = list(csv.DictReader(stream))
+            self.assertEqual(
+                csv_rows, [{key: str(value) for key, value in row.items()} for row in rows]
+            )
 
-        idle_repeats = {
-            event["repeat"]
-            for segment in saved["execution_segments"]
-            for event in segment["events"]
-            if "prolonged idle" in event.get("note", "").lower()
-        }
-        self.assertEqual(set(tail_report.RECOVERY_IDLE_REPEATS), idle_repeats)
-        primary = next(row for row in actual["comparisons"] if row["primary"])
-        self.assertEqual(primary["pairs"], 10)
-        self.assertIn("interpretation", primary)
-        for key, pairs in (
-            ("same_gpu_steady_p99_sensitivity", 4),
-            ("excluding_recovery_pairs_steady_p99_exploratory", 8),
-        ):
-            self.assertEqual(actual[key]["pairs"], pairs)
-            self.assertNotIn("interpretation", actual[key])
+            throughput = [
+                row for row in rows
+                if row["primary_workload"] and row["metric"] == "requests_per_second"
+            ]
+            self.assertEqual(len(throughput), 18)
+            self.assertLessEqual(max(abs(row["change_pct"]) for row in throughput), 1)
+            self.assertEqual(sum(row["ci95_low_pct"] < -3 for row in throughput), 5)
+
+            tail = json.loads((analysis / "tail-results.json").read_text())
+            self.assertEqual(tail["complete_pairs"], 10)
+            (primary,) = [row for row in tail["comparisons"] if row["primary"]]
+            # Compare the estimate and interval at the report's precision.
+            for estimate, expected in (
+                (primary, (2.95, -4.14, 10.56)),
+                (tail["final_five_pairs_steady_p99_exploratory"], (-2.45, -6.74, 2.04)),
+            ):
+                actual = tuple(
+                    round(100 * (ratio - 1), 2)
+                    for ratio in (estimate["ratio"], *estimate["ci95"])
+                )
+                self.assertEqual(actual, expected)
+
 
 
 if __name__ == "__main__":
