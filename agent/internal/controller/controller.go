@@ -177,7 +177,11 @@ type restoreArtifact struct {
 }
 
 type restoreTarget struct {
-	SnapshotName        string
+	SnapshotName string
+	// ContentUID is the UID of the content that took the checkpoint. It names
+	// the artifact in the snapshot store, in the node cache and in the
+	// checkpoint manifest. Imported content did not take the checkpoint, so
+	// for it this UID comes from the artifact handle.
 	ContentUID          string
 	SourceContainerName string
 }
@@ -930,8 +934,10 @@ func validatePodSnapshotContentForRestore(content *snapshotv1alpha1.PodSnapshotC
 // restores into. When the Pod carries no container map, the destination is the
 // captured container, which the PodSnapshot's spec names. That spec is set at
 // creation and immutable, so this works while the snapshot is still being
-// taken. It checks nothing else: the restore itself still runs the full
-// preflight, including the bound PodSnapshotContent.
+// taken. A PodSnapshot with no source pod names no container, so the bound
+// PodSnapshotContent is read for it. It checks nothing else: the restore
+// itself still runs the full preflight, including the bound
+// PodSnapshotContent.
 func (w *NodeController) RestoreDestinations(ctx context.Context, pod *corev1.Pod) ([]string, error) {
 	if _, declared := pod.Annotations[podcontract.RestoreFromGroupAnnotation]; declared {
 		if w.podGroups == nil {
@@ -949,10 +955,7 @@ func (w *NodeController) RestoreDestinations(ctx context.Context, pod *corev1.Po
 		if err != nil {
 			return nil, err
 		}
-		if snapshot.Spec.Source.PodRef == nil {
-			return nil, fmt.Errorf("PodSnapshot %s/%s has no source.podRef", snapshot.Namespace, snapshot.Name)
-		}
-		if source, err = singleTargetContainer(snapshot.Spec.Source.PodRef.Containers); err != nil {
+		if source, err = w.snapshotCapturedContainer(ctx, snapshot); err != nil {
 			return nil, err
 		}
 	}
@@ -967,13 +970,34 @@ func (w *NodeController) RestoreDestinations(ctx context.Context, pod *corev1.Po
 	return destinations, nil
 }
 
+// snapshotCapturedContainer returns the name of the container that the
+// checkpoint of a PodSnapshot holds. A PodSnapshot that took the checkpoint
+// names it in its spec. One that refers to a SharedSnapshot has no source pod,
+// so the name comes from the PodSnapshotContent it is bound to.
+func (w *NodeController) snapshotCapturedContainer(ctx context.Context, snapshot *snapshotv1alpha1.PodSnapshot) (string, error) {
+	if ref := snapshot.Spec.Source.PodRef; ref != nil {
+		return singleTargetContainer(ref.Containers)
+	}
+	key := client.ObjectKeyFromObject(snapshot)
+	contentName := strings.TrimSpace(ptr.Deref(snapshot.Status.BoundPodSnapshotContentName, ""))
+	if contentName == "" {
+		return "", fmt.Errorf("PodSnapshot %s has no source pod and is not bound to a PodSnapshotContent yet", key.String())
+	}
+	content := &snapshotv1alpha1.PodSnapshotContent{}
+	if err := w.client.Get(ctx, client.ObjectKey{Name: contentName}, content); err != nil {
+		return "", fmt.Errorf("get PodSnapshotContent %s of PodSnapshot %s: %w", contentName, key.String(), err)
+	}
+	return capturedContainer(content)
+}
+
 // validateRestoreTarget resolves the captured source and validates every
 // requested destination against the restore Pod.
 func validateRestoreTarget(pod *corev1.Pod, snapshot *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) (*restoreTarget, []podcontract.ContainerMapping, error) {
-	if content.Spec.Source == nil {
-		return nil, nil, fmt.Errorf("PodSnapshotContent %s has no source", content.Name)
+	containerName, err := capturedContainer(content)
+	if err != nil {
+		return nil, nil, err
 	}
-	containerName, err := singleTargetContainer(content.Spec.Source.PodRef.Containers)
+	artifactUID, err := restoreArtifactUID(content)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -988,7 +1012,7 @@ func validateRestoreTarget(pod *corev1.Pod, snapshot *snapshotv1alpha1.PodSnapsh
 	}); err != nil {
 		return nil, nil, err
 	}
-	return &restoreTarget{SnapshotName: snapshot.Name, ContentUID: string(content.UID), SourceContainerName: containerName}, mappings, nil
+	return &restoreTarget{SnapshotName: snapshot.Name, ContentUID: artifactUID, SourceContainerName: containerName}, mappings, nil
 }
 
 // restoreSourceMessage names the source a restore reads, for the Pod event.
