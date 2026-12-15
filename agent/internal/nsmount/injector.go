@@ -64,8 +64,8 @@ const (
 // libcuinterpose, which loads into the workload and cannot be wrapped at all.
 //
 // The bundled loader reads the placeholder's /etc/ld.so.preload, like any
-// loader, so a placeholder that preloads a library built for an older glibc
-// can still break the binaries started through it.
+// loader, so a placeholder that preloads a library needing a glibc newer than
+// the bundle's can still break the binaries started through it.
 const (
 	// BundleLibDir holds the non-glibc shared-library closure for LoaderCommand.
 	BundleLibDir = "lib"
