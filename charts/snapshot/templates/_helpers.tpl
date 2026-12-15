@@ -176,6 +176,21 @@ explicitly null, as helm upgrade --reuse-values leaves it.
 {{- end }}
 
 {{/*
+The lowering snapshot.stagingSizeLimit just did, as a sentence, or empty when
+the configured value is the one that renders. Both numbers are named so a
+staging volume smaller than the configured cap explains itself wherever it is
+seen: the DaemonSet annotation in the cluster, and the release notes after an
+upgrade. See docs/operate/configure-storage.md#how-the-cap-is-chosen.
+*/}}
+{{- define "snapshot.stagingSizeLimitLowered" -}}
+{{- $configured := ((.Values.pageBroker).staging | default dict).sizeLimit | default "56Gi" -}}
+{{- $rendered := include "snapshot.stagingSizeLimit" . -}}
+{{- if ne (toString $configured) (toString $rendered) -}}
+pageBroker.staging.sizeLimit {{ $configured }} was lowered to {{ $rendered }} bytes. The staging volume and the container that writes it share one memory budget, so the chart keeps the cap below the smaller memory limit (daemonset.resources.limits.memory {{ ((.Values.daemonset).resources).limits.memory | default "unset" }}, pageBroker.resources.limits.memory {{ ((.Values.pageBroker).resources).limits.memory | default "unset" }}), less 8Gi of headroom, or an eighth of a smaller limit. Raise both limits to leave at least 8Gi above {{ $configured }} to keep it. See docs/operate/configure-storage.md#how-the-cap-is-chosen.
+{{- end -}}
+{{- end }}
+
+{{/*
 Fail fast on unsupported runtime.type values. Called once from daemonset.yaml.
 */}}
 {{- define "snapshot.validateRuntime" -}}

@@ -92,3 +92,27 @@ tests:
       - equal:
           path: spec.template.spec.volumes[?(@.name=="pagebroker")].emptyDir.sizeLimit
           value: "64Q"
+
+  # The configured value is gone from the rendered byte count, so a lowered cap
+  # names both numbers where they survive: the DaemonSet in the cluster, and the
+  # release notes. Nothing is rejected; see SNEP-394.
+  - it: says on the DaemonSet which value it lowered and to what
+    set:
+      pageBroker.staging.sizeLimit: 200Gi
+    asserts:
+      - matchRegex:
+          path: metadata.annotations["nvidia.com/snapshot-staging-size-limit-lowered"]
+          pattern: ^pageBroker\.staging\.sizeLimit 200Gi was lowered to 60129542144 bytes\..*above 200Gi to keep it\.
+
+  - it: says nothing on the DaemonSet when the configured cap renders
+    set:
+      pageBroker.staging.sizeLimit: 200Gi
+      daemonset.resources.limits.memory: 224Gi
+    asserts:
+      - notExists:
+          path: metadata.annotations["nvidia.com/snapshot-staging-size-limit-lowered"]
+
+  - it: says nothing on the DaemonSet at the defaults
+    asserts:
+      - notExists:
+          path: metadata.annotations["nvidia.com/snapshot-staging-size-limit-lowered"]
