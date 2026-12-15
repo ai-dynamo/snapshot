@@ -326,13 +326,14 @@ func (c *nodeCacheAgent) prepareCacheFill(ctx context.Context, now time.Time) bo
 	if err != nil {
 		return false
 	}
+	if deniedAttempt {
+		// A size refusal can clear as soon as another copy is removed.
+		// Recheck permissions before charging the next attempt.
+		delete(c.probes, granted.ContentUID)
+	}
 	if free == 0 {
 		c.queueFailure(*granted, row, errCacheSizeLimit, true)
 		return true
-	}
-	if deniedAttempt {
-		// Reinspect the next attempt even when this result has not expired.
-		delete(c.probes, granted.ContentUID)
 	}
 	started := cachePending(*granted, row)
 	fill := &cacheFill{cacheUID: c.identity, snapshot: *granted.DeepCopy(), previous: cacheCloneRow(row), started: started, transactionID: uuid.NewString(), freeBytes: free, invalid: probe.err != nil}
