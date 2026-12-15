@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-package controller
+package nodecache
 
 import (
 	"context"
@@ -13,19 +13,19 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-type cacheFillRequest struct {
-	transactionID, contentUID string
-	binding                   *snapshotv1alpha1.CheckpointStorageBinding
-	publications              []snapshotv1alpha1.PublishedContainerArtifact
-	freeBytes                 uint64
-	lifetime                  time.Duration
+type FillRequest struct {
+	TransactionID, ContentUID string
+	Binding                   *snapshotv1alpha1.CheckpointStorageBinding
+	Publications              []snapshotv1alpha1.PublishedContainerArtifact
+	FreeBytes                 uint64
+	Lifetime                  time.Duration
 }
 
 // The integration adapter maps B's typed wire failures to these agent-owned
 // classifications. Unclassified backend errors are never copied into status.
-type cacheBroker interface {
+type Broker interface {
 	Clean(context.Context, string) error
-	Stage(context.Context, cacheFillRequest) (uint64, error)
+	Stage(context.Context, FillRequest) (uint64, error)
 	Commit(context.Context, string) error
 	Abort(context.Context, string) error
 }
@@ -61,7 +61,7 @@ type cacheWorkResult struct {
 	err, cause           error
 }
 
-func (c *nodeCacheAgent) startFill(ctx context.Context, fill *cacheFill) {
+func (c *Controller) startFill(ctx context.Context, fill *cacheFill) {
 	fillCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
 	fill.cancel = cancel
 	fill.stop = ctx
@@ -91,15 +91,15 @@ func (c *nodeCacheAgent) startFill(ctx context.Context, fill *cacheFill) {
 	}()
 }
 
-func (c *nodeCacheAgent) runFill(ctx context.Context, f *cacheFill) cacheWorkResult {
+func (c *Controller) runFill(ctx context.Context, f *cacheFill) cacheWorkResult {
 	result := cacheWorkResult{}
 	request, err := c.fillRequest(ctx, f)
 	if f.invalid && !errors.Is(err, errCacheWithdrawn) {
 		err = errCacheInvalidCopy
 	}
 	if err == nil {
-		request.lifetime = f.deadline.Sub(c.clock.Now())
-		if request.lifetime <= 0 {
+		request.Lifetime = f.deadline.Sub(c.clock.Now())
+		if request.Lifetime <= 0 {
 			err = context.DeadlineExceeded
 		} else {
 			result.size, err = c.broker.Stage(ctx, request)
@@ -177,8 +177,8 @@ func (c *nodeCacheAgent) runFill(ctx context.Context, f *cacheFill) cacheWorkRes
 	return result
 }
 
-func (c *nodeCacheAgent) fillRequest(ctx context.Context, f *cacheFill) (cacheFillRequest, error) {
-	request := cacheFillRequest{transactionID: f.transactionID, contentUID: f.snapshot.ContentUID, freeBytes: f.freeBytes}
+func (c *Controller) fillRequest(ctx context.Context, f *cacheFill) (FillRequest, error) {
+	request := FillRequest{TransactionID: f.transactionID, ContentUID: f.snapshot.ContentUID, FreeBytes: f.freeBytes}
 	content := &snapshotv1alpha1.PodSnapshotContent{}
 	readCtx, cancel := context.WithTimeout(ctx, min(cacheReadTimeout, max(time.Nanosecond, f.deadline.Sub(c.clock.Now()))))
 	defer cancel()
@@ -214,13 +214,13 @@ func (c *nodeCacheAgent) fillRequest(ctx context.Context, f *cacheFill) (cacheFi
 			return request, errCacheUnavailable
 		}
 		delete(publications, container)
-		request.publications = append(request.publications, p)
+		request.Publications = append(request.Publications, p)
 	}
 	if len(publications) > 0 {
 		return request, errCacheUnavailable
 	}
 	f.expectedContainers = append([]string(nil), content.Spec.Source.PodRef.Containers...)
-	request.binding = content.Spec.Storage.DeepCopy()
+	request.Binding = content.Spec.Storage.DeepCopy()
 	return request, nil
 }
 
@@ -233,7 +233,7 @@ func cacheSafeFailure(err error) error {
 	return errCacheUnavailable
 }
 
-func (c *nodeCacheAgent) acceptWork(ctx context.Context, r cacheWorkResult) {
+func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 	switch r.kind {
 	case cacheWorkClean:
 		c.cleaning = false

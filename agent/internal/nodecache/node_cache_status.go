@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-package controller
+package nodecache
 
 import (
 	"context"
@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/ai-dynamo/snapshot/agent/internal/events"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
@@ -40,12 +42,6 @@ func cacheRow(obj *snapshotv1alpha1.SnapshotNodeCache, uid string) *snapshotv1al
 	}
 	return nil
 }
-func cacheCloneRow(row *snapshotv1alpha1.NodeCacheSnapshotStatus) *snapshotv1alpha1.NodeCacheSnapshotStatus {
-	if row == nil {
-		return nil
-	}
-	return row.DeepCopy()
-}
 func cachePending(s snapshotv1alpha1.NodeCacheSnapshot, previous *snapshotv1alpha1.NodeCacheSnapshotStatus) *snapshotv1alpha1.NodeCacheSnapshotStatus {
 	row := &snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: s.ContentUID, Namespace: s.Namespace, Name: s.Name, State: snapshotv1alpha1.NodeCacheCopyPending}
 	if previous != nil {
@@ -66,8 +62,8 @@ func cacheRetryAt(row *snapshotv1alpha1.NodeCacheSnapshotStatus) time.Time {
 
 // Display aliases do not define a transition's predecessor.
 func cacheRowsEqual(a, b *snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
-	a = cacheCloneRow(a)
-	b = cacheCloneRow(b)
+	a = a.DeepCopy()
+	b = b.DeepCopy()
 	if a != nil {
 		a.Namespace = ""
 		a.Name = ""
@@ -153,7 +149,7 @@ func cacheClearSizeLimits(obj *snapshotv1alpha1.SnapshotNodeCache) {
 	obj.Status.Snapshots = rows
 }
 
-func (c *nodeCacheAgent) persistChange(ctx context.Context, change *cacheStatusChange) (done, accepted bool) {
+func (c *Controller) persistChange(ctx context.Context, change *cacheStatusChange) (done, accepted bool) {
 	for range 3 {
 		live, err := c.readStatusObject(ctx)
 		if err != nil {
@@ -222,7 +218,7 @@ func (c *nodeCacheAgent) persistChange(ctx context.Context, change *cacheStatusC
 	return false, false
 }
 
-func (c *nodeCacheAgent) liveObject(ctx context.Context) (*snapshotv1alpha1.SnapshotNodeCache, error) {
+func (c *Controller) liveObject(ctx context.Context) (*snapshotv1alpha1.SnapshotNodeCache, error) {
 	readCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
 	defer cancel()
 	live := &snapshotv1alpha1.SnapshotNodeCache{}
@@ -230,7 +226,7 @@ func (c *nodeCacheAgent) liveObject(ctx context.Context) (*snapshotv1alpha1.Snap
 	return live, err
 }
 
-func (c *nodeCacheAgent) refreshStatus(ctx context.Context) error {
+func (c *Controller) refreshStatus(ctx context.Context) error {
 	live, err := c.readStatusObject(ctx)
 	if err != nil {
 		return err
@@ -281,7 +277,7 @@ func (c *nodeCacheAgent) refreshStatus(ctx context.Context) error {
 	return nil
 }
 
-func (c *nodeCacheAgent) queueFailure(s snapshotv1alpha1.NodeCacheSnapshot, before *snapshotv1alpha1.NodeCacheSnapshotStatus, cause error, sizeLimit bool) {
+func (c *Controller) queueFailure(s snapshotv1alpha1.NodeCacheSnapshot, before *snapshotv1alpha1.NodeCacheSnapshotStatus, cause error, sizeLimit bool) {
 	after := cachePending(s, before)
 	after.Message = cacheBoundMessage(cause.Error())
 	if sizeLimit {
@@ -297,7 +293,7 @@ func (c *nodeCacheAgent) queueFailure(s snapshotv1alpha1.NodeCacheSnapshot, befo
 			after.Reason = snapshotv1alpha1.NodeCacheCopyRetriesExhausted
 		}
 	}
-	c.changes[s.ContentUID] = &cacheStatusChange{cacheUID: c.identity, uid: s.ContentUID, before: cacheCloneRow(before), after: after, event: "CopyFailed"}
+	c.changes[s.ContentUID] = &cacheStatusChange{cacheUID: c.identity, uid: s.ContentUID, before: before.DeepCopy(), after: after, event: "CopyFailed"}
 	c.nextRead = c.clock.Now()
 }
 
@@ -323,7 +319,7 @@ func cacheBoundMessage(message string) string {
 	return marker
 }
 
-func (c *nodeCacheAgent) emitCacheEvent(ctx context.Context, obj *snapshotv1alpha1.SnapshotNodeCache, change *cacheStatusChange) {
+func (c *Controller) emitCacheEvent(ctx context.Context, obj *snapshotv1alpha1.SnapshotNodeCache, change *cacheStatusChange) {
 	if c.events == nil {
 		return
 	}
@@ -343,14 +339,10 @@ func (c *nodeCacheAgent) emitCacheEvent(ctx context.Context, obj *snapshotv1alph
 			message = fmt.Sprintf("Snapshot %s/%s, content %s: size refused after %d failed attempts; no attempt consumed", row.Namespace, row.Name, row.ContentUID, row.Attempts)
 		}
 	}
-	now := c.clock.Now()
-	event := &corev1.Event{ObjectMeta: metav1.ObjectMeta{GenerateName: c.node + "-", Namespace: metav1.NamespaceDefault},
+	event := corev1.Event{ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault},
 		InvolvedObject: corev1.ObjectReference{APIVersion: snapshotv1alpha1.GroupVersion.String(), Kind: "SnapshotNodeCache", Name: obj.Name, UID: obj.UID},
-		Type:           eventType, Reason: change.event, Message: truncateEventMessage(message), Source: corev1.EventSource{Component: snapshotEventComponent}, Count: 1,
-		FirstTimestamp: metav1.NewTime(now), LastTimestamp: metav1.NewTime(now), EventTime: metav1.NewMicroTime(now), Action: change.event, ReportingController: snapshotEventComponent, ReportingInstance: truncateUTF8(c.node, eventReportingInstanceLengthLimit)}
-	writeCtx, cancel := context.WithTimeout(ctx, eventWriteTimeout)
-	defer cancel()
-	if _, err := c.events.CoreV1().Events(metav1.NamespaceDefault).Create(writeCtx, event, metav1.CreateOptions{}); err != nil {
+		Type:           eventType, Reason: change.event, Message: message, ReportingController: events.Component, ReportingInstance: c.node}
+	if err := events.Emit(ctx, c.events, c.clock.Now(), event); err != nil {
 		log.FromContext(ctx).Error(err, "Failed to report node cache transition", "reason", change.event)
 	}
 }
@@ -358,7 +350,7 @@ func (c *nodeCacheAgent) emitCacheEvent(ctx context.Context, obj *snapshotv1alph
 // Keep one bounded status I/O slot. Cancellation cannot interrupt a broken
 // client or filesystem-backed transport; such a call keeps its slot until it
 // returns, while the owner can still enforce contact loss and cancellation.
-func (c *nodeCacheAgent) statusCall(ctx context.Context, call func() (*snapshotv1alpha1.SnapshotNodeCache, error)) (*snapshotv1alpha1.SnapshotNodeCache, error) {
+func (c *Controller) statusCall(ctx context.Context, call func() (*snapshotv1alpha1.SnapshotNodeCache, error)) (*snapshotv1alpha1.SnapshotNodeCache, error) {
 	select {
 	case c.statusSlot <- struct{}{}:
 	default:
@@ -389,10 +381,10 @@ func (c *nodeCacheAgent) statusCall(ctx context.Context, call func() (*snapshotv
 		return nil, context.DeadlineExceeded
 	}
 }
-func (c *nodeCacheAgent) readStatusObject(ctx context.Context) (*snapshotv1alpha1.SnapshotNodeCache, error) {
+func (c *Controller) readStatusObject(ctx context.Context) (*snapshotv1alpha1.SnapshotNodeCache, error) {
 	return c.statusCall(ctx, func() (*snapshotv1alpha1.SnapshotNodeCache, error) { return c.liveObject(ctx) })
 }
-func (c *nodeCacheAgent) patchStatus(ctx context.Context, obj, before *snapshotv1alpha1.SnapshotNodeCache) (*snapshotv1alpha1.SnapshotNodeCache, error) {
+func (c *Controller) patchStatus(ctx context.Context, obj, before *snapshotv1alpha1.SnapshotNodeCache) (*snapshotv1alpha1.SnapshotNodeCache, error) {
 	copy := obj.DeepCopy()
 	return c.statusCall(ctx, func() (*snapshotv1alpha1.SnapshotNodeCache, error) {
 		err := c.client.Status().Patch(ctx, copy, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))

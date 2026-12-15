@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-package controller
+package nodecache
 
 import (
 	"context"
@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy/testutil"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
@@ -69,19 +71,19 @@ func TestCacheInspectionFailureDoesNotStarveGrantedUID(t *testing.T) {
 				require.NoError(t, os.MkdirAll(filepath.Dir(root), 0o700))
 				require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "missing"), root))
 			} else {
-				writeNodeCacheCopy(t, h.controller.basePath, "bad", "bad")
+				testutil.WriteNodeCacheCopy(t, h.controller.basePath, "bad", "bad", "main")
 				other := content.DeepCopy()
 				other.Name = "bad"
 				other.UID = "bad"
 				other.ResourceVersion = ""
 				require.NoError(t, h.client.Create(context.Background(), other))
 			}
-			staged := make(chan cacheFillRequest, 1)
-			h.broker.stage = func(_ context.Context, r cacheFillRequest) (uint64, error) { staged <- r; return 10, nil }
+			staged := make(chan FillRequest, 1)
+			h.broker.stage = func(_ context.Context, r FillRequest) (uint64, error) { staged <- r; return 10, nil }
 			h.start()
 			select {
 			case request := <-staged:
-				assert.Equal(t, "content-uid", request.contentUID)
+				assert.Equal(t, "content-uid", request.ContentUID)
 			case <-runaway:
 				t.Fatal("inspection loop starved the granted copy with frozen time")
 			case <-time.After(10 * time.Second):
@@ -125,12 +127,12 @@ func TestCacheDecimalQuantityProvidesExactAllowance(t *testing.T) {
 					return err
 				}})
 				h.controller.maxSize = resource.MustParse(limit)
-				staged := make(chan cacheFillRequest, 1)
-				h.broker.stage = func(_ context.Context, r cacheFillRequest) (uint64, error) { staged <- r; return 10, nil }
+				staged := make(chan FillRequest, 1)
+				h.broker.stage = func(_ context.Context, r FillRequest) (uint64, error) { staged <- r; return 10, nil }
 				h.start()
 				select {
 				case request := <-staged:
-					assert.Equal(t, uint64(1610612736-used), request.freeBytes)
+					assert.Equal(t, uint64(1610612736-used), request.FreeBytes)
 				case <-refused:
 					t.Fatal("exact decimal bytes were rejected as SizeLimit")
 				case <-time.After(10 * time.Second):
@@ -221,8 +223,8 @@ func TestCacheAttemptDeadlineStartsAfterStatusWrite(t *testing.T) {
 				},
 			})
 			h.controller.attemptTimeout = 10 * time.Second
-			requests := make(chan cacheFillRequest, 1)
-			h.broker.stage = func(_ context.Context, r cacheFillRequest) (uint64, error) { requests <- r; return 10, nil }
+			requests := make(chan FillRequest, 1)
+			h.broker.stage = func(_ context.Context, r FillRequest) (uint64, error) { requests <- r; return 10, nil }
 			h.start()
 			select {
 			case request := <-requests:
@@ -230,7 +232,7 @@ func TestCacheAttemptDeadlineStartsAfterStatusWrite(t *testing.T) {
 				if delayAt == "content GET" {
 					want = 7 * time.Second
 				}
-				assert.Equal(t, want, request.lifetime)
+				assert.Equal(t, want, request.Lifetime)
 			case <-time.After(10 * time.Second):
 				t.Fatal("Stage did not run")
 			}
@@ -327,7 +329,7 @@ func TestCacheInvalidByteAccountingDoesNotRefuseCapacity(t *testing.T) {
 func TestCacheInterruptedCauseIsPreserved(t *testing.T) {
 	obj, content := cacheFixture(true)
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	h.broker.stage = func(context.Context, cacheFillRequest) (uint64, error) {
+	h.broker.stage = func(context.Context, FillRequest) (uint64, error) {
 		return 0, fmt.Errorf("peer stopped: %w", errCacheInterrupted)
 	}
 	h.start()
@@ -354,7 +356,7 @@ func TestCacheSafeCausesAndEventFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			obj, content := cacheFixture(true)
 			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-			h.broker.stage = func(context.Context, cacheFillRequest) (uint64, error) { return 0, tc.cause }
+			h.broker.stage = func(context.Context, FillRequest) (uint64, error) { return 0, tc.cause }
 			h.start()
 			h.call("abort")
 			failed := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
@@ -402,7 +404,7 @@ func restartCacheHarness(t *testing.T, old *cacheHarness) *cacheHarness {
 func TestCacheRetriesUseFailureTimesAtBothBoundaries(t *testing.T) {
 	obj, content := cacheFixture(true)
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	h.broker.stage = func(context.Context, cacheFillRequest) (uint64, error) { return 0, errCacheDiskFull }
+	h.broker.stage = func(context.Context, FillRequest) (uint64, error) { return 0, errCacheDiskFull }
 	h.start()
 	for attempt := int32(1); attempt <= 3; attempt++ {
 		h.call("stage")
@@ -487,7 +489,7 @@ func TestCacheEventWriteFailureDoesNotReplayTransfer(t *testing.T) {
 		failedEvent <- action.(clienttesting.CreateAction).GetObject().(*corev1.Event).DeepCopy()
 		return true, nil, errors.New("event API failed")
 	})
-	h.broker.stage = func(context.Context, cacheFillRequest) (uint64, error) { return 0, errCacheDiskFull }
+	h.broker.stage = func(context.Context, FillRequest) (uint64, error) { return 0, errCacheDiskFull }
 	h.start()
 	h.call("abort")
 	select {
@@ -539,7 +541,7 @@ func TestCacheSlowInspectionsDoNotStarveGrantedUID(t *testing.T) {
 	var release sync.Once
 	defer release.Do(func() { close(grantSet) })
 	runaway := make(chan struct{}, 1)
-	staged := make(chan cacheFillRequest, 1)
+	staged := make(chan FillRequest, 1)
 	var allow atomic.Bool
 	var count atomic.Int32
 	var h *cacheHarness
@@ -568,9 +570,9 @@ func TestCacheSlowInspectionsDoNotStarveGrantedUID(t *testing.T) {
 		other.UID = ktypes.UID(uid)
 		other.ResourceVersion = ""
 		require.NoError(t, h.client.Create(context.Background(), other))
-		writeNodeCacheCopy(t, h.controller.basePath, uid, uid)
+		testutil.WriteNodeCacheCopy(t, h.controller.basePath, uid, uid, "main")
 	}
-	h.broker.stage = func(_ context.Context, r cacheFillRequest) (uint64, error) {
+	h.broker.stage = func(_ context.Context, r FillRequest) (uint64, error) {
 		allow.Store(true)
 		staged <- r
 		return 10, nil
@@ -587,7 +589,7 @@ func TestCacheSlowInspectionsDoNotStarveGrantedUID(t *testing.T) {
 	release.Do(func() { close(grantSet) })
 	select {
 	case r := <-staged:
-		assert.Equal(t, "content-uid", r.contentUID)
+		assert.Equal(t, "content-uid", r.ContentUID)
 	case <-runaway:
 		t.Fatal("slow inspection retries starved the grant")
 	case <-time.After(10 * time.Second):
@@ -615,7 +617,7 @@ func addPublicationWitness(t *testing.T, h *cacheHarness) {
 	content.Name = "publication-witness"
 	content.UID = "publication-witness"
 	require.NoError(t, h.client.Create(context.Background(), content))
-	writeNodeCacheCopy(t, h.controller.basePath, "publication-witness", "")
+	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "publication-witness", "", "main")
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
 		o.Spec.Snapshots = append(o.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: "witness", ContentName: "publication-witness", ContentUID: "publication-witness", Policies: []string{"policy"}})
 	})
@@ -662,8 +664,8 @@ func unreadableCachePublication(t *testing.T, kind string, deleteSource bool) (*
 	}
 	started := &snapshotv1alpha1.SnapshotNodeCache{}
 	require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, started))
-	before := cacheCloneRow(cacheRow(started, "content-uid"))
-	main := writeNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid")
+	before := cacheRow(started, "content-uid").DeepCopy()
+	main := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	second, err := nsmount.ResolveArtifactPath(h.controller.basePath, "content-uid", "second")
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(second, 0o700))
@@ -769,7 +771,7 @@ func TestCacheLostFailurePatchReplyKeepsEvent(t *testing.T) {
 					},
 				})
 				h.clock.SetTime(time.Date(2026, 12, 15, 10, 0, 0, nanos, time.UTC))
-				h.broker.stage = func(context.Context, cacheFillRequest) (uint64, error) { return 0, errCacheDiskFull }
+				h.broker.stage = func(context.Context, FillRequest) (uint64, error) { return 0, errCacheDiskFull }
 				h.start()
 				select {
 				case <-applied:
@@ -816,7 +818,7 @@ func addNamedInspectionWitness(t *testing.T, h *cacheHarness, name string) {
 	content.Name = name
 	content.UID = ktypes.UID(name)
 	require.NoError(t, h.client.Create(context.Background(), content))
-	writeNodeCacheCopy(t, h.controller.basePath, name, "")
+	testutil.WriteNodeCacheCopy(t, h.controller.basePath, name, "", "main")
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
 		o.Spec.Snapshots = append(o.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: name, ContentName: name, ContentUID: name, Policies: []string{"policy"}})
 	})
@@ -846,7 +848,7 @@ func TestCacheGrantWaitsForItsOwnConclusiveInspection(t *testing.T) {
 		}
 		return cl.Get(ctx, key, result, opts...)
 	}})
-	writeNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid")
+	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	h.start()
 	select {
 	case <-first:
@@ -892,7 +894,7 @@ func TestCacheStaleGrantProbeRechecksPlacedCopy(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("first negative probe did not settle")
 	}
-	writeNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid")
+	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	h.tick(time.Minute)
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
 		o.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
@@ -914,16 +916,16 @@ func TestCacheCommitAllowanceIncludesConcurrentAdoption(t *testing.T) {
 	otherContent.UID = "adopted"
 	otherContent.ResourceVersion = ""
 	require.NoError(t, h.client.Create(context.Background(), otherContent))
-	writeNodeCacheCopy(t, h.controller.basePath, "adopted", "adopted")
+	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "adopted", "adopted", "main")
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
 	defer once.Do(func() { close(release) })
-	h.broker.stage = func(ctx context.Context, r cacheFillRequest) (uint64, error) {
+	h.broker.stage = func(ctx context.Context, r FillRequest) (uint64, error) {
 		close(entered)
 		select {
 		case <-release:
-			return r.freeBytes, nil
+			return r.FreeBytes, nil
 		case <-ctx.Done():
 			return 0, ctx.Err()
 		}
@@ -961,7 +963,7 @@ func TestCacheInspectionDistinguishesVanishedRootFromMissingChild(t *testing.T) 
 		}
 		return cl.Get(ctx, key, result, opts...)
 	}})
-	writeNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid")
+	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	h.start()
 	h.call("stage")
 	h.call("commit")
@@ -974,7 +976,7 @@ func denyCacheInspection(t *testing.T, h *cacheHarness, kind string) func() {
 	if os.Geteuid() == 0 {
 		t.Skip("requires an unprivileged user to deny filesystem reads")
 	}
-	path := writeNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid")
+	path := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	manifest := filepath.Join(path, "manifest.yaml")
 	denied := manifest
 	if kind == "container" {
@@ -1207,7 +1209,7 @@ func TestCacheAPIPermissionDenialDoesNotSpendAttempt(t *testing.T) {
 		}
 		return cl.Get(ctx, key, result, opts...)
 	}})
-	writeNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid")
+	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	h.start()
 	waitCachePermissionInspection(t, h, witness, "api-denied")
 	stored := &snapshotv1alpha1.SnapshotNodeCache{}

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-package controller
+package nodecache
 
 import (
 	"context"
@@ -9,13 +9,10 @@ import (
 	"io/fs"
 	"math"
 	"os"
-	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
-	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
-	"github.com/ai-dynamo/snapshot/agent/internal/types"
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
 	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -42,7 +39,7 @@ type cacheProbe struct {
 	cancel   context.CancelFunc
 }
 
-func (c *nodeCacheAgent) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, expected []string) cacheProbeResult {
+func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, expected []string) cacheProbeResult {
 	result := cacheProbeResult{at: c.clock.Now()}
 	root, err := artifact.ResolveContentRoot(c.basePath, s.ContentUID)
 	if err != nil {
@@ -51,7 +48,7 @@ func (c *nodeCacheAgent) inspectCopy(ctx context.Context, s snapshotv1alpha1.Nod
 	}
 	// Check lexical ancestors before interpreting absence. A dangling root or
 	// ancestor symlink is an invalid target, not an empty destination.
-	result.absent, result.err = cacheDirectoryAbsent(root)
+	result.absent, result.err = localcopy.DirectoryAbsent(root)
 	result.permissionDenied = errors.Is(result.err, os.ErrPermission)
 	if result.absent || result.err != nil {
 		return result
@@ -82,17 +79,8 @@ func (c *nodeCacheAgent) inspectCopy(ctx context.Context, s snapshotv1alpha1.Nod
 			return result
 		}
 		seen[container] = true
-		path, err := nsmount.ResolveArtifact(c.basePath, s.ContentUID, container)
-		if err != nil {
+		if _, err := localcopy.Read(c.basePath, s.ContentUID, container); err != nil {
 			return cacheInspectionFailure(root, result, err)
-		}
-		manifest, err := types.ReadManifest(path)
-		if err != nil {
-			return cacheInspectionFailure(root, result, err)
-		}
-		if manifest.Artifact.ContentUID != s.ContentUID || manifest.Artifact.ContainerName != container {
-			result.err = errCacheInvalidCopy
-			return result
 		}
 	}
 	directory, err := os.OpenRoot(root)
@@ -140,7 +128,7 @@ func (c *nodeCacheAgent) inspectCopy(ctx context.Context, s snapshotv1alpha1.Nod
 // this root when a child disappears so a vanished publication is not misread.
 func cacheInspectionFailure(root string, result cacheProbeResult, err error) cacheProbeResult {
 	if errors.Is(err, os.ErrNotExist) {
-		absent, rootErr := cacheDirectoryAbsent(root)
+		absent, rootErr := localcopy.DirectoryAbsent(root)
 		if rootErr == nil && absent {
 			result.absent = true
 			result.err = nil
@@ -171,35 +159,16 @@ func cacheInspectionFailure(root string, result cacheProbeResult, err error) cac
 	return result
 }
 
-// cacheDirectoryAbsent rejects a link at any component, including a dangling
-// link. Callers construct this absolute path through the artifact layout API.
-func cacheDirectoryAbsent(path string) (bool, error) {
-	current := string(filepath.Separator)
-	for _, part := range strings.Split(strings.TrimPrefix(path, current), string(filepath.Separator)) {
-		current = filepath.Join(current, part)
-		info, err := os.Lstat(current)
-		if errors.Is(err, os.ErrNotExist) {
-			return true, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return false, errCacheInvalidCopy
-		}
-	}
-	return false, nil
-}
 func cacheProbeInconclusive(result cacheProbeResult) bool {
 	return result.err != nil && !errors.Is(result.err, errCacheInvalidCopy)
 }
-func (c *nodeCacheAgent) startProbe(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, row *snapshotv1alpha1.NodeCacheSnapshotStatus, attempt bool) {
-	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *s.DeepCopy(), before: cacheCloneRow(row), attempt: attempt})
+func (c *Controller) startProbe(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, row *snapshotv1alpha1.NodeCacheSnapshotStatus, attempt bool) {
+	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *s.DeepCopy(), before: row.DeepCopy(), attempt: attempt})
 }
-func (c *nodeCacheAgent) startRecoveryProbe(ctx context.Context, recovery *cacheWorkResult) {
-	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *recovery.fill.snapshot.DeepCopy(), before: cacheCloneRow(recovery.fill.started), recovery: recovery, expected: append([]string(nil), recovery.fill.expectedContainers...)})
+func (c *Controller) startRecoveryProbe(ctx context.Context, recovery *cacheWorkResult) {
+	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *recovery.fill.snapshot.DeepCopy(), before: recovery.fill.started.DeepCopy(), recovery: recovery, expected: append([]string(nil), recovery.fill.expectedContainers...)})
 }
-func (c *nodeCacheAgent) launchProbe(ctx context.Context, p *cacheProbe) {
+func (c *Controller) launchProbe(ctx context.Context, p *cacheProbe) {
 	probeCtx, cancel := context.WithCancel(ctx)
 	p.cancel = cancel
 	c.probe = p
@@ -211,7 +180,7 @@ func (c *nodeCacheAgent) launchProbe(ctx context.Context, p *cacheProbe) {
 		}
 	}()
 }
-func (c *nodeCacheAgent) queueReady(s snapshotv1alpha1.NodeCacheSnapshot, before *snapshotv1alpha1.NodeCacheSnapshotStatus, size uint64, filled bool) {
+func (c *Controller) queueReady(s snapshotv1alpha1.NodeCacheSnapshot, before *snapshotv1alpha1.NodeCacheSnapshotStatus, size uint64, filled bool) {
 	row := cachePending(s, nil)
 	row.State = snapshotv1alpha1.NodeCacheCopyReady
 	row.Size = resource.NewQuantity(int64(size), resource.BinarySI)
@@ -219,7 +188,7 @@ func (c *nodeCacheAgent) queueReady(s snapshotv1alpha1.NodeCacheSnapshot, before
 	if filled {
 		event = "CopyReady"
 	}
-	change := &cacheStatusChange{cacheUID: c.identity, uid: s.ContentUID, before: cacheCloneRow(before), after: row, event: event}
+	change := &cacheStatusChange{cacheUID: c.identity, uid: s.ContentUID, before: before.DeepCopy(), after: row, event: event}
 	if !filled {
 		change.selectedContentName = s.ContentName
 	}

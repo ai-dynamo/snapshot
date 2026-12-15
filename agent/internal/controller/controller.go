@@ -19,6 +19,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/events"
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
+
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -223,7 +226,7 @@ const (
 	controlVolumeOnDiskReason          = "ControlVolumeOnDisk"
 	restoreStatusFieldManager          = "snapshot-agent-restore"
 	restorePodFinalizer                = "snapshot/restore-protection"
-	snapshotEventComponent             = "snapshot"
+	snapshotEventComponent             = events.Component
 	restoreSafetyRequeueInterval       = 30 * time.Second
 
 	// snapshotContentResyncInterval re-drives every PodSnapshotContent work order so a
@@ -823,38 +826,19 @@ func (w *NodeController) resolveRestoreArtifact(
 // resolveNodeCacheArtifact looks for a copy in the node cache. It never fails
 // a restore: an absent or unusable copy is reported as a miss.
 func (w *NodeController) resolveNodeCacheArtifact(podKey string, target *restoreTarget) (*restoreArtifact, string) {
-	basePath := w.nodeCacheBasePath
-	if basePath == "" {
-		return nil, ""
-	}
-	path, err := nsmount.ResolveArtifact(basePath, target.ContentUID, target.SourceContainerName)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, "this node holds no copy"
-		}
-		w.log.Error(err, "Unable to inspect node cache copy; restoring from the snapshot store", "pod", podKey)
-		return nil, "the copy on this node could not be read"
-	}
-	manifest, err := types.ReadManifest(path)
-	if err != nil {
-		w.log.Error(err, "Node cache copy has no readable manifest; restoring from the snapshot store", "pod", podKey, "artifact_path", path)
-		return nil, "the copy on this node has no readable manifest"
-	}
-	if manifest.Artifact.ContentUID != target.ContentUID || manifest.Artifact.ContainerName != target.SourceContainerName {
-		w.log.Info("Node cache copy belongs to another checkpoint; restoring from the snapshot store",
-			"pod", podKey, "artifact_path", path,
-			"manifest_content_uid", manifest.Artifact.ContentUID, "manifest_container", manifest.Artifact.ContainerName)
-		return nil, "the copy on this node belongs to another checkpoint"
+	copy, miss := localcopy.ForRestore(w.log, podKey, w.nodeCacheBasePath, target.ContentUID, target.SourceContainerName)
+	if copy == nil {
+		return nil, miss
 	}
 	return &restoreArtifact{
 		SnapshotName:        target.SnapshotName,
 		ContentUID:          target.ContentUID,
 		SourceContainerName: target.SourceContainerName,
-		Path:                path,
+		Path:                copy.Path,
 		NodeCache:           true,
 		BasePath:            w.nodeCacheBasePath,
 		RestoreMode:         restoreModeDirect,
-		Manifest:            manifest,
+		Manifest:            copy.Manifest,
 	}, ""
 }
 

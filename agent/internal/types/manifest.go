@@ -83,6 +83,11 @@ type ArtifactManifest struct {
 	ContainerName string `yaml:"containerName"`
 }
 
+// Matches reports whether the manifest names the requested artifact.
+func (a ArtifactManifest) Matches(contentUID, containerName string) bool {
+	return a.ContentUID == contentUID && a.ContainerName == containerName
+}
+
 func NewCheckpointManifest(
 	contentUID string,
 	containerName string,

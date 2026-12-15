@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-package controller
+package nodecache
 
 import (
 	"context"
@@ -16,6 +16,9 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy/testutil"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
@@ -42,14 +45,14 @@ import (
 type fakeCacheCall struct {
 	operation, id, uid string
 	at                 time.Time
-	request            cacheFillRequest
+	request            FillRequest
 }
 type fakeCacheBroker struct {
 	now     func() time.Time
 	mu      sync.Mutex
 	history []fakeCacheCall
 	calls   chan fakeCacheCall
-	stage   func(context.Context, cacheFillRequest) (uint64, error)
+	stage   func(context.Context, FillRequest) (uint64, error)
 	commit  func(context.Context, string) error
 	clean   func(context.Context) error
 	abort   func(context.Context) error
@@ -77,8 +80,8 @@ func (b *fakeCacheBroker) Clean(ctx context.Context, id string) error {
 	}
 	return nil
 }
-func (b *fakeCacheBroker) Stage(ctx context.Context, r cacheFillRequest) (uint64, error) {
-	b.record(fakeCacheCall{operation: "stage", id: r.transactionID, uid: r.contentUID, request: r})
+func (b *fakeCacheBroker) Stage(ctx context.Context, r FillRequest) (uint64, error) {
+	b.record(fakeCacheCall{operation: "stage", id: r.TransactionID, uid: r.ContentUID, request: r})
 	if b.stage != nil {
 		return b.stage(ctx, r)
 	}
@@ -106,7 +109,7 @@ type cacheHarness struct {
 	queryContext context.Context
 	events       chan *corev1.Event
 	t            *testing.T
-	controller   *nodeCacheAgent
+	controller   *Controller
 	client       client.Client
 	dynamic      *dynamicfake.FakeDynamicClient
 	broker       *fakeCacheBroker
@@ -189,7 +192,7 @@ func newCacheHarness(t *testing.T, obj *snapshotv1alpha1.SnapshotNodeCache, cont
 		h.events <- event.DeepCopy()
 		return false, nil, nil
 	})
-	h.controller = newNodeCacheAgent("node-a", t.TempDir(), resource.MustParse("1Mi"), 2*time.Hour, h.clock, h.client, h.dynamic, eventClient, h.broker)
+	h.controller = New(Config{NodeName: "node-a", BasePath: t.TempDir(), MaxSize: resource.MustParse("1Mi"), AttemptTimeout: 2 * time.Hour}, h.clock, h.client, h.dynamic, eventClient, h.broker)
 	return h
 }
 func (h *cacheHarness) start() {
@@ -199,7 +202,7 @@ func (h *cacheHarness) start() {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	h.cancel = cancel
-	go func() { h.done <- h.controller.run(ctx) }()
+	go func() { h.done <- h.controller.Run(ctx) }()
 	h.t.Cleanup(h.stop)
 }
 func (h *cacheHarness) stop() {
@@ -293,11 +296,11 @@ func TestNodeCacheFillDurableStartAndPublication(t *testing.T) {
 	h.call("clean")
 	request := h.call("stage")
 	assert.Equal(t, "content-uid", request.uid)
-	assert.Equal(t, uint64(1<<20), request.request.freeBytes)
-	assert.Equal(t, content.Spec.Storage, request.request.binding)
-	assert.Equal(t, content.Status.Storage.Artifacts, request.request.publications)
-	assert.Positive(t, request.request.lifetime)
-	assert.LessOrEqual(t, request.request.lifetime, 2*time.Hour)
+	assert.Equal(t, uint64(1<<20), request.request.FreeBytes)
+	assert.Equal(t, content.Spec.Storage, request.request.Binding)
+	assert.Equal(t, content.Status.Storage.Artifacts, request.request.Publications)
+	assert.Positive(t, request.request.Lifetime)
+	assert.LessOrEqual(t, request.request.Lifetime, 2*time.Hour)
 	commit := h.call("commit")
 	assert.Equal(t, request.id, commit.id)
 	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
@@ -348,7 +351,7 @@ func TestNodeCacheAdoptionOverLimitAndUnsafeTrees(t *testing.T) {
 			if kind == "wrong UID" {
 				uid = "different"
 			}
-			path := writeNodeCacheCopy(t, h.controller.basePath, "content-uid", uid)
+			path := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", uid, "main")
 			require.NoError(t, os.WriteFile(filepath.Join(path, "payload"), []byte("payload"), 0o600))
 			if kind == "symlink" {
 				require.NoError(t, os.Symlink(t.TempDir(), filepath.Join(path, "unsafe")))
@@ -376,7 +379,7 @@ func TestNodeCacheRetryDeadlinesAndRestart(t *testing.T) {
 	row.LastFailureTime = &failureTime
 	obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	h.broker.stage = func(context.Context, cacheFillRequest) (uint64, error) {
+	h.broker.stage = func(context.Context, FillRequest) (uint64, error) {
 		return 0, errors.New("https://secret.invalid?credential=do-not-publish")
 	}
 	h.start()
@@ -397,7 +400,7 @@ func TestNodeCacheWithdrawalAbortsWithoutCharging(t *testing.T) {
 	obj, content := cacheFixture(true)
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 	cancelled := make(chan struct{})
-	h.broker.stage = func(ctx context.Context, _ cacheFillRequest) (uint64, error) {
+	h.broker.stage = func(ctx context.Context, _ FillRequest) (uint64, error) {
 		<-ctx.Done()
 		close(cancelled)
 		return 0, ctx.Err()
@@ -497,7 +500,7 @@ func TestNodeCacheRejectsUnpublishedContent(t *testing.T) {
 			h.start()
 			if kind == "multiple containers" {
 				request := h.call("stage")
-				assert.Equal(t, content.Status.Storage.Artifacts, request.request.publications)
+				assert.Equal(t, content.Status.Storage.Artifacts, request.request.Publications)
 				h.call("commit")
 				h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 				assert.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
@@ -523,7 +526,7 @@ func TestNodeCacheRestartInterruptedAttempt(t *testing.T) {
 			obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
 			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 			if complete {
-				writeNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid")
+				testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 			}
 			h.start()
 			h.call("clean")
@@ -600,7 +603,7 @@ func TestNodeCacheDeadlineCountsButWithdrawalDoesNot(t *testing.T) {
 	obj, content := cacheFixture(true)
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 	h.controller.attemptTimeout = time.Minute
-	h.broker.stage = func(ctx context.Context, _ cacheFillRequest) (uint64, error) { <-ctx.Done(); return 0, ctx.Err() }
+	h.broker.stage = func(ctx context.Context, _ FillRequest) (uint64, error) { <-ctx.Done(); return 0, ctx.Err() }
 	h.start()
 	h.call("stage")
 	h.tick(time.Minute)
@@ -617,7 +620,7 @@ func TestNodeCacheSizeRefusalDoesNotSpendAttempt(t *testing.T) {
 		t.Run(resource.NewQuantity(int64(size), resource.DecimalSI).String(), func(t *testing.T) {
 			obj, content := cacheFixture(true)
 			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-			h.broker.stage = func(context.Context, cacheFillRequest) (uint64, error) { return size, nil }
+			h.broker.stage = func(context.Context, FillRequest) (uint64, error) { return size, nil }
 			h.start()
 			h.call("stage")
 			if size == 1<<20 {
@@ -668,7 +671,7 @@ func TestNodeCacheAliasChangeDoesNotCancelFill(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
 	defer once.Do(func() { close(release) })
-	h.broker.stage = func(ctx context.Context, _ cacheFillRequest) (uint64, error) {
+	h.broker.stage = func(ctx context.Context, _ FillRequest) (uint64, error) {
 		select {
 		case <-release:
 			return 10, nil
@@ -706,7 +709,7 @@ func TestNodeCacheContactLossCancelsHangingRead(t *testing.T) {
 		return cl.Get(ctx, key, obj, opts...)
 	}})
 	stageCancelled := make(chan struct{})
-	h.broker.stage = func(ctx context.Context, _ cacheFillRequest) (uint64, error) {
+	h.broker.stage = func(ctx context.Context, _ FillRequest) (uint64, error) {
 		<-ctx.Done()
 		close(stageCancelled)
 		return 0, ctx.Err()
@@ -751,7 +754,7 @@ func TestNodeCacheFailedFinalReadDoesNotChargeAttempt(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
 	defer once.Do(func() { close(release) })
-	h.broker.stage = func(context.Context, cacheFillRequest) (uint64, error) { refuse.Store(true); return 10, nil }
+	h.broker.stage = func(context.Context, FillRequest) (uint64, error) { refuse.Store(true); return 10, nil }
 	h.broker.abort = func(ctx context.Context) error {
 		select {
 		case <-release:
@@ -775,12 +778,12 @@ func TestNodeCacheFillHonorsEarlierCallerDeadlineWithoutRounding(t *testing.T) {
 	parent, cancel := context.WithDeadline(context.Background(), h.clock.Now().Add(500*time.Millisecond))
 	defer cancel()
 	h.parent = parent
-	requests := make(chan cacheFillRequest, 1)
-	h.broker.stage = func(_ context.Context, request cacheFillRequest) (uint64, error) { requests <- request; return 10, nil }
+	requests := make(chan FillRequest, 1)
+	h.broker.stage = func(_ context.Context, request FillRequest) (uint64, error) { requests <- request; return 10, nil }
 	h.start()
 	select {
 	case request := <-requests:
-		assert.Equal(t, 500*time.Millisecond, request.lifetime)
+		assert.Equal(t, 500*time.Millisecond, request.Lifetime)
 	case <-time.After(10 * time.Second):
 		t.Fatal("Stage did not receive the caller's remaining lifetime")
 	}
@@ -810,7 +813,7 @@ func TestNodeCacheConflictAdoptsWithoutDownloadEvent(t *testing.T) {
 			return err
 		},
 	})
-	h.broker.stage = func(context.Context, cacheFillRequest) (uint64, error) {
+	h.broker.stage = func(context.Context, FillRequest) (uint64, error) {
 		path, err := nsmount.ResolveArtifactPath(h.controller.basePath, "content-uid", "main")
 		if err != nil {
 			return 0, err
@@ -835,5 +838,51 @@ func TestNodeCacheConflictAdoptsWithoutDownloadEvent(t *testing.T) {
 	case event := <-h.events:
 		t.Fatalf("adoption emitted %s", event.Reason)
 	default:
+	}
+}
+
+func TestCacheEnqueueUsesNodeKey(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		object any
+		want   bool
+	}{
+		{"node", &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}}, true},
+		{"tombstone", cache.DeletedFinalStateUnknown{Key: "node-a"}, true},
+		{"other node", &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}}, false},
+		{"other tombstone", cache.DeletedFinalStateUnknown{Key: "node-b"}, false},
+		{"invalid", "node-a", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := New(Config{NodeName: "node-a", MaxSize: resource.MustParse("1Mi")}, nil, nil, nil, nil, nil)
+			c.enqueue(tc.object)
+			select {
+			case <-c.wake:
+				assert.True(t, tc.want)
+			default:
+				assert.False(t, tc.want)
+			}
+		})
+	}
+}
+
+func TestCacheEventUsesStatusIdentity(t *testing.T) {
+	obj, content := cacheFixture(true)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	h.start()
+	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	select {
+	case event := <-h.events:
+		assert.Equal(t, "CopyReady", event.Reason)
+		assert.Equal(t, "Normal", event.Type)
+		assert.Equal(t, "default", event.Namespace)
+		assert.Equal(t, corev1.ObjectReference{APIVersion: "nvidia.com/v1alpha1", Kind: "SnapshotNodeCache", Name: obj.Name, UID: obj.UID}, event.InvolvedObject)
+		assert.Equal(t, metav1.NewTime(h.clock.Now()), event.FirstTimestamp)
+		assert.Equal(t, metav1.NewTime(h.clock.Now()), event.LastTimestamp)
+		assert.Equal(t, metav1.NewMicroTime(h.clock.Now()), event.EventTime)
+		assert.Equal(t, "snapshot", event.ReportingController)
+		assert.Equal(t, "node-a", event.ReportingInstance)
+	case <-time.After(10 * time.Second):
+		t.Fatal("confirmed Ready event did not arrive")
 	}
 }

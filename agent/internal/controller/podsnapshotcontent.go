@@ -982,7 +982,7 @@ func artifactPresent(destination, contentUID, containerName string) (bool, error
 	if err != nil {
 		return false, artifactLookupError(err)
 	}
-	return manifest.Artifact.ContentUID == contentUID && manifest.Artifact.ContainerName == containerName, nil
+	return manifest.Artifact.Matches(contentUID, containerName), nil
 }
 
 // artifactLookupError keeps an error from the file system, such as a read that a network file

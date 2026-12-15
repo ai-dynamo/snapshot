@@ -1,17 +1,18 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-package controller
+package nodecache
 
 import (
 	"context"
 	"errors"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
+
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/google/uuid"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -33,9 +34,9 @@ const (
 	cacheProbeRetryInterval = 5 * time.Second
 )
 
-// nodeCacheAgent is separate from NodeController. Construction starts no work;
+// Controller manages this node's cache copies. Construction starts no work;
 // production startup and the real broker adapter belong to the integration PR.
-type nodeCacheAgent struct {
+type Controller struct {
 	statusSlot         chan struct{}
 	unresolved         *cacheWorkResult
 	node, basePath     string
@@ -45,7 +46,7 @@ type nodeCacheAgent struct {
 	client             client.Client
 	dynamic            dynamic.Interface
 	events             kubernetes.Interface
-	broker             cacheBroker
+	broker             Broker
 	wake               chan struct{}
 	results            chan cacheWorkResult
 	reads              chan cacheReadResult
@@ -63,31 +64,35 @@ type nodeCacheAgent struct {
 	changes            map[string]*cacheStatusChange
 }
 
-func newNodeCacheAgent(node, basePath string, maxSize resource.Quantity, attemptTimeout time.Duration, clk clock.WithTicker, live client.Client, dyn dynamic.Interface, events kubernetes.Interface, broker cacheBroker) *nodeCacheAgent {
-	return &nodeCacheAgent{node: node, basePath: basePath, maxSize: maxSize.DeepCopy(), attemptTimeout: attemptTimeout, clock: clk, client: live, dynamic: dyn, events: events, broker: broker,
+type Config struct {
+	NodeName, BasePath string
+	MaxSize            resource.Quantity
+	AttemptTimeout     time.Duration
+}
+
+// New constructs an idle controller. Run owns its workers and shutdown.
+func New(cfg Config, clk clock.WithTicker, live client.Client, dynamicClient dynamic.Interface, eventClient kubernetes.Interface, broker Broker) *Controller {
+	return &Controller{node: cfg.NodeName, basePath: cfg.BasePath, maxSize: cfg.MaxSize.DeepCopy(), attemptTimeout: cfg.AttemptTimeout, clock: clk, client: live, dynamic: dynamicClient, events: eventClient, broker: broker,
 		statusSlot: make(chan struct{}, 1), wake: make(chan struct{}, 1), results: make(chan cacheWorkResult, 4), reads: make(chan cacheReadResult, 1), probes: make(map[string]cacheProbeResult), changes: make(map[string]*cacheStatusChange)}
 }
 
-func (c *nodeCacheAgent) notify() {
+func (c *Controller) notify() {
 	select {
 	case c.wake <- struct{}{}:
 	default:
 	}
 }
 
-func (c *nodeCacheAgent) enqueue(obj any) {
-	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
-		obj = tombstone.Obj
-	}
-	accessor, err := meta.Accessor(obj)
-	if err == nil && accessor.GetName() == c.node {
+func (c *Controller) enqueue(obj any) {
+	key, err := cache.DeletionHandlingMetaNamespaceKeyFunc(obj)
+	if err == nil && key == c.node {
 		c.notify()
 	}
 }
 
-// run has one owner of mutable controller state. There is at most one live GET,
+// Run has one owner of mutable controller state. There is at most one live GET,
 // one disk probe and one fill/cleanup worker, including when a syscall is stuck.
-func (c *nodeCacheAgent) run(ctx context.Context) error {
+func (c *Controller) Run(ctx context.Context) error {
 	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(c.dynamic, 0, metav1.NamespaceAll, func(opts *metav1.ListOptions) {
 		opts.FieldSelector = fields.OneTermEqualSelector("metadata.name", c.node).String()
 	})
@@ -157,7 +162,7 @@ type cacheReadResult struct {
 	at     time.Time
 }
 
-func (c *nodeCacheAgent) startRead(ctx context.Context) {
+func (c *Controller) startRead(ctx context.Context) {
 	c.reading = true
 	timeout := cacheReadTimeout
 	if c.fill != nil {
@@ -175,7 +180,7 @@ func (c *nodeCacheAgent) startRead(ctx context.Context) {
 	}()
 }
 
-func (c *nodeCacheAgent) acceptRead(ctx context.Context, r cacheReadResult) {
+func (c *Controller) acceptRead(ctx context.Context, r cacheReadResult) {
 	now := c.clock.Now()
 	c.nextRead = now.Add(cacheRetryInterval)
 	if r.err != nil {
@@ -206,7 +211,7 @@ func (c *nodeCacheAgent) acceptRead(ctx context.Context, r cacheReadResult) {
 	c.reconcile(ctx)
 }
 
-func (c *nodeCacheAgent) resetObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
+func (c *Controller) resetObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
 	if c.fill != nil {
 		c.fill.cancel(errCacheWithdrawn)
 	}
@@ -223,7 +228,7 @@ func (c *nodeCacheAgent) resetObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
 	c.unresolved = nil
 }
 
-func (c *nodeCacheAgent) reconcile(ctx context.Context) {
+func (c *Controller) reconcile(ctx context.Context) {
 	obj := c.object
 	if obj == nil {
 		return
@@ -267,7 +272,7 @@ func (c *nodeCacheAgent) reconcile(ctx context.Context) {
 
 // prepareCacheFill gives publication recovery and an eligible grant priority
 // over optional inspection retries. It never admits a second transfer.
-func (c *nodeCacheAgent) prepareCacheFill(ctx context.Context, now time.Time) bool {
+func (c *Controller) prepareCacheFill(ctx context.Context, now time.Time) bool {
 	if c.unresolved != nil {
 		if c.probe == nil && !now.Before(c.unresolved.inspection.retryAt) {
 			c.startRecoveryProbe(ctx, c.unresolved)
@@ -336,15 +341,15 @@ func (c *nodeCacheAgent) prepareCacheFill(ctx context.Context, now time.Time) bo
 		return true
 	}
 	started := cachePending(*granted, row)
-	fill := &cacheFill{cacheUID: c.identity, snapshot: *granted.DeepCopy(), previous: cacheCloneRow(row), started: started, transactionID: uuid.NewString(), freeBytes: free, invalid: probe.err != nil}
-	c.changes[granted.ContentUID] = &cacheStatusChange{cacheUID: c.identity, uid: granted.ContentUID, before: cacheCloneRow(row), after: started, start: fill}
+	fill := &cacheFill{cacheUID: c.identity, snapshot: *granted.DeepCopy(), previous: row.DeepCopy(), started: started, transactionID: uuid.NewString(), freeBytes: free, invalid: probe.err != nil}
+	c.changes[granted.ContentUID] = &cacheStatusChange{cacheUID: c.identity, uid: granted.ContentUID, before: row.DeepCopy(), after: started, start: fill}
 	c.nextRead = now
 	return true
 }
 
 // First inspections precede optional retries. Due retries use the oldest
 // eligibility time, with content UID as a stable tie-breaker.
-func (c *nodeCacheAgent) inspectSelectedCopy(ctx context.Context, now time.Time) {
+func (c *Controller) inspectSelectedCopy(ctx context.Context, now time.Time) {
 	if c.probe != nil {
 		return
 	}
@@ -413,13 +418,13 @@ var (
 	errCacheDiskFull    = errors.New("not enough local disk space")
 	errCacheStorageRead = errors.New("snapshot storage read failed")
 	errCacheAccounting  = errors.New("node cache byte accounting is invalid")
-	errCacheInvalidCopy = errors.New("existing local copy is unusable")
+	errCacheInvalidCopy = localcopy.ErrInvalidCopy
 	errCacheLegacy      = errors.New("remote fill requires published artifacts")
 )
 
 // Reachable broker results are settled during bounded shutdown. A blocked disk
 // operation may outlive this method; its slot is never reused in this process.
-func (c *nodeCacheAgent) drainShutdown(ctx context.Context) {
+func (c *Controller) drainShutdown(ctx context.Context) {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cacheReadTimeout)
 	defer cancel()
 	for c.fill != nil {
