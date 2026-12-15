@@ -319,7 +319,7 @@ func (d destination) publishRelease(ctx context.Context, owned ownedDestination,
 }
 
 // writeContainerResult writes a restore result in the container's own
-// RestoreSentinelDirPath, where its restore proxy and startup gate read it.
+// SentinelDirPath, where its restore proxy and startup gate read it.
 func (d destination) writeContainerResult(ctx context.Context, id, name string, data []byte) error {
 	hostPID, _, err := d.host.runtime.ResolveContainer(ctx, id)
 	if err != nil {

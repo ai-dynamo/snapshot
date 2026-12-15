@@ -24,7 +24,7 @@ func main() {
 	signal.Notify(signals, restoreproxy.ForwardedSignals...)
 
 	os.Exit(restoreproxy.Run(restoreproxy.Config{
-		SentinelDir: podcontract.RestoreSentinelDirPath,
+		SentinelDir: podcontract.SentinelDirPath,
 		Args:        os.Args[1:],
 		ProcRoot:    "/proc",
 		Signals:     signals,

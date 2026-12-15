@@ -448,12 +448,19 @@ workload and the node agent share.
 
 Sentinel files inside the volume:
 
-| File                  | Written by | Meaning                                                                                     |
-|-----------------------|------------|---------------------------------------------------------------------------------------------|
-| `ready-for-snapshot`  | Workload   | The model is loaded and it is safe to checkpoint. The source readiness probe gates on this. |
-| `restore-complete`    | Node agent | The restore finished and the workload may resume.                                           |
-| `refresh-environment` | Node agent | [Refreshing the Environment](workload-contract.md#refreshing-the-environment).              |
-| `cuda-checkpoint-job` | Node agent | The persisted CUDA checkpoint job file.                                                     |
+| File                  | Written by | Meaning                                                                        |
+|-----------------------|------------|--------------------------------------------------------------------------------|
+| `restore-complete`    | Node agent | The restore finished and the workload may resume.                              |
+| `refresh-environment` | Node agent | [Refreshing the Environment](workload-contract.md#refreshing-the-environment). |
+| `cuda-checkpoint-job` | Node agent | The persisted CUDA checkpoint job file.                                        |
+
+The workload writes `ready-for-snapshot` outside the volume, in `/tmp/snapshot`
+in the source container's own filesystem, so a container that starts again finds
+none:
+
+| File                               | Written by | Meaning                                                                                                                                                                                                           |
+|------------------------------------|------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `/tmp/snapshot/ready-for-snapshot` | Workload   | The model is loaded and it is safe to checkpoint. The source readiness probe gates on this. Until v0.7.0, the probe that a `SnapshotJob` adds also accepts the deprecated `/snapshot-control/ready-for-snapshot`. |
 
 A checkpoint always terminates the source process, so there is no
 `snapshot-complete` sentinel. Checkpointing also requires a seccomp profile that

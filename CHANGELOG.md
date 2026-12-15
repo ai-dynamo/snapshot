@@ -310,6 +310,12 @@ commit-level history for each release is on its
   namespace rather than the restore container's (#593), so lookups by PID,
   such as UCX shared-memory endpoints (#802), work after a restore. Only
   checkpoints taken after the upgrade get it; take older ones again.
+- The workload writes `ready-for-snapshot` in `/tmp/snapshot`, in the source
+  container's own filesystem, next to the restore sentinels. A source container
+  that starts again finds no `ready-for-snapshot` from its earlier run. Until
+  v0.7.0, the readiness probe that a `SnapshotJob` adds accepts the file at
+  either path. See
+  [Workload Contract](docs/reference/workload-contract.md#coordinating-with-the-agent).
 
 ### Fixed
 
@@ -378,6 +384,11 @@ commit-level history for each release is on its
   containers no longer run their own command, so nothing needs to stay inert.
   Snapshot never injected it. The `DYN_SNAPSHOT_RESTORE_STANDBY` alias is still
   removed in the next release.
+- `ready-for-snapshot` in the `snapshot-control` volume
+  (`podcontract.LegacyReadyForSnapshotPath`): write
+  `/tmp/snapshot/ready-for-snapshot` (`podcontract.ReadyForSnapshotPath`)
+  instead. The readiness probe that a `SnapshotJob` adds stops accepting the
+  old path in v0.7.0.
 
 ## [0.1.0] - 2026-09-06
 

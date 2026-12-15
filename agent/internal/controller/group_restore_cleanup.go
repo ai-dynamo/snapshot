@@ -61,7 +61,7 @@ func groupDestinationToEnd(pod *corev1.Pod, restore *snapshotv1alpha1.PodGroupRe
 // endRestartedDestination ends a destination container that started after the
 // Pod's group restore ended. Nothing restores it again, and the group startup
 // gate does not expire, so its restore proxy would wait forever. With
-// restore-failed in its RestoreSentinelDirPath, the proxy exits with code 112.
+// restore-failed in its SentinelDirPath, the proxy exits with code 112.
 // The restored container is left alone: restore-complete is written there
 // before the Pod's restore ends.
 func (f destinationFactory) endRestartedDestination(ctx context.Context, pod *corev1.Pod) error {
