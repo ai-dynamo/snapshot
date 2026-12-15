@@ -802,11 +802,13 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 			return nil, err
 		}
 		if len(selected.sockets) > 0 {
-			release, err := installSourceHoldFunc(state.HostCgroupPath, selected.sockets)
+			hold, err := installSourceHoldFunc(state.HostCgroupPath, selected.sockets)
 			if err != nil {
 				return nil, failStep(StepHoldSourceTraffic, err)
 			}
-			defer releaseAfterSourceEnd(log, state.HostCgroupPath, release)
+			log.Info("Holding the source container's connections",
+				"sockets", len(selected.sockets), "crossMember", selected.crossMember)
+			defer releaseAfterSourceEnd(log, state.HostCgroupPath, hold)
 			// The hold takes the place of CRIU's network lock. A member that
 			// holds nothing keeps CRIU's lock for its dump.
 			criu.SkipNetworkLock(criuOpts)

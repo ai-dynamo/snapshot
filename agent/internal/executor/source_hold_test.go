@@ -94,12 +94,12 @@ func stubSourceHold(t *testing.T, steps chan<- string) *sourceHoldStub {
 		return append(slices.Clone(local), sidecar), nil
 	}
 	stub.hold = &fakeHold{onLift: func() { close(stub.lifted) }}
-	installSourceHoldFunc = func(path string, held []tcphold.OwnedSocket) (func(), error) {
+	installSourceHoldFunc = func(path string, held []tcphold.OwnedSocket) (sourceHold, error) {
 		assert.Equal(t, testSourceCgroup, path)
 		assert.ElementsMatch(t, local, held)
 		record("hold")
 		stub.installed.Store(true)
-		return func() { _ = stub.hold.Lift() }, nil
+		return closeLifts{stub.hold}, nil
 	}
 	suspendSelectedFunc = func(ctx context.Context, path string, rootPID int, selected []tcphold.OwnedSocket) error {
 		assert.Equal(t, testSourceCgroup, path)
@@ -115,6 +115,11 @@ func stubSourceHold(t *testing.T, steps chan<- string) *sourceHoldStub {
 	sourceEndedFunc = func(logr.Logger, string) { <-stub.sourceEnds }
 	return stub
 }
+
+// closeLifts reports a close as a lift, as closing a source hold lifts it.
+type closeLifts struct{ *fakeHold }
+
+func (h closeLifts) Close() { _ = h.Lift() }
 
 // assertHeldUntilTheSourceEnds checks that the hold is still in place, lets
 // the source end, and waits for the lift.
@@ -487,4 +492,30 @@ func TestAwaitSourceEnd(t *testing.T) {
 
 	// A cgroup that is gone has no process either.
 	awaitSourceEnd(logr.Discard(), filepath.Join(cgroup, "removed"))
+}
+
+func TestReleaseAfterSourceEndReportsWhatTheHoldDropped(t *testing.T) {
+	original := sourceEndedFunc
+	t.Cleanup(func() { sourceEndedFunc = original })
+	sourceEnds := make(chan struct{})
+	sourceEndedFunc = func(logr.Logger, string) { <-sourceEnds }
+	reports := make(chan string, 1)
+	log := funcr.New(func(prefix, args string) { reports <- args }, funcr.Options{})
+	lifted := make(chan struct{})
+	releaseAfterSourceEnd(log, testSourceCgroup, closeLifts{&fakeHold{onLift: func() { close(lifted) }}})
+
+	select {
+	case <-lifted:
+		t.Fatal("the hold was lifted while the source had not ended")
+	case <-time.After(peerDelay):
+	}
+	close(sourceEnds)
+	select {
+	case report := <-reports:
+		assert.Contains(t, report, `"msg"="Lifted the hold on the source container's connections"`)
+		assert.Contains(t, report, `"dropped_ingress"=3 "dropped_egress"=5`)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lift was not reported")
+	}
+	<-lifted
 }

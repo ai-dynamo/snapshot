@@ -40,8 +40,14 @@ var (
 	sourceEndedFunc               = awaitSourceEnd
 )
 
-// A source hold has one owner, so closing its descriptors releases the hold.
-var installSourceHoldFunc = func(cgroup string, selected []tcphold.OwnedSocket) (func(), error) {
+// sourceHold holds a source's selected connections. It has one owner, so
+// closing it releases the hold.
+type sourceHold interface {
+	Dropped() (ingress, egress uint64, err error)
+	Close()
+}
+
+var installSourceHoldFunc = func(cgroup string, selected []tcphold.OwnedSocket) (sourceHold, error) {
 	tuples := make([]cgrouphold.Connection, 0, len(selected))
 	for _, s := range selected {
 		tuples = append(tuples, cgrouphold.Connection{Local: s.Local, Remote: s.Remote})
@@ -50,12 +56,14 @@ var installSourceHoldFunc = func(cgroup string, selected []tcphold.OwnedSocket) 
 	if err != nil {
 		return nil, err
 	}
-	return hold.Close, nil
+	return hold, nil
 }
 
 type sourceConnections struct {
 	sockets []tcphold.OwnedSocket
-	image   criu.FrozenConnections
+	// crossMember counts the selected connections to other members.
+	crossMember int
+	image       criu.FrozenConnections
 }
 
 // Every rank participates in the exchange, including one whose dump closes TCP.
@@ -113,6 +121,7 @@ func selectSourceConnections(ctx context.Context, g *group.Member, keep bool, cg
 	for _, tuple := range plan.Connections {
 		selected.sockets = append(selected.sockets, ends[tuple])
 	}
+	selected.crossMember = len(plan.Connections)
 	for _, socket := range selected.sockets {
 		selected.image.Selected[socket.Inode] = socket.TCPConnection
 	}
@@ -120,12 +129,22 @@ func selectSourceConnections(ctx context.Context, g *group.Member, keep bool, cg
 }
 
 // CRIU kills a source on success. The agent terminates a started group member
-// on failure. Keep its streams held until either cleanup has finished.
-func releaseAfterSourceEnd(log logr.Logger, cgroup string, release func()) {
+// on failure. Keep its streams held until either cleanup has finished, then
+// report what the hold dropped.
+func releaseAfterSourceEnd(log logr.Logger, cgroup string, hold sourceHold) {
 	ended := sourceEndedFunc
+	installed := time.Now()
 	go func() {
 		ended(log, cgroup)
-		release()
+		// The source has ended, so these are the final counts.
+		ingress, egress, err := hold.Dropped()
+		hold.Close()
+		if err != nil {
+			log.Error(err, "Lifted the hold on the source container's connections without its drop counts", "cgroup", cgroup)
+			return
+		}
+		log.Info("Lifted the hold on the source container's connections", "cgroup", cgroup,
+			"held", time.Since(installed).String(), "dropped_ingress", ingress, "dropped_egress", egress)
 	}()
 }
 
