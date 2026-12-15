@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Temporary until v0.5.0: this file refuses a restore Pod whose probe reads
+// Temporary until v0.7.0: this file refuses a restore Pod whose probe reads
 // restore-complete on the control volume, where agents before v0.4.0 wrote it.
-// In v0.5.0, delete this file and legacy_restore_probe_test.go, and the
+// In v0.7.0, delete this file and legacy_restore_probe_test.go, and the
 // validateNoLegacyRestoreProbe call in validateRestoreDestinations
 // (restore_pod.go).
 

@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Temporary until v0.5.0: this file fails a restore Pod that an agent before
-// v0.4.0 restored, when the Pod cannot continue on this agent. In v0.5.0,
+// Temporary until v0.7.0: this file fails a restore Pod that an agent before
+// v0.4.0 restored, when the Pod cannot continue on this agent. In v0.7.0,
 // delete this file and legacy_restored_pod_test.go, the failLegacyRestoredPod
 // calls in processRestoreQueueItem (controller.go), and the control volume
 // read in recoverCompletedRestore.

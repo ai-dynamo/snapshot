@@ -214,6 +214,7 @@ func TestSetRestoreInProgress(t *testing.T) {
 				test.live(live)
 			}
 			w := makeTestController(t, live)
+			w.runtime = &fakeRuntime{resolveContainerPID: 4242}
 			w.keepRestoreRecord(cached, map[string]string{"main": "first"})
 
 			require.NoError(t, w.setRestoreInProgress(context.Background(), cached))
@@ -228,6 +229,7 @@ func TestSetRestoreInProgress(t *testing.T) {
 func TestSetRestoreInProgressNamesTheRestartedDestinations(t *testing.T) {
 	cached := endedRestorePod("main=first", "second")
 	w := makeTestController(t, cached)
+	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
 
 	require.NoError(t, w.setRestoreInProgress(context.Background(), cached))
 
@@ -243,6 +245,7 @@ func TestSetRestoreInProgressNamesTheRestartedDestinations(t *testing.T) {
 func TestSetRestoreInProgressLogsTheRecordedAndRunningContainers(t *testing.T) {
 	cached := endedRestorePod("main=first", "second")
 	w := makeTestController(t, cached)
+	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
 	var lines []string
 	w.log = funcr.New(func(_, args string) {
 		if strings.Contains(args, `"msg"="Restoring again"`) {
@@ -261,6 +264,7 @@ func TestSetRestoreInProgressLogsTheRecordedAndRunningContainers(t *testing.T) {
 func TestSetRestoreInProgressKeepsTheRecordWhenTheWriteFails(t *testing.T) {
 	cached := endedRestorePod("main=first", "second")
 	w := makeTestController(t, cached)
+	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
 	w.keepRestoreRecord(cached, map[string]string{"main": "first"})
 	w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
 		if action.(clientgotesting.PatchAction).GetSubresource() == "status" {
@@ -280,6 +284,7 @@ func TestSetRestoreInProgressIsFencedOnThePodItRead(t *testing.T) {
 	cached := endedRestorePod("main=first", "second")
 	cached.ResourceVersion = "10"
 	w := makeTestController(t, cached)
+	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
 	w.keepRestoreRecord(cached, map[string]string{"main": "first"})
 	var sent corev1.Pod
 	w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
@@ -684,6 +689,160 @@ func TestARestorePassEndsAContainerWhoseFileCannotBeChecked(t *testing.T) {
 	assert.Equal(t, []string{podcontract.RestoreFailedFile}, *ended)
 	assert.Equal(t, restoreResultFailed, result.state)
 	assert.Contains(t, result.reason, "cannot check for its postRestore file /released/ready")
+}
+
+func TestEarlierRestoreResult(t *testing.T) {
+	results := &containerResults{}
+	results.seed(4242, podcontract.RestoreCompleteFile, "pid=1\n")
+	ended := []string{podcontract.RestoreCompleteFile, podcontract.RestoreFailedFile}
+	tests := []struct {
+		name, recorded, running string
+		results                 []string
+		want                    bool
+	}{
+		{name: "a new container that has a result", recorded: "first", running: "containerd://second", results: ended, want: true},
+		{name: "a result the check does not count", recorded: "first", running: "second", results: []string{podcontract.RestoreFailedFile}},
+		{name: "the container the restore ran in", recorded: "second", running: "containerd://second", results: ended},
+		{name: "a destination the restore did not reach", running: "second", results: ended},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			w := makeTestController(t, restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"}))
+			w.runtime = &fakeRuntime{resolveContainerPID: 4242}
+			w.restoreSentinelExistsFn = results.exists
+
+			reason, skip, err := w.earlierRestoreResult(context.Background(), test.recorded, test.running, test.results...)
+
+			require.NoError(t, err)
+			assert.Equal(t, test.want, skip)
+			if test.want {
+				assert.Contains(t, reason, "already has an earlier restore result in "+podcontract.RestoreSentinelDirPath)
+			}
+		})
+	}
+}
+
+// restartedWithResult is restartedWithFile without the postRestore file. The
+// new containers of withResult already have restore-complete, as a volume at
+// /tmp keeps it from the restored container. The new container of the i-th of
+// containers resolves to host PID 100+i.
+func restartedWithResult(t *testing.T, containers, withResult []string) (*NodeController, *corev1.Pod, *containerResults) {
+	t.Helper()
+	w, pod, _, _ := restartedWithFile(t, containers, nil)
+	results := &containerResults{}
+	pids := map[string]int{}
+	for i, name := range containers {
+		pids[name+"-second"] = 100 + i
+		if slices.Contains(withResult, name) {
+			results.seed(100+i, podcontract.RestoreCompleteFile, "pid=1\n")
+		}
+	}
+	w.runtime = &fakeRuntime{resolveContainerPID: 4242, resolveContainerPIDs: pids}
+	w.writeRestoreSentinelFn = results.write
+	w.restoreSentinelExistsFn = results.exists
+	return w, pod, results
+}
+
+func TestControllerDoesNotRestoreAgainAContainerThatHasAnEarlierRestoreResult(t *testing.T) {
+	for name, withoutProxy := range map[string]bool{"with the restore proxy": false, "without the restore proxy": true} {
+		t.Run(name, func(t *testing.T) {
+			w, pod, results := restartedWithResult(t, []string{"main"}, []string{"main"})
+			w.withoutProxy = withoutProxy
+			restores := 0
+			w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+				restores++
+				return executor.RestoreResult{PlaceholderHostPID: 100, RestoredPID: 1}, nil
+			}
+
+			processQueuedRestorePod(t, w, pod)
+			processQueuedRestorePod(t, w, livePod(t, w, pod))
+
+			assert.Zero(t, restores)
+			assert.Equal(t, []string{"100/" + podcontract.RestoreFailedFile}, results.written)
+			live := livePod(t, w, pod)
+			condition := restoredPodCondition(live)
+			require.NotNil(t, condition)
+			assert.Equal(t, corev1.ConditionFalse, condition.Status)
+			assert.Equal(t, podcontract.RestoreReasonFailed, condition.Reason)
+			assert.Contains(t, condition.Message, "main: not restored again: its new container already has an earlier restore result in "+podcontract.RestoreSentinelDirPath)
+			assert.Equal(t, "main=main-first", live.Annotations[podcontract.RestoreContainerIDsAnnotation])
+			assert.False(t, sawEventReason(w.clientset.(*fake.Clientset), restoreRepeatedReason))
+			assert.Len(t, eventsForReason(w.clientset.(*fake.Clientset), podcontract.RestoreReasonFailed), 1)
+		})
+	}
+}
+
+func TestSetRestoreInProgressWaitsWhenItCannotCheckForAnEarlierResult(t *testing.T) {
+	w, pod, results := restartedWithResult(t, []string{"main"}, nil)
+	w.restoreSentinelExistsFn = func(int, string) (bool, error) { return false, errors.New("the container exited") }
+
+	require.ErrorContains(t, w.setRestoreInProgress(context.Background(), pod), "the container exited")
+
+	assert.Empty(t, results.written)
+	assert.False(t, hasPodStatusApply(w))
+	assert.False(t, sawEventReason(w.clientset.(*fake.Clientset), restoreRepeatedReason))
+}
+
+func TestSetRestoreInProgressWaitsUntilEachContainerNotRestoredAgainHasRestoreFailed(t *testing.T) {
+	w, pod, _ := restartedWithResult(t, []string{"engine-0", "engine-1"}, []string{"engine-0"})
+	w.writeRestoreSentinelFn = func(int, string, []byte) error { return errors.New("the container's filesystem is unavailable") }
+
+	require.ErrorContains(t, w.setRestoreInProgress(context.Background(), pod), "the container's filesystem is unavailable")
+
+	assert.False(t, hasPodStatusApply(w), "the restore pass of engine-1 would take the earlier restore-complete of engine-0 as its own")
+	assert.False(t, sawEventReason(w.clientset.(*fake.Clientset), restoreRepeatedReason))
+}
+
+func TestARestorePassDoesNotTakeTheEarlierResultOfASiblingNotRestoredAgain(t *testing.T) {
+	w, pod, results := restartedWithResult(t, []string{"engine-0", "engine-1"}, []string{"engine-0"})
+	restores := 0
+	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+		restores++
+		return executor.RestoreResult{}, nil
+	}
+	require.NoError(t, w.setRestoreInProgress(context.Background(), pod))
+	live := livePod(t, w, pod)
+	require.Contains(t, restoredPodCondition(live).Message, "container(s) engine-1 started after the restore ended")
+	plan := &restorePlan{artifact: &restoreArtifact{SnapshotName: "snapshot-a"}}
+
+	result := w.restoreDestination(context.Background(), live, plan, "engine-0", "inference/restore-worker", true)
+
+	assert.Zero(t, restores)
+	assert.Equal(t, restoreResultFailed, result.state)
+	assert.Contains(t, result.reason, "already has an earlier restore result in "+podcontract.RestoreSentinelDirPath)
+	assert.Equal(t, "engine-0-first", result.containerID)
+	assert.Equal(t, []string{"100/" + podcontract.RestoreFailedFile}, results.written)
+}
+
+// An agent restart after a restore again wrote restore-complete in the new
+// container, and before it recorded that container, leaves a result that is
+// the restore's own.
+func TestARestoreAgainAnAgentRestartInterruptedRecoversItsResult(t *testing.T) {
+	pod := endedRestorePod("main=first", "second")
+	setRestoredCondition(pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress)
+	snapshot, content := readySnapshotObjects()
+	w := makeTestController(t, pod, snapshot, content)
+	path, err := nsmount.ResolveArtifactPath(w.config.Storage.BasePath, string(content.UID), "main")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(path, 0o700))
+	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
+	results := &containerResults{}
+	results.seed(4242, podcontract.RestoreCompleteFile, "pid=1\n")
+	w.writeRestoreSentinelFn = results.write
+	w.restoreSentinelExistsFn = results.exists
+	restores := 0
+	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+		restores++
+		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 1}, nil
+	}
+
+	processQueuedRestorePod(t, w, pod)
+
+	assert.Zero(t, restores, "CRIU must not run again")
+	assert.Empty(t, results.written)
+	live := livePod(t, w, pod)
+	assert.Equal(t, podcontract.RestoreReasonSucceeded, restoredPodCondition(live).Reason)
+	assert.Equal(t, "main=second", live.Annotations[podcontract.RestoreContainerIDsAnnotation])
 }
 
 // A restore that allows retries counts its attempts against one deadline,

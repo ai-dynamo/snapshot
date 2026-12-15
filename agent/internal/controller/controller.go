@@ -1304,6 +1304,10 @@ func (w *NodeController) restoreDestinationOnce(
 	result.containerID = containerID
 	record, _ := podcontract.RestoreContainerIDsFromAnnotations(pod.Annotations)
 	reason, skip, err := w.notRestoredAgain(ctx, plan.postRestoreAction, record[destination], containerID)
+	if err == nil && !skip {
+		// The agent writes restore-complete here itself before it records the container.
+		reason, skip, err = w.earlierRestoreResult(ctx, record[destination], containerID, podcontract.RestoreFailedFile)
+	}
 	if err != nil {
 		// Restoring a container that may hold the file could resume its process early.
 		reason, skip = "not restored again: "+err.Error(), true
@@ -1948,21 +1952,7 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 		if condition := findRestoredCondition(pod); restoreRefused(pod) && condition.Message == message {
 			return w.removeRestoreFinalizerWithEvent(ctx, pod)
 		}
-		const reason = podcontract.RestoreReasonIncompatible
-		// A conflict returns to dispatch, where the current Pod may be a
-		// different request. This refusal has no group-claim precondition.
-		written, err := w.applyFencedRestoredCondition(ctx, pod, corev1.ConditionFalse, reason, message)
-		if apierrors.IsNotFound(err) {
-			return false
-		}
-		if apierrors.IsConflict(err) || apierrors.IsInvalid(err) {
-			return true
-		}
-		if err != nil {
-			w.log.Error(err, "Cannot refuse a standalone restore of a group member")
-			return true
-		}
-		return w.finishRestoreReport(ctx, written, corev1.ConditionFalse, reason, message, nil) != nil
+		return w.finishRestore(ctx, pod, nil, corev1.ConditionFalse, podcontract.RestoreReasonIncompatible, message) != nil
 	}
 	var incompatible *compat.IncompatibleError
 	if errors.As(cause, &incompatible) {
