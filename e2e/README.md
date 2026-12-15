@@ -543,12 +543,14 @@ readiness replaces the sentinel files, and a KServe v2 inference that gives the
 source's output replaces `/generate`. The eight-GPU Triton recipe has no e2e
 case: `SNAPSHOT_E2E_RECIPE` accepts only `glm-5.3` and `deepseek-v4.1-flash`.
 
-A guide whose manifests run a stock server instead of its `app.py` has no
-program. Its source pod is Ready once the server has prepared for the
-checkpoint. The test creates the Secrets that the framework's `FrameworkSpec`
-names, with random values, and copies the hooks of the guide's `PodSnapshot`.
-The restored pod's readiness takes the place of the restore-ready file, and
-`POST /v1/completions` takes the place of `POST /generate`.
+Any guide that runs a stock server has no program, so its `FrameworkSpec`
+sets no restore files and names the server's API in `inference_api`, such as
+the OpenAI-compatible `POST /v1/completions`. Its source pod is Ready when the
+server's own readiness probe passes. The test creates the Secrets that the
+framework's `FrameworkSpec` names, with random values, and copies the hooks of
+the guide's `PodSnapshot` if the guide has one. The restored pod's readiness
+takes the place of the restore-ready file, and the `inference_api` route
+takes the place of `POST /generate`.
 
 ```bash
 # one framework (CI runs one per matrix job); omit the variable for all of them
