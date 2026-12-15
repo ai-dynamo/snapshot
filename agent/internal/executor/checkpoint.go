@@ -209,10 +209,9 @@ type checkpointPhaseTimings struct {
 	// GroupDuration is the time a pod group member spent at the group's
 	// barriers, mostly waiting for the other members.
 	GroupDuration time.Duration
-	// HoldInstallDuration is the time it took to install the hold on the
-	// source container's traffic, for a capture that holds it, and to freeze
-	// the source of a pod group member before that.
-	HoldInstallDuration time.Duration
+	// NetworkPreparationDuration includes the freeze, socket inventory and
+	// exchange, filter attachment and keepalive suspension.
+	NetworkPreparationDuration time.Duration
 }
 
 // Checkpoint captures a container through PageBroker and commits its artifact.
@@ -428,7 +427,7 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 		captureTimings.OverlayCaptureDuration,
 		switchDuration,
 		groupDuration,
-		captureTimings.HoldInstallDuration,
+		captureTimings.NetworkPreparationDuration,
 	)
 	phases := map[string]string{
 		"gpu_device_map":                gpuDeviceMapDuration.String(),
@@ -440,7 +439,7 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	}
 	if req.Group != nil {
 		phases["group"] = groupDuration.String()
-		phases["hold_network"] = captureTimings.HoldInstallDuration.String()
+		phases["network_preparation"] = captureTimings.NetworkPreparationDuration.String()
 	}
 	summary := map[string]any{
 		"duration": wall.String(),
@@ -796,12 +795,21 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 		if err := barrier(group.NetFreeze); err != nil {
 			return nil, err
 		}
-		holdStart := time.Now()
+		networkStart := time.Now()
 		selected, err := selectSourceConnections(ctx, req.Group, criuSettings.TcpEstablished, state.HostCgroupPath, state.PID)
 		if err != nil {
 			return nil, err
 		}
 		if len(selected.sockets) > 0 {
+			// A restore can protect these sockets only in the destination
+			// container's cgroup. Fail before any member starts its dump.
+			moves, err := criu.RestoresIntoCgroupRoot(criuSettings.ManageCgroupsMode)
+			if err != nil {
+				return nil, failStep(StepHoldSourceTraffic, err)
+			}
+			if !moves {
+				return nil, failStep(StepHoldSourceTraffic, errors.New("manageCgroupsMode ignore prevents restoring kept TCP connections in the container's cgroup, use soft"))
+			}
 			hold, err := installSourceHoldFunc(state.HostCgroupPath, selected.sockets)
 			if err != nil {
 				return nil, failStep(StepHoldSourceTraffic, err)
@@ -817,7 +825,7 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 				return nil, failStep(StepHoldSourceTraffic, err)
 			}
 		}
-		timings.HoldInstallDuration = time.Since(holdStart)
+		timings.NetworkPreparationDuration = time.Since(networkStart)
 		if err := barrier(group.NetHeld); err != nil {
 			return nil, err
 		}

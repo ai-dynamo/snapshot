@@ -36,9 +36,12 @@ import (
 const testSourceCgroup = "/sys/fs/cgroup/test-source"
 
 type sourceHoldStub struct {
-	steps     chan<- string
-	freezeErr error
-	fixErr    error
+	steps         chan<- string
+	freezeErr     error
+	attachErr     error
+	suspendErr    error
+	unmatchedOnly bool
+	fixErr        error
 	// sourceEnds closes once, through endSource, when the source ends.
 	sourceEnds chan struct{}
 	endOnce    sync.Once
@@ -91,6 +94,9 @@ func stubSourceHold(t *testing.T, steps chan<- string) *sourceHoldStub {
 		sidecar := tcphold.OwnedSocket{Inode: 44, TCPConnection: criu.TCPConnection{
 			Local: netip.MustParseAddrPort("10.0.0.1:40001"), Remote: netip.MustParseAddrPort("10.0.0.2:7000"), KeepAlive: true,
 		}}
+		if stub.unmatchedOnly {
+			return []tcphold.OwnedSocket{sidecar}, nil
+		}
 		return append(slices.Clone(local), sidecar), nil
 	}
 	stub.hold = &fakeHold{onLift: func() { close(stub.lifted) }}
@@ -98,6 +104,9 @@ func stubSourceHold(t *testing.T, steps chan<- string) *sourceHoldStub {
 		assert.Equal(t, testSourceCgroup, path)
 		assert.ElementsMatch(t, local, held)
 		record("hold")
+		if stub.attachErr != nil {
+			return nil, stub.attachErr
+		}
 		stub.installed.Store(true)
 		return closeLifts{stub.hold}, nil
 	}
@@ -105,10 +114,15 @@ func stubSourceHold(t *testing.T, steps chan<- string) *sourceHoldStub {
 		assert.Equal(t, testSourceCgroup, path)
 		assert.ElementsMatch(t, local, selected)
 		record("keepalive off")
-		return nil
+		return stub.suspendErr
 	}
 	validateDumpedConnectionsFunc = func(_ string, frozen criu.FrozenConnections) error {
-		assert.Equal(t, map[uint32]criu.TCPConnection{42: local[0].TCPConnection, 43: local[1].TCPConnection}, frozen.Selected)
+		if stub.unmatchedOnly {
+			assert.Empty(t, frozen.Selected)
+			assert.Contains(t, frozen.Candidates, uint32(44))
+		} else {
+			assert.Equal(t, map[uint32]criu.TCPConnection{42: local[0].TCPConnection, 43: local[1].TCPConnection}, frozen.Selected)
+		}
 		record("fix images")
 		return stub.fixErr
 	}
@@ -294,24 +308,85 @@ func TestGroupCheckpointThatEndsAsNetHeldReleasesNeverDumps(t *testing.T) {
 // A member that keeps no TCP connection holds nothing, so its dump keeps
 // CRIU's network lock.
 func TestGroupCheckpointThatHoldsNothingKeepsCRIUsNetworkLock(t *testing.T) {
-	member, peer := joinMembers(t)
-	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze, group.NetHeld)
-	socket := serveCheckpointStaging(t, t.TempDir())
-	steps := make(chan string, 8)
-	stubSourceHold(t, steps)
-	lock := stubDump(t, steps, nil)
-	cfg := &types.AgentConfig{
-		Storage:    types.StorageSpec{BasePath: t.TempDir()},
-		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
-	}
-	req := CheckpointRequest{ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
-	_, err := checkpoint(groupTestContext(t), checkpointImageRuntime{}, testr.New(t), req, cfg, inspectNothing(t))
+	for _, tc := range []struct {
+		name string
+		keep bool
+		want []string
+	}{
+		{"TCP preservation disabled", false, []string{"dump"}},
+		{"only an unmatched peer socket", true, []string{"freeze", "inventory", "dump", "fix images"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			member, peer := joinMembers(t)
+			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze, group.NetHeld)
+			socket := serveCheckpointStaging(t, t.TempDir())
+			steps := make(chan string, 8)
+			stubSourceHold(t, steps).unmatchedOnly = true
+			lock := stubDump(t, steps, nil)
+			cfg := &types.AgentConfig{
+				CRIU:       types.CRIUSettings{TcpEstablished: tc.keep, ManageCgroupsMode: "ignore"},
+				Storage:    types.StorageSpec{BasePath: t.TempDir()},
+				PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+			}
+			req := CheckpointRequest{ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+			_, err := checkpoint(groupTestContext(t), checkpointImageRuntime{}, testr.New(t), req, cfg, inspectNothing(t))
 
-	require.NoError(t, err)
-	require.NoError(t, member.Leave(groupTestContext(t)))
-	require.NoError(t, (<-peerEnded).err)
-	assert.Equal(t, []string{"dump"}, received(steps))
-	assert.NotEqual(t, criurpc.CriuNetworkLockMethod_SKIP, *lock, "the dump's network lock")
+			require.NoError(t, err)
+			require.NoError(t, member.Leave(groupTestContext(t)))
+			require.NoError(t, (<-peerEnded).err)
+			assert.Equal(t, tc.want, received(steps))
+			assert.NotEqual(t, criurpc.CriuNetworkLockMethod_SKIP, *lock, "the dump's network lock")
+		})
+	}
+}
+
+func TestGroupCheckpointFailsBeforeAnyDumpWhenNetworkPreparationFails(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, wantError string
+		attachErr, suspendErr error
+		wantSteps             []string
+	}{
+		{
+			name: "restore cannot protect the selected connections", mode: "ignore", wantError: "manageCgroupsMode",
+			wantSteps: []string{"freeze", "inventory"},
+		},
+		{
+			name: "attach fails after preflight", attachErr: errors.New("attach failed"), wantError: "attach failed",
+			wantSteps: []string{"freeze", "inventory", "hold"},
+		},
+		{
+			name: "keepalive fails after attach", suspendErr: errors.New("keepalive failed"), wantError: "keepalive failed",
+			wantSteps: []string{"freeze", "inventory", "hold", "keepalive off"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			member, peer := joinMembersOver(t, coordinatortest.Start(t), time.Now().Add(time.Hour), func(s coordinator.Session) coordinator.Session {
+				return changeDuringGroupWait(s, group.NetHeld, func() { t.Error("failed member reached net-held") })
+			})
+			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze, group.NetHeld)
+			steps := make(chan string, 8)
+			stub := stubSourceHold(t, steps)
+			stub.attachErr, stub.suspendErr = tc.attachErr, tc.suspendErr
+			stubDump(t, steps, nil)
+			cfg := &types.AgentConfig{
+				CRIU:       types.CRIUSettings{TcpEstablished: true, ManageCgroupsMode: tc.mode},
+				Storage:    types.StorageSpec{BasePath: t.TempDir()},
+				PageBroker: types.PageBrokerSpec{ControlSocketPath: serveCheckpointStaging(t, t.TempDir())},
+			}
+			req := CheckpointRequest{ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+			_, err := checkpoint(groupTestContext(t), checkpointImageRuntime{}, testr.New(t), req, cfg, inspectNothing(t))
+			require.ErrorContains(t, err, tc.wantError)
+			assert.Equal(t, StepHoldSourceTraffic, StepOf(err))
+			require.ErrorIs(t, (<-peerEnded).err, &session.AbortError{Reason: session.ReasonMemberFailed})
+			assert.Equal(t, tc.wantSteps, received(steps))
+			if tc.suspendErr != nil {
+				stub.assertHeldUntilTheSourceEnds(t)
+				assert.Equal(t, 1, stub.hold.lifts)
+			} else {
+				assert.False(t, stub.installed.Load())
+			}
+		})
+	}
 }
 
 // A member whose source cannot be frozen fails before anything holds its
