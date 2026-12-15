@@ -20,6 +20,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
+	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
 var legacyRestoreEndedAt = metav1.NewTime(time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC))
@@ -195,4 +196,38 @@ func TestAGroupRestorePodWhoseContainerStartsAgainIsLeftAlone(t *testing.T) {
 	assert.Zero(t, run.restores)
 	assert.Empty(t, run.failed)
 	assert.False(t, sawEventReason(w.clientset.(*fake.Clientset), restoreRepeatedReason))
+}
+
+// See SNEP-999, Temporary checks for upgrades.
+func TestAPodRefusedAsAGroupMemberIsNotTakenForOneAnOlderAgentRestored(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	snapshot, content := readySnapshotObjects()
+	snapshot.Spec.PodGroup = &snapshotv1alpha1.PodGroupSnapshotMembership{
+		ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "captured-pair", UID: "group-content-uid"},
+		MemberID:       "leader",
+	}
+	w := makeTestController(t, pod, snapshot, content)
+	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
+	var written []string
+	w.writeRestoreSentinelFn = func(_ int, name string, _ []byte) error {
+		written = append(written, name)
+		return nil
+	}
+	require.False(t, w.reconcileRestorePod(t.Context(), pod))
+	live := livePod(t, w, pod)
+	refused := restoredPodCondition(live)
+	require.NotNil(t, refused)
+	require.Equal(t, podcontract.RestoreReasonIncompatible, refused.Reason)
+	live.Status.ContainerStatuses[0].State.Running.StartedAt = metav1.NewTime(refused.LastTransitionTime.Add(time.Minute))
+	live, err := w.clientset.CoreV1().Pods(live.Namespace).UpdateStatus(t.Context(), live, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	processQueuedRestorePod(t, w, live)
+
+	condition := restoredPodCondition(livePod(t, w, pod))
+	require.NotNil(t, condition)
+	assert.Equal(t, podcontract.RestoreReasonIncompatible, condition.Reason)
+	assert.Equal(t, refused.Message, condition.Message)
+	assert.Empty(t, written)
+	assert.Nil(t, eventForReason(w.clientset.(*fake.Clientset), podcontract.RestoreReasonFailed))
 }
