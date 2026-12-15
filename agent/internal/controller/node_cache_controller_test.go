@@ -722,14 +722,28 @@ func TestNodeCacheFailedFinalReadDoesNotChargeAttempt(t *testing.T) {
 	var refuse atomic.Bool
 	obj, content := cacheFixture(true)
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-		if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok && refuse.Swap(false) {
+		if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok && refuse.Load() {
 			return errors.New("API unavailable")
 		}
 		return cl.Get(ctx, key, obj, opts...)
 	}})
+	release := make(chan struct{})
+	var once sync.Once
+	defer once.Do(func() { close(release) })
 	h.broker.stage = func(context.Context, cacheFillRequest) (uint64, error) { refuse.Store(true); return 10, nil }
+	h.broker.abort = func(ctx context.Context) error {
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	h.start()
 	h.call("abort")
+	refuse.Store(false)
+	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots[0].Source = nil })
+	once.Do(func() { close(release) })
 	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
 }
 
