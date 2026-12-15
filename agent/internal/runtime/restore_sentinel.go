@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -50,13 +49,9 @@ func writeRestoreSentinel(procRoot string, hostPID int, name string, contents []
 // With create, it makes the directory, and its parent when the image has none.
 // Without create, a missing directory is a nil file and no error.
 func openContainerSentinelDir(procRoot string, hostPID int, create bool) (*os.File, error) {
-	if hostPID <= 0 {
-		return nil, fmt.Errorf("invalid host PID %d", hostPID)
-	}
-	rootPath := filepath.Join(procRoot, strconv.Itoa(hostPID), "root")
-	rootFD, err := unix.Open(rootPath, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	rootFD, rootPath, err := openContainerRoot(procRoot, hostPID)
 	if err != nil {
-		return nil, fmt.Errorf("open container root %s: %w", rootPath, err)
+		return nil, err
 	}
 	defer unix.Close(rootFD)
 	parent, base := filepath.Split(strings.TrimPrefix(podcontract.RestoreSentinelDirPath, "/"))
@@ -112,26 +107,7 @@ func RestoreSentinelExists(hostPID int, name string) (bool, error) {
 }
 
 func restoreSentinelExists(procRoot string, hostPID int, name string) (bool, error) {
-	if name == "" || name != filepath.Base(name) || name == ".." {
-		return false, fmt.Errorf("invalid restore sentinel name %q", name)
-	}
-	dir, err := openContainerSentinelDir(procRoot, hostPID, false)
-	if err != nil {
-		return false, fmt.Errorf("restore sentinel %q: %w", name, err)
-	}
-	if dir == nil {
-		return false, nil
-	}
-	defer dir.Close()
-	var st unix.Stat_t
-	if err := unix.Fstatat(int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return false, nil
-		}
-		return false, fmt.Errorf("stat restore sentinel %s in %s: %w", name, dir.Name(), err)
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return false, fmt.Errorf("restore sentinel %s in %s is not a regular file", name, dir.Name())
-	}
-	return true, nil
+	return sentinelExists("restore sentinel", name, func() (*os.File, error) {
+		return openContainerSentinelDir(procRoot, hostPID, false)
+	})
 }

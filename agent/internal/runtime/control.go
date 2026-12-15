@@ -20,17 +20,27 @@ import (
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
-// openContainerControlDir opens the snapshot-control directory of the
-// container that hostPID runs in, through procRoot/<pid>/root, resolving the
-// path inside the container's root (RESOLVE_IN_ROOT).
-func openContainerControlDir(procRoot string, hostPID int) (*os.File, error) {
+// openContainerRoot opens procRoot/<pid>/root, the root of the container that
+// hostPID runs in, as an O_PATH handle. It returns the handle and its path.
+func openContainerRoot(procRoot string, hostPID int) (int, string, error) {
 	if hostPID <= 0 {
-		return nil, fmt.Errorf("invalid host PID %d", hostPID)
+		return -1, "", fmt.Errorf("invalid host PID %d", hostPID)
 	}
 	rootPath := filepath.Join(procRoot, strconv.Itoa(hostPID), "root")
 	rootFD, err := unix.Open(rootPath, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, fmt.Errorf("open container root %s: %w", rootPath, err)
+		return -1, "", fmt.Errorf("open container root %s: %w", rootPath, err)
+	}
+	return rootFD, rootPath, nil
+}
+
+// openContainerControlDir opens the snapshot-control directory of the
+// container that hostPID runs in, through procRoot/<pid>/root, resolving the
+// path inside the container's root (RESOLVE_IN_ROOT).
+func openContainerControlDir(procRoot string, hostPID int) (*os.File, error) {
+	rootFD, rootPath, err := openContainerRoot(procRoot, hostPID)
+	if err != nil {
+		return nil, err
 	}
 	defer unix.Close(rootFD)
 	rel := strings.TrimPrefix(podcontract.SnapshotControlMountPath, "/")
@@ -309,12 +319,24 @@ func ControlSentinelExists(hostPID int, name string) (bool, error) {
 }
 
 func controlSentinelExists(procRoot string, hostPID int, name string) (bool, error) {
+	return sentinelExists("control sentinel", name, func() (*os.File, error) {
+		return openContainerControlDir(procRoot, hostPID)
+	})
+}
+
+// sentinelExists reports whether name is a regular file in the directory that
+// open returns, which the container controls. A nil directory holds no
+// sentinel. kind names the sentinel in errors.
+func sentinelExists(kind, name string, open func() (*os.File, error)) (bool, error) {
 	if name == "" || name != filepath.Base(name) || name == ".." {
-		return false, fmt.Errorf("invalid control sentinel name %q", name)
+		return false, fmt.Errorf("invalid %s name %q", kind, name)
 	}
-	dir, err := openContainerControlDir(procRoot, hostPID)
+	dir, err := open()
 	if err != nil {
-		return false, fmt.Errorf("control sentinel %q: %w", name, err)
+		return false, fmt.Errorf("%s %q: %w", kind, name, err)
+	}
+	if dir == nil {
+		return false, nil
 	}
 	defer dir.Close()
 	var st unix.Stat_t
@@ -322,10 +344,10 @@ func controlSentinelExists(procRoot string, hostPID int, name string) (bool, err
 		if errors.Is(err, unix.ENOENT) {
 			return false, nil
 		}
-		return false, fmt.Errorf("stat control sentinel %s in %s: %w", name, dir.Name(), err)
+		return false, fmt.Errorf("stat %s %s in %s: %w", kind, name, dir.Name(), err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return false, fmt.Errorf("control sentinel %s in %s is not a regular file", name, dir.Name())
+		return false, fmt.Errorf("%s %s in %s is not a regular file", kind, name, dir.Name())
 	}
 	return true, nil
 }
