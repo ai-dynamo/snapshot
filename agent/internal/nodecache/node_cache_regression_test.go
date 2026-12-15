@@ -1295,18 +1295,17 @@ func TestCacheGrantContentIdentityChangeCancelsFill(t *testing.T) {
 			obj, content := cacheFixture(true)
 			h, witness := cachePermissionHarness(t, obj, content)
 			entered := make(chan struct{})
+			cancelled := make(chan struct{})
 			released := make(chan struct{})
 			var once sync.Once
 			release := func() { once.Do(func() { close(released) }) }
 			defer release()
 			h.broker.stage = func(ctx context.Context, _ FillRequest) (uint64, error) {
 				close(entered)
-				select {
-				case <-ctx.Done():
-					return 0, ctx.Err()
-				case <-released:
-					return 10, nil
-				}
+				<-ctx.Done()
+				close(cancelled)
+				<-released
+				return 0, ctx.Err()
 			}
 			h.start()
 			select {
@@ -1320,10 +1319,16 @@ func TestCacheGrantContentIdentityChangeCancelsFill(t *testing.T) {
 				} else {
 					o.Spec.Snapshots[0].ContentName = "changed"
 				}
-				o.Spec.Snapshots[0].Source = nil
 			})
-			h.call("abort")
+			select {
+			case <-cancelled:
+			case <-time.After(10 * time.Second):
+				release()
+				t.Fatal("changed grant identity did not cancel the original fill")
+			}
+			h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots[0].Source = nil })
 			release()
+			h.call("abort")
 			waitCachePermissionInspection(t, h, witness, "grant-identity")
 			h.stop()
 			assert.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
