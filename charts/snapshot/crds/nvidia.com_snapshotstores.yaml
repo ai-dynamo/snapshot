@@ -11,6 +11,8 @@ spec:
     kind: SnapshotStore
     listKind: SnapshotStoreList
     plural: snapshotstores
+    shortNames:
+    - snapstore
     singular: snapshotstore
   scope: Cluster
   versions:

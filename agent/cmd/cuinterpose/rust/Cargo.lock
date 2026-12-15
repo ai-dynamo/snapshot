@@ -194,7 +194,11 @@ dependencies = [
  "clap",
  "cudarc",
  "cuinterpose-protocol",
+ "libc",
+ "rmp-serde",
  "rustix",
+ "serde",
+ "serde_bytes",
  "tempfile",
 ]
 
@@ -221,6 +225,7 @@ dependencies = [
  "libc",
  "rustix",
  "serde",
+ "serde_bytes",
  "tempfile",
 ]
 

@@ -5,21 +5,52 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
+#include <cstdio>
 #include <filesystem>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "transfer/engine/transfer_engine.hpp"
 #include "gpu/storage_manifest.hpp"
+#include "utils/file_io.hpp"
 
 namespace snapshot::pagebroker::filesystem_storage {
 namespace fs = std::filesystem;
 namespace {
+constexpr std::size_t kMaxArtifactUidBytes = 256;
+constexpr std::size_t kMaxContainerNameBytes = 63;
+
+// Creates a file that does not exist and syncs its bytes. Returns false when
+// the name exists. A failed write removes the partial file.
+bool
+CreateFileExclusive(int directory, const char* name, const std::string& bytes)
+{
+  FileDescriptor file(openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644));
+  if (file.get() < 0) {
+    if (errno == EEXIST)
+      return false;
+    throw std::system_error(errno, std::generic_category(), "create origin file");
+  }
+  errno = 0;
+  if (!utils::WriteAll(file.get(), bytes) || fsync(file.get()) != 0) {
+    const int error = errno == 0 ? EIO : errno;
+    unlinkat(directory, name, 0);
+    throw std::system_error(error, std::generic_category(), "write origin file");
+  }
+  return true;
+}
+
 bool
 IsPathWithinStorageRoot(const Path& path, const Path& relative)
 {
@@ -124,6 +155,40 @@ ReplaceDirectory(const Path& from, const Path& to)
 }
 }  // namespace
 
+void
+ValidateArtifactIdentity(std::string_view uid, std::string_view container)
+{
+  if (uid.empty() || uid.size() > kMaxArtifactUidBytes || uid == "." || uid == ".." ||
+      uid.find_first_of("/\\") != uid.npos)
+    throw std::invalid_argument("invalid artifact UID");
+  try {
+    (void)nlohmann::json(std::string(uid)).dump(); // Validate UTF-8 before decoding below.
+  }
+  catch (const nlohmann::json::type_error&) {
+    throw std::invalid_argument("invalid artifact UID");
+  }
+  // Match the Go identity contract's Unicode whitespace and control exclusions.
+  for (std::size_t i = 0; i < uid.size();) {
+    auto code = static_cast<unsigned char>(uid[i++]);
+    unsigned point = code;
+    if (code >= 0xc0) {
+      const unsigned continuation = code < 0xe0 ? 1 : code < 0xf0 ? 2 : 3;
+      point = code & (0x7f >> (continuation + 1));
+      for (unsigned n = 0; n < continuation; ++n)
+        point = (point << 6) | (static_cast<unsigned char>(uid[i++]) & 0x3f);
+    }
+    if (point <= 0x20 || (point >= 0x7f && point <= 0xa0) || point == 0x1680 ||
+        (point >= 0x2000 && point <= 0x200a) || point == 0x2028 || point == 0x2029 ||
+        point == 0x202f || point == 0x205f || point == 0x3000)
+      throw std::invalid_argument("invalid artifact UID");
+  }
+  auto alnum = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); };
+  if (container.empty() || container.size() > kMaxContainerNameBytes ||
+      !alnum(container.front()) || !alnum(container.back()) ||
+      !std::all_of(container.begin(), container.end(), [&](char c) { return alnum(c) || c == '-'; }))
+    throw std::invalid_argument("invalid artifact container name");
+}
+
 bool
 IsWithinRoot(const StorageBackend& storage, const Path& root)
 {
@@ -142,10 +207,102 @@ SourcePath(const StorageBackend& source, const Path& storage_root)
   return path;
 }
 
+PublishedArtifact
+ResolveArtifactTarget(const ArtifactTarget& target)
+{
+  const auto& identity = target.artifact();
+  if (target.store_id().empty())
+    throw std::invalid_argument("artifact target requires a store ID");
+  ValidateArtifactIdentity(identity.artifact_uid(), identity.container_name());
+  PublishedArtifact artifact;
+  artifact.set_store_id(target.store_id());
+  artifact.set_artifact_handle(std::string(kArtifactsDirectory) + "/" + identity.artifact_uid() + "/" +
+      kContainersDirectory + "/" + identity.container_name());
+  *artifact.mutable_storage() = target.storage();
+  return artifact;
+}
+
+StorageBackend
+ArtifactDirectory(const PublishedArtifact& artifact)
+{
+  if (artifact.store_id().empty())
+    throw std::invalid_argument("artifact requires a store ID and a handle");
+  const Path handle(artifact.artifact_handle());
+  std::vector<std::string> components;
+  for (const auto& component : handle)
+    components.push_back(component.string());
+  if (!IsSafeRelativePath(handle) || components.size() != 4 || components[0] != kArtifactsDirectory ||
+      components[2] != kContainersDirectory)
+    throw std::invalid_argument("artifact handle does not name a publication in a filesystem store");
+  ValidateArtifactIdentity(components[1], components[3]);
+  const Path store(artifact.storage().filesystem().directory());
+  if (!store.is_absolute())
+    throw std::invalid_argument("filesystem store requires an absolute directory");
+  StorageBackend directory;
+  directory.mutable_filesystem()->set_directory((store / handle).string());
+  return directory;
+}
+
+void
+RequirePublished(const StorageBackend& directory, const Path& storage_root)
+{
+  const Path path = StoragePath(directory, storage_root, "publication");
+  std::error_code error;
+  // The link itself is examined, so a dangling link is an entry and not absence.
+  const auto status = fs::symlink_status(path / kManifestName, error);
+  if (status.type() == fs::file_type::not_found)
+    throw TransferError(Failure::ARTIFACT_NOT_FOUND, "publication not found");
+  if (error)
+    throw TransferError(Failure::STORAGE_ERROR, ("cannot read the manifest of the publication: " + error.message()).c_str());
+  if (!fs::is_regular_file(status))
+    throw TransferError(Failure::STORAGE_ERROR, "the manifest of the publication is not a regular file");
+}
+
 Path
 DestinationPath(const StorageBackend& destination, const Path& storage_root)
 {
   return StoragePath(destination, storage_root, "destination");
+}
+
+void
+WriteOriginIfAbsent(const StorageBackend& destination, const Path& storage_root, const std::string& origin)
+{
+  if (origin.empty())
+    return;
+  const Path published = DestinationPath(destination, storage_root);
+  const Path containers = published.parent_path();
+  const Path directory = containers.parent_path();
+  if (published.filename().empty() || containers.filename() != kContainersDirectory ||
+      directory.filename().empty() || directory.parent_path().filename() != kArtifactsDirectory)
+    throw std::invalid_argument("origin destination must name a publication in an artifact directory");
+  fs::create_directories(directory);
+  const FileDescriptor descriptor(open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+  if (descriptor.get() < 0)
+    throw std::system_error(errno, std::generic_category(), "open artifact directory");
+  const int fd = descriptor.get();
+
+  struct stat existing {};
+  if (fstatat(fd, kOriginName, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+    // Cleanup reads only a regular file, so any other entry would block it.
+    if (!S_ISREG(existing.st_mode))
+      throw TransferError(Failure::STORAGE_ERROR, "the origin record of the artifact directory is not a regular file");
+    return;
+  }
+  if (errno != ENOENT)
+    throw std::system_error(errno, std::generic_category(), "check origin file");
+
+  // Write a private name first and rename it, so no reader sees a partial record.
+  // The agent and the operator derive the same bytes for one content UID, so a
+  // writer that replaces the record of another leaves its content unchanged.
+  std::random_device entropy;
+  const std::string temporary = std::string(kOriginName) + "." + std::to_string(entropy()) + std::to_string(entropy());
+  if (!CreateFileExclusive(fd, temporary.c_str(), origin))
+    throw std::system_error(EEXIST, std::generic_category(), "create origin file");
+  if (renameat(fd, temporary.c_str(), fd, kOriginName) != 0) {
+    const int error = errno;
+    unlinkat(fd, temporary.c_str(), 0);
+    throw std::system_error(error, std::generic_category(), "publish origin file");
+  }
 }
 
 void
@@ -257,6 +414,25 @@ BuildInventory(const Path& source, Cancellation cancellation, std::size_t limit,
 }
 }  // namespace
 
+namespace {
+// The inventory of a metadata read: the manifest alone, with no walk of the tree.
+CheckpointInventory
+BuildManifestInventory(const Path& source)
+{
+  ValidateSourceRoot(source);
+  const Path manifest = source / kManifestName;
+  const auto status = fs::symlink_status(manifest);
+  if (!fs::exists(status))
+    throw TransferError(Failure::ARTIFACT_NOT_FOUND, "publication has no manifest.yaml");
+  if (!fs::is_regular_file(status))
+    throw TransferError(Failure::STORAGE_ERROR, "the manifest of the publication is not a regular file");
+  CheckpointInventory inventory;
+  inventory.root_permissions = fs::symlink_status(source).permissions();
+  inventory.files.push_back(CheckpointFile{manifest.string(), kManifestName, fs::file_size(manifest), status.permissions()});
+  return inventory;
+}
+}  // namespace
+
 CheckpointInventory
 BuildCheckpointInventory(const Path& source, Cancellation cancellation, std::size_t limit)
 {
@@ -279,14 +455,17 @@ OpenDirectory(const Path& directory)
 }
 
 PreparedRestore
-PrepareRestore(const StorageBackend& source, const Path& storage_root, TransferMode mode, Cancellation cancellation)
+PrepareRestore(const StorageBackend& source, const Path& storage_root, TransferMode mode, Cancellation cancellation,
+    bool metadata_only)
 {
   cancellation.ThrowIfCancelled();
   PreparedRestore prepared;
   prepared.mode = mode;
   prepared.local_source = SourcePath(source, storage_root);
   prepared.source = OpenDirectory(prepared.local_source);
-  if (mode == TransferMode::Staged)
+  if (metadata_only)
+    prepared.inventory = BuildManifestInventory(prepared.local_source);
+  else if (mode == TransferMode::Staged)
     prepared.inventory = BuildCpuRestoreInventory(prepared.local_source, cancellation);
   return prepared;
 }

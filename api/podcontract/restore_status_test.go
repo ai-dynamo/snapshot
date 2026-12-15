@@ -46,8 +46,18 @@ func TestClassifyRestoreOutcome(t *testing.T) {
 			want:       RestoreOutcomePending,
 		},
 		{
+			name:       "post-restore cleanup pending",
+			conditions: []corev1.PodCondition{restored(corev1.ConditionFalse, RestoreReasonPostRestoreCleanupPending)},
+			want:       RestoreOutcomePending,
+		},
+		{
 			name:       "incompatible",
 			conditions: []corev1.PodCondition{restored(corev1.ConditionFalse, RestoreReasonIncompatible)},
+			want:       RestoreOutcomeFailed,
+		},
+		{
+			name:       "store unavailable",
+			conditions: []corev1.PodCondition{restored(corev1.ConditionFalse, RestoreReasonStoreUnavailable)},
 			want:       RestoreOutcomeFailed,
 		},
 		{

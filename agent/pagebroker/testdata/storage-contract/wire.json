@@ -19,6 +19,12 @@
       "wire_hex": "0a09726571756573742d31120474782d3122601a5e0a4973746f72652d76312d6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616112110a09636f6e74656e742d3112046d61696e"
     },
     {
+      "name": "direct-checkpoint-target",
+      "type": "Request",
+      "text": "request_id: \"request-1\" transaction_id: \"tx-1\" prepare_direct_checkpoint { target { store_id: \"store-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" artifact { artifact_uid: \"content-1\" container_name: \"main\" } } }",
+      "wire_hex": "0a09726571756573742d31120474782d3142601a5e0a4973746f72652d76312d6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616112110a09636f6e74656e742d3112046d61696e"
+    },
+    {
       "name": "artifact-restore",
       "type": "Request",
       "text": "request_id: \"request-1\" transaction_id: \"tx-1\" staged_restore { artifact { store_id: \"store-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" artifact_handle: \"artifacts/content-1/containers/main/index.json\" } }",
