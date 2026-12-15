@@ -12,6 +12,16 @@ import (
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
+// preflightRefusalError is the refusal of the compatibility check before a restore
+// starts. It keeps the plan, so a cold start can find the destinations.
+type preflightRefusalError struct {
+	incompatible *compat.IncompatibleError
+	plan         *restorePlan
+}
+
+func (e *preflightRefusalError) Error() string { return e.incompatible.Error() }
+func (e *preflightRefusalError) Unwrap() error { return e.incompatible }
+
 // refuseRestore records a restore this node will not attempt. It is terminal
 // like any other restore failure and reports through the same condition, with
 // its own reason so an operator can tell a checkpoint that cannot run here from
