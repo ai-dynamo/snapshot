@@ -1,0 +1,389 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	"github.com/google/uuid"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
+	ktypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/dynamic/dynamicinformer"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/clock"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+const (
+	cacheHeartbeat     = time.Minute
+	cacheContactWindow = 5 * time.Minute
+	cacheReadTimeout   = 5 * time.Second
+	cacheRetryInterval = time.Second
+	cacheProbeMaxAge   = time.Minute
+)
+
+// nodeCacheAgent is separate from NodeController. Construction starts no work;
+// production startup and the real broker adapter belong to the integration PR.
+type nodeCacheAgent struct {
+	statusSlot         chan struct{}
+	unresolved         *cacheWorkResult
+	node, basePath     string
+	maxSize            resource.Quantity
+	attemptTimeout     time.Duration
+	clock              clock.WithTicker
+	client             client.Client
+	dynamic            dynamic.Interface
+	events             kubernetes.Interface
+	broker             cacheBroker
+	wake               chan struct{}
+	results            chan cacheWorkResult
+	reads              chan cacheReadResult
+	object             *snapshotv1alpha1.SnapshotNodeCache
+	identity           ktypes.UID
+	lastRead, nextRead time.Time
+	reading            bool
+	readCancel         context.CancelFunc
+	cleaned            bool
+	cleaning           bool
+	cleanRetry         time.Time
+	fill               *cacheFill
+	probe              *cacheProbe
+	probes             map[string]cacheProbeResult
+	changes            map[string]*cacheStatusChange
+}
+
+func newNodeCacheAgent(node, basePath string, maxSize resource.Quantity, attemptTimeout time.Duration, clk clock.WithTicker, live client.Client, dyn dynamic.Interface, events kubernetes.Interface, broker cacheBroker) *nodeCacheAgent {
+	return &nodeCacheAgent{node: node, basePath: basePath, maxSize: maxSize.DeepCopy(), attemptTimeout: attemptTimeout, clock: clk, client: live, dynamic: dyn, events: events, broker: broker,
+		statusSlot: make(chan struct{}, 1), wake: make(chan struct{}, 1), results: make(chan cacheWorkResult, 4), reads: make(chan cacheReadResult, 1), probes: make(map[string]cacheProbeResult), changes: make(map[string]*cacheStatusChange)}
+}
+
+func (c *nodeCacheAgent) notify() {
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *nodeCacheAgent) enqueue(obj any) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	accessor, err := meta.Accessor(obj)
+	if err == nil && accessor.GetName() == c.node {
+		c.notify()
+	}
+}
+
+// run has one owner of mutable controller state. There is at most one live GET,
+// one disk probe and one fill/cleanup worker, including when a syscall is stuck.
+func (c *nodeCacheAgent) run(ctx context.Context) error {
+	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(c.dynamic, 0, metav1.NamespaceAll, func(opts *metav1.ListOptions) {
+		opts.FieldSelector = fields.OneTermEqualSelector("metadata.name", c.node).String()
+	})
+	informer := factory.ForResource(snapshotv1alpha1.GroupVersion.WithResource("snapshotnodecaches")).Informer()
+	if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{AddFunc: c.enqueue, UpdateFunc: func(_, obj any) { c.enqueue(obj) }, DeleteFunc: c.enqueue}); err != nil {
+		return err
+	}
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	factory.Start(workerCtx.Done())
+	defer factory.Shutdown()
+	if !cache.WaitForCacheSync(ctx.Done(), informer.HasSynced) {
+		return ctx.Err()
+	}
+	timer := c.clock.NewTicker(cacheRetryInterval)
+	defer timer.Stop()
+	c.nextRead = c.clock.Now()
+	c.startRead(workerCtx)
+	for {
+		select {
+		case <-ctx.Done():
+			if c.fill != nil {
+				c.fill.cancel(errCacheShutdown)
+			}
+			if c.probe != nil {
+				c.probe.cancel()
+			}
+			if c.readCancel != nil {
+				c.readCancel()
+			}
+			c.drainShutdown(ctx)
+			return nil
+		case <-c.wake:
+			c.nextRead = c.clock.Now()
+		case result := <-c.reads:
+			c.reading = false
+			if c.readCancel != nil {
+				c.readCancel()
+				c.readCancel = nil
+			}
+			c.acceptRead(workerCtx, result)
+		case result := <-c.results:
+			c.acceptWork(workerCtx, result)
+			c.nextRead = c.clock.Now()
+		case <-timer.C():
+		}
+		now := c.clock.Now()
+		if c.fill != nil {
+			if now.Sub(c.lastRead) >= cacheContactWindow {
+				c.fill.cancel(errCacheWithdrawn)
+			}
+			if !now.Before(c.fill.deadline) {
+				c.fill.cancel(context.DeadlineExceeded)
+			}
+		}
+		// A GET that ignores cancellation retains its slot, but cannot keep a fill
+		// alive beyond the independent contact window.
+		if !c.reading && !now.Before(c.nextRead) {
+			c.startRead(workerCtx)
+		}
+	}
+}
+
+type cacheReadResult struct {
+	object *snapshotv1alpha1.SnapshotNodeCache
+	err    error
+	at     time.Time
+}
+
+func (c *nodeCacheAgent) startRead(ctx context.Context) {
+	c.reading = true
+	timeout := cacheReadTimeout
+	if c.fill != nil {
+		timeout = min(timeout, max(time.Nanosecond, cacheContactWindow-c.clock.Now().Sub(c.lastRead)))
+	}
+	readCtx, cancel := context.WithTimeout(ctx, timeout)
+	c.readCancel = cancel
+	go func() {
+		obj := &snapshotv1alpha1.SnapshotNodeCache{}
+		err := c.client.Get(readCtx, client.ObjectKey{Name: c.node}, obj)
+		select {
+		case c.reads <- cacheReadResult{object: obj, err: err, at: c.clock.Now()}:
+		case <-ctx.Done():
+		}
+	}()
+}
+
+func (c *nodeCacheAgent) acceptRead(ctx context.Context, r cacheReadResult) {
+	now := c.clock.Now()
+	c.nextRead = now.Add(cacheRetryInterval)
+	if r.err != nil {
+		if apierrors.IsNotFound(r.err) {
+			c.resetObject(nil)
+			c.nextRead = now.Add(cacheHeartbeat)
+		}
+		return
+	}
+	c.lastRead = r.at
+	if !r.object.DeletionTimestamp.IsZero() {
+		c.resetObject(nil)
+		c.nextRead = now.Add(cacheHeartbeat)
+		return
+	}
+	if c.identity != r.object.UID {
+		c.resetObject(r.object)
+	}
+	c.object = r.object
+	if c.fill != nil && !cacheGrantMatches(r.object, c.fill.snapshot) {
+		c.fill.cancel(errCacheWithdrawn)
+	}
+	for uid := range c.probes {
+		if cacheSelection(r.object, uid) == nil {
+			delete(c.probes, uid)
+		}
+	}
+	c.reconcile(ctx)
+}
+
+func (c *nodeCacheAgent) resetObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
+	if c.fill != nil {
+		c.fill.cancel(errCacheWithdrawn)
+	}
+	if c.probe != nil {
+		c.probe.cancel()
+	}
+	c.object = obj
+	c.identity = ""
+	if obj != nil {
+		c.identity = obj.UID
+	}
+	c.probes = make(map[string]cacheProbeResult)
+	c.changes = make(map[string]*cacheStatusChange)
+	c.unresolved = nil
+}
+
+func (c *nodeCacheAgent) reconcile(ctx context.Context) {
+	obj := c.object
+	if obj == nil {
+		return
+	}
+	now := c.clock.Now()
+	// Retry a settled result before admitting another operation. No transfer is
+	// replayed when its status patch conflicts or loses its response.
+	for uid, change := range c.changes {
+		done, accepted := c.persistChange(ctx, change)
+		if !done {
+			return
+		}
+		delete(c.changes, uid)
+		if accepted && change.start != nil && c.fill == nil && cacheGrantMatches(c.object, change.start.snapshot) {
+			c.startFill(ctx, change.start)
+		}
+	}
+	if err := c.refreshStatus(ctx); err != nil {
+		return
+	}
+	if !c.cleaning && !c.cleaned && !now.Before(c.cleanRetry) {
+		c.cleaning = true
+		go func() {
+			cleanCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
+			defer cancel()
+			err := c.broker.Clean(cleanCtx, uuid.NewString())
+			select {
+			case c.results <- cacheWorkResult{kind: cacheWorkClean, err: err}:
+			case <-ctx.Done():
+			}
+		}()
+	}
+	if !c.cleaned {
+		return
+	}
+	if c.unresolved != nil {
+		if c.probe == nil {
+			c.startProbe(ctx, c.unresolved.fill.snapshot, c.unresolved.fill.started)
+			c.probe.recovery = c.unresolved
+		}
+		return
+	}
+	// Probe selected copies once, and interrupted attempts before charging them.
+	if c.probe == nil {
+		for _, snapshot := range c.object.Spec.Snapshots {
+			row := cacheRow(c.object, snapshot.ContentUID)
+			if row != nil && row.State != snapshotv1alpha1.NodeCacheCopyPending {
+				continue
+			}
+			if c.fill != nil && c.fill.snapshot.ContentUID == snapshot.ContentUID {
+				continue
+			}
+			if _, ok := c.probes[snapshot.ContentUID]; !ok && (row != nil || len(c.object.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots) {
+				c.startProbe(ctx, snapshot, row)
+				return
+			}
+		}
+	}
+	if c.fill != nil {
+		return
+	}
+	var granted *snapshotv1alpha1.NodeCacheSnapshot
+	for i := range c.object.Spec.Snapshots {
+		s := &c.object.Spec.Snapshots[i]
+		if s.Source != nil {
+			if granted != nil || s.Source.From != snapshotv1alpha1.NodeCacheSourceFromStore {
+				return
+			}
+			granted = s
+		}
+	}
+	if granted == nil {
+		return
+	}
+	row := cacheRow(c.object, granted.ContentUID)
+	if row != nil && (row.State != snapshotv1alpha1.NodeCacheCopyPending || now.Before(cacheRetryAt(row))) {
+		return
+	}
+	if row == nil && len(c.object.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
+		return
+	}
+	probe, ok := c.probes[granted.ContentUID]
+	if !ok {
+		return
+	}
+	if now.Sub(probe.at) >= cacheProbeMaxAge {
+		if c.probe == nil {
+			c.startProbe(ctx, *granted, row)
+		}
+		return
+	}
+	if row != nil && row.LastFailureTime == nil {
+		// The start was durable, but this process has no worker for it.
+		c.queueFailure(*granted, row, errCacheInterrupted, false)
+		return
+	}
+	free, err := cacheFreeBytes(c.object, c.maxSize)
+	if err != nil || free == 0 {
+		c.queueFailure(*granted, row, errCacheSizeLimit, true)
+		return
+	}
+
+	started := cachePending(*granted, row)
+	fill := &cacheFill{cacheUID: c.identity, snapshot: *granted.DeepCopy(), previous: cacheCloneRow(row), started: started, transactionID: uuid.NewString(), deadline: now.Add(c.attemptTimeout), freeBytes: free, invalid: probe.err != nil}
+	c.changes[granted.ContentUID] = &cacheStatusChange{cacheUID: c.identity, uid: granted.ContentUID, before: cacheCloneRow(row), after: started, start: fill}
+	c.nextRead = now
+}
+
+func cacheSelection(obj *snapshotv1alpha1.SnapshotNodeCache, uid string) *snapshotv1alpha1.NodeCacheSnapshot {
+	for i := range obj.Spec.Snapshots {
+		if obj.Spec.Snapshots[i].ContentUID == uid {
+			return &obj.Spec.Snapshots[i]
+		}
+	}
+	return nil
+}
+
+func cacheGrantMatches(obj *snapshotv1alpha1.SnapshotNodeCache, s snapshotv1alpha1.NodeCacheSnapshot) bool {
+	if obj == nil || !obj.DeletionTimestamp.IsZero() {
+		return false
+	}
+	selected := cacheSelection(obj, s.ContentUID)
+	if selected == nil || selected.ContentName != s.ContentName || selected.Source == nil || selected.Source.From != snapshotv1alpha1.NodeCacheSourceFromStore {
+		return false
+	}
+	grants := 0
+	for _, entry := range obj.Spec.Snapshots {
+		if entry.Source != nil {
+			grants++
+		}
+	}
+	return grants == 1
+}
+
+var (
+	errCacheWithdrawn   = errors.New("copy is no longer authorized")
+	errCacheShutdown    = errors.New("cache controller stopped")
+	errCacheInterrupted = errors.New("fill interrupted by restart")
+	errCacheSizeLimit   = errors.New("copy exceeds the node cache size limit")
+	errCacheConflict    = errors.New("copy publication outcome is uncertain")
+	errCacheUnavailable = errors.New("copy transfer unavailable")
+	errCacheInvalidCopy = errors.New("existing local copy is unusable")
+	errCacheLegacy      = errors.New("remote fill requires published artifacts")
+)
+
+// Reachable broker results are settled during bounded shutdown. A blocked disk
+// operation may outlive this method; its slot is never reused in this process.
+func (c *nodeCacheAgent) drainShutdown(ctx context.Context) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cacheReadTimeout)
+	defer cancel()
+	for c.fill != nil {
+		select {
+		case result := <-c.results:
+			c.acceptWork(cleanup, result)
+		case <-cleanup.Done():
+			return
+		}
+	}
+	for uid, change := range c.changes {
+		if done, _ := c.persistChange(cleanup, change); done {
+			delete(c.changes, uid)
+		}
+	}
+}

@@ -1,0 +1,729 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
+	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	kubefake "k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
+	clocktesting "k8s.io/utils/clock/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+)
+
+type fakeCacheCall struct {
+	operation, id, uid string
+	request            cacheFillRequest
+}
+type fakeCacheBroker struct {
+	calls  chan fakeCacheCall
+	stage  func(context.Context, cacheFillRequest) (uint64, error)
+	commit func(context.Context, string) error
+	clean  func(context.Context) error
+	abort  func(context.Context) error
+}
+
+func (b *fakeCacheBroker) Clean(ctx context.Context, id string) error {
+	b.calls <- fakeCacheCall{operation: "clean", id: id}
+	if b.clean != nil {
+		return b.clean(ctx)
+	}
+	return nil
+}
+func (b *fakeCacheBroker) Stage(ctx context.Context, r cacheFillRequest) (uint64, error) {
+	b.calls <- fakeCacheCall{operation: "stage", id: r.transactionID, uid: r.contentUID, request: r}
+	if b.stage != nil {
+		return b.stage(ctx, r)
+	}
+	return 10, nil
+}
+func (b *fakeCacheBroker) Commit(ctx context.Context, id string) error {
+	b.calls <- fakeCacheCall{operation: "commit", id: id}
+	if b.commit != nil {
+		return b.commit(ctx, id)
+	}
+	return nil
+}
+func (b *fakeCacheBroker) Abort(ctx context.Context, id string) error {
+	b.calls <- fakeCacheCall{operation: "abort", id: id}
+	if b.abort != nil {
+		return b.abort(ctx)
+	}
+	return nil
+}
+
+type cacheHarness struct {
+	progress     chan struct{}
+	queryContext context.Context
+	events       chan *corev1.Event
+	t            *testing.T
+	controller   *nodeCacheAgent
+	client       client.Client
+	dynamic      *dynamicfake.FakeDynamicClient
+	broker       *fakeCacheBroker
+	clock        *clocktesting.FakeClock
+	patches      chan *snapshotv1alpha1.SnapshotNodeCache
+	done         chan error
+	cancel       context.CancelFunc
+}
+
+func cacheFixture(grant bool) (*snapshotv1alpha1.SnapshotNodeCache, *snapshotv1alpha1.PodSnapshotContent) {
+	s := snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: "snapshot", ContentUID: "content-uid", ContentName: "content", Policies: []string{"policy"}}
+	if grant {
+		s.Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+	}
+	obj := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "cache-uid"}, Spec: snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: []snapshotv1alpha1.NodeCacheSnapshot{s}}}
+	content := &snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: "content", UID: "content-uid"}}
+	content.Spec.Source.PodRef.Containers = []string{"main"}
+	content.Spec.Storage = &snapshotv1alpha1.CheckpointStorageBinding{StoreID: "store-v1-" + strings.Repeat("a", 64), SnapshotStoreName: "pvc"}
+	content.Status.Storage = &snapshotv1alpha1.CheckpointStorageStatus{Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "opaque://publication"}}}
+	content.Status.Conditions = []metav1.Condition{{Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue, Reason: "Ready", LastTransitionTime: metav1.Now()}}
+	return obj, content
+}
+
+func newCacheHarness(t *testing.T, obj *snapshotv1alpha1.SnapshotNodeCache, content *snapshotv1alpha1.PodSnapshotContent, intercept interceptor.Funcs) *cacheHarness {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, snapshotv1alpha1.AddToScheme(scheme))
+	h := &cacheHarness{t: t, clock: clocktesting.NewFakeClock(time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)), patches: make(chan *snapshotv1alpha1.SnapshotNodeCache, 200), done: make(chan error, 1)}
+	h.progress = make(chan struct{}, 1)
+	queryContext, queryCancel := context.WithCancel(context.Background())
+	h.queryContext = queryContext
+	t.Cleanup(queryCancel)
+	originalGet := intercept.Get
+	intercept.Get = func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		var err error
+		if originalGet != nil {
+			err = originalGet(ctx, cl, key, obj, opts...)
+		} else {
+			err = cl.Get(ctx, key, obj, opts...)
+		}
+		if ctx != h.queryContext {
+			select {
+			case h.progress <- struct{}{}:
+			default:
+			}
+		}
+		return err
+	}
+	original := intercept.SubResourcePatch
+	intercept.SubResourcePatch = func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+		var err error
+		if original != nil {
+			err = original(ctx, cl, sub, obj, patch, opts...)
+		} else {
+			err = cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		}
+		if cache, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok {
+			select {
+			case h.patches <- cache.DeepCopy():
+			default:
+			}
+		}
+		return err
+	}
+	objects := []client.Object{obj}
+	if content != nil {
+		objects = append(objects, content)
+	}
+	h.client = ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(&snapshotv1alpha1.SnapshotNodeCache{}).WithInterceptorFuncs(intercept).Build()
+	u, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+	require.NoError(t, err)
+	u["apiVersion"] = snapshotv1alpha1.GroupVersion.String()
+	u["kind"] = "SnapshotNodeCache"
+	h.dynamic = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{snapshotv1alpha1.GroupVersion.WithResource("snapshotnodecaches"): "SnapshotNodeCacheList"}, &unstructured.Unstructured{Object: u})
+	h.broker = &fakeCacheBroker{calls: make(chan fakeCacheCall, 100)}
+	eventClient := kubefake.NewClientset()
+	h.events = make(chan *corev1.Event, 100)
+	eventClient.PrependReactor("create", "events", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		event := action.(clienttesting.CreateAction).GetObject().(*corev1.Event)
+		h.events <- event.DeepCopy()
+		return false, nil, nil
+	})
+	h.controller = newNodeCacheAgent("node-a", t.TempDir(), resource.MustParse("1Mi"), 2*time.Hour, h.clock, h.client, h.dynamic, eventClient, h.broker)
+	return h
+}
+func (h *cacheHarness) start() {
+	ctx, cancel := context.WithCancel(context.Background())
+	h.cancel = cancel
+	go func() { h.done <- h.controller.run(ctx) }()
+	h.t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-h.done:
+			require.NoError(h.t, err)
+		case <-time.After(10 * time.Second):
+			h.t.Error("controller did not stop")
+		}
+	})
+}
+func (h *cacheHarness) tick(d time.Duration) { h.clock.Step(d); h.controller.notify() }
+func (h *cacheHarness) status(predicate func(*snapshotv1alpha1.SnapshotNodeCache) bool) *snapshotv1alpha1.SnapshotNodeCache {
+	h.t.Helper()
+	read := func() *snapshotv1alpha1.SnapshotNodeCache {
+		obj := &snapshotv1alpha1.SnapshotNodeCache{}
+		require.NoError(h.t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, obj))
+		return obj
+	}
+	if obj := read(); predicate(obj) {
+		return obj
+	}
+	timeout := time.NewTimer(10 * time.Second)
+	defer timeout.Stop()
+	h.controller.notify()
+	for {
+		select {
+		case <-h.progress:
+			if obj := read(); predicate(obj) {
+				return obj
+			}
+			h.controller.notify()
+		case <-h.patches:
+			if obj := read(); predicate(obj) {
+				return obj
+			}
+			h.tick(time.Second)
+		case <-timeout.C:
+			h.t.Fatal("expected status transition did not arrive")
+			return nil
+		}
+	}
+}
+func (h *cacheHarness) call(operation string) fakeCacheCall {
+	h.t.Helper()
+	timeout := time.NewTimer(10 * time.Second)
+	defer timeout.Stop()
+	for {
+		select {
+		case call := <-h.broker.calls:
+			if call.operation == operation {
+				return call
+			}
+		case <-h.patches:
+			h.tick(time.Second)
+		case <-timeout.C:
+			h.t.Fatalf("expected broker %s", operation)
+			return fakeCacheCall{}
+		}
+	}
+}
+func (h *cacheHarness) edit(edit func(*snapshotv1alpha1.SnapshotNodeCache)) {
+	h.t.Helper()
+	obj := &snapshotv1alpha1.SnapshotNodeCache{}
+	require.NoError(h.t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, obj))
+	edit(obj)
+	require.NoError(h.t, h.client.Update(context.Background(), obj))
+	h.controller.notify()
+}
+func cacheHasState(state snapshotv1alpha1.NodeCacheCopyState) func(*snapshotv1alpha1.SnapshotNodeCache) bool {
+	return func(obj *snapshotv1alpha1.SnapshotNodeCache) bool {
+		row := cacheRow(obj, "content-uid")
+		return row != nil && row.State == state
+	}
+}
+
+func TestNodeCacheFillDurableStartAndPublication(t *testing.T) {
+	obj, content := cacheFixture(true)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	h.start()
+	h.call("clean")
+	request := h.call("stage")
+	assert.Equal(t, "content-uid", request.uid)
+	assert.Equal(t, uint64(1<<20), request.request.freeBytes)
+	assert.Equal(t, content.Spec.Storage, request.request.binding)
+	assert.Equal(t, content.Status.Storage.Artifacts, request.request.publications)
+	assert.Positive(t, request.request.lifetime)
+	assert.LessOrEqual(t, request.request.lifetime, 2*time.Hour)
+	commit := h.call("commit")
+	assert.Equal(t, request.id, commit.id)
+	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	assert.Equal(t, "10", ready.Status.Used.String())
+	assert.Zero(t, cacheRow(ready, "content-uid").Attempts)
+	var event *corev1.Event
+	select {
+	case event = <-h.events:
+	case <-time.After(10 * time.Second):
+		t.Fatal("CopyReady event did not arrive")
+	}
+	assert.Equal(t, "CopyReady", event.Reason)
+	assert.Equal(t, "cache-uid", string(event.InvolvedObject.UID))
+	assert.Empty(t, event.InvolvedObject.Namespace)
+}
+
+func TestNodeCacheWatchScopeAndHeartbeatWithoutGrant(t *testing.T) {
+	obj, content := cacheFixture(false)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	h.start()
+	first := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return o.Status.UpdatedAt != nil })
+	h.call("clean")
+	h.tick(time.Minute)
+	later := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+		return o.Status.UpdatedAt.After(first.Status.UpdatedAt.Time)
+	})
+	assert.Empty(t, later.Status.Snapshots)
+	for _, action := range h.dynamic.Actions() {
+		if action.GetVerb() == "list" {
+			assert.Equal(t, "metadata.name=node-a", action.(clienttesting.ListAction).GetListRestrictions().Fields.String())
+		}
+		if action.GetVerb() == "watch" {
+			assert.Equal(t, "metadata.name=node-a", action.(clienttesting.WatchAction).GetWatchRestrictions().Fields.String())
+		}
+	}
+	for {
+		select {
+		case call := <-h.broker.calls:
+			assert.NotEqual(t, "stage", call.operation)
+		default:
+			return
+		}
+	}
+}
+
+func TestNodeCacheAdoptionOverLimitAndUnsafeTrees(t *testing.T) {
+	for _, kind := range []string{"complete", "wrong UID", "symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			obj, content := cacheFixture(false)
+			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+			h.controller.maxSize = resource.MustParse("1")
+			uid := "content-uid"
+			if kind == "wrong UID" {
+				uid = "different"
+			}
+			path := writeNodeCacheCopy(t, h.controller.basePath, "content-uid", uid)
+			require.NoError(t, os.WriteFile(filepath.Join(path, "payload"), []byte("payload"), 0o600))
+			if kind == "symlink" {
+				require.NoError(t, os.Symlink(t.TempDir(), filepath.Join(path, "unsafe")))
+			}
+			h.start()
+			h.call("clean")
+			if kind == "complete" {
+				ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+				assert.Greater(t, ready.Status.Used.Value(), int64(1))
+			} else {
+				h.tick(time.Minute)
+				status := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return o.Status.UpdatedAt != nil })
+				assert.Empty(t, status.Status.Snapshots)
+			}
+		})
+	}
+}
+
+func TestNodeCacheRetryDeadlinesAndRestart(t *testing.T) {
+	obj, content := cacheFixture(true)
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	failureTime := metav1.NewTime(now)
+	row := cachePending(obj.Spec.Snapshots[0], nil)
+	row.Attempts = 2
+	row.LastFailureTime = &failureTime
+	obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	h.broker.stage = func(context.Context, cacheFillRequest) (uint64, error) {
+		return 0, errors.New("https://secret.invalid?credential=do-not-publish")
+	}
+	h.start()
+	h.call("clean")
+	h.tick(5*time.Minute - time.Second)
+	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return o.Status.UpdatedAt != nil })
+	h.tick(time.Second)
+	h.call("stage")
+	h.call("abort")
+	failed := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyFailed))
+	final := cacheRow(failed, "content-uid")
+	assert.Equal(t, int32(3), final.Attempts)
+	assert.Equal(t, snapshotv1alpha1.NodeCacheCopyRetriesExhausted, final.Reason)
+	assert.NotContains(t, final.Message, "credential")
+}
+
+func TestNodeCacheWithdrawalAbortsWithoutCharging(t *testing.T) {
+	obj, content := cacheFixture(true)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	cancelled := make(chan struct{})
+	h.broker.stage = func(ctx context.Context, _ cacheFillRequest) (uint64, error) {
+		<-ctx.Done()
+		close(cancelled)
+		return 0, ctx.Err()
+	}
+	h.start()
+	h.call("stage")
+	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots[0].Source = nil })
+	select {
+	case <-cancelled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("withdrawal did not cancel stage")
+	}
+	h.call("abort")
+	status := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return len(o.Status.Snapshots) == 0 })
+	assert.Empty(t, status.Status.Snapshots)
+}
+
+func TestNodeCacheLostStartAndReadyResponses(t *testing.T) {
+	obj, content := cacheFixture(true)
+	var mu sync.Mutex
+	lost := make(map[snapshotv1alpha1.NodeCacheCopyState]bool)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+		err := cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		if err != nil {
+			return err
+		}
+		cache := obj.(*snapshotv1alpha1.SnapshotNodeCache)
+		if len(cache.Status.Snapshots) == 0 {
+			return nil
+		}
+		state := cache.Status.Snapshots[0].State
+		mu.Lock()
+		defer mu.Unlock()
+		if !lost[state] {
+			lost[state] = true
+			return errors.New("reply lost")
+		}
+		return nil
+	}})
+	h.start()
+	h.call("stage")
+	h.call("commit")
+	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+}
+
+func TestNodeCacheMessageEscapedBudget(t *testing.T) {
+	for _, input := range []string{strings.Repeat("a", 400), strings.Repeat("😀", 100), strings.Repeat("\"\\\n\x01", 100)} {
+		got := cacheBoundMessage(input)
+		encoded, err := json.Marshal(got)
+		require.NoError(t, err)
+		assert.True(t, utf8.ValidString(got))
+		assert.LessOrEqual(t, len(encoded)-2, snapshotv1alpha1.NodeCacheMaxMessageLength)
+		assert.LessOrEqual(t, utf8.RuneCountInString(got), 256)
+	}
+}
+
+func TestNodeCacheConflictPreservesSpec(t *testing.T) {
+	obj, content := cacheFixture(true)
+	var once sync.Once
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+		conflict := false
+		once.Do(func() { conflict = true })
+		if conflict {
+			return apierrors.NewConflict(schema.GroupResource{Group: "nvidia.com", Resource: "snapshotnodecaches"}, obj.GetName(), errors.New("concurrent change"))
+		}
+		return cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
+	}})
+	h.start()
+	h.call("stage")
+	h.call("commit")
+	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	live := &snapshotv1alpha1.SnapshotNodeCache{}
+	require.NoError(t, h.client.Get(context.Background(), client.ObjectKey{Name: "node-a"}, live))
+	assert.Equal(t, obj.Spec, live.Spec)
+}
+
+func TestNodeCacheRejectsUnpublishedContent(t *testing.T) {
+	for _, kind := range []string{"legacy", "wrong UID", "unready", "missing handle", "duplicate", "multiple containers"} {
+		t.Run(kind, func(t *testing.T) {
+			obj, content := cacheFixture(true)
+			switch kind {
+			case "legacy":
+				content.Spec.Storage = nil
+			case "wrong UID":
+				content.UID = "replacement"
+			case "unready":
+				content.Status.Conditions = nil
+			case "missing handle":
+				content.Status.Storage.Artifacts[0].ArtifactHandle = ""
+			case "duplicate":
+				content.Status.Storage.Artifacts = append(content.Status.Storage.Artifacts, content.Status.Storage.Artifacts[0])
+			case "multiple containers":
+				content.Spec.Source.PodRef.Containers = append(content.Spec.Source.PodRef.Containers, "other")
+				content.Status.Storage.Artifacts = append(content.Status.Storage.Artifacts, snapshotv1alpha1.PublishedContainerArtifact{ContainerName: "other", ArtifactHandle: "second-opaque"})
+			}
+			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+			h.start()
+			if kind == "multiple containers" {
+				request := h.call("stage")
+				assert.Equal(t, content.Status.Storage.Artifacts, request.request.publications)
+				h.call("commit")
+				h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+				return
+			}
+			h.call("abort")
+			failed := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+				r := cacheRow(o, "content-uid")
+				return r != nil && r.Attempts == 1 && r.LastFailureTime != nil
+			})
+			assert.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, cacheRow(failed, "content-uid").State)
+			for {
+				select {
+				case call := <-h.broker.calls:
+					assert.NotEqual(t, "stage", call.operation)
+				default:
+					return
+				}
+			}
+		})
+	}
+}
+
+func TestNodeCacheRestartInterruptedAttempt(t *testing.T) {
+	for _, complete := range []bool{false, true} {
+		t.Run(map[bool]string{false: "absent", true: "already published"}[complete], func(t *testing.T) {
+			obj, content := cacheFixture(true)
+			row := cachePending(obj.Spec.Snapshots[0], nil)
+			row.Attempts = 2
+			obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
+			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+			if complete {
+				writeNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid")
+			}
+			h.start()
+			h.call("clean")
+			state := snapshotv1alpha1.NodeCacheCopyFailed
+			if complete {
+				state = snapshotv1alpha1.NodeCacheCopyReady
+			}
+			status := h.status(cacheHasState(state))
+			r := cacheRow(status, "content-uid")
+			if complete {
+				assert.Zero(t, r.Attempts)
+			} else {
+				assert.Equal(t, int32(3), r.Attempts)
+				assert.Equal(t, snapshotv1alpha1.NodeCacheCopyRetriesExhausted, r.Reason)
+			}
+		})
+	}
+}
+
+func TestNodeCacheBlockedCleanupKeepsHeartbeat(t *testing.T) {
+	obj, content := cacheFixture(true)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	release := make(chan struct{})
+	var once sync.Once
+	defer once.Do(func() { close(release) })
+	h.broker.clean = func(ctx context.Context) error {
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	h.start()
+	first := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return o.Status.UpdatedAt != nil })
+	h.call("clean")
+	h.tick(time.Minute)
+	later := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+		return o.Status.UpdatedAt.After(first.Status.UpdatedAt.Time)
+	})
+	assert.Empty(t, later.Status.Snapshots)
+	once.Do(func() { close(release) })
+	h.call("stage")
+	h.call("commit")
+	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+}
+
+func TestNodeCacheLostCommitReplyVerifiesPublishedTree(t *testing.T) {
+	obj, content := cacheFixture(true)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	h.broker.commit = func(context.Context, string) error {
+		path, err := nsmount.ResolveArtifactPath(h.controller.basePath, "content-uid", "main")
+		if err != nil {
+			return err
+		}
+		if err = os.MkdirAll(path, 0o700); err != nil {
+			return err
+		}
+		if err = types.WriteManifest(path, &types.CheckpointManifest{Artifact: types.ArtifactManifest{ContentUID: "content-uid", ContainerName: "main"}}); err != nil {
+			return err
+		}
+		return errors.New("commit reply lost")
+	}
+	h.start()
+	h.call("stage")
+	h.call("commit")
+	h.call("abort")
+	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	assert.Positive(t, ready.Status.Used.Value())
+	assert.Zero(t, cacheRow(ready, "content-uid").Attempts)
+}
+
+func TestNodeCacheDeadlineCountsButWithdrawalDoesNot(t *testing.T) {
+	obj, content := cacheFixture(true)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	h.controller.attemptTimeout = time.Minute
+	h.broker.stage = func(ctx context.Context, _ cacheFillRequest) (uint64, error) { <-ctx.Done(); return 0, ctx.Err() }
+	h.start()
+	h.call("stage")
+	h.tick(time.Minute)
+	h.call("abort")
+	failed := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+		r := cacheRow(o, "content-uid")
+		return r != nil && r.Attempts == 1
+	})
+	assert.Equal(t, context.DeadlineExceeded.Error(), cacheRow(failed, "content-uid").Message)
+}
+
+func TestNodeCacheSizeRefusalDoesNotSpendAttempt(t *testing.T) {
+	for _, size := range []uint64{1 << 20, (1 << 20) + 1} {
+		t.Run(resource.NewQuantity(int64(size), resource.DecimalSI).String(), func(t *testing.T) {
+			obj, content := cacheFixture(true)
+			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+			h.broker.stage = func(context.Context, cacheFillRequest) (uint64, error) { return size, nil }
+			h.start()
+			h.call("stage")
+			if size == 1<<20 {
+				h.call("commit")
+				h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+				return
+			}
+			h.call("abort")
+			failed := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyFailed))
+			row := cacheRow(failed, "content-uid")
+			assert.Equal(t, snapshotv1alpha1.NodeCacheCopySizeLimit, row.Reason)
+			assert.Zero(t, row.Attempts)
+		})
+	}
+}
+
+func TestNodeCacheCapacityTurnoverKeepsOwnedRows(t *testing.T) {
+	obj, content := cacheFixture(false)
+	for i := range snapshotv1alpha1.NodeCacheMaxSnapshots {
+		obj.Status.Snapshots = append(obj.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: fmt.Sprintf("old-%03d", i), State: snapshotv1alpha1.NodeCacheCopyReady, Size: resource.NewQuantity(1, resource.BinarySI)})
+	}
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	h.start()
+	status := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return o.Status.UpdatedAt != nil })
+	assert.Len(t, status.Status.Snapshots, snapshotv1alpha1.NodeCacheMaxSnapshots)
+	assert.Equal(t, int64(500), status.Status.Used.Value())
+}
+
+func TestNodeCachePublicationAfterWithdrawalRetainsOwnership(t *testing.T) {
+	obj, content := cacheFixture(true)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	release := make(chan struct{})
+	var once sync.Once
+	defer once.Do(func() { close(release) })
+	h.broker.commit = func(context.Context, string) error { <-release; return nil }
+	h.start()
+	h.call("commit")
+	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots = nil })
+	once.Do(func() { close(release) })
+	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	assert.Empty(t, ready.Spec.Snapshots)
+	assert.Equal(t, int64(10), ready.Status.Used.Value())
+}
+
+func TestNodeCacheAliasChangeDoesNotCancelFill(t *testing.T) {
+	obj, content := cacheFixture(true)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	release := make(chan struct{})
+	var once sync.Once
+	defer once.Do(func() { close(release) })
+	h.broker.stage = func(ctx context.Context, _ cacheFillRequest) (uint64, error) {
+		select {
+		case <-release:
+			return 10, nil
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	h.start()
+	h.call("stage")
+	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
+		o.Spec.Snapshots[0].Name = "another-alias"
+		o.Spec.Snapshots[0].Policies = []string{"another-policy"}
+	})
+	once.Do(func() { close(release) })
+	h.call("commit")
+	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	assert.Equal(t, "another-alias", cacheRow(ready, "content-uid").Name)
+}
+
+func TestNodeCacheContactLossCancelsHangingRead(t *testing.T) {
+	var blocked atomic.Bool
+	readStarted := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var once sync.Once
+	defer once.Do(func() { close(release) })
+	obj, content := cacheFixture(true)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok && blocked.Load() {
+			select {
+			case readStarted <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+		return cl.Get(ctx, key, obj, opts...)
+	}})
+	stageCancelled := make(chan struct{})
+	h.broker.stage = func(ctx context.Context, _ cacheFillRequest) (uint64, error) {
+		<-ctx.Done()
+		close(stageCancelled)
+		return 0, ctx.Err()
+	}
+	h.start()
+	h.call("stage")
+	blocked.Store(true)
+	h.controller.notify()
+	select {
+	case <-readStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("live read not started")
+	}
+	h.tick(4 * time.Minute)
+	select {
+	case <-stageCancelled:
+		t.Fatal("cancelled before contact deadline")
+	default:
+	}
+	h.tick(time.Minute)
+	select {
+	case <-stageCancelled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("hung read prevented cancellation")
+	}
+	blocked.Store(false)
+	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots[0].Source = nil })
+	once.Do(func() { close(release) })
+	h.call("abort")
+	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
+}
+
+func TestNodeCacheFailedFinalReadDoesNotChargeAttempt(t *testing.T) {
+	var refuse atomic.Bool
+	obj, content := cacheFixture(true)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok && refuse.Swap(false) {
+			return errors.New("API unavailable")
+		}
+		return cl.Get(ctx, key, obj, opts...)
+	}})
+	h.broker.stage = func(context.Context, cacheFillRequest) (uint64, error) { refuse.Store(true); return 10, nil }
+	h.start()
+	h.call("abort")
+	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
+}

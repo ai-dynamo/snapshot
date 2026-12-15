@@ -1,0 +1,302 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+	"context"
+	"errors"
+	"math"
+	"time"
+
+	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	ktypes "k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+type cacheFillRequest struct {
+	transactionID, contentUID string
+	binding                   *snapshotv1alpha1.CheckpointStorageBinding
+	publications              []snapshotv1alpha1.PublishedContainerArtifact
+	freeBytes                 uint64
+	lifetime                  time.Duration
+}
+
+// The integration adapter maps B's typed wire failures to these agent-owned
+// classifications. Unclassified backend errors are never copied into status.
+type cacheBroker interface {
+	Clean(context.Context, string) error
+	Stage(context.Context, cacheFillRequest) (uint64, error)
+	Commit(context.Context, string) error
+	Abort(context.Context, string) error
+}
+
+type cacheFill struct {
+	invalid           bool
+	stop              context.Context
+	cacheUID          ktypes.UID
+	snapshot          snapshotv1alpha1.NodeCacheSnapshot
+	previous, started *snapshotv1alpha1.NodeCacheSnapshotStatus
+	transactionID     string
+	deadline          time.Time
+	freeBytes         uint64
+	cancel            context.CancelCauseFunc
+}
+
+type cacheWorkKind int
+
+const (
+	cacheWorkClean cacheWorkKind = iota
+	cacheWorkProbe
+	cacheWorkFill
+)
+
+type cacheWorkResult struct {
+	kind                 cacheWorkKind
+	fill                 *cacheFill
+	probe                *cacheProbe
+	inspection           cacheProbeResult
+	size                 uint64
+	published, uncertain bool
+	err, cause           error
+}
+
+func (c *nodeCacheAgent) startFill(ctx context.Context, fill *cacheFill) {
+	fillCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+	fill.cancel = cancel
+	fill.stop = ctx
+	c.fill = fill
+	timer := c.clock.NewTimer(max(time.Nanosecond, fill.deadline.Sub(c.clock.Now())))
+	go func() {
+		defer timer.Stop()
+		select {
+		case <-timer.C():
+			cancel(context.DeadlineExceeded)
+		case <-fillCtx.Done():
+		}
+	}()
+	go func() {
+		result := c.runFill(fillCtx, fill)
+		result.kind = cacheWorkFill
+		result.fill = fill
+		if cause := context.Cause(fillCtx); cause != nil {
+			result.cause = cause
+		}
+		cancel(nil)
+		c.results <- result
+	}()
+}
+
+func (c *nodeCacheAgent) runFill(ctx context.Context, f *cacheFill) cacheWorkResult {
+	result := cacheWorkResult{}
+	request, err := c.fillRequest(ctx, f)
+	if f.invalid {
+		err = errCacheInvalidCopy
+	}
+	if err == nil {
+		request.lifetime = f.deadline.Sub(c.clock.Now())
+		if request.lifetime <= 0 {
+			err = context.DeadlineExceeded
+		} else {
+			result.size, err = c.broker.Stage(ctx, request)
+		}
+	}
+	if err == nil {
+		live, readErr := c.liveObject(ctx)
+		if readErr != nil || live.UID != f.cacheUID || !cacheGrantMatches(live, f.snapshot) || !cacheRowsEqual(cacheRow(live, f.snapshot.ContentUID), f.started) {
+			err = errCacheWithdrawn
+		} else {
+			free, sizeErr := cacheFreeBytes(live, c.maxSize)
+			if sizeErr != nil || result.size > free || result.size > math.MaxInt64 {
+				err = errCacheSizeLimit
+			}
+		}
+	}
+	if err == nil {
+		if !c.clock.Now().Before(f.deadline) {
+			err = context.DeadlineExceeded
+		} else if ctx.Err() != nil {
+			err = context.Cause(ctx)
+		}
+	}
+	if err == nil {
+		err = c.broker.Commit(ctx, f.transactionID)
+		if err == nil {
+			result.published = true
+			return result
+		}
+		// A commit response can be lost after rename. Resolve this UID after the
+		// broker call has returned; a conflict by itself is not proof of a copy.
+		result.uncertain = true
+	}
+	if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+		err = context.DeadlineExceeded
+	}
+	result.err = cacheSafeFailure(err)
+	if errors.Is(err, errCacheWithdrawn) {
+		result.cause = errCacheWithdrawn
+	}
+	// Abort uses an independent cleanup context. An uncertain abort retains this
+	// worker's slot; global Clean is never raced with a live transaction.
+	for {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cacheReadTimeout)
+		abortErr := c.broker.Abort(cleanupCtx, f.transactionID)
+		cancel()
+		if abortErr == nil {
+			break
+		}
+		if f.stop.Err() != nil {
+			return result
+		}
+		timer := c.clock.NewTimer(cacheRetryInterval)
+		select {
+		case <-timer.C():
+		case <-f.stop.Done():
+			timer.Stop()
+			return result
+		}
+		timer.Stop()
+	}
+	if result.uncertain || errors.Is(err, errCacheConflict) {
+		result.inspection = c.inspectCopy(context.WithoutCancel(ctx), f.snapshot)
+		if result.inspection.err == nil && !result.inspection.absent {
+			result.published = true
+			result.size = result.inspection.size
+			result.uncertain = false
+		} else if result.inspection.absent {
+			result.uncertain = false
+		}
+	}
+	return result
+}
+
+func (c *nodeCacheAgent) fillRequest(ctx context.Context, f *cacheFill) (cacheFillRequest, error) {
+	request := cacheFillRequest{transactionID: f.transactionID, contentUID: f.snapshot.ContentUID, freeBytes: f.freeBytes}
+	content := &snapshotv1alpha1.PodSnapshotContent{}
+	readCtx, cancel := context.WithTimeout(ctx, min(cacheReadTimeout, max(time.Nanosecond, f.deadline.Sub(c.clock.Now()))))
+	defer cancel()
+	if err := c.client.Get(readCtx, client.ObjectKey{Name: f.snapshot.ContentName}, content); err != nil {
+		live, liveErr := c.liveObject(ctx)
+		if liveErr != nil || live.UID != f.cacheUID || !cacheGrantMatches(live, f.snapshot) {
+			return request, errCacheWithdrawn
+		}
+		return request, errCacheUnavailable
+	}
+	if string(content.UID) != f.snapshot.ContentUID || !content.DeletionTimestamp.IsZero() || !snapshotv1alpha1.IsPodSnapshotContentSucceeded(content) {
+		return request, errCacheUnavailable
+	}
+	if content.Spec.Storage == nil || content.Status.Storage == nil {
+		return request, errCacheLegacy
+	}
+	if content.Spec.Storage.StoreID == "" || len(content.Spec.Source.PodRef.Containers) == 0 {
+		return request, errCacheUnavailable
+	}
+	publications := make(map[string]snapshotv1alpha1.PublishedContainerArtifact)
+	for _, p := range content.Status.Storage.Artifacts {
+		if p.ContainerName == "" || p.ArtifactHandle == "" {
+			return request, errCacheUnavailable
+		}
+		if _, exists := publications[p.ContainerName]; exists {
+			return request, errCacheUnavailable
+		}
+		publications[p.ContainerName] = p
+	}
+	for _, container := range content.Spec.Source.PodRef.Containers {
+		p, ok := publications[container]
+		if !ok {
+			return request, errCacheUnavailable
+		}
+		delete(publications, container)
+		request.publications = append(request.publications, p)
+	}
+	if len(publications) > 0 {
+		return request, errCacheUnavailable
+	}
+	request.binding = content.Spec.Storage.DeepCopy()
+	return request, nil
+}
+
+func cacheSafeFailure(err error) error {
+	for _, safe := range []error{errCacheSizeLimit, errCacheConflict, errCacheWithdrawn, errCacheLegacy, errCacheInvalidCopy, context.DeadlineExceeded} {
+		if errors.Is(err, safe) {
+			return safe
+		}
+	}
+	return errCacheUnavailable
+}
+
+func (c *nodeCacheAgent) acceptWork(ctx context.Context, r cacheWorkResult) {
+	switch r.kind {
+	case cacheWorkClean:
+		c.cleaning = false
+		c.cleaned = r.err == nil
+		c.cleanRetry = c.clock.Now().Add(cacheRetryInterval)
+	case cacheWorkProbe:
+		if c.probe != r.probe {
+			return
+		}
+		c.probe.cancel()
+		c.probe = nil
+		if c.object == nil || c.identity != r.probe.cacheUID {
+			return
+		}
+		if recovery := r.probe.recovery; recovery != nil {
+			if r.inspection.err != nil {
+				return
+			}
+			c.unresolved = nil
+			if !r.inspection.absent {
+				c.queueReady(recovery.fill.snapshot, recovery.fill.started, r.inspection.size, true)
+			} else if errors.Is(recovery.cause, errCacheWithdrawn) || !cacheGrantMatches(c.object, recovery.fill.snapshot) {
+				c.changes[recovery.fill.snapshot.ContentUID] = &cacheStatusChange{cacheUID: c.identity, uid: recovery.fill.snapshot.ContentUID, before: recovery.fill.started, after: recovery.fill.previous}
+			} else {
+				c.queueFailure(recovery.fill.snapshot, recovery.fill.started, recovery.err, false)
+			}
+			return
+		}
+		selected := cacheSelection(c.object, r.probe.snapshot.ContentUID)
+		if selected == nil {
+			return
+		}
+		if !cacheRowsEqual(cacheRow(c.object, selected.ContentUID), r.probe.before) {
+			return
+		}
+		if r.inspection.err != nil && !errors.Is(r.inspection.err, errCacheInvalidCopy) {
+			return
+		}
+		c.probes[selected.ContentUID] = r.inspection
+		if r.inspection.err == nil && !r.inspection.absent {
+			c.queueReady(*selected, r.probe.before, r.inspection.size, false)
+		} else if r.probe.before != nil && r.probe.before.State == snapshotv1alpha1.NodeCacheCopyPending && r.probe.before.LastFailureTime == nil {
+			c.queueFailure(*selected, r.probe.before, errCacheInterrupted, false)
+		}
+	case cacheWorkFill:
+		if c.fill != r.fill {
+			return
+		}
+		c.fill = nil
+		if c.object == nil || c.identity != r.fill.cacheUID {
+			return
+		}
+		if r.uncertain {
+			// Preserve the durable start and recover only this UID. No new stage can
+			// begin until a conclusive inspection resolves its outcome.
+			delete(c.probes, r.fill.snapshot.ContentUID)
+			c.unresolved = &r
+			return
+		}
+		before := r.fill.started
+		if r.published {
+			c.queueReady(r.fill.snapshot, before, r.size, true)
+			return
+		}
+		if errors.Is(r.cause, errCacheShutdown) {
+			return
+		}
+		if errors.Is(r.cause, errCacheWithdrawn) || errors.Is(r.err, errCacheWithdrawn) {
+			c.changes[r.fill.snapshot.ContentUID] = &cacheStatusChange{cacheUID: c.identity, uid: r.fill.snapshot.ContentUID, before: before, after: r.fill.previous}
+			return
+		}
+		c.queueFailure(r.fill.snapshot, before, r.err, errors.Is(r.err, errCacheSizeLimit))
+	}
+}
