@@ -50,12 +50,13 @@ class FrameworkSpec:
     name: str
     model: str
     # Written by the restored process once its API is listening; holds the
-    # first post-restore generation.
-    restore_ready_file: str
+    # first post-restore generation. None for a stock server with no guide
+    # program: the restored Pod's readiness is then the traffic signal.
+    restore_ready_file: str | None = None
     # Written by the restored process if resuming or serving raised; holds the
     # traceback. The restored process keeps the dead source container's stdout,
     # so this file is the only place such a failure is visible.
-    restore_error_file: str
+    restore_error_file: str | None = None
     # The guides' model cache PVC manifest, relative to manifest_dir.
     model_cache_manifest: str | None = None
     # Overrides RESTORE_TIMEOUT_SECONDS for this framework's restore-condition
@@ -64,10 +65,18 @@ class FrameworkSpec:
     source_ready_timeout_seconds: int = SOURCE_READY_TIMEOUT_SECONDS
     checkpoint_timeout_seconds: int = CHECKPOINT_TIMEOUT_SECONDS
     recipe: str | None = None
+    capture_manifest: str = "qwen3-0.6b"
+    # Logged only when the container's own command starts the workload, which
+    # the restore proxy replaces: in a restore Pod's log it means a cold start.
+    cold_start_log: str = "pre-checkpoint output="
 
     @property
     def case_name(self) -> str:
         return f"{self.name}-{self.recipe}" if self.recipe else self.name
+
+    @property
+    def has_guide_program(self) -> bool:
+        return self.restore_ready_file is not None
 
     @property
     def manifest_dir(self) -> Path:
@@ -75,7 +84,7 @@ class FrameworkSpec:
 
     @property
     def deployment_manifest(self) -> Path:
-        return self.manifest_dir / "capture" / f"{self.recipe or 'qwen3-0.6b'}.yaml"
+        return self.manifest_dir / "capture" / f"{self.recipe or self.capture_manifest}.yaml"
 
     @property
     def restore_deployment_manifest(self) -> Path:
@@ -129,6 +138,13 @@ FRAMEWORKS: dict[str, FrameworkSpec] = {
         restore_error_file="/snapshot-control/trtllm-restore-error",
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
     ),
+    "triton": FrameworkSpec(
+        name="triton",
+        model="densenet_onnx",
+        model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
+        capture_manifest="densenet-onnx",
+        cold_start_log="Started HTTPService",
+    ),
 }
 
 
@@ -167,7 +183,8 @@ def framework_spec(name: str) -> FrameworkSpec:
 
 @dataclass(frozen=True)
 class SharedModelCache:
-    """An NFS export holding a Hugging Face cache in HF_HOME layout.
+    """An NFS export holding a Hugging Face cache in HF_HOME layout, and the
+    Triton model repository in its triton directory.
 
     CI clusters commonly block or throttle model downloads from the pods, and
     even where they work, pulling weights on every run is wasted minutes. With
