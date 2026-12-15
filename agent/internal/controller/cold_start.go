@@ -247,6 +247,11 @@ func (w *NodeController) startPassColdStarts(ctx context.Context, pod *corev1.Po
 // base is the verdict without the cold-start sentences.
 func (w *NodeController) startColdStarts(ctx context.Context, pod *corev1.Pod, results []restoreResult, base restoreVerdict) {
 	verdict := tallyRestoreResults(results).withColdStart(base)
+	// This is the first of two writes of the condition. The record must exist
+	// before any trigger does, so that an agent restart finds the cold start that
+	// is owed. recordRestoreResults writes the final verdict later. When it
+	// equals this one, that write is skipped, and only the event and the
+	// finalizer follow.
 	if _, err := w.applyRestoredCondition(ctx, pod, verdict.status, verdict.reason, verdict.message); err != nil {
 		w.log.Error(err, "Cannot record the cold start; ending the held destinations without it",
 			"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "reason", verdict.reason)
