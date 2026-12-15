@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -212,8 +213,12 @@ func (w *NodeController) reportColdStartNotPossible(ctx context.Context, pod *co
 type coldStartTask struct {
 	// pid is the restore proxy to write the trigger to. 0 means not held.
 	pid int
-	// release ends the restore the old way: restore-failed, then kill.
-	release func(ctx context.Context)
+	// containerID is the container to end the old way if the cold start cannot
+	// start. It is empty when there is nothing to end: a refused destination has
+	// not started a restore, so its container keeps running as it does today.
+	containerID string
+	// restoreErr is why the restore failed. The old way of ending it reports it.
+	restoreErr error
 	// requested is true once the trigger is written.
 	requested bool
 	// failure is why the cold start could not start.
@@ -284,11 +289,21 @@ func (w *NodeController) releaseColdStarts(ctx context.Context, pod *corev1.Pod,
 		if !result.coldStart.held() || !failed {
 			continue
 		}
-		if result.coldStart.release != nil {
-			result.coldStart.release(ctx)
-		}
+		w.endHeldRestore(ctx, pod, result.destination, result.coldStart)
 		result.coldStart = coldStartTask{failure: cause}
 		results[i] = result
 		w.finishedRestoreDestinations.Store(restoreContainerKey(pod.UID, result.destination), result)
+	}
+}
+
+// endHeldRestore ends the restore of a held destination the old way: restore-failed,
+// then the kill. It does nothing for a task with no container to end.
+func (w *NodeController) endHeldRestore(ctx context.Context, pod *corev1.Pod, destination string, task coldStartTask) {
+	if task.containerID == "" {
+		return
+	}
+	op := w.newRestoreOperation(pod, &restorePlan{artifact: &restoreArtifact{}}, destination, task.containerID, time.Now())
+	if err := op.failRestore(ctx, task.restoreErr); err != task.restoreErr {
+		op.log.Error(err, "Failed to end the restore after its cold start could not start")
 	}
 }

@@ -7,8 +7,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"syscall"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -571,35 +573,51 @@ func TestReportColdStartBlockedSaysWhyOnlyForAPodThatAsked(t *testing.T) {
 	}
 }
 
+// heldColdStartHarness records the triggers the pass writes, the Pod condition
+// at each write, and the destinations it ends the old way. A destination is ended
+// the old way when its container is killed.
 type heldColdStartHarness struct {
 	*gatedRestore
 	writes     []string
 	conditions []string
 	released   []string
 	failPIDs   map[int]error
+	// destinations maps the PID of a held container to its destination.
+	destinations map[int]string
 }
 
 func newHeldColdStartHarness(t *testing.T) *heldColdStartHarness {
 	t.Helper()
-	h := &heldColdStartHarness{gatedRestore: newGatedRestore(t), failPIDs: map[int]error{}}
+	h := &heldColdStartHarness{gatedRestore: newGatedRestore(t), failPIDs: map[int]error{}, destinations: map[int]string{}}
 	h.controller.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
+		if name != podcontract.ColdStartFile {
+			// The restore-failed marker of a destination that is ended the old way.
+			return nil
+		}
 		h.writes = append(h.writes, fmt.Sprintf("%d %s", pid, name))
 		h.conditions = append(h.conditions, string(lastPodStatusApply(t, h.controller).GetPatch()))
 		return h.failPIDs[pid]
 	}
+	h.controller.sendSignalFn = func(_ logr.Logger, pid int, _ syscall.Signal, _ string) error {
+		h.released = append(h.released, h.destinations[pid])
+		return nil
+	}
+	h.controller.runtime.(*fakeRuntime).resolveContainerPID = 1
+	h.controller.runtime.(*fakeRuntime).resolveContainerPIDs = map[string]int{}
 	return h
 }
 
-// held is a destination that failed and is held to cold start.
+// held is a destination that failed and is held to cold start. Its container is
+// the one the pass ends the old way if the cold start cannot start.
 func (h *heldColdStartHarness) held(destination string, pid int) restoreResult {
+	containerID := "container-" + destination
+	h.controller.runtime.(*fakeRuntime).resolveContainerPIDs[containerID] = pid
+	h.destinations[pid] = destination
 	return restoreResult{
 		destination: destination,
 		state:       restoreResultFailed,
 		reason:      "boom",
-		coldStart: coldStartTask{
-			pid:     pid,
-			release: func(context.Context) { h.released = append(h.released, destination) },
-		},
+		coldStart:   coldStartTask{pid: pid, containerID: containerID, restoreErr: errors.New("boom")},
 	}
 }
 
@@ -667,6 +685,22 @@ func TestPassEndsADestinationAsBeforeWhenItsTriggerCannotBeWritten(t *testing.T)
 	assert.Len(t, h.events(t, podcontract.RestoreReasonFailed), 1, "one event for the verdict that was recorded last")
 	assert.Zero(t, h.stored("main").coldStart.pid)
 	assert.NotEmpty(t, h.stored("main").coldStart.failure)
+}
+
+func TestPassEndsNothingForARefusedDestinationWhenItsTriggerCannotBeWritten(t *testing.T) {
+	h := newHeldColdStartHarness(t)
+	h.failPIDs[77] = errors.New("no space left on device")
+	refused := h.held("main", 77)
+	refused.state = restoreResultIncompatible
+	// A refused destination never started a restore, so it has no container to end.
+	refused.coldStart.containerID = ""
+
+	h.record(refused)
+
+	assert.Empty(t, h.released, "the container keeps running, as it does for a refusal today")
+	assert.Contains(t, h.condition(t).Message,
+		"Fallback could not be prepared: write the cold-start request: no space left on device.")
+	assert.Zero(t, h.stored("main").coldStart.pid)
 }
 
 func TestPassKeepsTheColdStartOfOneDestinationWhenAnotherTriggerFails(t *testing.T) {
