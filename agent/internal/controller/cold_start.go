@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -341,8 +342,8 @@ func (w *NodeController) coldStartAfterRefusal(ctx context.Context, pod *corev1.
 			continue
 		}
 		op := w.newRestoreOperation(pod, plan, mapping.Destination, containerID, time.Now())
-		if hold, ok := op.holdForColdStart(ctx, incompatible, false).(*heldForColdStartError); ok {
-			results[i].coldStart.pid = hold.pid
+		if hold := op.holdForColdStart(ctx, incompatible, false); hold != nil {
+			results[i].coldStart = hold.task()
 			held = true
 		}
 	}
@@ -360,8 +361,8 @@ func (w *NodeController) coldStartAfterRefusal(ctx context.Context, pod *corev1.
 	return w.finishRestore(ctx, pod, verdict.status, verdict.reason, verdict.message) != nil, true
 }
 
-// heldForColdStartError is the error of a destination held for a cold start. It reads
-// as the failure it wraps.
+// heldForColdStartError is the error of a destination held for a cold start. It
+// reads as the failure it wraps.
 type heldForColdStartError struct {
 	err error
 	// pid is the proxy PID that was checked.
@@ -373,6 +374,21 @@ type heldForColdStartError struct {
 
 func (e *heldForColdStartError) Error() string { return e.err.Error() }
 func (e *heldForColdStartError) Unwrap() error { return e.err }
+
+// task is the cold start the destination is held for.
+func (e *heldForColdStartError) task() coldStartTask {
+	return coldStartTask{pid: e.pid, containerID: e.containerID, restoreErr: e.err}
+}
+
+// coldStartTaskOf returns the cold start that err holds its destination for. It
+// returns the zero task when err is not a hold.
+func coldStartTaskOf(err error) coldStartTask {
+	var held *heldForColdStartError
+	if !errors.As(err, &held) {
+		return coldStartTask{}
+	}
+	return held.task()
+}
 
 // failOrHold holds the destination for a cold start if it can, and otherwise
 // ends it the old way.
@@ -386,7 +402,7 @@ func (op *restoreOperation) failOrHold(ctx context.Context, restoreErr error) er
 // holdForColdStart returns the hold, or nil when the restore ends the old way.
 // A Pod that asked and cannot get one gets an event. releasable is false for a
 // refused destination: its placeholder keeps running.
-func (op *restoreOperation) holdForColdStart(ctx context.Context, restoreErr error, releasable bool) error {
+func (op *restoreOperation) holdForColdStart(ctx context.Context, restoreErr error, releasable bool) *heldForColdStartError {
 	policy, err := podcontract.RestoreFailurePolicyFromAnnotations(op.pod.Annotations)
 	if err != nil {
 		op.log.Error(err, "Using the default restore failure policy")

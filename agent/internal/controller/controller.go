@@ -1335,12 +1335,7 @@ func (w *NodeController) restoreDestinationOnce(
 			// Not an outcome: a later pass, or the next agent, carries it on.
 			return result
 		}
-		var held *heldForColdStartError
-		if errors.As(err, &held) {
-			result.coldStart.pid = held.pid
-			result.coldStart.containerID = held.containerID
-			result.coldStart.restoreErr = held.err
-		}
+		result.coldStart = coldStartTaskOf(err)
 		var incompatible *compat.IncompatibleError
 		if errors.As(err, &incompatible) {
 			result.state = restoreResultIncompatible
@@ -2014,8 +2009,7 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 	}
 	// The compatibility check is the only preflight step that refuses a restore as
 	// incompatible, and it always returns the refusal with the plan.
-	var refusal *preflightRefusalError
-	if errors.As(cause, &refusal) {
+	if refusal := preflightRefusalOf(cause); refusal != nil {
 		if requeue, handled := w.coldStartAfterRefusal(ctx, pod, refusal); handled {
 			return requeue
 		}
