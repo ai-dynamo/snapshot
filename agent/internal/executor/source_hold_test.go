@@ -502,7 +502,8 @@ func TestReleaseAfterSourceEndReportsWhatTheHoldDropped(t *testing.T) {
 	reports := make(chan string, 1)
 	log := funcr.New(func(prefix, args string) { reports <- args }, funcr.Options{})
 	lifted := make(chan struct{})
-	releaseAfterSourceEnd(log, testSourceCgroup, closeLifts{&fakeHold{onLift: func() { close(lifted) }}})
+	installed := time.Now().Add(-time.Hour)
+	releaseAfterSourceEnd(log, testSourceCgroup, closeLifts{&fakeHold{onLift: func() { close(lifted) }}}, installed)
 
 	select {
 	case <-lifted:
@@ -514,6 +515,8 @@ func TestReleaseAfterSourceEndReportsWhatTheHoldDropped(t *testing.T) {
 	case report := <-reports:
 		assert.Contains(t, report, `"msg"="Lifted the hold on the source container's connections"`)
 		assert.Contains(t, report, `"dropped_ingress"=3 "dropped_egress"=5`)
+		// The hold counts from its install, not from when its release was set up.
+		assert.Contains(t, report, `"held"="1h0m`)
 	case <-time.After(5 * time.Second):
 		t.Fatal("the lift was not reported")
 	}
