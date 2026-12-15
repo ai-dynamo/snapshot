@@ -24,13 +24,16 @@ import (
 )
 
 type cacheProbeResult struct {
-	size    uint64
-	absent  bool
-	err     error
-	at      time.Time
-	retryAt time.Time
+	permissionDenied bool
+	attemptChecked   bool
+	size             uint64
+	absent           bool
+	err              error
+	at               time.Time
+	retryAt          time.Time
 }
 type cacheProbe struct {
+	attempt  bool
 	recovery *cacheWorkResult
 	expected []string
 	cacheUID ktypes.UID
@@ -49,6 +52,7 @@ func (c *nodeCacheAgent) inspectCopy(ctx context.Context, s snapshotv1alpha1.Nod
 	// Check lexical ancestors before interpreting absence. A dangling root or
 	// ancestor symlink is an invalid target, not an empty destination.
 	result.absent, result.err = cacheDirectoryAbsent(root)
+	result.permissionDenied = errors.Is(result.err, os.ErrPermission)
 	if result.absent || result.err != nil {
 		return result
 	}
@@ -148,6 +152,7 @@ func cacheInspectionFailure(root string, result cacheProbeResult, err error) cac
 			err = errCacheInvalidCopy
 		}
 	}
+	result.permissionDenied = errors.Is(err, os.ErrPermission)
 	switch {
 	case errors.Is(err, errCacheInvalidCopy), errors.Is(err, syscall.ELOOP), errors.Is(err, syscall.ENOTDIR):
 		result.err = errCacheInvalidCopy
@@ -188,8 +193,8 @@ func cacheDirectoryAbsent(path string) (bool, error) {
 func cacheProbeInconclusive(result cacheProbeResult) bool {
 	return result.err != nil && !errors.Is(result.err, errCacheInvalidCopy)
 }
-func (c *nodeCacheAgent) startProbe(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, row *snapshotv1alpha1.NodeCacheSnapshotStatus) {
-	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *s.DeepCopy(), before: cacheCloneRow(row)})
+func (c *nodeCacheAgent) startProbe(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, row *snapshotv1alpha1.NodeCacheSnapshotStatus, attempt bool) {
+	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *s.DeepCopy(), before: cacheCloneRow(row), attempt: attempt})
 }
 func (c *nodeCacheAgent) startRecoveryProbe(ctx context.Context, recovery *cacheWorkResult) {
 	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *recovery.fill.snapshot.DeepCopy(), before: cacheCloneRow(recovery.fill.started), recovery: recovery, expected: append([]string(nil), recovery.fill.expectedContainers...)})

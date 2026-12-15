@@ -299,15 +299,23 @@ func (c *nodeCacheAgent) prepareCacheFill(ctx context.Context, now time.Time) bo
 		return false
 	}
 	probe, ok := c.probes[granted.ContentUID]
+	ordinaryAttempt := row == nil || row.LastFailureTime != nil
+	// Only a fresh inspection for this eligible attempt may turn local access
+	// denial into a failed fill. Optional/backoff probes cannot spend an attempt,
+	// and a started attempt must retain its possible publication ownership.
+	deniedAttempt := ordinaryAttempt && probe.permissionDenied && probe.attemptChecked && now.Sub(probe.at) < cacheProbeMaxAge && (row == nil || !probe.at.Before(cacheRetryAt(row)))
 	needsProbe := !ok || cacheProbeInconclusive(probe) && !now.Before(probe.retryAt) || !cacheProbeInconclusive(probe) && now.Sub(probe.at) >= cacheProbeMaxAge
+	if ordinaryAttempt && probe.permissionDenied {
+		needsProbe = !deniedAttempt
+	}
 	if needsProbe {
 		if c.probe == nil {
-			c.startProbe(ctx, *granted, row)
+			c.startProbe(ctx, *granted, row, ordinaryAttempt)
 			return true
 		}
 		return false
 	}
-	if cacheProbeInconclusive(probe) {
+	if cacheProbeInconclusive(probe) && !deniedAttempt {
 		return false
 	}
 	if row != nil && row.LastFailureTime == nil {
@@ -321,6 +329,10 @@ func (c *nodeCacheAgent) prepareCacheFill(ctx context.Context, now time.Time) bo
 	if free == 0 {
 		c.queueFailure(*granted, row, errCacheSizeLimit, true)
 		return true
+	}
+	if deniedAttempt {
+		// Reinspect the next attempt even when this result has not expired.
+		delete(c.probes, granted.ContentUID)
 	}
 	started := cachePending(*granted, row)
 	fill := &cacheFill{cacheUID: c.identity, snapshot: *granted.DeepCopy(), previous: cacheCloneRow(row), started: started, transactionID: uuid.NewString(), freeBytes: free, invalid: probe.err != nil}
@@ -351,7 +363,7 @@ func (c *nodeCacheAgent) inspectSelectedCopy(ctx context.Context, now time.Time)
 		}
 		result, ok := c.probes[snapshot.ContentUID]
 		if !ok {
-			c.startProbe(ctx, *snapshot, row)
+			c.startProbe(ctx, *snapshot, row, false)
 			return
 		}
 		if cacheProbeInconclusive(result) && !now.Before(result.retryAt) && (retry == nil || result.retryAt.Before(retryAt) || result.retryAt.Equal(retryAt) && snapshot.ContentUID < retry.ContentUID) {
@@ -360,7 +372,7 @@ func (c *nodeCacheAgent) inspectSelectedCopy(ctx context.Context, now time.Time)
 		}
 	}
 	if retry != nil {
-		c.startProbe(ctx, *retry, cacheRow(c.object, retry.ContentUID))
+		c.startProbe(ctx, *retry, cacheRow(c.object, retry.ContentUID), false)
 	}
 }
 

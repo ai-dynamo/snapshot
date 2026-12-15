@@ -94,7 +94,7 @@ func (c *nodeCacheAgent) startFill(ctx context.Context, fill *cacheFill) {
 func (c *nodeCacheAgent) runFill(ctx context.Context, f *cacheFill) cacheWorkResult {
 	result := cacheWorkResult{}
 	request, err := c.fillRequest(ctx, f)
-	if f.invalid {
+	if f.invalid && !errors.Is(err, errCacheWithdrawn) {
 		err = errCacheInvalidCopy
 	}
 	if err == nil {
@@ -271,6 +271,7 @@ func (c *nodeCacheAgent) acceptWork(ctx context.Context, r cacheWorkResult) {
 		if !cacheRowsEqual(cacheRow(c.object, selected.ContentUID), r.probe.before) {
 			return
 		}
+		r.inspection.attemptChecked = r.probe.attempt && cacheGrantMatches(c.object, r.probe.snapshot)
 		r.inspection.at = c.clock.Now()
 		if cacheProbeInconclusive(r.inspection) {
 			r.inspection.retryAt = c.clock.Now().Add(cacheProbeRetryInterval)
