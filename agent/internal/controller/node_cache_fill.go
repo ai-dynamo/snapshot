@@ -65,6 +65,9 @@ func (c *nodeCacheAgent) startFill(ctx context.Context, fill *cacheFill) {
 	fillCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
 	fill.cancel = cancel
 	fill.stop = ctx
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(fill.deadline) {
+		fill.deadline = deadline
+	}
 	c.fill = fill
 	timer := c.clock.NewTimer(max(time.Nanosecond, fill.deadline.Sub(c.clock.Now())))
 	go func() {

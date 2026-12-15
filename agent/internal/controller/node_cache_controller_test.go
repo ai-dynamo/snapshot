@@ -80,6 +80,7 @@ func (b *fakeCacheBroker) Abort(ctx context.Context, id string) error {
 }
 
 type cacheHarness struct {
+	parent       context.Context
 	progress     chan struct{}
 	queryContext context.Context
 	events       chan *corev1.Event
@@ -171,7 +172,11 @@ func newCacheHarness(t *testing.T, obj *snapshotv1alpha1.SnapshotNodeCache, cont
 	return h
 }
 func (h *cacheHarness) start() {
-	ctx, cancel := context.WithCancel(context.Background())
+	parent := h.parent
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
 	h.cancel = cancel
 	go func() { h.done <- h.controller.run(ctx) }()
 	h.t.Cleanup(func() {
@@ -726,4 +731,23 @@ func TestNodeCacheFailedFinalReadDoesNotChargeAttempt(t *testing.T) {
 	h.start()
 	h.call("abort")
 	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
+}
+
+func TestNodeCacheFillHonorsEarlierCallerDeadlineWithoutRounding(t *testing.T) {
+	obj, content := cacheFixture(true)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	h.clock.SetTime(time.Now().Add(time.Hour))
+	parent, cancel := context.WithDeadline(context.Background(), h.clock.Now().Add(500*time.Millisecond))
+	defer cancel()
+	h.parent = parent
+	requests := make(chan cacheFillRequest, 1)
+	h.broker.stage = func(_ context.Context, request cacheFillRequest) (uint64, error) { requests <- request; return 10, nil }
+	h.start()
+	select {
+	case request := <-requests:
+		assert.Equal(t, 500*time.Millisecond, request.lifetime)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stage did not receive the caller's remaining lifetime")
+	}
+	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 }
