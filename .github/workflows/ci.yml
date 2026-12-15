@@ -72,6 +72,18 @@ jobs:
         with:
           persist-credentials: false
       - run: make -C agent cgrouphold-check-generated
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.work
+          cache-dependency-path: |
+            **/go.sum
+            go.work.sum
+      # Compile as the runner. Only the test binaries need to create cgroups,
+      # attach BPF programs and inspect another process's sockets.
+      - name: Exercise TCP holds on the runner's cgroup v2 hierarchy
+        run: |
+          go test -count=1 -v -exec 'sudo -n env SNAPSHOT_PRIVILEGED_TESTS=1' \
+            ./agent/internal/{cgrouphold,tcphold,executor,runtime}
 
   test:
     runs-on: ubuntu-24.04
