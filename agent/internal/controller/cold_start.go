@@ -318,18 +318,20 @@ func (w *NodeController) endHeldRestore(ctx context.Context, pod *corev1.Pod, de
 	}
 }
 
-// preflightRefusal is a refusal that keeps the plan, so a cold start can find the
-// destinations.
+// preflightRefusal is the refusal of the compatibility check before a restore
+// starts. It keeps the plan, so a cold start can find the destinations.
 type preflightRefusal struct {
-	error
-	plan *restorePlan
+	incompatible *compat.IncompatibleError
+	plan         *restorePlan
 }
 
-func (e *preflightRefusal) Unwrap() error { return e.error }
+func (e *preflightRefusal) Error() string { return e.incompatible.Error() }
+func (e *preflightRefusal) Unwrap() error { return e.incompatible }
 
 // coldStartRefused cold starts the destinations of a refused Pod, if it asked.
 // It returns handled=false when none can.
-func (w *NodeController) coldStartRefused(ctx context.Context, pod *corev1.Pod, plan *restorePlan, incompatible *compat.IncompatibleError) (requeue, handled bool) {
+func (w *NodeController) coldStartRefused(ctx context.Context, pod *corev1.Pod, refusal *preflightRefusal) (requeue, handled bool) {
+	plan, incompatible := refusal.plan, refusal.incompatible
 	policy, err := podcontract.RestoreFailurePolicyFromAnnotations(pod.Annotations)
 	if err != nil {
 		w.log.Error(err, "Using the default restore failure policy")
