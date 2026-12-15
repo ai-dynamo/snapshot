@@ -1780,6 +1780,7 @@ func TestEndedRestoreAfterAnAgentRestart(t *testing.T) {
 				pod.Annotations[podcontract.RestoreContainerIDsAnnotation] = *test.recorded
 			}
 			w := makeTestController(t, pod)
+			w.runtime = &fakeRuntime{resolveContainerPID: 4242}
 
 			processQueuedRestorePod(t, w, pod)
 
