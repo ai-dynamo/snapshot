@@ -43,7 +43,7 @@ func validateNoLegacyRestoreProbe(container *corev1.Container) error {
 					"container %q has a %s probe that reads %s, which Snapshot no longer writes; "+
 						"rebuild the restore Pod to read %s",
 					container.Name, p.kind, legacyRestoreCompletePath,
-					path.Join(RestoreSentinelDirPath, RestoreCompleteFile),
+					path.Join(SentinelDirPath, RestoreCompleteFile),
 				)
 			}
 		}

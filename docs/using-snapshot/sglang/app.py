@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Any
 
 CONTROL_DIR = Path(os.environ.get("SNAPSHOT_CONTROL_DIR", "/snapshot-control"))
-RESTORE_COMPLETE = Path("/tmp/snapshot-restore/restore-complete")
+READY_FOR_SNAPSHOT = Path("/tmp/snapshot/ready-for-snapshot")
+RESTORE_COMPLETE = Path("/tmp/snapshot/restore-complete")
 
 
 def parse_args() -> argparse.Namespace:
@@ -144,7 +145,7 @@ def main() -> None:
     snapshot_mode = args.mode == "snapshot"
     if snapshot_mode:
         configure_capture_environment()
-        CONTROL_DIR.joinpath("ready-for-snapshot").unlink(missing_ok=True)
+        READY_FOR_SNAPSHOT.unlink(missing_ok=True)
 
     mark("engine_init_begin")
     engine = create_engine(args.engine_args, snapshot_mode)
@@ -180,7 +181,8 @@ def main() -> None:
             continue_generation(engine)
             raise
 
-        CONTROL_DIR.joinpath("ready-for-snapshot").write_text(
+        READY_FOR_SNAPSHOT.parent.mkdir(parents=True, exist_ok=True)
+        READY_FOR_SNAPSHOT.write_text(
             "ready\n",
             encoding="utf-8",
         )

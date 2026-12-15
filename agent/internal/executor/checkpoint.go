@@ -661,7 +661,7 @@ func configureCheckpoint(
 	overlay.Exclusions = append(slices.Clone(overlay.Exclusions), cuda.CuInterposeSocketPattern)
 	// A restored source holds its restore sentinels and its postRestore file.
 	// A restore of this checkpoint would take either as its own.
-	overlay.Exclusions = append(overlay.Exclusions, podcontract.RestoreSentinelDirPath)
+	overlay.Exclusions = append(overlay.Exclusions, podcontract.SentinelDirPath)
 	if req.PostRestoreFile != "" {
 		overlay.Exclusions = append(overlay.Exclusions, req.PostRestoreFile)
 	}

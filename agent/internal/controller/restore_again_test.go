@@ -716,7 +716,7 @@ func TestEarlierRestoreResult(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, test.want, skip)
 			if test.want {
-				assert.Contains(t, reason, "already has an earlier restore result in "+podcontract.RestoreSentinelDirPath)
+				assert.Contains(t, reason, "already has an earlier restore result in "+podcontract.SentinelDirPath)
 			}
 		})
 	}
@@ -764,7 +764,7 @@ func TestControllerDoesNotRestoreAgainAContainerThatHasAnEarlierRestoreResult(t 
 			require.NotNil(t, condition)
 			assert.Equal(t, corev1.ConditionFalse, condition.Status)
 			assert.Equal(t, podcontract.RestoreReasonFailed, condition.Reason)
-			assert.Contains(t, condition.Message, "main: not restored again: its new container already has an earlier restore result in "+podcontract.RestoreSentinelDirPath)
+			assert.Contains(t, condition.Message, "main: not restored again: its new container already has an earlier restore result in "+podcontract.SentinelDirPath)
 			assert.Equal(t, "main=main-first", live.Annotations[podcontract.RestoreContainerIDsAnnotation])
 			assert.False(t, sawEventReason(w.clientset.(*fake.Clientset), restoreRepeatedReason))
 			assert.Len(t, eventsForReason(w.clientset.(*fake.Clientset), podcontract.RestoreReasonFailed), 1)
@@ -809,7 +809,7 @@ func TestARestorePassDoesNotTakeTheEarlierResultOfASiblingNotRestoredAgain(t *te
 
 	assert.Zero(t, restores)
 	assert.Equal(t, restoreResultFailed, result.state)
-	assert.Contains(t, result.reason, "already has an earlier restore result in "+podcontract.RestoreSentinelDirPath)
+	assert.Contains(t, result.reason, "already has an earlier restore result in "+podcontract.SentinelDirPath)
 	assert.Equal(t, "engine-0-first", result.containerID)
 	assert.Equal(t, []string{"100/" + podcontract.RestoreFailedFile}, results.written)
 }

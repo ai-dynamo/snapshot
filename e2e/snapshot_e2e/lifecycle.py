@@ -34,6 +34,7 @@ from snapshot_e2e.workloads import RELEASE_MARKER
 from snapshot_e2e.workloads import RESTORE_DONE
 from snapshot_e2e.workloads import RESTORE_PROXY
 from snapshot_e2e.workloads import RESTORE_TOKEN_ENV
+from snapshot_e2e.workloads import SENTINEL_DIR
 from snapshot_e2e.workloads import SIGTERM_EXIT
 from snapshot_e2e.workloads import SOURCE_READY
 from snapshot_e2e.workloads import TestRun
@@ -2195,14 +2196,14 @@ def pod_runtime_state(namespace: str, pod: str) -> str:
 
 
 def snapshot_control_listing(namespace: str, pod: str) -> str:
-    """Lists the control volume, best-effort.
+    """Lists the control volume and the sentinel directory, best-effort.
 
     Shows whether ready-for-snapshot was written (the quiesce hinge for the
     capture). The snapshot-complete sentinel no longer exists: the capture
     terminates the source process instead of releasing it.
     """
     try:
-        return k8s.exec_command(namespace, pod, f"ls -la {CONTROL_DIR} 2>&1").strip()
+        return k8s.exec_command(namespace, pod, f"ls -la {CONTROL_DIR} {SENTINEL_DIR} 2>&1").strip()
     except Exception as exc:  # noqa: BLE001 - debug helper must never mask the real failure
         return f"<unavailable: {type(exc).__name__}: {exc}>"
 
