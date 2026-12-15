@@ -45,7 +45,7 @@ def group_nodes(config: k8s.E2EConfig) -> tuple[str, str]:
         pod.spec.node_name: pod
         for pod in agents
         if k8s.pod_containers_ready(pod)
-        and "v1" in (pod.metadata.annotations or {}).get(PROTOCOLS_ANNOTATION, "").split(",")
+        and (pod.metadata.annotations or {}).get(PROTOCOLS_ANNOTATION)
     }
     coordinator_nodes = {
         pod.spec.node_name for pod in coordinators if k8s.pod_containers_ready(pod)
