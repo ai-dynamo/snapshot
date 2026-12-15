@@ -589,10 +589,10 @@ at debug level.
 
 A file that already exists before the restore does not fail it: the agent takes
 it as the notification, so the restore succeeds and the application is never
-notified. Use a path that only Snapshot writes, such as one on an `emptyDir`
-that the restore Pod mounts for this purpose. A file on a volume that outlives
-the Pod, such as a `PersistentVolumeClaim`, stays there from an earlier restore
-until the application removes it. After a successful restore, a file on an
-`emptyDir` stays when the container starts again, so that container is not
-restored again. See
+notified. Put the file in the container's own filesystem, such as under `/tmp`,
+or delete it after the application reads it. A file on a volume stays there
+after the restore. A container that starts again and finds it is not restored
+again. On a volume that outlives the Pod, such as a `PersistentVolumeClaim`,
+the file also stays for the next Pod. See
+[Lifecycle Hooks](../reference/workload-contract.md#lifecycle-hooks) and
 [Restoring Again](../reference/restore-pod-contract.md#restoring-again).
