@@ -70,9 +70,9 @@ func TestRestoreFormationBlockers(t *testing.T) {
 				p.Spec.NodeName = ""
 				delete(agent.Annotations, snapshotv1alpha1.PodGroupProtocolsAnnotation)
 			}},
-		{"one old agent during a rolling upgrade", snapshotv1alpha1.PodGroupReasonNodeNotGroupCapable, `supports group protocols "v1"`,
+		{"one old agent during a rolling upgrade", snapshotv1alpha1.PodGroupReasonNodeNotGroupCapable, `supports group protocols "v2"`,
 			func(_ *snapshotv1alpha1.PodGroupRestore, _ *snapshotv1alpha1.PodGroupSnapshot, _ *corev1.Pod, agent *corev1.Pod) {
-				agent.Annotations[snapshotv1alpha1.PodGroupProtocolsAnnotation] = "v1"
+				agent.Annotations[snapshotv1alpha1.PodGroupProtocolsAnnotation] = "v2"
 			}},
 		{"agent unavailable", snapshotv1alpha1.PodGroupReasonNodeNotGroupCapable, "node-b",
 			func(_ *snapshotv1alpha1.PodGroupRestore, _ *snapshotv1alpha1.PodGroupSnapshot, p, agent *corev1.Pod) {

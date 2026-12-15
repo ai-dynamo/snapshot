@@ -98,7 +98,11 @@ func TestExchangeConnectionsEndsWithTheAttempt(t *testing.T) {
 }
 
 func TestAdmissionRefusesIncompatibleAgents(t *testing.T) {
-	for _, value := range []string{`{"podIP":"10.1.0.2"}`, `{"podIP":"10.1.0.2","protocol":"v1"}`} {
+	for _, value := range []string{
+		`{"podIP":"10.1.0.2"}`,
+		`{"podIP":"10.1.0.2","protocol":"v1"}`,
+		`{"podIP":"10.1.0.2","protocol":"v2"}`,
+	} {
 		members := joinAll(t, 2)
 		require.NoError(t, members[1].agent.Insert(within(t), admitKey(1), []byte(value)))
 		err := members[0].Admit(within(t), Admission{PodIP: netip.MustParseAddr("10.1.0.1")})

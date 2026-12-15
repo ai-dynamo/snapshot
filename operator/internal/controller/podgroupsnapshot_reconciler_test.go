@@ -564,7 +564,7 @@ func TestPodGroupSnapshotReconciler_AgentGate(t *testing.T) {
 		r, _ := checkpointReconciler(sharedCheckpointClients(checkpointRequest("a", "b"),
 			checkpointSourcePod("a", "node-1"), checkpointSourcePod("b", "node-2"),
 			testNodeAgent("node-1", true, ptr.To(podGroupProtocolVersion)),
-			testNodeAgent("node-2", true, ptr.To("v1"))))
+			testNodeAgent("node-2", true, ptr.To("v2"))))
 		reconcileGroup(t, r)
 		reconcileGroup(t, r)
 		admitted := requirePodGroupCondition(t, getGroup(t, r).Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)

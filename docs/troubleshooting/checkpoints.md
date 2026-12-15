@@ -408,11 +408,14 @@ kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'freez'
 
 ### holding the source container's traffic
 
-Grouped TCP checkpointing requires distinct IPv4 Pod addresses. The agent refuses
-a `hostNetwork` member that requests TCP preservation. An eBPF program on
-ingress and another on egress hold a stream only when the frozen inventories
-contain both socket endpoints. The same rule covers connections inside a
-member and connections between members. For example, a socket connected to a
+The chart enables `config.criu.tcpEstablished` by default. Group checkpoints
+then require distinct IPv4 Pod addresses. The agent refuses a `hostNetwork`
+member even if its application can reconnect. Disabling TCP preservation
+affects all new checkpoints on those agents.
+
+An eBPF program on ingress and another on egress hold a stream only when
+the frozen inventories contain both socket endpoints. The same rule covers
+connections inside a member and connections between members. A connection to a
 sidecar that shares a member's Pod IP has no matching peer in the inventory.
 
 The agent disables keepalive on those streams until the source ends. It checks
@@ -427,8 +430,15 @@ The cgroup filter applies to sockets created in the source container's cgroup
 or its descendants. Passing an already-open socket into the container from
 another cgroup is outside this mode's supported workload contract.
 
+The checkpoint log reports `network_preparation` for the time the agent
+spends freezing tasks, scanning sockets, exchanging lists with peers, and
+setting up the hold. A slow peer can increase this time.
+
 **Likely causes:**
 
+- A member's encoded list of TCP candidates exceeds 1 MiB. The agent checks this limit after the source freezes. If a list exceeds the limit, the group fails.
+- The checkpoint selected connections that `manageCgroupsMode: ignore` cannot restore. Use `manageCgroupsMode: soft`.
+- The agent cannot inspect an inherited ingress or egress filter, or the hold would override a filter with `BPF_F_ALLOW_OVERRIDE`. Keep the node's filter policy stable during the hold.
 - The node lacks the kernel features in [Prerequisites](../get-started/prerequisites.md#prerequisites-by-feature)
 - The agent lacks the `CAP_BPF` and `CAP_NET_ADMIN` capabilities, which a privileged agent has
 - The source container ended before the hold was installed
