@@ -289,7 +289,7 @@ func (c *nodeCacheAgent) queueFailure(s snapshotv1alpha1.NodeCacheSnapshot, befo
 		after.Reason = snapshotv1alpha1.NodeCacheCopySizeLimit
 	} else {
 		after.Attempts++
-		now := metav1.NewTime(c.clock.Now())
+		now := metav1.NewTime(c.clock.Now()).Rfc3339Copy()
 		after.LastFailureTime = &now
 		if after.Attempts >= snapshotv1alpha1.NodeCacheMaxAttempts {
 			after.Attempts = snapshotv1alpha1.NodeCacheMaxAttempts

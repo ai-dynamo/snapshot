@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
@@ -79,19 +80,20 @@ func (c *nodeCacheAgent) inspectCopy(ctx context.Context, s snapshotv1alpha1.Nod
 		seen[container] = true
 		path, err := nsmount.ResolveArtifact(c.basePath, s.ContentUID, container)
 		if err != nil {
-			result.err = errCacheInvalidCopy
-			return result
+			return cacheInspectionFailure(root, result, err)
 		}
 		manifest, err := types.ReadManifest(path)
-		if err != nil || manifest.Artifact.ContentUID != s.ContentUID || manifest.Artifact.ContainerName != container {
+		if err != nil {
+			return cacheInspectionFailure(root, result, err)
+		}
+		if manifest.Artifact.ContentUID != s.ContentUID || manifest.Artifact.ContainerName != container {
 			result.err = errCacheInvalidCopy
 			return result
 		}
 	}
 	directory, err := os.OpenRoot(root)
 	if err != nil {
-		result.err = err
-		return result
+		return cacheInspectionFailure(root, result, err)
 	}
 	defer directory.Close()
 	err = fs.WalkDir(directory.FS(), ".", func(path string, entry fs.DirEntry, walkErr error) error {
@@ -123,10 +125,44 @@ func (c *nodeCacheAgent) inspectCopy(ctx context.Context, s snapshotv1alpha1.Nod
 	if err == nil {
 		err = ctx.Err()
 	}
-	if errors.Is(err, os.ErrPermission) {
-		err = errCacheInvalidCopy
+	if err != nil {
+		return cacheInspectionFailure(root, result, err)
 	}
-	result.err = err
+	return result
+}
+
+// A failed read is not evidence of an invalid publication. Only a confirmed
+// missing child, malformed data or a forbidden layout is definitive. Recheck
+// this root when a child disappears so a vanished publication is not misread.
+func cacheInspectionFailure(root string, result cacheProbeResult, err error) cacheProbeResult {
+	if errors.Is(err, os.ErrNotExist) {
+		absent, rootErr := cacheDirectoryAbsent(root)
+		if rootErr == nil && absent {
+			result.absent = true
+			result.err = nil
+			return result
+		}
+		if rootErr != nil {
+			err = rootErr
+		} else {
+			err = errCacheInvalidCopy
+		}
+	}
+	switch {
+	case errors.Is(err, errCacheInvalidCopy), errors.Is(err, syscall.ELOOP), errors.Is(err, syscall.ENOTDIR):
+		result.err = errCacheInvalidCopy
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		result.err = err
+	default:
+		var pathError *os.PathError
+		var syscallError *os.SyscallError
+		var errno syscall.Errno
+		if errors.As(err, &pathError) || errors.As(err, &syscallError) || errors.As(err, &errno) {
+			result.err = err
+		} else {
+			result.err = errCacheInvalidCopy
+		}
+	}
 	return result
 }
 

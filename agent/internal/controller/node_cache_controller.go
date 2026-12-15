@@ -259,82 +259,109 @@ func (c *nodeCacheAgent) reconcile(ctx context.Context) {
 	if !c.cleaned {
 		return
 	}
+	if c.prepareCacheFill(ctx, now) {
+		return
+	}
+	c.inspectSelectedCopy(ctx, now)
+}
+
+// prepareCacheFill gives publication recovery and an eligible grant priority
+// over optional inspection retries. It never admits a second transfer.
+func (c *nodeCacheAgent) prepareCacheFill(ctx context.Context, now time.Time) bool {
 	if c.unresolved != nil {
 		if c.probe == nil && !now.Before(c.unresolved.inspection.retryAt) {
 			c.startRecoveryProbe(ctx, c.unresolved)
+			return true
 		}
+		return false
 	}
-	// Probe selected copies once, and interrupted attempts before charging them.
-	if c.probe == nil {
-		for _, snapshot := range c.object.Spec.Snapshots {
-			row := cacheRow(c.object, snapshot.ContentUID)
-			if row != nil && row.State != snapshotv1alpha1.NodeCacheCopyPending {
-				continue
-			}
-			if c.unresolved != nil && c.unresolved.fill.snapshot.ContentUID == snapshot.ContentUID {
-				continue
-			}
-			if c.fill != nil && c.fill.snapshot.ContentUID == snapshot.ContentUID {
-				continue
-			}
-			result, ok := c.probes[snapshot.ContentUID]
-			if (!ok || cacheProbeInconclusive(result) && !now.Before(result.retryAt)) && (row != nil || len(c.object.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots) {
-				c.startProbe(ctx, snapshot, row)
-				return
-			}
-		}
-	}
-	if c.fill != nil || c.unresolved != nil {
-		return
+	if c.fill != nil {
+		return false
 	}
 	var granted *snapshotv1alpha1.NodeCacheSnapshot
 	for i := range c.object.Spec.Snapshots {
 		s := &c.object.Spec.Snapshots[i]
 		if s.Source != nil {
 			if granted != nil || s.Source.From != snapshotv1alpha1.NodeCacheSourceFromStore {
-				return
+				return false
 			}
 			granted = s
 		}
 	}
 	if granted == nil {
-		return
+		return false
 	}
 	row := cacheRow(c.object, granted.ContentUID)
 	if row != nil && (row.State != snapshotv1alpha1.NodeCacheCopyPending || now.Before(cacheRetryAt(row))) {
-		return
+		return false
 	}
 	if row == nil && len(c.object.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
-		return
+		return false
 	}
 	probe, ok := c.probes[granted.ContentUID]
-	if !ok || cacheProbeInconclusive(probe) {
-		return
-	}
-	if now.Sub(probe.at) >= cacheProbeMaxAge {
+	needsProbe := !ok || cacheProbeInconclusive(probe) && !now.Before(probe.retryAt) || !cacheProbeInconclusive(probe) && now.Sub(probe.at) >= cacheProbeMaxAge
+	if needsProbe {
 		if c.probe == nil {
 			c.startProbe(ctx, *granted, row)
+			return true
 		}
-		return
+		return false
+	}
+	if cacheProbeInconclusive(probe) {
+		return false
 	}
 	if row != nil && row.LastFailureTime == nil {
-		// The start was durable, but this process has no worker for it.
 		c.queueFailure(*granted, row, errCacheInterrupted, false)
-		return
+		return true
 	}
 	free, err := cacheFreeBytes(c.object, c.maxSize)
 	if err != nil {
-		return
+		return false
 	}
 	if free == 0 {
 		c.queueFailure(*granted, row, errCacheSizeLimit, true)
-		return
+		return true
 	}
-
 	started := cachePending(*granted, row)
 	fill := &cacheFill{cacheUID: c.identity, snapshot: *granted.DeepCopy(), previous: cacheCloneRow(row), started: started, transactionID: uuid.NewString(), freeBytes: free, invalid: probe.err != nil}
 	c.changes[granted.ContentUID] = &cacheStatusChange{cacheUID: c.identity, uid: granted.ContentUID, before: cacheCloneRow(row), after: started, start: fill}
 	c.nextRead = now
+	return true
+}
+
+// First inspections precede optional retries. Due retries use the oldest
+// eligibility time, with content UID as a stable tie-breaker.
+func (c *nodeCacheAgent) inspectSelectedCopy(ctx context.Context, now time.Time) {
+	if c.probe != nil {
+		return
+	}
+	var retry *snapshotv1alpha1.NodeCacheSnapshot
+	var retryAt time.Time
+	for i := range c.object.Spec.Snapshots {
+		snapshot := &c.object.Spec.Snapshots[i]
+		row := cacheRow(c.object, snapshot.ContentUID)
+		if row != nil && row.State != snapshotv1alpha1.NodeCacheCopyPending {
+			continue
+		}
+		if row == nil && len(c.object.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
+			continue
+		}
+		if c.unresolved != nil && c.unresolved.fill.snapshot.ContentUID == snapshot.ContentUID || c.fill != nil && c.fill.snapshot.ContentUID == snapshot.ContentUID {
+			continue
+		}
+		result, ok := c.probes[snapshot.ContentUID]
+		if !ok {
+			c.startProbe(ctx, *snapshot, row)
+			return
+		}
+		if cacheProbeInconclusive(result) && !now.Before(result.retryAt) && (retry == nil || result.retryAt.Before(retryAt) || result.retryAt.Equal(retryAt) && snapshot.ContentUID < retry.ContentUID) {
+			retry = snapshot
+			retryAt = result.retryAt
+		}
+	}
+	if retry != nil {
+		c.startProbe(ctx, *retry, cacheRow(c.object, retry.ContentUID))
+	}
 }
 
 func cacheSelection(obj *snapshotv1alpha1.SnapshotNodeCache, uid string) *snapshotv1alpha1.NodeCacheSnapshot {

@@ -326,13 +326,8 @@ func TestNodeCacheWatchScopeAndHeartbeatWithoutGrant(t *testing.T) {
 			assert.Equal(t, "metadata.name=node-a", action.(clienttesting.WatchAction).GetWatchRestrictions().Fields.String())
 		}
 	}
-	for {
-		select {
-		case call := <-h.broker.calls:
-			assert.NotEqual(t, "stage", call.operation)
-		default:
-			return
-		}
+	for _, call := range h.broker.recorded() {
+		assert.NotEqual(t, "stage", call.operation)
 	}
 }
 
@@ -498,6 +493,7 @@ func TestNodeCacheRejectsUnpublishedContent(t *testing.T) {
 				assert.Equal(t, content.Status.Storage.Artifacts, request.request.publications)
 				h.call("commit")
 				h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+				assert.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
 				return
 			}
 			h.call("abort")
@@ -506,14 +502,7 @@ func TestNodeCacheRejectsUnpublishedContent(t *testing.T) {
 				return r != nil && r.Attempts == 1 && r.LastFailureTime != nil
 			})
 			assert.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, cacheRow(failed, "content-uid").State)
-			for {
-				select {
-				case call := <-h.broker.calls:
-					assert.NotEqual(t, "stage", call.operation)
-				default:
-					return
-				}
-			}
+			assert.Equal(t, []string{"clean", "abort"}, cacheOperations(h.broker))
 		})
 	}
 }

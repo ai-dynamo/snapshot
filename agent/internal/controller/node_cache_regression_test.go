@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
+	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -23,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	ktypes "k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -519,4 +522,449 @@ func TestCacheAggregateUsedStaysExactAboveSupportedSingleCopySize(t *testing.T) 
 	for _, call := range h.broker.recorded() {
 		assert.NotEqual(t, "stage", call.operation)
 	}
+}
+
+func TestCacheSlowInspectionsDoNotStarveGrantedUID(t *testing.T) {
+	obj, content := cacheFixture(false)
+	var bad []snapshotv1alpha1.NodeCacheSnapshot
+	for _, uid := range []string{"slow-one", "slow-two"} {
+		s := *obj.Spec.Snapshots[0].DeepCopy()
+		s.ContentUID = uid
+		s.ContentName = uid
+		bad = append(bad, s)
+	}
+	obj.Spec.Snapshots = append(bad, obj.Spec.Snapshots...)
+	firstRead := make(chan struct{})
+	grantSet := make(chan struct{})
+	var release sync.Once
+	defer release.Do(func() { close(grantSet) })
+	runaway := make(chan struct{}, 1)
+	staged := make(chan cacheFillRequest, 1)
+	var allow atomic.Bool
+	var count atomic.Int32
+	var h *cacheHarness
+	h = newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+		if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && strings.HasPrefix(key.Name, "slow-") && !allow.Load() {
+			n := count.Add(1)
+			if n == 1 {
+				close(firstRead)
+				select {
+				case <-grantSet:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			if n == 12 {
+				runaway <- struct{}{}
+			}
+			h.clock.Step(5 * time.Second)
+			return context.DeadlineExceeded
+		}
+		return cl.Get(ctx, key, result, opts...)
+	}})
+	for _, uid := range []string{"slow-one", "slow-two"} {
+		other := content.DeepCopy()
+		other.Name = uid
+		other.UID = ktypes.UID(uid)
+		other.ResourceVersion = ""
+		require.NoError(t, h.client.Create(context.Background(), other))
+		writeNodeCacheCopy(t, h.controller.basePath, uid, uid)
+	}
+	h.broker.stage = func(_ context.Context, r cacheFillRequest) (uint64, error) {
+		allow.Store(true)
+		staged <- r
+		return 10, nil
+	}
+	h.start()
+	select {
+	case <-firstRead:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first optional inspection did not start")
+	}
+	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
+		o.Spec.Snapshots[2].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+	})
+	release.Do(func() { close(grantSet) })
+	select {
+	case r := <-staged:
+		assert.Equal(t, "content-uid", r.contentUID)
+	case <-runaway:
+		t.Fatal("slow inspection retries starved the grant")
+	case <-time.After(10 * time.Second):
+		t.Fatal("grant did not reach Stage")
+	}
+	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	h.tick(5 * time.Second)
+	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+		for _, uid := range []string{"content-uid", "slow-one", "slow-two"} {
+			r := cacheRow(o, uid)
+			if r == nil || r.State != snapshotv1alpha1.NodeCacheCopyReady {
+				return false
+			}
+		}
+		return true
+	})
+	assert.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
+}
+
+// The invalid, source-free witness can obtain metadata only after the preceding
+// inspection result has released the single disk slot and its status decision.
+func addPublicationWitness(t *testing.T, h *cacheHarness) {
+	t.Helper()
+	_, content := cacheFixture(false)
+	content.Name = "publication-witness"
+	content.UID = "publication-witness"
+	require.NoError(t, h.client.Create(context.Background(), content))
+	writeNodeCacheCopy(t, h.controller.basePath, "publication-witness", "")
+	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
+		o.Spec.Snapshots = append(o.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: "witness", ContentName: "publication-witness", ContentUID: "publication-witness", Policies: []string{"policy"}})
+	})
+}
+
+func unreadableCachePublication(t *testing.T, kind string, deleteSource bool) (*cacheHarness, func()) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("requires an unprivileged user to deny filesystem reads")
+	}
+	obj, content := cacheFixture(true)
+	previous := cachePending(obj.Spec.Snapshots[0], nil)
+	previous.Attempts = 1
+	stamp := metav1.NewTime(time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC))
+	previous.LastFailureTime = &stamp
+	obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*previous}
+	content.Spec.Source.PodRef.Containers = []string{"main", "second"}
+	content.Status.Storage.Artifacts = append(content.Status.Storage.Artifacts, snapshotv1alpha1.PublishedContainerArtifact{ContainerName: "second", ArtifactHandle: "second-handle"})
+	witness := make(chan struct{}, 1)
+	var reads atomic.Int32
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+		if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok {
+			if key.Name == "publication-witness" {
+				witness <- struct{}{}
+			} else {
+				reads.Add(1)
+			}
+		}
+		return cl.Get(ctx, key, result, opts...)
+	}})
+	entered := make(chan struct{})
+	cancelled := make(chan struct{})
+	h.broker.commit = func(ctx context.Context, _ string) error {
+		close(entered)
+		<-ctx.Done()
+		close(cancelled)
+		return errors.New("Commit published and lost its reply")
+	}
+	h.start()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Commit did not start")
+	}
+	started := &snapshotv1alpha1.SnapshotNodeCache{}
+	require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, started))
+	before := cacheCloneRow(cacheRow(started, "content-uid"))
+	main := writeNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid")
+	second, err := nsmount.ResolveArtifactPath(h.controller.basePath, "content-uid", "second")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(second, 0o700))
+	require.NoError(t, types.WriteManifest(second, &types.CheckpointManifest{Artifact: types.ArtifactManifest{ContentUID: "content-uid", ContainerName: "second"}}))
+	denied := filepath.Join(main, "manifest.yaml")
+	mode := os.FileMode(0o600)
+	if kind == "container" {
+		denied = main
+		mode = 0o700
+	}
+	if kind == "walk" {
+		denied = filepath.Join(main, "payload")
+		require.NoError(t, os.Mkdir(denied, 0o700))
+		mode = 0o700
+	}
+	require.NoError(t, os.Chmod(denied, 0))
+	var once sync.Once
+	restore := func() { once.Do(func() { require.NoError(t, os.Chmod(denied, mode)) }) }
+	t.Cleanup(restore)
+	if deleteSource {
+		require.NoError(t, h.client.Delete(context.Background(), content))
+	}
+	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots = nil })
+	select {
+	case <-cancelled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("withdrawal did not cancel Commit")
+	}
+	h.call("abort")
+	addPublicationWitness(t, h)
+	select {
+	case <-witness:
+	case <-time.After(10 * time.Second):
+		t.Fatal("failed publication inspection did not settle")
+	}
+	unresolved := &snapshotv1alpha1.SnapshotNodeCache{}
+	require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, unresolved))
+	require.True(t, cacheRowsEqual(before, cacheRow(unresolved, "content-uid")), "an unreadable publication lost its durable start")
+	assert.Nil(t, cacheRow(unresolved, "content-uid").LastFailureTime)
+	assert.Equal(t, int32(1), cacheRow(unresolved, "content-uid").Attempts)
+	assert.Equal(t, int32(1), reads.Load(), "recovery must reuse saved identities")
+	assert.Equal(t, []string{"clean", "stage", "commit", "abort"}, cacheOperations(h.broker))
+	return h, restore
+}
+
+func TestCacheUnreadablePublicationRetainsOwnership(t *testing.T) {
+	for _, kind := range []string{"manifest", "container", "walk"} {
+		for _, deleted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/deleted-%t", kind, deleted), func(t *testing.T) {
+				h, restore := unreadableCachePublication(t, kind, deleted)
+				restore()
+				h.tick(5 * time.Second)
+				ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+				assert.Positive(t, ready.Status.Used.Value())
+				assert.Zero(t, cacheRow(ready, "content-uid").Attempts)
+				assert.Equal(t, []string{"clean", "stage", "commit", "abort"}, cacheOperations(h.broker))
+			})
+		}
+	}
+}
+
+func TestCacheLostFailurePatchReplyKeepsEvent(t *testing.T) {
+	for _, nanos := range []int{0, 500000000} {
+		for _, prior := range []int32{0, 2} {
+			t.Run(fmt.Sprintf("nanos-%d/prior-%d", nanos, prior), func(t *testing.T) {
+				obj, content := cacheFixture(true)
+				if prior > 0 {
+					row := cachePending(obj.Spec.Snapshots[0], nil)
+					row.Attempts = prior
+					stamp := metav1.NewTime(time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC))
+					row.LastFailureTime = &stamp
+					obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
+				}
+				applied := make(chan struct{})
+				release := make(chan struct{})
+				var once sync.Once
+				defer once.Do(func() { close(release) })
+				witness := make(chan struct{}, 1)
+				var lost atomic.Bool
+				h := newCacheHarness(t, obj, content, interceptor.Funcs{
+					Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+						if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && key.Name == "publication-witness" {
+							witness <- struct{}{}
+						}
+						return cl.Get(ctx, key, result, opts...)
+					},
+					SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, result client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						err := cl.SubResource(sub).Patch(ctx, result, patch, opts...)
+						if err != nil {
+							return err
+						}
+						row := cacheRow(result.(*snapshotv1alpha1.SnapshotNodeCache), "content-uid")
+						if row != nil && row.LastFailureTime != nil && row.Attempts == prior+1 && !lost.Swap(true) {
+							close(applied)
+							select {
+							case <-release:
+								return context.DeadlineExceeded
+							case <-ctx.Done():
+								return ctx.Err()
+							}
+						}
+						return nil
+					},
+				})
+				h.clock.SetTime(time.Date(2026, 12, 15, 10, 0, 0, nanos, time.UTC))
+				h.broker.stage = func(context.Context, cacheFillRequest) (uint64, error) { return 0, errCacheDiskFull }
+				h.start()
+				select {
+				case <-applied:
+				case <-time.After(10 * time.Second):
+					t.Fatal("failure patch was not applied")
+				}
+				addPublicationWitness(t, h)
+				once.Do(func() { close(release) })
+				select {
+				case <-witness:
+				case <-time.After(10 * time.Second):
+					t.Fatal("failure readback did not settle")
+				}
+				current := &snapshotv1alpha1.SnapshotNodeCache{}
+				require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, current))
+				row := cacheRow(current, "content-uid")
+				require.NotNil(t, row)
+				assert.Equal(t, prior+1, row.Attempts)
+				assert.Zero(t, row.LastFailureTime.Nanosecond())
+				select {
+				case event := <-h.events:
+					assert.Equal(t, "CopyFailed", event.Reason)
+					assert.Contains(t, event.Message, errCacheDiskFull.Error())
+					assert.Contains(t, event.Message, fmt.Sprintf("attempt %d", prior+1))
+				default:
+					t.Fatal("accepted failure lost its CopyFailed event")
+				}
+				assert.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
+				if prior == 2 {
+					restarted := restartCacheHarness(t, h)
+					restarted.start()
+					restarted.call("clean")
+					restarted.stop()
+					assert.Equal(t, []string{"clean"}, cacheOperations(restarted.broker))
+				}
+			})
+		}
+	}
+}
+
+func addNamedInspectionWitness(t *testing.T, h *cacheHarness, name string) {
+	t.Helper()
+	_, content := cacheFixture(false)
+	content.Name = name
+	content.UID = ktypes.UID(name)
+	require.NoError(t, h.client.Create(context.Background(), content))
+	writeNodeCacheCopy(t, h.controller.basePath, name, "")
+	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
+		o.Spec.Snapshots = append(o.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: name, ContentName: name, ContentUID: name, Policies: []string{"policy"}})
+	})
+}
+
+func TestCacheGrantWaitsForItsOwnConclusiveInspection(t *testing.T) {
+	obj, content := cacheFixture(true)
+	var readable atomic.Bool
+	var reads atomic.Int32
+	first := make(chan struct{}, 1)
+	witness := make(chan string, 8)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+		if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok {
+			if key.Name == "content" {
+				reads.Add(1)
+				if !readable.Load() {
+					select {
+					case first <- struct{}{}:
+					default:
+					}
+					return context.DeadlineExceeded
+				}
+			}
+			if strings.HasPrefix(key.Name, "own-witness-") {
+				witness <- key.Name
+			}
+		}
+		return cl.Get(ctx, key, result, opts...)
+	}})
+	writeNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid")
+	h.start()
+	select {
+	case <-first:
+	case <-time.After(10 * time.Second):
+		t.Fatal("grant inspection did not start")
+	}
+	addNamedInspectionWitness(t, h, "own-witness-one")
+	select {
+	case <-witness:
+	case <-time.After(10 * time.Second):
+		t.Fatal("inconclusive grant prevented unrelated first inspection")
+	}
+	assert.Equal(t, int32(1), reads.Load())
+	assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+	h.tick(5*time.Second - time.Nanosecond)
+	addNamedInspectionWitness(t, h, "own-witness-two")
+	select {
+	case <-witness:
+	case <-time.After(10 * time.Second):
+		t.Fatal("inspection before retry boundary did not finish")
+	}
+	assert.Equal(t, int32(1), reads.Load())
+	readable.Store(true)
+	h.tick(time.Nanosecond)
+	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	assert.Equal(t, int32(2), reads.Load())
+	assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+}
+
+func TestCacheStaleGrantProbeRechecksPlacedCopy(t *testing.T) {
+	obj, content := cacheFixture(false)
+	witness := make(chan struct{}, 1)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+		if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && key.Name == "stale-witness" {
+			witness <- struct{}{}
+		}
+		return cl.Get(ctx, key, result, opts...)
+	}})
+	addNamedInspectionWitness(t, h, "stale-witness")
+	h.start()
+	select {
+	case <-witness:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first negative probe did not settle")
+	}
+	writeNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid")
+	h.tick(time.Minute)
+	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
+		o.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+	})
+	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+}
+
+func TestCacheCommitAllowanceIncludesConcurrentAdoption(t *testing.T) {
+	obj, content := cacheFixture(true)
+	other := *obj.Spec.Snapshots[0].DeepCopy()
+	other.ContentUID = "adopted"
+	other.ContentName = "adopted"
+	other.Source = nil
+	obj.Spec.Snapshots = append(obj.Spec.Snapshots, other)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	otherContent := content.DeepCopy()
+	otherContent.Name = "adopted"
+	otherContent.UID = "adopted"
+	otherContent.ResourceVersion = ""
+	require.NoError(t, h.client.Create(context.Background(), otherContent))
+	writeNodeCacheCopy(t, h.controller.basePath, "adopted", "adopted")
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	defer once.Do(func() { close(release) })
+	h.broker.stage = func(ctx context.Context, r cacheFillRequest) (uint64, error) {
+		close(entered)
+		select {
+		case <-release:
+			return r.freeBytes, nil
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	h.start()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stage did not start")
+	}
+	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+		r := cacheRow(o, "adopted")
+		return r != nil && r.State == snapshotv1alpha1.NodeCacheCopyReady
+	})
+	once.Do(func() { close(release) })
+	refused := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyFailed))
+	assert.Equal(t, snapshotv1alpha1.NodeCacheCopySizeLimit, cacheRow(refused, "content-uid").Reason)
+	assert.Zero(t, cacheRow(refused, "content-uid").Attempts)
+	assert.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
+}
+
+func TestCacheInspectionDistinguishesVanishedRootFromMissingChild(t *testing.T) {
+	obj, content := cacheFixture(true)
+	var removed atomic.Bool
+	var h *cacheHarness
+	h = newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+		if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && key.Name == "content" && !removed.Swap(true) {
+			root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
+			if err != nil {
+				return err
+			}
+			if err = os.RemoveAll(root); err != nil {
+				return err
+			}
+		}
+		return cl.Get(ctx, key, result, opts...)
+	}})
+	writeNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid")
+	h.start()
+	h.call("stage")
+	h.call("commit")
+	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	assert.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
 }
