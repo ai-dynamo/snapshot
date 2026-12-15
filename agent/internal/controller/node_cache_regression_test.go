@@ -500,3 +500,23 @@ func TestCacheEventWriteFailureDoesNotReplayTransfer(t *testing.T) {
 	h.stop()
 	assert.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
 }
+
+func TestCacheAggregateUsedStaysExactAboveSupportedSingleCopySize(t *testing.T) {
+	obj, content := cacheFixture(true)
+	size := resource.MustParse("9223372036854775807")
+	obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{
+		{ContentUID: "old-one", State: snapshotv1alpha1.NodeCacheCopyReady, Size: &size},
+		{ContentUID: "old-two", State: snapshotv1alpha1.NodeCacheCopyReady, Size: &size},
+	}
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	h.start()
+	refused := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyFailed))
+	row := cacheRow(refused, "content-uid")
+	assert.Equal(t, snapshotv1alpha1.NodeCacheCopySizeLimit, row.Reason)
+	assert.Zero(t, row.Attempts)
+	expected := resource.MustParse("18446744073709551614")
+	assert.Zero(t, refused.Status.Used.Cmp(expected))
+	for _, call := range h.broker.recorded() {
+		assert.NotEqual(t, "stage", call.operation)
+	}
+}

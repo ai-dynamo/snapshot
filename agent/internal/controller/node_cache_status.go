@@ -95,9 +95,6 @@ func cacheUsed(obj *snapshotv1alpha1.SnapshotNodeCache) (resource.Quantity, erro
 		}
 		used.Add(*row.Size)
 	}
-	if used.CmpInt64(math.MaxInt64) > 0 {
-		return used, errCacheAccounting
-	}
 	return used, nil
 }
 func cacheWholeBytes(q resource.Quantity) (uint64, error) {
