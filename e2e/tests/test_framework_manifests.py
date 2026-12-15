@@ -16,9 +16,9 @@ pull request, without a cluster:
   replaces, or idles on nodes without the proxy, and restores this run's
   PodSnapshot;
 - a stock server's readiness gates the capture and the restored traffic, and
-  the guide's PodSnapshot hook reaches the restore pod;
+  the hook of the guide's PodSnapshot, if it has one, reaches the restore pod;
 - the e2e creates every Secret the guide pods read;
-- the model the guide deploys is the one the tests expect;
+- the Hugging Face model the guide deploys is the one the tests expect;
 - the image tag is content-addressed and deterministic.
 """
 
@@ -69,6 +69,11 @@ def _specs(*, guide_program: bool) -> pytest.MarkDecorator:
 
 with_guide_program = _specs(guide_program=True)
 stock_server = _specs(guide_program=False)
+with_guide_podsnapshot = pytest.mark.parametrize(
+    "spec",
+    [spec for _, spec in sorted(frameworks.FRAMEWORKS.items()) if spec.podsnapshot_manifest.is_file()],
+    ids=lambda spec: spec.name,
+)
 
 MULTI_GPU_RECIPES = [
     ("vllm", "glm-5.3"),
@@ -78,6 +83,12 @@ MULTI_GPU_RECIPES = [
     ("sglang", "deepseek-v4.1-flash"),
 ]
 EVERY_RECIPE = [(name, "") for name in sorted(frameworks.FRAMEWORKS)] + MULTI_GPU_RECIPES
+# A KServe guide's model-cache init container fetches a model repository, not
+# a Hugging Face model.
+HUGGING_FACE_RECIPES = [
+    (name, recipe) for name, recipe in EVERY_RECIPE
+    if frameworks.FRAMEWORKS[name].inference_api is not frameworks.InferenceAPI.KSERVE
+]
 
 
 def pods(spec: frameworks.FrameworkSpec) -> tuple[dict, dict, workloads.TestRun]:
@@ -166,22 +177,24 @@ def test_source_pod_is_ready_only_once_checkpointable(spec: frameworks.Framework
 
 @pytest.mark.workload
 @stock_server
-def test_stock_server_is_ready_once_prepared_and_once_restored(
+def test_stock_server_is_ready_through_its_own_http_route(
     spec: frameworks.FrameworkSpec,
 ) -> None:
     source, restore, _ = pods(spec)
-    # The stock server prepares itself for the checkpoint on startup, and its
-    # readiness route passes only after that.
-    assert fw.main_container(source)["readinessProbe"]["httpGet"]["port"] == "api"
+    # With no guide program to write ready-for-snapshot, the server's own
+    # readiness route is the checkpointable signal.
+    source_main = fw.main_container(source)
+    port = source_main["readinessProbe"]["httpGet"]["port"]
+    assert port in {declared["name"] for declared in source_main["ports"]}
     restore_main = fw.main_container(restore)
     assert restore_main["startupProbe"]["exec"]["command"] == [
         "cat", f"{workloads.CONTROL_DIR}/restore-complete",
     ]
-    assert restore_main["readinessProbe"]["httpGet"]["port"] == "api"
+    assert restore_main["readinessProbe"]["httpGet"]["port"] == port
 
 
 @pytest.mark.workload
-@stock_server
+@with_guide_podsnapshot
 def test_stock_server_resumes_through_the_guide_podsnapshot(
     spec: frameworks.FrameworkSpec,
 ) -> None:
@@ -328,7 +341,7 @@ def test_auto_mode_fails_when_the_agent_says_neither(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.workload
-@pytest.mark.parametrize("engine,recipe", EVERY_RECIPE)
+@pytest.mark.parametrize("engine,recipe", HUGGING_FACE_RECIPES)
 def test_guide_deploys_the_expected_model(
     monkeypatch: pytest.MonkeyPatch, engine: str, recipe: str,
 ) -> None:

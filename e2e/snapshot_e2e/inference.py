@@ -5,10 +5,11 @@
 
 The guide programs expose `POST /generate` with `{"prompt": ...}` on port 8000
 and answer `{"text": ...}`. A stock server exposes the OpenAI-compatible
-`POST /v1/completions` there instead. There is no Service in front of them, so
-the request is issued from inside the pod through exec. Python's standard
-library is used rather than curl because every framework runtime image ships
-Python and none is guaranteed to ship curl.
+`POST /v1/completions` there instead; a stock Triton answers the KServe v2 API
+on the same port. There is no Service in front of them, so the request is
+issued from inside the pod through exec. Python's standard library is used
+rather than curl because every framework runtime image ships Python and none
+is guaranteed to ship curl.
 """
 
 from __future__ import annotations
@@ -17,9 +18,11 @@ import json
 import shlex
 import unicodedata
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from snapshot_e2e import k8s
+from snapshot_e2e import kserve_client
 from snapshot_e2e.frameworks import API_PORT
 from snapshot_e2e.frameworks import CONTAINER
 from snapshot_e2e.frameworks import REQUEST_TIMEOUT_SECONDS
@@ -213,3 +216,29 @@ def request_completion(
     return _generated_text(
         namespace, pod, "/v1/completions", answer, lambda body: body["choices"][0]["text"]
     )
+
+
+def kserve_infer(
+    namespace: str,
+    pod: str,
+    model: str,
+    *,
+    timeout: int = REQUEST_TIMEOUT_SECONDS,
+    port: int = API_PORT,
+) -> dict[str, list[float]]:
+    """Outputs of one fixed KServe v2 inference, built from the model's metadata."""
+    script = Path(kserve_client.__file__).read_text()
+    command = (
+        f"python3 -c {shlex.quote(script)} "
+        f"{shlex.quote(f'http://127.0.0.1:{port}')} {shlex.quote(model)} {timeout}"
+    )
+    output = k8s.exec_command(namespace, pod, command)
+    marker_at = output.rfind(kserve_client.MARKER)
+    if marker_at < 0:
+        raise AssertionError(
+            f"KServe v2 inference on {namespace}/{pod} produced no response; exec output:\n{output}"
+        )
+    outputs = json.loads(output[marker_at + len(kserve_client.MARKER):].strip())
+    if not outputs or not all(outputs.values()):
+        raise AssertionError(f"{model} on {namespace}/{pod} returned no output: {outputs!r}")
+    return outputs

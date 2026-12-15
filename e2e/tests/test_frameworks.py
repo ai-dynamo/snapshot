@@ -3,26 +3,30 @@
 
 """Checkpoint/restore e2e for the inference framework guides.
 
-One test per framework (vLLM, SGLang, TensorRT-LLM), all with the same shape,
-driven by the guide's own manifests, and its program if it has one (see
+One test per framework (vLLM, SGLang, TensorRT-LLM, Triton), all with the same
+shape, driven by the guide's own manifests, and its program if it has one (see
 framework_workloads):
 
 1. The source pod loads the model, generates once, pauses the engine, and
    writes ready-for-snapshot. The generation is synchronous and precedes the
    sentinel, so Ready means the engine served before capture and the process
-   is checkpointable. A guide that runs a stock server instead has it prepare
-   itself for the checkpoint, and its readiness probe passes only then.
+   is checkpointable. A guide that runs a stock server instead is
+   checkpointable once the server's own readiness probe passes.
 2. A PodSnapshot captures it, with the hooks of the guide's PodSnapshot if it
    has one. The dump terminates the source process.
 3. A restore pod built from the guide's restore manifest is pinned to the
    source node. The restore proxy replaces its entrypoint; the agent
    restores the checkpointed process into it, which resumes the engine,
-   generates again, and serves /generate. A stock server resumes from the
-   PodSnapshot's postRestore hook and serves /v1/completions.
+   generates again, and serves /generate. A stock server serves its own API,
+   once the PodSnapshot's postRestore hook resumes it if the guide has one.
 4. The test asserts the restore condition, the restore-ready file (for a
    stock server, the Pod's readiness), live answers, and that the container
    never loaded a model itself — a restore that silently degraded to a cold
    start must not pass.
+
+Triton runs its stock server with no guide program, so Pod readiness stands in
+for the sentinel files and a KServe v2 inference whose output matches the
+source's stands in for /generate.
 
 Select frameworks with SNAPSHOT_E2E_FRAMEWORK=vllm[,sglang,...]; CI runs one
 per matrix job. With SNAPSHOT_E2E_STORAGE=s3, Snapshot is installed against an
@@ -35,6 +39,7 @@ unpublished guide change.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import secrets
@@ -259,8 +264,8 @@ def test_framework_checkpoint_restore_serves_inference(
         restored_pod, restored_text = snap.wait_for_restore_traffic_ready(
             config.namespace,
             run.restore_pod,
-            ready_file=framework.restore_ready_file if framework.has_guide_program else None,
-            error_file=framework.restore_error_file if framework.has_guide_program else None,
+            ready_file=framework.restore_ready_file,
+            error_file=framework.restore_error_file,
             timeout=framework.restore_timeout_seconds,
             on_restore_succeeded=lambda: result.mark_event("restore.succeeded"),
             on_traffic_ready=lambda: result.finish_durations(
@@ -377,12 +382,17 @@ def _prepare_inference_check(
     config: k8s.E2EConfig,
     run: snap.TestRun,
     framework: frameworks.FrameworkSpec,
-) -> tuple[int, dict[str, str]]:
+) -> tuple[int, dict[str, str] | dict[str, list[float]]]:
     """Reads from the Ready source Pod what _verify_restored_inference needs.
 
     Returns the tensor parallel size and the chat prompts the model's cached
-    tokenizer formats.
+    tokenizer formats; for a KServe server, the outputs of one KServe v2
+    inference, which the restored server must give again.
     """
+    if framework.inference_api is frameworks.InferenceAPI.KSERVE:
+        return framework.tensor_parallel_size, inference.kserve_infer(
+            config.namespace, run.source_pod, framework.model
+        )
     return framework.tensor_parallel_size, inference.chat_prompts(
         config.namespace, run.source_pod, framework.model, framework.revision
     )
@@ -392,10 +402,19 @@ def _verify_restored_inference(
     config: k8s.E2EConfig,
     run: snap.TestRun,
     framework: frameworks.FrameworkSpec,
-    inference_check: dict[str, str],
+    inference_check: dict[str, str] | dict[str, list[float]],
     restored_text: str,
 ) -> None:
     """Checks that the restored Pod serves, against what _prepare_inference_check read."""
+    if framework.inference_api is frameworks.InferenceAPI.KSERVE:
+        outputs = inference.kserve_infer(config.namespace, run.restore_pod, framework.model)
+        assert outputs.keys() == inference_check.keys() and all(
+            len(outputs[name]) == len(values)
+            and all(math.isclose(a, b, rel_tol=1e-3, abs_tol=1e-3) for a, b in zip(values, outputs[name]))
+            for name, values in inference_check.items()
+        ), f"{framework.model} answered differently after the restore"
+        print(f"[{framework.name}] {framework.model} after restore: the source's output")
+        return
     if framework.has_guide_program:
         restored_text = restored_text.strip()
         assert restored_text, f"{framework.restore_ready_file} is empty"
