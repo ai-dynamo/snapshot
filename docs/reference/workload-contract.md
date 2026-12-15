@@ -313,11 +313,11 @@ custom image still has to meet these:
   images clear it. To check an image, run `ldd --version` in it. Below 2.34, a
   GPU workload checkpoints, but its restore fails after CRIU, when
   `cuda-checkpoint-helper` stops with a loader error naming the missing
-  `GLIBC_` version. A workload that opts into cuinterpose fails earlier, when
-  it starts. CRIU, `tar`, and `ip` run under the restore bundle's own glibc,
-  so they set no floor. A library in the workload's `/etc/ld.so.preload` that
-  needs a glibc newer than the bundle's (2.39) stops them from starting. The
-  workload image must match the node architecture (x86_64 or arm64).
+  `GLIBC_` version. A workload with multi-GPU support enabled fails earlier,
+  when it starts. CRIU, `tar`, and `ip` run under the restore bundle's own
+  glibc, so they set no floor. A library in the workload's `/etc/ld.so.preload`
+  that needs a glibc newer than the bundle's (2.39) stops them from starting.
+  The workload image must match the node architecture (x86_64 or arm64).
 - **A target CPU with every instruction set the source had.** A process picks
   its code paths for the CPU it starts on. If the restored process runs on a CPU
   without one of those instructions, it dies with `SIGILL`. The agent records
