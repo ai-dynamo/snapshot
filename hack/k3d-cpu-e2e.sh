@@ -11,13 +11,14 @@
 # creates. This script supplies only the PersistentVolume behind it, because a
 # hostPath volume is the part that is specific to k3d.
 #
-# CPU-only E2E explicitly uses one node and ReadWriteOnce checkpoint storage.
+# The pod group suite uses two nodes with one shared host directory.
 # A RuntimeClass named nvidia is still needed by the current agent chart; this
 # script maps it to runc only inside its disposable k3d cluster.
 
 set -euo pipefail
 
 CLUSTER_NAME="${SNAPSHOT_E2E_K3D_CLUSTER:-snapshot-k3d-cpu}"
+POD_GROUPS="${SNAPSHOT_E2E_POD_GROUPS:-false}"
 
 # A registry the cluster pulls from, so images reach the node once instead of
 # twice. The alternative -- `docker buildx --load` followed by `k3d image
@@ -203,18 +204,24 @@ create_cluster() {
     log "no registry ${REGISTRY_HOST}; the node pulls each image from the registry in its name"
   fi
 
+  local agents=0 checkpoint_nodes=server:0
+  if [[ "${POD_GROUPS}" == "true" ]]; then
+    agents=1
+    checkpoint_nodes=all
+  fi
   log "creating cluster ${CLUSTER_NAME} (${K3S_IMAGE})"
   # k3d nodes are privileged by default, which CRIU needs in order to freeze and
   # dump a workload. Traefik is dead weight here.
   k3d cluster create "${CLUSTER_NAME}" \
     --wait \
+    --agents "${agents}" \
     --image "${K3S_IMAGE}" \
     --kubeconfig-update-default=false \
     --kubeconfig-switch-context=false \
     --k3s-arg '--disable=traefik@server:0' \
     ${registry_args[@]+"${registry_args[@]}"} \
-    --volume "${HOST_CHECKPOINTS}:${NODE_CHECKPOINTS}@server:0" \
-    --volume "${HOST_CHECKPOINTS_EXTRA}:${NODE_CHECKPOINTS_EXTRA}@server:0" \
+    --volume "${HOST_CHECKPOINTS}:${NODE_CHECKPOINTS}@${checkpoint_nodes}" \
+    --volume "${HOST_CHECKPOINTS_EXTRA}:${NODE_CHECKPOINTS_EXTRA}@${checkpoint_nodes}" \
     --volume "${NODE_CACHE_HOST_DIR}:${NODE_CACHE_NODE_DIR}@server:0"
 
   mkdir -p "$(dirname "${KUBECONFIG_OUT}")"
@@ -238,7 +245,6 @@ EOF
 }
 
 create_checkpoint_volume() {
-  # The canonical installer requests RWO in explicit single-node CPU mode.
   # No provisioner serves this class, so its claims bind to these hostPath PVs.
   create_hostpath_volume snapshot-e2e-checkpoints "${NODE_CHECKPOINTS}"
   create_hostpath_volume snapshot-e2e-checkpoints-extra "${NODE_CHECKPOINTS_EXTRA}"
@@ -246,7 +252,11 @@ create_checkpoint_volume() {
 
 create_hostpath_volume() {
   local name="$1" path="$2"
-  log "creating RWO checkpoint volume ${name} (${path})"
+  local access_mode=ReadWriteOnce
+  if [[ "${POD_GROUPS}" == "true" ]]; then
+    access_mode=ReadWriteMany
+  fi
+  log "creating ${access_mode} checkpoint volume ${name} (${path})"
   kubectl apply -f - <<EOF
 apiVersion: v1
 kind: PersistentVolume
@@ -256,7 +266,7 @@ spec:
   capacity:
     storage: ${PVC_SIZE}
   accessModes:
-    - ReadWriteOnce
+    - ${access_mode}
   persistentVolumeReclaimPolicy: Retain
   storageClassName: ${STORAGE_CLASS}
   hostPath:
@@ -269,13 +279,17 @@ EOF
 }
 
 # k3s keeps containerd somewhere other than the conventional paths, and the
-# single node also has to fit the workload pods. These are properties of the
+# nodes also have to fit the workload pods. These are properties of the
 # cluster, not of the caller, so they live here rather than in CI.
 #
 # The chart sizes the agent and PageBroker for a GPU node. CPU-only tests
 # allocate no CUDA staging buffers and must leave room for workloads on the runner.
 # If a component is OOMKilled mid-dump, its memory limit is the first thing to raise.
 print_helm_set() {
+  local node_cache=true
+  if [[ "${POD_GROUPS}" == "true" ]]; then
+    node_cache=false
+  fi
   cat <<EOF
 runtime.socketPath=/run/k3s/containerd/containerd.sock
 runtime.storageDir=/var/lib/rancher/k3s/agent/containerd
@@ -288,9 +302,15 @@ pageBroker.resources.requests.cpu=200m
 pageBroker.resources.requests.memory=256Mi
 pageBroker.resources.limits.cpu=2
 pageBroker.resources.limits.memory=2Gi
-storage.nodeCache.enabled=true
+storage.nodeCache.enabled=${node_cache}
 storage.nodeCache.path=${NODE_CACHE_NODE_DIR}
 EOF
+  if [[ "${POD_GROUPS}" == "true" ]]; then
+    cat <<EOF
+podGroups.enabled=true
+pageBroker.staging.sizeLimit=1Gi
+EOF
+  fi
 }
 
 cluster_up() {
