@@ -903,11 +903,11 @@ func TestARefusedPodColdStartsOnlyWhenItCan(t *testing.T) {
 		wantColdStart   bool
 		wantNotPossible string
 	}{
-		{name: "the restore refused, the Pod asked", policy: coldStart, wantColdStart: true},
-		{name: "the restore refused, the Pod did not ask"},
-		{name: "the preflight refused, the Pod asked", policy: coldStart, atPreflight: true, wantColdStart: true},
-		{name: "the preflight refused, the Pod did not ask", atPreflight: true},
-		{name: "the preflight refused, no restore proxy", policy: coldStart, atPreflight: true, proxyErr: noProxy,
+		{name: "the restore refused and the Pod asked", policy: coldStart, wantColdStart: true},
+		{name: "the restore refused and the Pod did not ask"},
+		{name: "the preflight refused and the Pod asked", policy: coldStart, atPreflight: true, wantColdStart: true},
+		{name: "the preflight refused and the Pod did not ask", atPreflight: true},
+		{name: "the preflight refused and no restore proxy runs", policy: coldStart, atPreflight: true, proxyErr: noProxy,
 			wantNotPossible: "the restore proxy is not available"},
 	}
 	for _, tt := range tests {
