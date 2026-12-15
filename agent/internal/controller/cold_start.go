@@ -253,7 +253,11 @@ func (w *NodeController) startColdStarts(ctx context.Context, pod *corev1.Pod, r
 	// is owed. recordRestoreResults writes the final verdict later. When it
 	// equals this one, that write is skipped, and only the event and the
 	// finalizer follow.
-	if _, err := w.applyRestoredCondition(ctx, pod, verdict.status, verdict.reason, verdict.message); err != nil {
+	//
+	// The write is fenced to this Pod's UID. A Pod that was replaced while the
+	// agent waited for its containers must not get the verdict of the old one, and
+	// a failed write also stops the triggers.
+	if _, err := w.applyUIDFencedRestoredCondition(ctx, pod, verdict.status, verdict.reason, verdict.message); err != nil {
 		w.log.Error(err, "Cannot record the cold start; ending the held destinations without it",
 			"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "reason", verdict.reason)
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason,

@@ -14,8 +14,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	clientgotesting "k8s.io/client-go/testing"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
@@ -655,6 +657,29 @@ func TestPassPublishesTheConditionBeforeItWritesTheTrigger(t *testing.T) {
 		"the condition was published before the trigger, and its event still follows")
 	assert.Empty(t, h.events(t, coldStartNotPossibleReason))
 	assert.True(t, h.stored("main").coldStart.requested)
+}
+
+func TestPassFencesTheConditionToThePodItRestores(t *testing.T) {
+	h := newHeldColdStartHarness(t)
+	require.NotEmpty(t, h.pod.UID)
+
+	h.record(h.held("main", 77))
+
+	require.Len(t, h.conditions, 1)
+	assert.Contains(t, h.conditions[0], fmt.Sprintf(`"uid":%q`, string(h.pod.UID)),
+		"the record of the cold start must not land on a Pod that replaced this one")
+}
+
+func TestPassWritesNoTriggerWhenThePodWasReplaced(t *testing.T) {
+	h := newHeldColdStartHarness(t)
+	h.clientset(t).PrependReactor("patch", "pods", func(clientgotesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewInvalid(schema.GroupKind{Kind: "Pod"}, h.pod.Name, nil)
+	})
+
+	h.record(h.held("main", 77))
+
+	assert.Empty(t, h.writes, "a lost fence writes no trigger")
+	assert.Equal(t, []string{"main"}, h.released)
 }
 
 func TestPassDoesNotWriteATriggerAgainInALaterPass(t *testing.T) {
