@@ -318,19 +318,19 @@ func (w *NodeController) endHeldRestore(ctx context.Context, pod *corev1.Pod, de
 	}
 }
 
-// preflightRefusal is the refusal of the compatibility check before a restore
+// preflightRefusalError is the refusal of the compatibility check before a restore
 // starts. It keeps the plan, so a cold start can find the destinations.
-type preflightRefusal struct {
+type preflightRefusalError struct {
 	incompatible *compat.IncompatibleError
 	plan         *restorePlan
 }
 
-func (e *preflightRefusal) Error() string { return e.incompatible.Error() }
-func (e *preflightRefusal) Unwrap() error { return e.incompatible }
+func (e *preflightRefusalError) Error() string { return e.incompatible.Error() }
+func (e *preflightRefusalError) Unwrap() error { return e.incompatible }
 
 // coldStartRefused cold starts the destinations of a refused Pod, if it asked.
 // It returns handled=false when none can.
-func (w *NodeController) coldStartRefused(ctx context.Context, pod *corev1.Pod, refusal *preflightRefusal) (requeue, handled bool) {
+func (w *NodeController) coldStartRefused(ctx context.Context, pod *corev1.Pod, refusal *preflightRefusalError) (requeue, handled bool) {
 	plan, incompatible := refusal.plan, refusal.incompatible
 	policy, err := podcontract.RestoreFailurePolicyFromAnnotations(pod.Annotations)
 	if err != nil {
@@ -351,7 +351,7 @@ func (w *NodeController) coldStartRefused(ctx context.Context, pod *corev1.Pod, 
 			continue
 		}
 		op := w.newRestoreOperation(pod, plan, mapping.Destination, containerID, time.Now())
-		if hold, ok := op.holdForColdStart(ctx, incompatible, false).(*heldForColdStart); ok {
+		if hold, ok := op.holdForColdStart(ctx, incompatible, false).(*heldForColdStartError); ok {
 			results[i].coldStart.pid = hold.pid
 			held = true
 		}
@@ -370,9 +370,9 @@ func (w *NodeController) coldStartRefused(ctx context.Context, pod *corev1.Pod, 
 	return w.finishRestore(ctx, pod, verdict.status, verdict.reason, verdict.message) != nil, true
 }
 
-// heldForColdStart is the error of a destination held for a cold start. It reads
+// heldForColdStartError is the error of a destination held for a cold start. It reads
 // as the failure it wraps.
-type heldForColdStart struct {
+type heldForColdStartError struct {
 	err error
 	// pid is the proxy PID that was checked.
 	pid int
@@ -381,8 +381,8 @@ type heldForColdStart struct {
 	containerID string
 }
 
-func (e *heldForColdStart) Error() string { return e.err.Error() }
-func (e *heldForColdStart) Unwrap() error { return e.err }
+func (e *heldForColdStartError) Error() string { return e.err.Error() }
+func (e *heldForColdStartError) Unwrap() error { return e.err }
 
 // failOrHold holds the destination for a cold start if it can, and otherwise
 // ends it the old way.
@@ -407,7 +407,7 @@ func (op *restoreOperation) holdForColdStart(ctx context.Context, restoreErr err
 		return nil
 	}
 	op.log.Info("Holding the container for a cold start", "pid", state.proxyPID)
-	held := &heldForColdStart{err: restoreErr, pid: state.proxyPID}
+	held := &heldForColdStartError{err: restoreErr, pid: state.proxyPID}
 	if releasable {
 		held.containerID = op.containerID
 	}
