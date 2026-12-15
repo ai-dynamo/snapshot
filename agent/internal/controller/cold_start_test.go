@@ -461,11 +461,23 @@ func TestWithFallbackFailedSentence(t *testing.T) {
 		withFallbackFailedSentence("It failed.", []coldStartFailure{{destination: "a", cause: "x"}, {destination: "b", cause: "y"}}, 2))
 }
 
-// heldColdStartHarness records the triggers the pass writes, the Pod condition
-// at each write, and the destinations it releases.
-
 func coldStartTestPod() *corev1.Pod {
 	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "restore-pod", Namespace: "ns", UID: "uid-1"}}
+}
+
+// requestColdStartTestController returns a Pod and a controller whose write of
+// the cold-start file is write. A cold start never writes through the node's Pod
+// directory, because no proxy reads the file there, so that path fails the test.
+func requestColdStartTestController(t *testing.T, write func(pid int, name string, contents []byte) error) (*corev1.Pod, *NodeController) {
+	t.Helper()
+	pod := coldStartTestPod()
+	w := makeTestController(t, pod)
+	w.writeControlSentinelFn = write
+	w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+		t.Error("a cold start must not write through the node's Pod directory")
+		return nil
+	}
+	return pod, w
 }
 
 // eventMessages returns the messages of the Pod's events by reason.
@@ -481,21 +493,15 @@ func eventMessages(t *testing.T, w *NodeController) map[string][]string {
 }
 
 func TestRequestColdStartWritesAnEmptyFileOnceToTheCheckedProxy(t *testing.T) {
-	pod := coldStartTestPod()
-	w := makeTestController(t, pod)
 	var gotPID int
 	var gotName string
 	var gotContents []byte
 	calls := 0
-	w.writeControlSentinelFn = func(pid int, name string, contents []byte) error {
+	pod, w := requestColdStartTestController(t, func(pid int, name string, contents []byte) error {
 		calls++
 		gotPID, gotName, gotContents = pid, name, contents
 		return nil
-	}
-	w.writePodControlSentinelFn = func(string, string, string, []byte) error {
-		t.Error("a cold start must not write through the node's Pod directory")
-		return nil
-	}
+	})
 
 	require.NoError(t, w.requestColdStart(context.Background(), pod, "main", 4242, "the checkpoint is missing"))
 
@@ -511,18 +517,12 @@ func TestRequestColdStartWritesAnEmptyFileOnceToTheCheckedProxy(t *testing.T) {
 }
 
 func TestRequestColdStartReportsAFailedWriteAndDoesNotRetry(t *testing.T) {
-	pod := coldStartTestPod()
-	w := makeTestController(t, pod)
 	writeErr := errors.New("no space left on device")
 	calls := 0
-	w.writeControlSentinelFn = func(int, string, []byte) error {
+	pod, w := requestColdStartTestController(t, func(int, string, []byte) error {
 		calls++
 		return writeErr
-	}
-	w.writePodControlSentinelFn = func(string, string, string, []byte) error {
-		t.Error("a cold start must not fall back to the node's Pod directory")
-		return nil
-	}
+	})
 
 	err := w.requestColdStart(context.Background(), pod, "main", 4242, "the checkpoint is missing")
 
