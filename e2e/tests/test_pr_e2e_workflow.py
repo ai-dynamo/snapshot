@@ -128,7 +128,7 @@ def test_a_rerun_replaces_the_recorded_digests(jobs):
     assert publish["with"]["overwrite"] is True
 
 
-def test_pod_group_job_uses_the_same_cpu_install_and_requires_both_tests(jobs):
+def test_pod_group_job_uses_the_same_cpu_install_and_requires_group_tests(jobs):
     single = jobs["cpu"]
     group = jobs["cpu_pod_groups"]
     assert group["needs"] == single["needs"]
@@ -141,8 +141,11 @@ def test_pod_group_job_uses_the_same_cpu_install_and_requires_both_tests(jobs):
     assert set(suite["env"]["SNAPSHOT_E2E_REQUIRED_TESTS"].split(",")) == {
         "test_pod_group_restores_on_swapped_nodes",
         "test_pod_group_coordinator_tokens",
+        "test_pod_group_tcp",
     }
+    assert suite["env"]["SNAPSHOT_E2E_PAUSE_CRIU"] == "true"
     assert "-m pod_group" in suite["run"]
+    assert " -n " not in suite["run"]
     assert step(job, "Run CPU checkpoint/restore tests")["if"] == "${{ !inputs.pod_groups }}"
 
 

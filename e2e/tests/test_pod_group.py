@@ -16,7 +16,7 @@ import pytest
 from kubernetes import client
 from kubernetes.client import ApiException
 
-from snapshot_e2e import k8s, lifecycle, workloads
+from snapshot_e2e import group_tcp, k8s, lifecycle, workloads
 
 
 GROUP_SNAPSHOTS = "podgroupsnapshots"
@@ -139,12 +139,8 @@ def delete_group(config: k8s.E2EConfig, run: workloads.TestRun, *pods: str) -> N
     lifecycle.wait_for_custom_object_deleted(namespace, run.snapshot_name, GROUP_SNAPSHOTS)
 
 
-def test_pod_group_restores_on_swapped_nodes(config: k8s.E2EConfig) -> None:
-    namespace = config.namespace
-    source_nodes = group_nodes(config)
-    restore_nodes = source_nodes[::-1]
-    run = workloads.TestRun.new("pod-group")
-    ranks = [
+def group_members(run: workloads.TestRun) -> list[workloads.TestRun]:
+    return [
         replace(
             run,
             source_pod=f"{run.source_pod}-{rank}",
@@ -154,6 +150,29 @@ def test_pod_group_restores_on_swapped_nodes(config: k8s.E2EConfig) -> None:
         )
         for rank in range(2)
     ]
+
+
+def group_destination(
+    config: k8s.E2EConfig, member: workloads.TestRun, rank: int, node: str,
+) -> dict[str, Any]:
+    pod = workloads.restore_pod(config=config, run=member, gpu=False)
+    pod["spec"]["affinity"] = workloads.same_node_affinity(node)
+    pod["spec"]["containers"][0]["startupProbe"]["failureThreshold"] = 2**31 - 1
+    pod["metadata"]["labels"][MEMBER_LABEL] = str(rank)
+    pod["metadata"]["annotations"] = {
+        "nvidia.com/restore-from-group": member.snapshot_name,
+        "nvidia.com/restore-group-labels": GROUP_LABEL,
+        "nvidia.com/restore-member-label": MEMBER_LABEL,
+    }
+    return pod
+
+
+def test_pod_group_restores_on_swapped_nodes(config: k8s.E2EConfig) -> None:
+    namespace = config.namespace
+    source_nodes = group_nodes(config)
+    restore_nodes = source_nodes[::-1]
+    run = workloads.TestRun.new("pod-group")
+    ranks = group_members(run)
     api = client.CustomObjectsApi()
     try:
         for member, node in zip(ranks, source_nodes, strict=True):
@@ -188,16 +207,7 @@ def test_pod_group_restores_on_swapped_nodes(config: k8s.E2EConfig) -> None:
         assert content["metadata"]["uid"] == bound["uid"]
 
         for rank, (member, node) in enumerate(zip(ranks, restore_nodes, strict=True)):
-            pod = workloads.restore_pod(config=config, run=member, gpu=False)
-            pod["spec"]["affinity"] = workloads.same_node_affinity(node)
-            pod["spec"]["containers"][0]["startupProbe"]["failureThreshold"] = 2**31 - 1
-            pod["metadata"]["labels"][MEMBER_LABEL] = str(rank)
-            pod["metadata"]["annotations"] = {
-                "nvidia.com/restore-from-group": run.snapshot_name,
-                "nvidia.com/restore-group-labels": GROUP_LABEL,
-                "nvidia.com/restore-member-label": MEMBER_LABEL,
-            }
-            k8s.create_pod(pod)
+            k8s.create_pod(group_destination(config, member, rank, node))
 
         attempt = lifecycle.wait_for(
             f"the operator to create an attempt for {run.snapshot_name}",
@@ -236,6 +246,108 @@ def test_pod_group_restores_on_swapped_nodes(config: k8s.E2EConfig) -> None:
         delete_group(
             config, run, *(member.restore_pod for member in ranks),
             *(member.source_pod for member in ranks),
+        )
+
+
+def add_sidecar(pod: dict[str, Any], image: str) -> None:
+    # Only "main" belongs to the group. Its peer also connects to this
+    # uncaptured process on the same Pod IP, on a different port.
+    pod["spec"]["containers"].append({
+        "name": "sidecar",
+        "image": image,
+        "imagePullPolicy": "IfNotPresent",
+        "command": group_tcp.command("sidecar"),
+        "startupProbe": {"tcpSocket": {"port": 7101}, "periodSeconds": 1},
+    })
+
+
+@pytest.mark.parametrize("fail_dump", [False, True], ids=["restore", "dump-failure"])
+@pytest.mark.skipif(
+    not k8s.bool_env("SNAPSHOT_E2E_PAUSE_CRIU"),
+    reason="requires permission to pause CRIU in disposable k3d agents",
+)
+def test_pod_group_tcp(config: k8s.E2EConfig, fail_dump: bool) -> None:
+    ns = config.namespace
+    nodes = group_nodes(config)
+    a, b = group_tcp.agents_for_test(config, nodes)
+    run = workloads.TestRun.new("group-tcp")
+    receiver, sender = group_members(run)
+    try:
+        pod = workloads.source_pod(config=config, run=receiver, gpu=False)
+        pod["spec"]["affinity"] = workloads.same_node_affinity(nodes[0])
+        pod["spec"]["containers"][0]["command"] = group_tcp.command("receiver")
+        add_sidecar(pod, receiver.image)
+        k8s.create_pod(pod)
+        first = lifecycle.wait_for_pod_ready(ns, receiver.source_pod, timeout=TIMEOUT)
+        lifecycle.wait_for_file(ns, receiver.source_pod, f"{workloads.CONTROL_DIR}/listening")
+
+        pod = workloads.source_pod(config=config, run=sender, gpu=False)
+        pod["spec"]["affinity"] = workloads.same_node_affinity(nodes[1])
+        pod["spec"]["containers"][0]["command"] = group_tcp.command("sender", first.status.pod_ip)
+        k8s.create_pod(pod)
+        second = lifecycle.wait_for_pod_ready(ns, sender.source_pod, timeout=TIMEOUT)
+        for rank in (receiver, sender):
+            lifecycle.wait_for_file(ns, rank.source_pod, workloads.SOURCE_READY, timeout=30)
+
+        # Both agents must have installed the ingress and egress links before
+        # either dump. Let A finish its dump before B can proceed or fail.
+        baseline = {agent: agent.links() for agent in (a, b)}
+        with b.pause_criu(fail=fail_dump) as wait_b:
+            with a.expect_log("CRIU dump completed"):
+                with a.pause_criu() as wait_a:
+                    create_group_snapshot(config, run, [first, second])
+                    wait_a()
+                    wait_b()
+                    for agent in (a, b):
+                        assert len(agent.links() - baseline[agent]) == 2
+            lifecycle.wait_for_container_exit(ns, receiver.source_pod, timeout=30)
+            assert len(b.links() - baseline[b]) == 2
+
+        snapshot = lifecycle.wait_for_condition(
+            ns, run.snapshot_name, plural=GROUP_SNAPSHOTS,
+            condition_type="Failed" if fail_dump else "Ready", timeout=TIMEOUT,
+        )
+        assert (lifecycle.condition(snapshot, "Admitted") or {}).get("reason") == "Committed"
+        lifecycle.wait_for_container_exit(ns, sender.source_pod, timeout=30)
+        for agent in (a, b):
+            lifecycle.wait_for(
+                f"source filters to be removed on {agent.name}",
+                lambda: True if agent.links() == baseline[agent] else None,
+                30, poll_interval=0.5,
+            )
+        if fail_dump:
+            failure = lifecycle.condition(snapshot, "Failed")
+            assert failure["reason"] == "MemberFailed", failure
+            return
+
+        # After swapping nodes, B (the sender) restores first. Its saved
+        # socket has a full send queue while A has no socket to receive it.
+        with b.pause_criu(restore=True) as wait_receiver:
+            with a.expect_log("CRIU post-restore: process restored"):
+                pod = group_destination(config, receiver, 0, nodes[1])
+                add_sidecar(pod, receiver.image)
+                k8s.create_pod(pod)
+                k8s.create_pod(group_destination(config, sender, 1, nodes[0]))
+                wait_receiver()
+
+        api = client.CustomObjectsApi()
+        attempt = lifecycle.wait_for(
+            "the group restore attempt", lambda: restore_attempt(api, ns, snapshot), TIMEOUT,
+        )
+        lifecycle.wait_for_condition(
+            ns, attempt["metadata"]["name"], plural=GROUP_RESTORES,
+            condition_type="Ready", timeout=TIMEOUT,
+        )
+        for rank, source in ((receiver, first), (sender, second)):
+            restored = lifecycle.wait_for_pod_ready(ns, rank.restore_pod, timeout=TIMEOUT)
+            assert restored.status.pod_ip != source.status.pod_ip
+            lifecycle.wait_for_file(
+                ns, rank.restore_pod, f"{workloads.CONTROL_DIR}/tcp-verified", timeout=60,
+            )
+    finally:
+        delete_group(
+            config, run, receiver.restore_pod, sender.restore_pod,
+            receiver.source_pod, sender.source_pod,
         )
 
 

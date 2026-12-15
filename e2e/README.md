@@ -117,7 +117,14 @@ The single-node job uses a `ReadWriteOnce` claim. The two-node job sets
 `SNAPSHOT_E2E_POD_GROUPS=true`, enables pod groups in the chart, and uses a
 `ReadWriteMany` claim. Its hostPath PV points at the same host directory on both
 k3d nodes. To run this job manually, select `pod_groups` in the CPU workflow.
-The job restores both members on swapped nodes. It also checks coordinator
+The job restores both members on swapped nodes. Its TCP cases check queued
+data, port changes, sidecar reconnection, and cleanup after a member fails.
+The workflow sets `SNAPSHOT_E2E_PAUSE_CRIU=true` to delay CRIU workers on the
+disposable agents. The tests temporarily wrap the CRIU binaries and run one
+case at a time. Enable this only on the disposable two-node CPU cluster named
+by `SNAPSHOT_E2E_K3D_CLUSTER`.
+
+The job also checks coordinator
 reconnection after kubelet token rotation, and refusal of wrong-node,
 wrong-audience, and expired tokens. Allow about ten minutes for token expiry.
 
