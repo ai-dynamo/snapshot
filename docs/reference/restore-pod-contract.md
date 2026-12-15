@@ -201,9 +201,9 @@ starts, the agent sets `nvidia.com/restore-binding` to
 ignores a value written for another Pod and fails the restore if the value is
 malformed.
 
-Before the restore finishes, the agent reports `RestoreFailed` if a request
-passes preflight and resolves to content different from the Pod's binding. The
-agent leaves the running workload alone. After the restore finishes, editing
+During preflight, the agent compares the ready snapshot's content UID with the
+Pod's binding before checking compatibility. A mismatch reports `RestoreFailed`
+and leaves the running workload alone. After the restore finishes, editing
 `nvidia.com/restore-from` leaves the recorded `nvidia.com/Restored` condition
 in place. Create a new Pod to restore a different snapshot.
 

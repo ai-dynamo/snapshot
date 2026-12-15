@@ -816,17 +816,6 @@ func (w *NodeController) reconcileRestorePod(ctx context.Context, pod *corev1.Po
 	}
 	w.restoresWithoutStore.Delete(string(pod.UID))
 
-	contentUID, bound, err := restoreBindingOf(pod)
-	if err != nil {
-		return w.failRestorePod(ctx, pod, fmt.Errorf("%w. Create a new Pod to restore PodSnapshot %s", err, plan.artifact.SnapshotName))
-	}
-	if bound && contentUID != plan.artifact.ContentUID {
-		return w.failRestorePod(ctx, pod, fmt.Errorf("the Pod is bound to PodSnapshotContent UID %s. Create a new Pod to restore PodSnapshot %s", contentUID, plan.artifact.SnapshotName))
-	}
-	if bound || !restoreInProgress(pod) {
-		plan.expectedBinding = string(pod.UID) + "/" + plan.artifact.ContentUID
-	}
-
 	// Protect and bind the Pod version used for preflight before publishing progress.
 	protected, err := w.addRestoreFinalizer(ctx, pod, plan.expectedBinding)
 	switch {
@@ -889,6 +878,22 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 	if err := validatePodSnapshotContentForRestore(content); err != nil {
 		return nil, err
 	}
+
+	// Reject a changed request before compatibility can record a refusal that
+	// the skip annotation can reopen on a Pod that already ran a restore.
+	boundUID, bound, err := restoreBindingOf(pod)
+	if err != nil {
+		return nil, fmt.Errorf("%w. Create a new Pod to restore PodSnapshot %s", err, snapshot.Name)
+	}
+	contentUID := string(content.UID)
+	if bound && boundUID != contentUID {
+		return nil, fmt.Errorf("the Pod is bound to PodSnapshotContent UID %s. Create a new Pod to restore PodSnapshot %s", boundUID, snapshot.Name)
+	}
+	expectedBinding := ""
+	if bound || !restoreInProgress(pod) {
+		expectedBinding = string(pod.UID) + "/" + contentUID
+	}
+
 	target, mappings, err := validateRestoreTarget(pod, snapshot, content)
 	if err != nil {
 		return nil, err
@@ -916,6 +921,7 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 	return &restorePlan{
 		artifact:          artifact,
 		mappings:          mappings,
+		expectedBinding:   expectedBinding,
 		skipCompatCheck:   skipCompatCheck,
 		postRestore:       postRestore,
 		postRestorePeriod: postRestorePeriod,

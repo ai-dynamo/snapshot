@@ -47,6 +47,7 @@ import (
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/targetstatus"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
+	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/coordinator"
@@ -2154,6 +2155,7 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 		failed, wantWarning bool
 		committed, discard  bool
 		unbound             bool
+		retryWithSkip       bool
 	}{
 		{name: "status error", wantWarning: true},
 		{name: "conflicts", fault: "conflicts", failed: true},
@@ -2163,6 +2165,7 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 		{name: "changed skip setting at conflict", skipBefore: "false", annotation: podcontract.SkipCompatCheckAnnotation, value: "true", discard: true},
 		{name: "unrelated annotation at conflict", annotation: "example.com/unrelated", value: "set"},
 		{name: "changed snapshot at conflict", annotation: podcontract.RestoreFromAnnotation, value: "snapshot-b", discard: true},
+		{name: "incompatible replacement cannot reopen the restore", annotation: podcontract.RestoreFromAnnotation, value: "snapshot-b", discard: true, retryWithSkip: true},
 		{name: "changed snapshot on an unbound Pod", annotation: podcontract.RestoreFromAnnotation, value: "snapshot-b", discard: true, unbound: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2177,10 +2180,11 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 			snapshot, content := readySnapshotObjects()
 			objects := []runtime.Object{snapshot, content}
 			contentUIDs := []ktypes.UID{content.UID}
+			const secondContentUID = "second-content-uid"
 			if tc.annotation == podcontract.RestoreFromAnnotation {
 				nextSnapshot, nextContent := readySnapshotObjects()
 				nextSnapshot.Name, nextSnapshot.UID = tc.value, "second-snapshot-uid"
-				nextContent.Name, nextContent.UID = "podsnapshotcontent-second-snapshot-uid", "second-content-uid"
+				nextContent.Name, nextContent.UID = "podsnapshotcontent-second-snapshot-uid", secondContentUID
 				nextSnapshot.Status.BoundPodSnapshotContentName = &nextContent.Name
 				nextContent.Spec.PodSnapshotRef = snapshotv1alpha1.PodSnapshotReference{
 					Namespace: nextSnapshot.Namespace, Name: nextSnapshot.Name, UID: nextSnapshot.UID,
@@ -2197,6 +2201,13 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 				path, err := nsmount.ResolveArtifactPath(w.config.Storage.BasePath, string(uid), "main")
 				require.NoError(t, err)
 				require.NoError(t, os.MkdirAll(path, 0o700))
+			}
+			if tc.retryWithSkip {
+				writeTestArtifact(t, w.config.Storage.BasePath, secondContentUID, &types.CheckpointManifest{
+					Artifact: types.ArtifactManifest{ContentUID: secondContentUID, ContainerName: "main"},
+				})
+				comparison := &comparisonSpy{mismatches: []compat.Mismatch{{Check: "kernel-version"}}}
+				w.compatibility.compare = comparison.compare
 			}
 			notification := &postRestoreFileCalls{}
 			w.hookExec = notification
@@ -2330,6 +2341,19 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 				assert.Equal(t, corev1.ConditionFalse, condition.Status)
 				assert.Equal(t, podcontract.RestoreReasonFailed, condition.Reason)
 				assert.Contains(t, condition.Message, string(content.UID))
+
+				if tc.retryWithSkip {
+					t.Log("Switch back to A with compatibility checks disabled")
+					live.Annotations[podcontract.RestoreFromAnnotation] = snapshot.Name
+					live.Annotations[podcontract.SkipCompatCheckAnnotation] = "true"
+					pods := clientset.CoreV1().Pods(pod.Namespace)
+					live, err = pods.Update(t.Context(), live, metav1.UpdateOptions{})
+					require.NoError(t, err)
+					processQueuedRestorePod(t, w, live)
+					live, err = pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
+					require.NoError(t, err)
+					assert.Equal(t, condition, restoredPodCondition(live))
+				}
 				assert.Equal(t, []string{string(content.UID)}, restoredContents)
 				assert.Zero(t, notification.calls)
 				assert.Equal(t, []string{podcontract.RestoreCompleteFile}, markerWrites)
