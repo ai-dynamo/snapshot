@@ -1304,6 +1304,10 @@ func (w *NodeController) restoreDestinationOnce(
 	result.containerID = containerID
 	record, _ := podcontract.RestoreContainerIDsFromAnnotations(pod.Annotations)
 	reason, skip, err := w.notRestoredAgain(ctx, plan.postRestoreAction, record[destination], containerID)
+	if err == nil && !skip {
+		// The agent writes restore-complete here itself before it records the container.
+		reason, skip, err = w.earlierRestoreResult(ctx, record[destination], containerID, podcontract.RestoreFailedFile)
+	}
 	if err != nil {
 		// Restoring a container that may hold the file could resume its process early.
 		reason, skip = "not restored again: "+err.Error(), true
