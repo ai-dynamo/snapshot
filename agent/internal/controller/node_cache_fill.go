@@ -249,7 +249,7 @@ func (c *nodeCacheAgent) acceptWork(ctx context.Context, r cacheWorkResult) {
 			}
 			c.unresolved = nil
 			if !r.inspection.absent {
-				c.queueReady(recovery.fill.snapshot, recovery.fill.started, r.inspection.size, true)
+				c.queueReady(recovery.fill.snapshot, recovery.fill.started, r.inspection.size, !errors.Is(recovery.err, errCacheConflict))
 			} else if errors.Is(recovery.cause, errCacheWithdrawn) || !cacheGrantMatches(c.object, recovery.fill.snapshot) {
 				c.changes[recovery.fill.snapshot.ContentUID] = &cacheStatusChange{cacheUID: c.identity, uid: recovery.fill.snapshot.ContentUID, before: recovery.fill.started, after: recovery.fill.previous}
 			} else {
@@ -290,7 +290,7 @@ func (c *nodeCacheAgent) acceptWork(ctx context.Context, r cacheWorkResult) {
 		}
 		before := r.fill.started
 		if r.published {
-			c.queueReady(r.fill.snapshot, before, r.size, true)
+			c.queueReady(r.fill.snapshot, before, r.size, !errors.Is(r.err, errCacheConflict))
 			return
 		}
 		if errors.Is(r.cause, errCacheShutdown) {

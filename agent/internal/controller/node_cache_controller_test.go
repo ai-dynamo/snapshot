@@ -765,3 +765,54 @@ func TestNodeCacheFillHonorsEarlierCallerDeadlineWithoutRounding(t *testing.T) {
 	}
 	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 }
+
+func TestNodeCacheConflictAdoptsWithoutDownloadEvent(t *testing.T) {
+	obj, content := cacheFixture(true)
+	var readyStored atomic.Bool
+	afterReady := make(chan struct{}, 1)
+	var h *cacheHarness
+	h = newCacheHarness(t, obj, content, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+			if readyStored.Load() && ctx != h.queryContext {
+				select {
+				case afterReady <- struct{}{}:
+				default:
+				}
+			}
+			return cl.Get(ctx, key, result, opts...)
+		},
+		SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			err := cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
+			if err == nil && cacheHasState(snapshotv1alpha1.NodeCacheCopyReady)(obj.(*snapshotv1alpha1.SnapshotNodeCache)) {
+				readyStored.Store(true)
+			}
+			return err
+		},
+	})
+	h.broker.stage = func(context.Context, cacheFillRequest) (uint64, error) {
+		path, err := nsmount.ResolveArtifactPath(h.controller.basePath, "content-uid", "main")
+		if err != nil {
+			return 0, err
+		}
+		if err = os.MkdirAll(path, 0o700); err != nil {
+			return 0, err
+		}
+		if err = types.WriteManifest(path, &types.CheckpointManifest{Artifact: types.ArtifactManifest{ContentUID: "content-uid", ContainerName: "main"}}); err != nil {
+			return 0, err
+		}
+		return 0, errCacheConflict
+	}
+	h.start()
+	h.call("abort")
+	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	select {
+	case <-afterReady:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Ready transition was not settled")
+	}
+	select {
+	case event := <-h.events:
+		t.Fatalf("adoption emitted %s", event.Reason)
+	default:
+	}
+}
