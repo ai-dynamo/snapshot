@@ -39,7 +39,7 @@ DAEMONSET = (
 def test_agent_pod_exec_names_the_agent_container(monkeypatch, call):
     calls = []
 
-    def exec_command(namespace, pod, command, *, container=None):
+    def exec_command(namespace, pod, command, *, container=None, shell=None):
         calls.append((namespace, pod, container))
         return f"{k8s.PAYLOAD_MARKER}\n"
 

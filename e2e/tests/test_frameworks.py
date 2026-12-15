@@ -3,8 +3,8 @@
 
 """Checkpoint/restore e2e for the inference framework guides.
 
-One test per framework (vLLM, SGLang, TensorRT-LLM), all with the same shape,
-driven by the guide's own manifests, and its program if it has one (see
+One test per framework (vLLM, SGLang, TensorRT-LLM, Triton), all with the same
+shape, driven by the guide's own manifests, and its program if it has one (see
 framework_workloads):
 
 1. The source pod loads the model, generates once, pauses the engine, and
@@ -24,6 +24,10 @@ framework_workloads):
    never loaded a model itself — a restore that silently degraded to a cold
    start must not pass.
 
+Triton runs its stock server with no guide program, so Pod readiness stands in
+for the sentinel files and a KServe v2 inference whose output matches the
+source's stands in for /generate.
+
 Select frameworks with SNAPSHOT_E2E_FRAMEWORK=vllm[,sglang,...]; CI runs one
 per matrix job. With SNAPSHOT_E2E_STORAGE=s3, Snapshot is installed against an
 S3-compatible store (snapshot_e2e.s3) instead of the checkpoint volume: the
@@ -35,6 +39,7 @@ unpublished guide change.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import secrets
@@ -377,12 +382,18 @@ def _prepare_inference_check(
     config: k8s.E2EConfig,
     run: snap.TestRun,
     framework: frameworks.FrameworkSpec,
-) -> tuple[int, dict[str, str]]:
+) -> tuple[int, dict[str, str] | dict[str, list[float]]]:
     """Reads from the Ready source Pod what _verify_restored_inference needs.
 
-    Returns the tensor parallel size and the chat prompts the model's cached
-    tokenizer formats.
+    Returns the tensor parallel size and, for a guide program, the chat
+    prompts the model's cached tokenizer formats; for a stock server, the
+    outputs of one KServe v2 inference, which the restored server must give
+    again.
     """
+    if not framework.has_guide_program:
+        return framework.tensor_parallel_size, inference.kserve_infer(
+            config.namespace, run.source_pod, framework.model
+        )
     return framework.tensor_parallel_size, inference.chat_prompts(
         config.namespace, run.source_pod, framework.model, framework.revision
     )
@@ -392,14 +403,22 @@ def _verify_restored_inference(
     config: k8s.E2EConfig,
     run: snap.TestRun,
     framework: frameworks.FrameworkSpec,
-    inference_check: dict[str, str],
+    inference_check: dict[str, str] | dict[str, list[float]],
     restored_text: str,
 ) -> None:
     """Checks that the restored Pod serves, against what _prepare_inference_check read."""
-    if framework.has_guide_program:
-        restored_text = restored_text.strip()
-        assert restored_text, f"{framework.restore_ready_file} is empty"
-        print(f"[{framework.name}] first post-restore generation: {restored_text!r}")
+    if not framework.has_guide_program:
+        outputs = inference.kserve_infer(config.namespace, run.restore_pod, framework.model)
+        assert outputs.keys() == inference_check.keys() and all(
+            len(outputs[name]) == len(values)
+            and all(math.isclose(a, b, rel_tol=1e-3, abs_tol=1e-3) for a, b in zip(values, outputs[name]))
+            for name, values in inference_check.items()
+        ), f"{framework.model} answered differently after the restore"
+        print(f"[{framework.name}] {framework.model} after restore: the source's output")
+        return
+    restored_text = restored_text.strip()
+    assert restored_text, f"{framework.restore_ready_file} is empty"
+    print(f"[{framework.name}] first post-restore generation: {restored_text!r}")
     answers = inference.verify_chat_answers(
         config.namespace,
         run.restore_pod,

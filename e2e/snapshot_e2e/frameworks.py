@@ -68,15 +68,13 @@ class FrameworkSpec:
     # The Secrets the guide has the user create, as name to key. The e2e fills
     # each with a random value.
     secrets: dict[str, str] = field(default_factory=dict)
-    # Written by the guide program's restored process once its API is
-    # listening; holds the first post-restore generation. Unused when the guide
-    # runs a stock server: the restored Pod's readiness is then the traffic
-    # signal.
+    # Written by the restored process once its API is listening; holds the
+    # first post-restore generation. None for a stock server with no guide
+    # program: the restored Pod's readiness is then the traffic signal.
     restore_ready_file: str | None = None
-    # Written by the guide program's restored process if resuming or serving
-    # raised; holds the traceback. The restored process keeps the dead source
-    # container's stdout, so this file is the only place such a failure is
-    # visible.
+    # Written by the restored process if resuming or serving raised; holds the
+    # traceback. The restored process keeps the dead source container's stdout,
+    # so this file is the only place such a failure is visible.
     restore_error_file: str | None = None
     # The guides' model cache PVC manifest, relative to manifest_dir.
     model_cache_manifest: str | None = None
@@ -97,11 +95,7 @@ class FrameworkSpec:
 
     @property
     def has_guide_program(self) -> bool:
-        """Whether the guide runs its app.py program, rather than a stock server
-        that its manifests configure."""
-        if self.restore_ready_file is None:
-            return False
-        return guide_main_container(self.deployment_manifest)["command"][-1].endswith("/app.py")
+        return self.restore_ready_file is not None
 
     @property
     def inference_api(self) -> InferenceAPI:
@@ -175,6 +169,13 @@ FRAMEWORKS: dict[str, FrameworkSpec] = {
         restore_error_file="/snapshot-control/trtllm-restore-error",
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
     ),
+    "triton": FrameworkSpec(
+        name="triton",
+        model="densenet_onnx",
+        model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
+        capture_manifest="densenet-onnx",
+        cold_start_log="Started HTTPService",
+    ),
 }
 
 
@@ -220,7 +221,8 @@ def framework_spec(name: str) -> FrameworkSpec:
 
 @dataclass(frozen=True)
 class SharedModelCache:
-    """An NFS export holding a Hugging Face cache in HF_HOME layout.
+    """An NFS export holding a Hugging Face cache in HF_HOME layout, and the
+    Triton model repository in its triton directory.
 
     CI clusters commonly block or throttle model downloads from the pods, and
     even where they work, pulling weights on every run is wasted minutes. With

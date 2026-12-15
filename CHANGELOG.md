@@ -313,6 +313,13 @@ commit-level history for each release is on its
 
 ### Fixed
 
+- A restore failure caused by a busy `/dev/shm` is now actionable: the error
+  lists possible holders found through file descriptors, working or root
+  directories, and memory mappings. On nodes without the restore proxy, it also
+  points to the requirement for an inert destination command. Restore still
+  fails rather than leaving a cold-started workload running beside the
+  restored one. See
+  [Restore troubleshooting](docs/troubleshooting/restores.md#restoring-with-criu).
 - A node agent that restarts during a checkpoint no longer takes it again,
   which could publish a damaged snapshot. It fails the checkpoint with
   `CheckpointInterrupted` and stops only the source container, which the new
