@@ -216,10 +216,17 @@ Do not set or change it.
 A restore again reads the same `PodSnapshot` and its `PodSnapshotContent`. A
 restore that fails before it reaches a destination container, for example
 because one of them was deleted, records no container and is not tried again.
-To restore that Pod, delete it and create it again. A destination
-container with a volume at `/tmp` is not restored again. Its next container
-finds the earlier result on the volume, and its restore proxy exits with code
-112.
+To restore that Pod, first correct the cause: the `PodSnapshot` that
+`nvidia.com/restore-from` names and its `PodSnapshotContent` must both exist.
+Then delete the Pod and create it again.
+
+A destination container whose `/tmp` is a volume is not restored again. The
+volume keeps `restore-complete` or `restore-failed` in `/tmp/snapshot-restore`
+from the earlier container. The agent finds that result in the new container,
+writes `restore-failed` there, and sets `nvidia.com/Restored` to `False`. The
+message says that the new container already has an earlier restore result.
+With the restore proxy, the container exits with code 112. Without the proxy,
+it keeps its own command.
 
 A destination container that already has its `lifecycle.postRestore` file
 when it starts again is not restored again. A file on a volume, such as an

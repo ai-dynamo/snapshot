@@ -205,7 +205,8 @@ A workload that uses them:
   A file on a volume, such as an `emptyDir`, stays there after the
   restore, and also when the container ends before the workload deletes it. A
   container that starts again and finds the file is not restored again. With
-  the restore proxy, it exits with code 112. See
+  the restore proxy, it exits with code 112. Without the proxy, it keeps its
+  own command. See
   [Restoring Again](restore-pod-contract.md#restoring-again). When several
   destination containers of a restore Pod keep the file on a shared volume,
   give each its own path, for example with `subPath`.
