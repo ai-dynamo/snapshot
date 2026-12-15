@@ -164,6 +164,12 @@ def test_framework_checkpoint_restore_serves_inference(
             run.source_pod,
             timeout=framework.source_ready_timeout_seconds,
         )
+        source_logs = k8s.pod_logs(
+            config.namespace, run.source_pod, tail_lines=None, container=frameworks.CONTAINER
+        )
+        assert framework.cold_start_log in source_logs, (
+            f"the source never logged the cold-start line {framework.cold_start_log!r}"
+        )
         source_node = source.spec.node_name
         guide_process = fw.guide_process(source)
         source_libraries = (
