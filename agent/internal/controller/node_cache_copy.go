@@ -151,7 +151,7 @@ func cacheInspectionFailure(root string, result cacheProbeResult, err error) cac
 	switch {
 	case errors.Is(err, errCacheInvalidCopy), errors.Is(err, syscall.ELOOP), errors.Is(err, syscall.ENOTDIR):
 		result.err = errCacheInvalidCopy
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, os.ErrPermission), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		result.err = err
 	default:
 		var pathError *os.PathError
