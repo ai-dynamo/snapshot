@@ -15,6 +15,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -110,7 +111,11 @@ func (w restoreArtifacts) resolveBoundRestoreArtifact(
 	target *restoreTarget,
 	content *snapshotv1alpha1.PodSnapshotContent,
 ) (*restoreArtifact, error) {
-	storage, err := w.storage.resolveStorage(ctx, content.Spec.Storage)
+	var storage *pagebroker.StorageBackend
+	var err error
+	if w.storage.resolveStorage != nil {
+		storage, err = w.storage.resolveStorage(ctx, content.Spec.Storage)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -123,11 +128,7 @@ func (w restoreArtifacts) resolveBoundRestoreArtifact(
 				SnapshotName:        target.SnapshotName,
 				ContentUID:          target.ContentUID,
 				SourceContainerName: target.SourceContainerName,
-				PublishedArtifact: &pagebroker.PublishedArtifact{
-					StoreId:        content.Spec.Storage.StoreID,
-					ArtifactHandle: published.ArtifactHandle,
-					Storage:        storage,
-				},
+				PublishedArtifact:   snapshotstore.PublishedArtifact(content.Spec.Storage.StoreID, published.ArtifactHandle, storage),
 			}, nil
 		}
 	}

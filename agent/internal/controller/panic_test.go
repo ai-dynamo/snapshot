@@ -115,14 +115,14 @@ func failCaptureAfterPanicOn(t *testing.T, committed bool) *snapshotv1alpha1.Pod
 func TestFailCaptureAfterPanicPromotesACommittedCapture(t *testing.T) {
 	got := failCaptureAfterPanicOn(t, true)
 
-	assert.True(t, isContentReady(got), "a committed capture must survive the panic")
-	assert.False(t, isContentFailed(got))
+	assert.True(t, snapshotv1alpha1.IsPodSnapshotContentSucceeded(got), "a committed capture must survive the panic")
+	assert.False(t, snapshotv1alpha1.IsPodSnapshotContentFailed(got))
 }
 
 func TestFailCaptureAfterPanicFailsWhenNothingCommitted(t *testing.T) {
 	got := failCaptureAfterPanicOn(t, false)
 
-	require.True(t, isContentFailed(got))
+	require.True(t, snapshotv1alpha1.IsPodSnapshotContentFailed(got))
 	assert.Equal(t, "AgentPanic",
 		meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed).Reason)
 }

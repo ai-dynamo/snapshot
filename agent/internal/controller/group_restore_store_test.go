@@ -6,9 +6,10 @@ package controller
 import (
 	"context"
 	"errors"
-	"github.com/ai-dynamo/snapshot/agent/internal/localcopy/testutil"
 	"sync/atomic"
 	"testing"
+
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy/testutil"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -63,7 +64,7 @@ func TestGroupRestoreFailsBeforeJoinWhenStoreIsUnavailable(t *testing.T) {
 	g := newRestoreGroup(t)
 	pod := g.pods[0]
 	h := newRestoreHarness(t, g)
-	h.setup().storage = &storeAccess{resolveStoreFn: storeUnavailable}
+	h.setup().storage = &storeAccess{resolveStorage: testStoreResolver(storeUnavailable, nil)}
 	h.step()
 	h.reconcile(pod)
 
@@ -89,10 +90,10 @@ func TestGroupRestoreSkipsStoreWhenItDoesNotNeedTheArtifact(t *testing.T) {
 			t.Log("Make the original store unavailable")
 			h := newRestoreHarness(t, g, withAttemptSession(restoreGroupUID))
 			lookups := 0
-			h.setup().storage = &storeAccess{resolveStoreFn: func(binding *snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
+			h.setup().storage = &storeAccess{resolveStorage: testStoreResolver(func(binding *snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
 				lookups++
 				return storeUnavailable(binding)
-			}}
+			}, nil)}
 			var calls atomic.Int32
 			h.setup().hookHTTP = successfulGroupNotification(&calls)
 			var got executor.RestoreRequest

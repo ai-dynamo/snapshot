@@ -8,6 +8,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/api/storage/coordination"
+
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -209,6 +211,9 @@ func (c *Controller) fillRequest(ctx context.Context, f *cacheFill) (FillRequest
 		publications[p.ContainerName] = p
 	}
 	for _, container := range content.Spec.Source.PodRef.Containers {
+		if err := coordination.ValidateBinding(content.Spec.Storage.StoreID, string(content.UID), container); err != nil {
+			return request, errCacheUnavailable
+		}
 		p, ok := publications[container]
 		if !ok {
 			return request, errCacheUnavailable
