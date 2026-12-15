@@ -99,9 +99,9 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 	return ctrl.Result{}, errors.Join(failures...)
 }
 
-// deferNodeCacheReselection keeps an outstanding Ready removal visible across
-// agent restarts. It filters the already capped selection without backfilling
-// held positions or changing the overflow count. Pending alone proves no removal.
+// deferNodeCacheReselection preserves withdrawal while the agent resolves a
+// Ready copy or interrupted start. A failed attempt in backoff does not hold
+// reselection. Filtering keeps the existing cap and overflow count.
 func deferNodeCacheReselection(desired snapshotv1alpha1.SnapshotNodeCacheSpec, current *snapshotv1alpha1.SnapshotNodeCache) snapshotv1alpha1.SnapshotNodeCacheSpec {
 	selected := make(map[string]bool, len(current.Spec.Snapshots))
 	for _, entry := range current.Spec.Snapshots {
@@ -109,7 +109,7 @@ func deferNodeCacheReselection(desired snapshotv1alpha1.SnapshotNodeCacheSpec, c
 	}
 	removing := make(map[string]bool)
 	for _, row := range current.Status.Snapshots {
-		if row.State == snapshotv1alpha1.NodeCacheCopyReady && !selected[row.ContentUID] {
+		if !selected[row.ContentUID] && (row.State == snapshotv1alpha1.NodeCacheCopyReady || row.State == snapshotv1alpha1.NodeCacheCopyPending && row.LastFailureTime == nil) {
 			removing[row.ContentUID] = true
 		}
 	}

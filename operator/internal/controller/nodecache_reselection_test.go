@@ -6,6 +6,7 @@ package controller
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/stretchr/testify/assert"
@@ -59,20 +60,34 @@ func TestSnapshotNodeCacheReselectionWaitsForPersistedReadyRemoval(t *testing.T)
 	assert.ElementsMatch(t, []string{"uid-c1", "uid-c2"}, []string{admitted.Spec.Snapshots[0].ContentUID, admitted.Spec.Snapshots[1].ContentUID})
 }
 
-func TestSnapshotNodeCacheReselectionDoesNotHoldPendingOrCurrentReady(t *testing.T) {
+func TestSnapshotNodeCacheReselectionKeepsActiveAndBackoffCopies(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		state   snapshotv1alpha1.NodeCacheCopyState
-		current bool
+		name             string
+		state            snapshotv1alpha1.NodeCacheCopyState
+		current, backoff bool
 	}{
-		{"Pending", snapshotv1alpha1.NodeCacheCopyPending, false}, {"still selected Ready", snapshotv1alpha1.NodeCacheCopyReady, true},
+		{"withdrawn backoff", snapshotv1alpha1.NodeCacheCopyPending, false, true},
+		{"selected start", snapshotv1alpha1.NodeCacheCopyPending, true, false},
+		{"selected backoff", snapshotv1alpha1.NodeCacheCopyPending, true, true},
+		{"selected Ready", snapshotv1alpha1.NodeCacheCopyReady, true, false},
+		{"withdrawn Failed", snapshotv1alpha1.NodeCacheCopyFailed, false, false},
+		{"no status", "", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			node := cacheNode("n1", nil)
 			policy := cachePolicy("p", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"})
 			snapshot := boundSnapshot("team-a", "alias", "c1", nil)
 			content := readyContent("c1")
-			cache := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "n1", UID: "cache"}, Status: snapshotv1alpha1.SnapshotNodeCacheStatus{Snapshots: []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: tc.state}}}}
+			cache := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "n1", UID: "cache"}}
+			if tc.state != "" {
+				row := snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: "uid-c1", State: tc.state}
+				if tc.backoff {
+					row.Attempts = 1
+					stamp := metav1.NewTime(time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC))
+					row.LastFailureTime = &stamp
+				}
+				cache.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{row}
+			}
 			if tc.current {
 				cache.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "previous-alias", "c1", "previous-policy")}
 			}
@@ -84,6 +99,50 @@ func TestSnapshotNodeCacheReselectionDoesNotHoldPendingOrCurrentReady(t *testing
 			require.Len(t, stored.Spec.Snapshots, 1)
 			assert.Equal(t, "alias", stored.Spec.Snapshots[0].Name)
 		})
+	}
+}
+
+func TestSnapshotNodeCacheReselectionHoldsWithdrawnStartedPending(t *testing.T) {
+	for _, attempts := range []int32{0, 2} {
+		for _, stillSelected := range []bool{true, false} {
+			t.Run(fmt.Sprintf("attempts-%d/selected-%t", attempts, stillSelected), func(t *testing.T) {
+				node := cacheNode("n1", nil)
+				policy := cachePolicy("p", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"})
+				snapshot := boundSnapshot("team-a", "first", "c1", nil)
+				content := readyContent("c1")
+				cache := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "n1", UID: "cache"}, Status: snapshotv1alpha1.SnapshotNodeCacheStatus{Snapshots: []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyPending, Attempts: attempts}}}}
+				cl := nodeCacheClient(t, &node, &policy, &snapshot, &content, cache).Build()
+				_, err := reselectionReconciler(cl).Reconcile(t.Context(), nodeCachePass)
+				require.NoError(t, err)
+				held, err := getNodeCache(t, cl, "n1")
+				require.NoError(t, err)
+				assert.Empty(t, held.Spec.Snapshots)
+				assert.Equal(t, cache.Status, held.Status)
+				require.NoError(t, cl.Delete(t.Context(), &snapshot))
+				alias := boundSnapshot("team-a", "current-alias", "c1", nil)
+				require.NoError(t, cl.Create(t.Context(), &alias))
+				_, err = reselectionReconciler(cl).Reconcile(t.Context(), nodeCachePass)
+				require.NoError(t, err)
+				held, err = getNodeCache(t, cl, "n1")
+				require.NoError(t, err)
+				assert.Empty(t, held.Spec.Snapshots)
+				if !stillSelected {
+					require.NoError(t, cl.Delete(t.Context(), &alias))
+				}
+				held.Status.Snapshots = nil
+				require.NoError(t, cl.Status().Update(t.Context(), held))
+				_, err = reselectionReconciler(cl).Reconcile(t.Context(), nodeCachePass)
+				require.NoError(t, err)
+				current, err := getNodeCache(t, cl, "n1")
+				require.NoError(t, err)
+				if stillSelected {
+					require.Len(t, current.Spec.Snapshots, 1)
+					assert.Equal(t, "current-alias", current.Spec.Snapshots[0].Name)
+				} else {
+					assert.Empty(t, current.Spec.Snapshots)
+				}
+			})
+		}
 	}
 }
 
