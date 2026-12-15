@@ -7,7 +7,6 @@ import (
 	"context"
 	"strings"
 
-	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/operator/internal/maintenance/backends"
 	operatortypes "github.com/ai-dynamo/snapshot/operator/internal/types"
 	"github.com/go-logr/logr"
@@ -38,12 +37,6 @@ type Backend interface {
 // ErrInvalidHandle means that an artifact handle does not name a publication.
 // A retry does not help.
 var ErrInvalidHandle = backends.ErrInvalidHandle
-
-// PublicationChecker reports whether a SnapshotStore holds a publication. The
-// Queue implements it for the controllers.
-type PublicationChecker interface {
-	PublicationExists(ctx context.Context, store *snapshotv1alpha1.SnapshotStore, handle string) (bool, error)
-}
 
 // NonTargetArtifactBackend adds failed SnapshotJob non-target artifact cleanup for stores that support
 // the managed non-target artifact namespace. S3 artifact maintenance does not own it.
