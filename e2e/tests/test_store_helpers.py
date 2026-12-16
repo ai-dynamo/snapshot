@@ -347,7 +347,7 @@ def test_read_file_returns_a_json_file_as_written(monkeypatch) -> None:
     monkeypatch.setattr(
         stores.k8s,
         "exec_command",
-        lambda namespace, pod, command, *, container=None: f"{stores.k8s.PAYLOAD_MARKER}\n{text}",
+        lambda namespace, pod, command, *, container=None, shell=None: f"{stores.k8s.PAYLOAD_MARKER}\n{text}",
     )
 
     assert stores.read_file(CONFIG, "node", "/x/.origin") == text
