@@ -34,7 +34,7 @@ cuda-checkpoint-helper:
 test: test-go
 
 test-go:
-	go test ./...
+	go test -race ./...
 
 # The status writer's API-server tests also run on macOS. The controller's
 # integration tests compile against the Linux container runtime.

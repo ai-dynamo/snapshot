@@ -50,7 +50,7 @@ jobs:
             go.work.sum
       - name: Check generated installer against the image payload
         working-directory: operator
-        run: go test ./internal/protocol -run '^TestCuInterposeInstallerImage' -count=1 -v
+        run: go test -race ./internal/protocol -run '^TestCuInterposeInstallerImage' -count=1 -v
       - name: Check group restore completion after a FABRIC import
         env:
           SNAPSHOT_CUINTERPOSE_TEST_DIR: ${{ runner.temp }}/cuinterpose-relay
@@ -60,7 +60,7 @@ jobs:
           docker run --rm --network=none "$SNAPSHOT_CUINTERPOSE_TEST_IMAGE" \
             tar -C /cuinterpose/build -cf - cuinterpose-coordinator fabric_participant |
             tar -C "$SNAPSHOT_CUINTERPOSE_TEST_DIR" -xf -
-          go test -count=1 -run '^(TestFabricImportControlsGroupRestoreCompletion|TestFabricImportControlsGroupWorkerRelease)$' ./agent/internal/controller
+          go test -race -count=1 -run '^(TestFabricImportControlsGroupRestoreCompletion|TestFabricImportControlsGroupWorkerRelease)$' ./agent/internal/controller
 
   test:
     runs-on: ubuntu-24.04
@@ -76,7 +76,7 @@ jobs:
       - run: make test
       - name: Test operator E2E build
         working-directory: operator
-        run: go test -tags snapshot_e2e ./...
+        run: go test -race -tags snapshot_e2e ./...
       - run: make test-integration
       # Match the oldest Kubernetes minor in e2e-cpu.yaml (k3s 1.32.13).
       - name: Test CRD admission on Kubernetes 1.32
