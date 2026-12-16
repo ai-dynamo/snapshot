@@ -39,6 +39,10 @@ through an environment variable and signals across it with sentinel files.
 | `SNAPSHOT_RESTORE_STANDBY` | deprecated | Restore containers no longer run their own command, so nothing has to stay inert. Snapshot never set it. |
 | `<framework>-restore-ready` | workload writes | A workload-chosen sentinel meaning "restored and serving." The restore pod's readiness probe gates on it. |
 
+`/tmp/snapshot-status` is for Snapshot's files only. The checkpoint leaves out
+everything in it, so a file that the workload keeps there is missing after a
+restore, with no error. The workload **MUST NOT** keep its own files there.
+
 The agent-owned side of this shared directory (and its `cuda-checkpoint-job`
 file) is described in
 [The snapshot-control volume](api.md#the-snapshot-control-volume).
