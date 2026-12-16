@@ -68,7 +68,7 @@ The decision covers attempts only. A refusal by the compatibility gates is
 reported as before and removes any record. A failed preflight, a failed write
 of `restore-complete`, or a failed post-restore action ends the restore.
 
-With a limit of 0, every failure ends the restore, as it did before retries.
+With a limit of 0, every failure ends the restore.
 The agent keeps no record, and emits no `RestoreAttemptFailed` or
 `RestoreRetriesExhausted` event.
 
