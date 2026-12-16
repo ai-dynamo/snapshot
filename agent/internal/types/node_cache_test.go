@@ -1,0 +1,53 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package types
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestNodeCacheStartupLimits(t *testing.T) {
+	for _, tc := range []struct {
+		size  string
+		valid bool
+		bytes uint64
+	}{{"1Gi", true, 1073741824}, {"1.5Ki", true, 1536}, {"1e3", true, 1000}, {"9223372036854775807", true, 9223372036854775807}, {"8Ei", false, 0}, {"100Ei", false, 0}, {"0", false, 0}, {"-1", false, 0}, {"0.1", false, 0}, {"1m", false, 0}, {"9223372036854775808", false, 0}, {"", false, 0}} {
+		t.Run(tc.size, func(t *testing.T) {
+			s := StorageSpec{NodeCacheMaxSize: &tc.size}
+			err := s.validateNodeCache()
+			if !tc.valid {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, s.NodeCacheSize)
+			got, err := WholeBytes(*s.NodeCacheSize)
+			require.NoError(t, err)
+			assert.Equal(t, tc.bytes, got)
+			assert.Equal(t, 2*time.Hour, s.NodeCacheTimeout)
+		})
+	}
+	var absent StorageSpec
+	require.NoError(t, absent.validateNodeCache())
+	assert.Nil(t, absent.NodeCacheSize)
+	for _, tc := range []struct {
+		value string
+		valid bool
+	}{{"1ns", true}, {"2h", true}, {"4294967295s", true}, {"4294967295.000000001s", false}, {"0s", false}, {"-1s", false}, {"no", false}} {
+		t.Run(tc.value, func(t *testing.T) {
+			s := StorageSpec{NodeCacheFillTimeout: tc.value}
+			err := s.validateNodeCache()
+			if tc.valid {
+				require.NoError(t, err)
+				assert.Positive(t, s.NodeCacheTimeout)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}

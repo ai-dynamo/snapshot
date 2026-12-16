@@ -43,6 +43,12 @@ commit-level history for each release is on its
   Deployment, so each new pod restores from the same snapshot. See
   [Restore More Replicas](docs/using-snapshot/restore.md#restore-more-replicas).
 
+- Managed node cache: set `storage.nodeCache.maxSize` and create a
+  `SnapshotCachePolicy` to fill selected nodes. Adds the `SnapshotCachePolicy`
+  and `SnapshotNodeCache` CRDs. Upgrade all components and CRDs together.
+  The default stays off; enabling the cache without a size keeps manual mode.
+  See [Node Cache](docs/operate/configure-storage.md#node-cache).
+
 - The node agent emits a `LivenessProbeDuringCheckpoint` Warning event when
   the checkpointed container has a liveness probe. A probe that fails during
   the dump restarts the container and fails the checkpoint. See

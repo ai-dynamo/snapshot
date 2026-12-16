@@ -2,7 +2,9 @@
   "$schema": "https://json-schema.org/draft-07/schema#",
   "$comment": "SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\nSPDX-License-Identifier: Apache-2.0",
   "type": "object",
-  "required": ["coordinator"],
+  "required": [
+    "coordinator"
+  ],
   "properties": {
     "storage": {
       "type": "object",
@@ -25,6 +27,40 @@
                 "maxLength": 253,
                 "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
               }
+            }
+          }
+        },
+        "nodeCache": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "path": {
+              "type": "string"
+            },
+            "createIfMissing": {
+              "type": "boolean"
+            },
+            "maxSize": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "pattern": "^[0-9]+(\\.[0-9]+)?([KMGTPE]i|[kMGTPE]|[eE][+-]?[0-9]+)?$"
+            },
+            "maxStoreFills": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "fillTimeout": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|ms|s|m|h))+$"
             }
           }
         }
@@ -57,7 +93,11 @@
     "coordinator": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["port", "maxMemoryBytes", "tls"],
+      "required": [
+        "port",
+        "maxMemoryBytes",
+        "tls"
+      ],
       "properties": {
         "port": {
           "type": "integer",
@@ -70,22 +110,34 @@
           "maximum": 9007199254740991
         },
         "memberBytes": {
-          "type": ["integer", "null"],
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 1,
           "maximum": 9007199254740991
         },
         "maxValueBytes": {
-          "type": ["integer", "null"],
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 1,
           "maximum": 33488896
         },
         "maxLibraryValueBytes": {
-          "type": ["integer", "null"],
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 1,
           "maximum": 9007199254740991
         },
         "maxLibraryKeys": {
-          "type": ["integer", "null"],
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 1,
           "maximum": 9007199254740991
         },
@@ -95,7 +147,10 @@
         "tls": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["serving", "trust"],
+          "required": [
+            "serving",
+            "trust"
+          ],
           "properties": {
             "serving": {
               "type": "object",
@@ -109,7 +164,9 @@
             "trust": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["key"],
+              "required": [
+                "key"
+              ],
               "properties": {
                 "configMapName": {
                   "type": "string"

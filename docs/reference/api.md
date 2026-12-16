@@ -16,13 +16,54 @@ To use them in a checkpoint and restore, follow
 | `PodSnapshotContent` | Cluster    | `podsnapcontent`  | The operator only                            |
 | `SnapshotJob`        | Namespaced | `snapjob`         | The caller                                   |
 | `SnapshotStore`      | Cluster    | `snapstore`       | The administrator, or the operator for the default store |
+| `SnapshotCachePolicy` | Cluster | — | The administrator |
+| `SnapshotNodeCache` | Cluster | — | The operator; named after its Node |
 | `PodGroupSnapshot`   | Namespaced | `podgroupsnap`    | The caller                                   |
 | `PodGroupSnapshotContent` | Cluster | `podgroupsnapcontent` | The operator only |
 | `PodGroupRestore`    | Namespaced | `podgrouprestore` | The operator only |
 
-Each resource's `spec` is immutable after creation, except that of a
-`SnapshotStore`. The location fields and the backend of a store are immutable.
+Each resource's `spec` is immutable after creation, except those of
+`SnapshotStore`, `SnapshotCachePolicy` and `SnapshotNodeCache`. The location fields and the backend of a store are immutable.
 `reclaimPolicy`, `allowedNamespaces` and the S3 access settings can be edited.
+
+### SnapshotCachePolicy
+
+Selects snapshots to copy onto nodes. It has no status. See
+[managed copies](../operate/configure-storage.md#manage-copies-with-policies).
+
+| `spec` field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `nodeSelector` | map[string]string | no | Node labels that must all match; omission selects all nodes. |
+| `snapshots` | list | yes | At least one selection. |
+| `snapshots[].namespace` | string | yes | Namespace of the selected PodSnapshots. |
+| `snapshots[].name` | string | no | Select one PodSnapshot by name; cannot be used with `selector`. |
+| `snapshots[].selector` | map[string]string | no | Nonempty set of PodSnapshot labels that must all match. Omit both name and selector to select the whole namespace. |
+
+### SnapshotNodeCache
+
+The operator owns `spec`; the node agent owns `status`. Each list holds up to
+500 content UIDs. The operator grants at most one fill per node at a time.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `spec.snapshots` | list | Desired copies, keyed by `contentUID`. |
+| `spec.snapshots[].namespace`, `.name` | string | PodSnapshot alias shown for the copy. |
+| `spec.snapshots[].contentName`, `.contentUID` | string | Immutable source content identity. |
+| `spec.snapshots[].policies` | []string | Up to four selecting policy names. |
+| `spec.snapshots[].unlistedPolicyCount` | int32 | Additional selecting policies. |
+| `spec.snapshots[].source.from` | string | `Store` while this node may fill the copy; otherwise absent. |
+| `spec.unlistedSnapshotCount` | int32 | Selected copies beyond the list limit; these are not filled. |
+| `status.updatedAt` | timestamp | Last agent status write. |
+| `status.used`, `.maxSize` | quantity | Accounted Ready bytes and configured limit. |
+| `status.snapshots` | list | Tracked copies, keyed by `contentUID`. |
+| `status.snapshots[].namespace`, `.name` | string | Display alias of the copy. |
+| `status.snapshots[].contentUID` | string | Content UID of the copy. |
+| `status.snapshots[].state` | string | `Pending`, `Ready` or `Failed`. |
+| `status.snapshots[].reason` | string | For Failed: `SizeLimit`, `RetriesExhausted` or `Missing`. |
+| `status.snapshots[].message` | string | Last failure; limited to 256 characters. |
+| `status.snapshots[].attempts` | int32 | Failed attempts, from zero to three. |
+| `status.snapshots[].lastFailureTime` | timestamp | Time of the last failed attempt. |
+| `status.snapshots[].size` | quantity | Size recorded for a Ready copy. |
 
 ### PodSnapshot
 
