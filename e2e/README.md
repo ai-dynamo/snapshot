@@ -77,9 +77,17 @@ Pull requests are tested by `e2e-pr.yaml` on their copy-pr-bot mirror branch
 `pull_request`. A pull request from a trusted author with signed commits is
 mirrored automatically; any other needs a maintainer's `/ok to test <sha>`.
 
-On each mirror push the workflow first checks whether the pull request touches
-the images, chart, CRDs, harness, or these workflows, comparing against where it
-branched from `main`. If it does, the operator, agent, and pagebroker images
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8ac91f4b9a10af8c49f1cda04376f972fd63f3bfbcea9f27235af7a533bad72e -->
+
+On each mirror push, the [PR E2E workflow](../.github/workflows/e2e-pr.yaml)
+compares the pull request with its merge base on `main`. Its path filter
+includes coordinator code, images, the chart, CRDs, and the E2E harness.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+If the filter matches, the operator, agent, and PageBroker images
 are built from the mirrored commit and pushed to GHCR as
 `v0.0.0-pull-request-<number>-g<sha8>`. The CPU suite installs those images
 rather than main's. The GPU suite in `e2e.yaml` and the framework suites in
@@ -96,8 +104,17 @@ build recorded in `SNAPSHOT_E2E_IMAGE_DIGESTS`, a JSON object keyed `operator`,
 
 The native GPU workflow runs independent lifecycle tests with two workers, then runs `serial` tests alone. Both phases report test durations and upload JUnit results.
 
-The `PR E2E` check passes only when every suite the change needed passed, or
-when the change needed none of them. The scheduled registry prune deletes
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:ce9fcebf6825ee971e0cbacf08997fa5e4e05e0fc5f3ac799da96bc1032a34be -->
+
+When the path filter selects E2E, the `PR E2E` check requires all suites to
+pass. This includes the single-node CPU, Snapshot stores, and two-node CPU pod
+group jobs. When the filter does not select E2E, those jobs must be skipped.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+The scheduled registry prune deletes
 pull request images seven days after they are pushed.
 
 ### CPU Mode (k3d)
@@ -108,18 +125,27 @@ A manual run of `e2e-cpu.yaml` builds the operator, agent, and PageBroker images
 
 The single-node job runs `pytest -m cpu`. Ordinary CPU tests use three workers; serial tests run alone. Older-runtime tests without the restore proxy run afterwards.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6818d8224fb46a894a35e56f1a00490748337f76252f68a98e78515c2c5f3e22 -->
+
 The CPU workflow and local runner set `SNAPSHOT_E2E_CPU_ONLY=true`. This
-mode requires direct setup and ready, schedulable nodes.
+mode requires direct setup and exactly one node by default or two nodes with
+`SNAPSHOT_E2E_POD_GROUPS=true`. Each node must be Ready and schedulable, with
+no `NoSchedule` or `NoExecute` taints. See the
+[E2E node checks](snapshot_e2e/k8s.py).
 Workloads do not select GPU-labelled nodes, and the chart overrides clear the
 agent's GPU-node selector. GPU workloads are rejected in this mode.
 
-The single-node job uses a `ReadWriteOnce` claim. The two-node job sets
-`SNAPSHOT_E2E_POD_GROUPS=true`, enables pod groups in the chart, and uses a
-`ReadWriteMany` claim. Its hostPath PV points at the same host directory on both
-k3d nodes. To run this job manually, select `pod_groups` in the CPU workflow.
+The single-node job uses a `ReadWriteOnce` claim. The two-node job enables
+`podGroups.enabled` and uses a `ReadWriteMany` claim. Its hostPath PV points
+at the same host directory on both k3d nodes. To run this job manually, select
+`pod_groups` in [E2E CPU (k3d)](../.github/workflows/e2e-cpu.yaml).
 The job restores both members on swapped nodes. It also checks coordinator
 reconnection after kubelet token rotation, and refusal of wrong-node,
 wrong-audience, and expired tokens. Allow about ten minutes for token expiry.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 The agent chart still defaults to `RuntimeClass/nvidia`, so the disposable k3d
 helper maps that class to `runc`. Removing this runtime-class shim is separate
@@ -127,14 +153,18 @@ work.
 
 The script stops there. It does not install Snapshot and does not create the
 checkpoint claim — `setup.py` does both, the same way it does for a GPU cluster.
-What the script does contribute is `hack/k3d-cpu-e2e.sh helm-set`, which prints
-the chart values this cluster needs (k3s keeps containerd outside the
-conventional paths, and a single node has to fit the workload pods) in the
-newline-separated form `SNAPSHOT_E2E_HELM_SET` accepts.
 
-Those values also turn on the node cache (`storage.nodeCache`), with a node
-directory the script bind-mounts into the cluster. The node cache tests place
-and remove their copies there, and skip on an install without the setting.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:fb8859dfddd1f71c7939f0ac337d6cdd64b73571aff01df667e88fac45067e65 -->
+
+The [k3d script](../hack/k3d-cpu-e2e.sh) prints cluster-specific chart values
+with `hack/k3d-cpu-e2e.sh helm-set`. The output uses one assignment per line
+for `SNAPSHOT_E2E_HELM_SET`. The single-node configuration enables the node
+cache (`storage.nodeCache.enabled`) and mounts its directory. The pod group
+configuration disables the node cache.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 `make cpu-e2e` runs the whole sequence on a linux/amd64 Docker host — build,
 cluster, install, tests — and deletes the cluster afterwards:
@@ -159,9 +189,32 @@ When running the stages separately against the k3d helper cluster, also export
 `SNAPSHOT_E2E_MODE=direct` and `SNAPSHOT_E2E_CPU_ONLY=true` for installation,
 environment checks, and tests.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a9775b32bc56b4b98d297bb659c1fd128042eac0977228ef8eda87b4d9ed7411 -->
+
 Each stage stands alone. Against a cluster that already runs Snapshot, set
 `KUBECONFIG` and run `pytest -m cpu` on its own; against a clean cluster, run
 the `setup.py` phases below and then the tests.
+
+For a local pod group run, use the Go toolchain from [`go.work`](../go.work).
+Build the coordinator test binary for the Linux node architecture before
+starting the runner. The [pod group tests](tests/test_pod_group.py) use
+`SNAPSHOT_E2E_COORDINATOR_TEST` to find the binary and run it inside a probe Pod.
+On the Linux amd64 Docker host used by the local runner, run these commands
+from the repository root:
+
+```bash
+probe_dir="$(mktemp -d)" && (
+  trap 'rm -rf -- "$probe_dir"' EXIT
+  export SNAPSHOT_E2E_COORDINATOR_TEST="$probe_dir/coordinator.test"
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -c -tags=snapshot_e2e \
+    -o "$SNAPSHOT_E2E_COORDINATOR_TEST" ./coordinator &&
+    SNAPSHOT_E2E_POD_GROUPS=true bash hack/cpu-e2e.sh -m pod_group -vv
+)
+```
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 `SNAPSHOT_E2E_REQUIRED_TESTS` names the cases the job exists to prove, as a
 comma-separated list of test names. Any name the run deselects, or that skips,
