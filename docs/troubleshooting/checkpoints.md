@@ -368,6 +368,12 @@ it.
 - A driver without checkpoint support for this GPU
 - Another process holding the device, such as a GPU monitoring agent
 
+On arm64, if `cuCheckpointProcessCheckpoint` returns
+`CUDA_ERROR_NOT_SUPPORTED` (801), [check the CUDA user-mode driver](../operate/cuda-driver.md)
+in the source workload. The lock can succeed even when the workload's
+`libcuda.so` lacks checkpoint support. The version from `nvidia-smi` alone
+cannot tell you which library the workload loaded.
+
 ### waiting for the pod group's other members
 
 Once its GPU state is checkpointed, a member of a pod group waits at the
