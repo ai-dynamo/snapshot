@@ -2028,6 +2028,7 @@ def _dump_pod_logs(config: k8s.E2EConfig, name: str) -> None:
 def _dump_agent_diagnostics(config: k8s.E2EConfig, run: TestRun, source_node: str) -> None:
     agent = checkpoint_agent_pod(config, source_node)
     _dump_section("agent logs", lambda: _dump_agent_logs(config, agent, source_node))
+    _dump_section("agent DIAG lines", lambda: _dump_agent_diag_lines(config))
     _dump_section("nvidia-smi", lambda: _dump_nvidia_smi(config, agent, source_node))
     _dump_section("host monitoring agents", lambda: _dump_host_monitoring(config, source_node))
     _dump_section("kernel log", lambda: _dump_kernel_log(config, agent, source_node))
@@ -2041,6 +2042,15 @@ def _dump_agent_logs(config: k8s.E2EConfig, agent: str, source_node: str) -> Non
             config.namespace, agent, tail_lines=200, container=AGENT_CONTAINER
         )
     )
+
+
+def _dump_agent_diag_lines(config: k8s.E2EConfig) -> None:
+    for pod in k8s.list_snapshot_pods(config.namespace, config.release, "snapshot-agent"):
+        log = k8s.pod_logs(config.namespace, pod.metadata.name, tail_lines=None, container=AGENT_CONTAINER)
+        lines = [line for line in log.splitlines() if "DIAG" in line]
+        print(f"--- agent {pod.metadata.name} on {pod.spec.node_name}: {len(lines)} DIAG lines, last 300 ---")
+        for line in lines[-300:]:
+            print(line)
 
 
 def _dump_nvidia_smi(config: k8s.E2EConfig, agent: str, source_node: str) -> None:

@@ -727,6 +727,7 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 	// A terminal verdict awaiting publication takes precedence over another restore.
 	if held, found := w.restoreCompletions.Load(pod.UID); found {
 		completion := held.(restoreCompletion)
+		w.log.Info("DIAG held restore completion", "pod", key.String(), "matches", completion.request.matches(pod), "deleting", pod.DeletionTimestamp != nil, "rv", pod.ResourceVersion, "want", completion.verdict.reason)
 		if completion.request.matches(pod) && pod.DeletionTimestamp == nil {
 			requeue = w.retryRestoreCompletion(ctx, pod, completion) != nil
 			return
@@ -759,6 +760,9 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		w.handledRestores.Delete(string(pod.UID))
 		forgetPodContainers(&w.finishedRestoreDestinations, pod.UID)
 	} else if w.restoreHandled(pod) {
+		if condition := findRestoredCondition(pod); condition != nil && condition.Reason == podcontract.RestoreReasonInProgress {
+			w.log.Info("DIAG handled restore still reads in progress", "pod", key.String(), "rv", pod.ResourceVersion, "message", condition.Message)
+		}
 		requeue = w.removeRestoreFinalizerWithEvent(ctx, pod)
 		return
 	} else if isRestoreTerminal(pod) {
@@ -1766,6 +1770,7 @@ func (w *NodeController) finishRestore(
 	reason, message string,
 ) error {
 	completion := restoreCompletion{request: restoreRequestOf(pod), verdict: restoreVerdict{status: status, reason: reason, message: message}, record: record}
+	w.log.Info("DIAG finishRestore", "pod", pod.Namespace+"/"+pod.Name, "matches", completion.request.matches(pod), "want", reason, "rv", pod.ResourceVersion, "record", podcontract.FormatRestoreContainerIDs(record))
 	if !completion.request.matches(pod) {
 		return nil
 	}
@@ -1789,10 +1794,37 @@ func (w *NodeController) retryRestoreCompletion(ctx context.Context, pod *corev1
 func (w *NodeController) readRestoreCompletionPod(ctx context.Context, pod *corev1.Pod, request standaloneRestoreRequest) (*corev1.Pod, error) {
 	current, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) || err == nil && !request.matches(current) {
+		diag := []any{"pod", pod.Namespace + "/" + pod.Name, "notFound", apierrors.IsNotFound(err)}
+		if err == nil {
+			diag = append(diag, "request", fmt.Sprintf("%+v", request), "current", fmt.Sprintf("%+v", restoreRequestOf(current)), "group", isGroupRestorePod(current), "rv", current.ResourceVersion)
+		}
+		w.log.Info("DIAG readRestoreCompletionPod drops the held completion", diag...)
 		w.restoreCompletions.Delete(request.uid)
 		return nil, nil
 	}
+	if err != nil {
+		w.log.Info("DIAG readRestoreCompletionPod read failed", "pod", pod.Namespace+"/"+pod.Name, "err", err.Error())
+	}
 	return current, err
+}
+
+func (w *NodeController) diagVerifyRestored(namespace, name string, verdict restoreVerdict) {
+	for _, after := range []time.Duration{3 * time.Second, 20 * time.Second} {
+		time.Sleep(after)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		pod, err := w.clientset.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
+		cancel()
+		if err != nil {
+			w.log.Info("DIAG verify read failed", "pod", namespace+"/"+name, "after", after.String(), "err", err.Error())
+			continue
+		}
+		condition := findRestoredCondition(pod)
+		state := "missing"
+		if condition != nil {
+			state = fmt.Sprintf("%s/%s %q", condition.Status, condition.Reason, condition.Message)
+		}
+		w.log.Info("DIAG verify Restored condition after write", "pod", namespace+"/"+name, "after", after.String(), "rv", pod.ResourceVersion, "want", verdict.reason, "have", state, "record", pod.Annotations[podcontract.RestoreContainerIDsAnnotation])
+	}
 }
 
 // applyFencedRestoredCondition applies the condition to the observed Pod version.
@@ -1808,19 +1840,31 @@ func (w *NodeController) applyFencedRestoredCondition(ctx context.Context, pod *
 func (w *NodeController) writeRestoreCompletion(ctx context.Context, current *corev1.Pod, completion restoreCompletion) error {
 	verdict := completion.verdict
 	var conflict error
-	for range restoreCompletionConflictLimit {
+	podKey := current.Namespace + "/" + current.Name
+	for iteration := range restoreCompletionConflictLimit {
 		// A lost reply may have left the desired condition in the API.
 		condition := findRestoredCondition(current)
 		if condition != nil && condition.Status == verdict.status && condition.Reason == verdict.reason && condition.Message == verdict.message {
+			w.log.Info("DIAG restore completion already in the API", "pod", podKey, "iteration", iteration, "rv", current.ResourceVersion)
 			w.restoreCompletions.Delete(completion.request.uid)
 			w.keepRestoreRecord(current, completion.record)
 			return w.finishRestoreFinalizer(ctx, current)
 		}
 
 		// Use the returned Pod for finalizer cleanup only after the fenced write.
+		readRV, recordRV, stage := current.ResourceVersion, "", "record"
+		startedAt := time.Now()
 		written, err := w.writeRestoreRecord(ctx, current, completion.record)
 		if err == nil {
+			recordRV, stage = written.ResourceVersion, "condition"
 			written, err = w.applyFencedRestoredCondition(ctx, written, verdict.status, verdict.reason, verdict.message)
+		}
+		diag := []any{"pod", podKey, "iteration", iteration, "stage", stage, "want", verdict.reason, "readRV", readRV, "recordRV", recordRV, "took", time.Since(startedAt).String()}
+		if err != nil {
+			w.log.Info("DIAG restore completion write failed", append(diag, "conflict", apierrors.IsConflict(err), "invalid", apierrors.IsInvalid(err), "err", err.Error())...)
+		} else {
+			w.log.Info("DIAG restore completion written", append(diag, "writtenRV", written.ResourceVersion)...)
+			go w.diagVerifyRestored(written.Namespace, written.Name, verdict)
 		}
 		switch {
 		case err == nil:
@@ -1846,6 +1890,7 @@ func (w *NodeController) writeRestoreCompletion(ctx context.Context, current *co
 		}
 		current, conflict = latest, err
 	}
+	w.log.Info("DIAG restore completion ran out of conflict retries", "pod", podKey, "err", conflict.Error())
 	return conflict
 }
 
