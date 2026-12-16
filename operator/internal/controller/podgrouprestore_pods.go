@@ -408,8 +408,7 @@ func resolveCapturedContainer(
 		membership.UID != source.content.UID || membership.MemberID != memberID {
 		return "", nil
 	}
-	// The API allows podGroup only on content with a source, so a member has
-	// one. Content without a source does not pass the check above.
+	// A group member always has a source: the API allows podGroup only with one.
 	containers := content.Spec.Source.PodRef.Containers
 	if len(containers) != 1 {
 		return "", nil
