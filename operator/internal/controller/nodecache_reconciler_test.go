@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -271,4 +272,63 @@ func TestSnapshotNodeCacheContentReplacementLosesOldSource(t *testing.T) {
 	assert.Equal(t, "first", stored.Spec.Snapshots[0].Name)
 	assert.Equal(t, "uid-replacement", stored.Spec.Snapshots[0].ContentUID)
 	assert.Nil(t, stored.Spec.Snapshots[0].Source)
+}
+
+func TestNodeCacheChangedDropsHeartbeats(t *testing.T) {
+	fresh := &snapshotv1alpha1.SnapshotNodeCache{
+		ObjectMeta: metav1.ObjectMeta{Name: "n1"},
+		Spec:       snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "first", "c1", "p")}},
+		Status: snapshotv1alpha1.SnapshotNodeCacheStatus{
+			UpdatedAt: &metav1.Time{Time: nodeCacheNow.Add(-time.Minute)},
+			Snapshots: []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyPending}},
+		},
+	}
+	for _, tc := range []struct {
+		name   string
+		before func(*snapshotv1alpha1.SnapshotNodeCache)
+		after  func(*snapshotv1alpha1.SnapshotNodeCache)
+		want   bool
+	}{
+		{name: "fresh heartbeat"},
+		{name: "first heartbeat", before: func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Status.UpdatedAt = nil }, want: true},
+		{name: "stale status becomes fresh", before: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow.Add(-nodeCacheStatusMaxAge - time.Second)}
+		}, want: true},
+		{name: "status at freshness boundary", before: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow.Add(-nodeCacheStatusMaxAge)}
+		}},
+		{name: "copy state changes", after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.Snapshots[0].State = snapshotv1alpha1.NodeCacheCopyReady
+		}, want: true},
+		{name: "used size changes", after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.Used = resource.NewQuantity(10, resource.BinarySI)
+		}, want: true},
+		{name: "source granted", after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+		}, want: true},
+		{name: "deletion begins", after: func(o *snapshotv1alpha1.SnapshotNodeCache) { o.DeletionTimestamp = &metav1.Time{Time: nodeCacheNow} }, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before, after := fresh.DeepCopy(), fresh.DeepCopy()
+			after.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow}
+			if tc.before != nil {
+				tc.before(before)
+			}
+			if tc.after != nil {
+				tc.after(after)
+			}
+			savedBefore, savedAfter := before.DeepCopy(), after.DeepCopy()
+			changed := nodeCacheChanged(func() time.Time { return nodeCacheNow })
+			assert.Equal(t, tc.want, changed.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after}))
+			assert.Equal(t, savedBefore, before, "predicate must not modify the old cached object")
+			assert.Equal(t, savedAfter, after, "predicate must not modify the new cached object")
+		})
+	}
+	changed := nodeCacheChanged(func() time.Time { return nodeCacheNow })
+	saved := fresh.DeepCopy()
+	assert.True(t, changed.Create(event.CreateEvent{Object: fresh}))
+	assert.True(t, changed.Delete(event.DeleteEvent{Object: fresh}))
+	assert.True(t, changed.Update(event.UpdateEvent{ObjectOld: &corev1.Node{}, ObjectNew: fresh}))
+	assert.True(t, changed.Update(event.UpdateEvent{ObjectOld: fresh, ObjectNew: &corev1.Node{}}))
+	assert.Equal(t, saved, fresh)
 }

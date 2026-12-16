@@ -206,20 +206,44 @@ func sourceIndex(snapshots []snapshotv1alpha1.NodeCacheSnapshot) int {
 	return -1
 }
 
-// SetupWithManager maps every change of a policy, a Node, a PodSnapshot, a
-// PodSnapshotContent or a SnapshotNodeCache to the one pass.
+// SetupWithManager maps policy and snapshot changes, relevant Node changes,
+// and cache changes other than routine fresh heartbeats to the one pass.
 func (r *SnapshotNodeCacheReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	onePass := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{nodeCachePass}
 	})
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(snapshotNodeCacheControllerName).
-		Watches(&snapshotv1alpha1.SnapshotNodeCache{}, onePass).
+		Watches(&snapshotv1alpha1.SnapshotNodeCache{}, onePass, builder.WithPredicates(nodeCacheChanged(r.Now))).
 		Watches(&snapshotv1alpha1.SnapshotCachePolicy{}, onePass).
 		Watches(&snapshotv1alpha1.PodSnapshot{}, onePass).
 		Watches(&snapshotv1alpha1.PodSnapshotContent{}, onePass).
 		Watches(&corev1.Node{}, onePass, builder.WithPredicates(nodeSelectionChanged())).
 		Complete(r)
+}
+
+// nodeCacheChanged drops the updates that only move status.updatedAt
+// on a status that was already fresh. An agent writes that time once a
+// minute while it has a copy to fill.
+func nodeCacheChanged(now func() time.Time) predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			before, okBefore := e.ObjectOld.(*snapshotv1alpha1.SnapshotNodeCache)
+			after, okAfter := e.ObjectNew.(*snapshotv1alpha1.SnapshotNodeCache)
+			if !okBefore || !okAfter {
+				return true
+			}
+			beforeStatus, afterStatus := before.Status, after.Status
+			beforeStatus.UpdatedAt, afterStatus.UpdatedAt = nil, nil
+			if !apiequality.Semantic.DeepEqual(before.Spec, after.Spec) ||
+				!apiequality.Semantic.DeepEqual(beforeStatus, afterStatus) ||
+				!apiequality.Semantic.DeepEqual(before.DeletionTimestamp, after.DeletionTimestamp) {
+				return true
+			}
+			at := now()
+			return !statusIsFresh(&before.Status, at) && statusIsFresh(&after.Status, at)
+		},
+	}
 }
 
 // nodeSelectionChanged drops the Node updates that change no label and leave
