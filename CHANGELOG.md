@@ -311,18 +311,18 @@ commit-level history for each release is on its
   checkpoints taken after the upgrade get it; take older ones again.
 - **Breaking:** restore sentinels live in each destination container's own
   filesystem. The node agent writes `restore-complete` and `restore-failed` in
-  `/tmp/snapshot`, not in the `snapshot-control` volume. A restore Pod
+  `/tmp/snapshot-status`, not in the `snapshot-control` volume. A restore Pod
   with a probe that reads `/snapshot-control/restore-complete` fails with
   reason `RestoreFailed`; build it again with `podcontract.Build`. An image that
   waits on `$SNAPSHOT_CONTROL_DIR/restore-complete` does not resume: move it to
   a `lifecycle.postRestore` action or the new path, and take its snapshots
   again. See
   [Workload Contract](docs/reference/workload-contract.md#restore-restored-workload).
-- The workload writes `ready-for-snapshot` in `/tmp/snapshot`, in the source
-  container's own filesystem, next to the restore sentinels. A source container
-  that starts again finds no `ready-for-snapshot` from its earlier run. Until
-  v0.7.0, the readiness probe that a `SnapshotJob` adds accepts the file at
-  either path. See
+- The workload writes `ready-for-snapshot` in `/tmp/snapshot-status`, in the
+  source container's own filesystem, next to the restore sentinels. A source
+  container that starts again finds no `ready-for-snapshot` from its earlier
+  run. Until v0.7.0, the readiness probe that a `SnapshotJob` adds accepts the
+  file at either path. See
   [Workload Contract](docs/reference/workload-contract.md#coordinating-with-the-agent).
 - Restore semantics: a destination container that starts again after the Pod's
   restore ended is restored again from the same `PodSnapshot`, in the same Pod,
@@ -409,10 +409,10 @@ commit-level history for each release is on its
   removed in the next release.
 - Waiting on `restore-complete` (`podcontract.RestoreCompleteFile`): use a
   `lifecycle.postRestore` action to learn that the restore ended. The file
-  stays at `/tmp/snapshot/restore-complete`.
+  stays at `/tmp/snapshot-status/restore-complete`.
 - `ready-for-snapshot` in the `snapshot-control` volume
   (`podcontract.LegacyReadyForSnapshotPath`): write
-  `/tmp/snapshot/ready-for-snapshot` (`podcontract.ReadyForSnapshotPath`)
+  `/tmp/snapshot-status/ready-for-snapshot` (`podcontract.ReadyForSnapshotPath`)
   instead. The readiness probe that a `SnapshotJob` adds stops accepting the
   old path in v0.7.0.
 

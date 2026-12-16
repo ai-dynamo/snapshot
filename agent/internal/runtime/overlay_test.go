@@ -321,7 +321,7 @@ func TestCaptureRootfsDiff(t *testing.T) {
 		writeUpperFile(t, upperDir, "tmp/model.json", "kept")
 
 		if _, err := CaptureRootfsDiff(upperDir, checkpointDir, RootfsDiffOptions{
-			Exclusions: types.OverlaySettings{Exclusions: []string{podcontract.SentinelDirPath, "/run/app/resume"}},
+			Exclusions: types.OverlaySettings{Exclusions: []string{podcontract.StatusDirPath, "/run/app/resume"}},
 		}); err != nil {
 			t.Fatalf("CaptureRootfsDiff: %v", err)
 		}
