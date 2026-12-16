@@ -33,7 +33,7 @@ const (
 
 	// PodGroupProtocolVersion must match the version that the chart advertises
 	// on agent Pods. Bump it when the group exchange changes incompatibly.
-	PodGroupProtocolVersion = "v2"
+	PodGroupProtocolVersion = "v3"
 
 	// PodGroupProtocolsAnnotation on the node agent DaemonSet's Pod template,
 	// and so on every agent Pod, lists the group protocol versions that the

@@ -366,15 +366,17 @@ jobs:
 
       - name: Run two-node CPU checkpoint/restore and coordinator authentication tests
         if: ${{ inputs.pod_groups }}
-        timeout-minutes: 20
+        timeout-minutes: 30
         env:
           CGO_ENABLED: "0"
           SNAPSHOT_E2E_COORDINATOR_TEST: ${{ runner.temp }}/coordinator.test
-          SNAPSHOT_E2E_REQUIRED_TESTS: test_pod_group_restores_on_swapped_nodes,test_pod_group_coordinator_tokens
+          SNAPSHOT_E2E_PAUSE_CRIU: "true"
+          SNAPSHOT_E2E_REQUIRED_TESTS: test_pod_group_restores_on_swapped_nodes,test_pod_group_tcp,test_pod_group_coordinator_tokens
         run: |
           set -euo pipefail
           go test -c -tags=snapshot_e2e -o "${SNAPSHOT_E2E_COORDINATOR_TEST}" ./coordinator
-          uv run --locked --project e2e pytest e2e/tests -m pod_group -n 2 -vv \
+          # The TCP cases pause CRIU on these two disposable agents. Run one case at a time.
+          uv run --locked --project e2e pytest e2e/tests -m pod_group -vv \
             --junit-xml="${RUNNER_TEMP}/cpu-e2e-pod-groups-junit.xml"
 
       - name: Run CPU checkpoint/restore tests
