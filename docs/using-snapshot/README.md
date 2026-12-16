@@ -9,7 +9,7 @@ and ready without cold-starting.
 
 | Phase | What you do | Page |
 |-------|-------------|------|
-| Prepare the workload | Create the ConfigMap with the framework's `app.py`, if it has one, and deploy the source replica | [vLLM](supported-frameworks/vllm.md), [vLLM with ModelExpress](supported-frameworks/vllm-modelexpress.md), [SGLang](supported-frameworks/sglang.md), [TensorRT-LLM](supported-frameworks/tensorrt-llm.md), [Triton](supported-frameworks/triton.md) |
+| Prepare the workload | Create the ConfigMap or Secret that the framework page creates, if any, and deploy the source replica | [vLLM](supported-frameworks/vllm.md), [vLLM with ModelExpress](supported-frameworks/vllm-modelexpress.md), [SGLang](supported-frameworks/sglang.md), [TensorRT-LLM](supported-frameworks/tensorrt-llm.md), [Triton](supported-frameworks/triton.md) |
 | Checkpoint a running pod | Create a snapshot of the source replica, with a `PodSnapshot` or a `SnapshotJob` | [Checkpoint a Pod](checkpoint.md) |
 | Restore a new pod from the snapshot | Start a new replica from the snapshot | [Restore a Pod](restore.md) |
 
