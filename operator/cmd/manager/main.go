@@ -249,10 +249,11 @@ func main() {
 	}
 }
 
-// operatorCacheOptions keeps only the Pod fields the controllers read.
+// operatorCacheOptions keeps only the Pod and Node fields the controllers read.
 func operatorCacheOptions() cache.Options {
 	return cache.Options{ByObject: map[client.Object]cache.ByObject{
-		&corev1.Pod{}: {Transform: controller.TrimPodForCache},
+		&corev1.Pod{}:  {Transform: controller.TrimPodForCache},
+		&corev1.Node{}: {Transform: controller.TrimNodeForCache},
 	}}
 }
 

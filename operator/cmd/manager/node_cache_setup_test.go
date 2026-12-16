@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
@@ -89,4 +90,29 @@ func TestNodeCacheFlagsAndRegistration(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOperatorCacheOptionsTrimNodes(t *testing.T) {
+	for obj, options := range operatorCacheOptions().ByObject {
+		if _, ok := obj.(*corev1.Node); !ok {
+			continue
+		}
+		require.NotNil(t, options.Transform)
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "n1", Labels: map[string]string{"pool": "a"}, Annotations: map[string]string{"large": "value"}, ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "test"}}},
+			Spec:       corev1.NodeSpec{ProviderID: "provider://n1"},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}, {Type: corev1.NodeDiskPressure, Status: corev1.ConditionFalse}},
+				Images:     []corev1.ContainerImage{{Names: []string{"image"}}},
+			},
+		}
+		trimmed, err := options.Transform(node)
+		require.NoError(t, err)
+		assert.Equal(t, &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "n1", Labels: map[string]string{"pool": "a"}},
+			Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+		}, trimmed)
+		return
+	}
+	t.Fatal("Node cache transform is not registered")
 }
