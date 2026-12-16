@@ -38,13 +38,19 @@ var physicalNVIDIADeviceName = regexp.MustCompile(`^nvidia[0-9]+$`)
 // ExecuteRestore opens the image/work directory FDs, configures inherited
 // resources, and calls go-criu Restore. Returns the namespace-relative PID.
 // preRestore, if set, runs once CRIU has checked its options and before it
-// creates any process or mount; an error from it aborts the restore.
+// creates any process or mount. An error from it aborts the restore. keep is
+// what the restore takes from the other members of the Pod's group: the
+// connections to them that it keeps. postRestore, if set, runs once CRIU has
+// restored every process and socket, before it takes sockets out of repair
+// mode and resumes the tasks. An error from it aborts the restore.
 func ExecuteRestore(
 	criuOpts *criurpc.CriuOpts,
 	m *types.CheckpointManifest,
 	checkpointPath string,
 	bundleDir string,
+	keep KeepPlan,
 	preRestore func() error,
+	postRestore func() error,
 	log logr.Logger,
 ) (int32, func() error, time.Duration, time.Duration, error) {
 	settings := m.CRIUDump.CRIU
@@ -60,7 +66,7 @@ func ExecuteRestore(
 		return 0, nil, 0, 0, err
 	}
 	prepareStart := time.Now()
-	imageDirPath, removeImageDir, err := prepareRestoreImageDir(checkpointPath, scratchDir)
+	imageDirPath, removeImageDir, err := prepareRestoreImageDir(checkpointPath, scratchDir, keep)
 	prepare = time.Since(prepareStart)
 	if err != nil {
 		removeScratch()
@@ -124,7 +130,7 @@ func ExecuteRestore(
 
 	inheritedFiles = registerInheritFDs(c, m.K8s.StdioFDs, log)
 
-	notify := &restoreNotify{log: log, preRestore: preRestore}
+	notify := &restoreNotify{log: log, preRestore: preRestore, postRestore: postRestore}
 	log.V(1).Info("Executing go-criu Restore call")
 	restoreStart := time.Now()
 	if err := c.Restore(criuOpts, notify); err != nil {
@@ -148,7 +154,7 @@ func ExecuteRestore(
 
 // BuildRestoreOpts assembles CriuOpts for a CRIU restore from the checkpoint manifest.
 // ImagesDirFd and WorkDirFd are left unset — ExecuteRestore opens them at restore time.
-func BuildRestoreOpts(m *types.CheckpointManifest, cgroupRoot, lsmProfile string, log logr.Logger) (*criurpc.CriuOpts, error) {
+func BuildRestoreOpts(m *types.CheckpointManifest, cgroupRoot, lsmProfile, lsmMountContext string, log logr.Logger) (*criurpc.CriuOpts, error) {
 	extMounts, err := buildRestoreExtMounts(m)
 	if err != nil {
 		return nil, err
@@ -195,6 +201,12 @@ func BuildRestoreOpts(m *types.CheckpointManifest, cgroupRoot, lsmProfile string
 	// included, as in runc's restore.
 	if lsmProfile != "" {
 		criuOpts.LsmProfile = proto.String(lsmProfile)
+	}
+	// Without it, a mount that CRIU recreates, such as /dev/shm, keeps the
+	// source's SELinux categories, and processes at the target's label cannot
+	// use it.
+	if lsmMountContext != "" {
+		criuOpts.LsmMountContext = proto.String(lsmMountContext)
 	}
 
 	return criuOpts, nil
@@ -575,6 +587,7 @@ type restoreNotify struct {
 	criulib.NoNotify
 	restoredPID int32
 	preRestore  func() error
+	postRestore func() error
 	log         logr.Logger
 }
 
@@ -591,5 +604,8 @@ func (n *restoreNotify) PreRestore() error {
 func (n *restoreNotify) PostRestore(pid int32) error {
 	n.restoredPID = pid
 	n.log.Info("CRIU post-restore: process restored", "pid", pid)
+	if n.postRestore != nil {
+		return n.postRestore()
+	}
 	return nil
 }

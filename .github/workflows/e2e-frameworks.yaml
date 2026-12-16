@@ -4,7 +4,7 @@
 name: E2E Framework Tests
 
 # Checkpoint/restore of the inference framework guide workloads (vLLM, SGLang,
-# TensorRT-LLM), one vCluster per framework. The cluster setup mirrors
+# TensorRT-LLM, Triton), one vCluster per framework. The cluster setup mirrors
 # e2e.yaml; the differences are the 64Gi checkpoint PVC (framework artifacts
 # are multi-GB), the framework image resolution, and the diagnostics upload.
 # A fourth job runs vLLM with Snapshot installed against an S3-compatible
@@ -39,11 +39,11 @@ on:
   workflow_dispatch:
     inputs:
       framework:
-        description: Framework to test (all, vllm, vllm-s3, sglang, tensorrt-llm)
+        description: Framework to test (all, vllm, vllm-s3, sglang, tensorrt-llm, triton)
         required: false
         default: all
         type: choice
-        options: [all, vllm, vllm-s3, sglang, tensorrt-llm]
+        options: [all, vllm, vllm-s3, sglang, tensorrt-llm, triton]
       snapshot_tag:
         description: >-
           Operator/agent image tag to install. pull-request/<number> mirror
@@ -83,7 +83,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
           cache: true
           cache-dependency-path: |
             **/go.sum
@@ -94,11 +94,12 @@ jobs:
     name: ${{ matrix.case }}
     needs: check
     runs-on: prod-deploy-tester-v1
-    # Above the sum of this job's own step timeout-minutes (123, dominated by
-    # the 56-min test step) plus margin: a job-level timeout kills the whole
-    # job, including the failure() diagnostics upload and always() vCluster
-    # cleanup, which is exactly the safety net a slow run needs most.
-    timeout-minutes: 140
+    # Above the sum of this job's own step timeout-minutes (336, dominated by
+    # the 180-min suite slot wait and the 56-min test step) plus margin: a
+    # job-level timeout kills the whole job, including the failure()
+    # diagnostics upload and always() vCluster cleanup, which is exactly the
+    # safety net a slow run needs most.
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -106,6 +107,7 @@ jobs:
           - {framework: vllm, storage: pvc, case: vllm}
           - {framework: sglang, storage: pvc, case: sglang}
           - {framework: tensorrt-llm, storage: pvc, case: tensorrt-llm}
+          - {framework: triton, storage: pvc, case: triton}
           - {framework: vllm, storage: s3, case: vllm-s3}
     concurrency:
       # PR mirror branches get one group per branch, so a new push cancels
@@ -175,40 +177,10 @@ jobs:
         run: |
           echo "kubeconfig=${KUBECONFIG:-}" >> "${GITHUB_OUTPUT}"
 
-      - name: Install vCluster CLI
-        if: ${{ steps.selected.outputs.run == 'true' }}
-        timeout-minutes: 3
-        uses: ./.github/actions/install-vcluster-cli
-
       - name: Cleanup stale e2e namespaces
         if: ${{ steps.selected.outputs.run == 'true' }}
-        timeout-minutes: 5
-        run: |
-          set -euo pipefail
-
-          cutoff_epoch="$(date -u -d '12 hours ago' +%s)"
-          kubectl get ns -l snapshot-e2e=true \
-            -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.creationTimestamp}{"\n"}{end}' |
-          while IFS=$'\t' read -r namespace created_at; do
-            if [[ -z "${namespace}" ]]; then
-              continue
-            fi
-            if [[ "${namespace}" == "${HOST_NAMESPACE}" ]]; then
-              echo "Keeping current namespace ${namespace}"
-              continue
-            fi
-
-            created_epoch="$(date -u -d "${created_at}" +%s)"
-            if (( created_epoch >= cutoff_epoch )); then
-              echo "Keeping recent namespace ${namespace} created at ${created_at}"
-              continue
-            fi
-
-            echo "Deleting stale Snapshot e2e namespace ${namespace} created at ${created_at}"
-            helm uninstall vcluster-hpm -n "${namespace}" || true
-            vcluster delete "${namespace}" --namespace "${namespace}" || true
-            kubectl delete namespace "${namespace}" --ignore-not-found --wait=false || true
-          done
+        timeout-minutes: 8
+        uses: ./.github/actions/cleanup-stale-e2e-namespaces
 
       - name: Install Python tooling (ARM64)
         if: ${{ steps.selected.outputs.run == 'true' && runner.arch == 'ARM64' }}
@@ -278,6 +250,13 @@ jobs:
             echo "::notice::Shared model cache uses the workflow default ${SNAPSHOT_E2E_MODEL_CACHE_SERVER}:${SNAPSHOT_E2E_MODEL_CACHE_PATH}; set repository variables SNAPSHOT_E2E_MODEL_CACHE_SERVER and SNAPSHOT_E2E_MODEL_CACHE_PATH to override."
           fi
 
+      - name: Wait for a GPU suite slot
+        if: ${{ steps.selected.outputs.run == 'true' }}
+        timeout-minutes: 180
+        env:
+          KUBECONFIG: ${{ steps.host.outputs.kubeconfig }}
+        run: uv run --locked --project e2e python -m snapshot_e2e.infra.suite_slot
+
       - name: Validate host GPU cluster
         if: ${{ steps.selected.outputs.run == 'true' }}
         timeout-minutes: 3
@@ -307,7 +286,8 @@ jobs:
           echo "::add-mask::${access_key}"
           echo "::add-mask::${secret_key}"
           # The store is on the node's network, so each run takes its own pair of
-          # ports, above the Kubernetes node ports.
+          # ports, from 20000 to 29998, below the Kubernetes node ports (30000 to
+          # 32767) and above the range of the S3 store job (10000 to 19998).
           port=$((20000 + (GITHUB_RUN_ID % 5000) * 2))
           export SNAPSHOT_E2E_S3_PORT="${port}"
           export SNAPSHOT_E2E_S3_CONSOLE_PORT="$((port + 1))"
@@ -444,12 +424,24 @@ jobs:
       - name: Collect diagnostics
         if: ${{ failure() && steps.selected.outputs.run == 'true' }}
         timeout-minutes: 5
+        # KUBECONFIG reaches the vCluster API, which holds the test namespace.
+        # HOST_KUBECONFIG reaches the real cluster, where vCluster syncs those
+        # Pods into HOST_NAMESPACE and the host scheduler places them.
         env:
+          HOST_KUBECONFIG: ${{ steps.host.outputs.kubeconfig }}
           KUBECONFIG: ${{ env.SNAPSHOT_E2E_TARGET_KUBECONFIG }}
         run: |
           set +e
           out="${RUNNER_TEMP}/diagnostics"
           mkdir -p "${out}"
+          KUBECONFIG="${HOST_KUBECONFIG}" kubectl get pods -n "${HOST_NAMESPACE}" -o wide \
+            --request-timeout=30s > "${out}/host-pods.txt" 2>&1
+          KUBECONFIG="${HOST_KUBECONFIG}" kubectl get events -n "${HOST_NAMESPACE}" \
+            --sort-by=.lastTimestamp --request-timeout=30s > "${out}/host-events.txt" 2>&1
+          KUBECONFIG="${HOST_KUBECONFIG}" kubectl get pods -n "${HOST_NAMESPACE}" -o name \
+            --field-selector=status.phase=Pending --request-timeout=30s \
+            | KUBECONFIG="${HOST_KUBECONFIG}" xargs -r kubectl describe -n "${HOST_NAMESPACE}" \
+              --request-timeout=30s > "${out}/host-pending-describe.txt" 2>&1
           kubectl get pods -n "${TEST_NAMESPACE}" -o yaml > "${out}/pods.yaml"
           kubectl describe pods -n "${TEST_NAMESPACE}" > "${out}/pods-describe.txt"
           kubectl get events -n "${TEST_NAMESPACE}" --sort-by=.lastTimestamp > "${out}/events.txt"
@@ -553,7 +545,7 @@ jobs:
           set -euo pipefail
           cases=()
           if [[ "${SELECTED_FRAMEWORK}" == "all" ]]; then
-            cases=(vllm sglang tensorrt-llm vllm-s3)
+            cases=(vllm sglang tensorrt-llm triton vllm-s3)
           else
             cases=("${SELECTED_FRAMEWORK}")
           fi

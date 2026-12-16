@@ -6,6 +6,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"syscall"
 	"testing"
@@ -18,13 +19,16 @@ import (
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -86,6 +90,88 @@ func TestAttemptCheckpointPassesTheResolvedTarget(t *testing.T) {
 	if got.StartedAt.IsZero() {
 		t.Error("StartedAt not set")
 	}
+}
+
+func TestAttemptCheckpointSendsTheOriginRecordOfABoundContent(t *testing.T) {
+	var got CheckpointParams
+	w := &NodeController{
+		config: &types.AgentConfig{},
+		storage: storeAccess{
+			clusterIDFn: func(context.Context) (string, error) {
+				return "cluster-1", nil
+			},
+		},
+		checkpointFn: func(_ context.Context, p CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+			got = p
+			return nil, nil
+		},
+	}
+	content := &snapshotv1alpha1.PodSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.NewTime(time.Date(2026, 12, 6, 9, 30, 0, 0, time.UTC))},
+		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
+			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "team-a", Name: "snapshot-1"},
+			Storage:        &snapshotv1alpha1.CheckpointStorageBinding{StoreID: "store-a"},
+		},
+	}
+
+	_, err := w.attemptCheckpoint(context.Background(), content, &corev1.Pod{},
+		"main", "cid", 42, false, "uid", "/artifacts/uid", 0, nil, nil)
+
+	require.NoError(t, err)
+	want, err := snapshotstore.BuildOrigin("cluster-1", content.CreationTimestamp.Time, "team-a", "snapshot-1")
+	require.NoError(t, err)
+	assert.Equal(t, want, got.Origin)
+}
+
+func TestAttemptCheckpointFailsWhenTheClusterIDCannotBeRead(t *testing.T) {
+	called := false
+	w := &NodeController{
+		config: &types.AgentConfig{},
+		storage: storeAccess{
+			clusterIDFn: func(context.Context) (string, error) {
+				return "", &snapshotstore.UnavailableError{Message: "the cluster ID cannot be read"}
+			},
+		},
+		checkpointFn: func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+			called = true
+			return nil, nil
+		},
+	}
+	content := &snapshotv1alpha1.PodSnapshotContent{
+		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
+			Storage: &snapshotv1alpha1.CheckpointStorageBinding{StoreID: "store-a"},
+		},
+	}
+
+	_, err := w.attemptCheckpoint(context.Background(), content, &corev1.Pod{},
+		"main", "cid", 42, false, "uid", "/artifacts/uid", 0, nil, nil)
+
+	var unavailable *snapshotstore.UnavailableError
+	require.ErrorAs(t, err, &unavailable)
+	assert.False(t, called, "no data is written to a directory that cannot be marked")
+}
+
+func TestAttemptCheckpointSendsNoOriginForAContentWithNoStore(t *testing.T) {
+	var got CheckpointParams
+	w := &NodeController{
+		config: &types.AgentConfig{},
+		storage: storeAccess{
+			clusterIDFn: func(context.Context) (string, error) {
+				t.Fatal("the cluster ID is not needed without a store")
+				return "", nil
+			},
+		},
+		checkpointFn: func(_ context.Context, p CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+			got = p
+			return nil, nil
+		},
+	}
+
+	_, err := w.attemptCheckpoint(context.Background(), &snapshotv1alpha1.PodSnapshotContent{}, &corev1.Pod{},
+		"main", "cid", 42, false, "uid", "/artifacts/uid", 0, nil, nil)
+
+	require.NoError(t, err)
+	assert.Empty(t, got.Origin)
 }
 
 // A retry loop applies one budget around its attempts. An attempt that started
@@ -338,6 +424,58 @@ func TestRunCheckpointLeavesASourceItNeverSuspendedAlone(t *testing.T) {
 		"the failure that ended the capture still reaches the source Pod's owner")
 }
 
+// The owner of a source with a liveness probe is warned once, before the dump
+// stops the workload, however many attempts the checkpoint takes. The
+// checkpoint is taken either way.
+func TestRunCheckpointWarnsAboutALivenessProbe(t *testing.T) {
+	attemptRetryInitialDelayOriginal := attemptRetryInitialDelay
+	t.Cleanup(func() { attemptRetryInitialDelay = attemptRetryInitialDelayOriginal })
+	attemptRetryInitialDelay = time.Millisecond
+
+	for _, tc := range []struct {
+		name  string
+		probe *corev1.Probe
+		want  int
+	}{
+		{name: "the target container has a liveness probe", probe: &corev1.Probe{PeriodSeconds: 10, FailureThreshold: 3}, want: 1},
+		{name: "the target container has none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := makeWorkOrder("content-a", "node-a", "a")
+			pod := makeSourcePod()
+			pod.Spec.Containers = []corev1.Container{{Name: "main", LivenessProbe: tc.probe}, {Name: "sidecar", LivenessProbe: tc.probe}}
+			w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
+			w.config.Checkpoint.DefaultRetryLimit = ptr.To(1)
+			events := w.clientset.(*fake.Clientset)
+			warnedBeforeDump, dumps := 0, 0
+			w.checkpointFn = func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+				dumps++
+				if dumps > 1 {
+					return nil, nil
+				}
+				warnedBeforeDump = len(eventsForReason(events, reasonLivenessProbeDuringCheckpoint))
+				return nil, executor.SuspendedSourceFailure(
+					pagebroker.NewFailureError(pagebroker.Failure_UNAVAILABLE, "broker restarting"), executor.SuspendedSource{})
+			}
+
+			// A retry only follows a source the recovery could put back, so the
+			// live test process stands in for one.
+			require.NoError(t, w.runCheckpoint(context.Background(), content, pod,
+				"main", "abc123", os.Getpid(), false, string(content.UID), t.TempDir()))
+
+			require.Equal(t, 2, dumps)
+			assert.Equal(t, tc.want, warnedBeforeDump)
+			warnings := eventsForReason(events, reasonLivenessProbeDuringCheckpoint)
+			require.Len(t, warnings, tc.want)
+			if tc.want > 0 {
+				assert.Equal(t, corev1.EventTypeWarning, warnings[0].Type)
+				assert.Contains(t, warnings[0].Message, "about 20s")
+			}
+			assert.True(t, isContentReady(getContent(t, w, content.Name)))
+		})
+	}
+}
+
 // The shift overflows int64 far enough out, and a zero or negative delay would
 // let fresh attempts run back to back with no backoff.
 func TestAttemptRetryDelayStaysWithinTheBackoff(t *testing.T) {
@@ -378,6 +516,64 @@ func TestRunCheckpointSharesOneBudgetAcrossAttempts(t *testing.T) {
 	assert.Equal(t, reasonRetriesExhausted,
 		meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions,
 			snapshotv1alpha1.PodSnapshotConditionFailed).Reason)
+}
+
+// A cuInterpose preparation that asked no process to begin a checkpoint left the
+// source as Snapshot found it, so the capture fails and the source runs on. One that
+// may have begun removed mappings that nothing restores, so the source is ended. The
+// errors have the shape that the executor returns for each.
+func TestRunCheckpointEndsACuInterposeSourceOnlyIfPreparationMayHaveBegun(t *testing.T) {
+	prepare := func(cause error) error {
+		return &executor.StepError{Step: executor.StepCheckpointGPU, Err: fmt.Errorf("prepare cuinterpose: %w", cause)}
+	}
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantEnded bool
+	}{
+		{
+			name: "preparation asked no process to begin a checkpoint",
+			err:  prepare(fmt.Errorf("cuinterpose coordinator: exit status 3: %w", cuda.ErrSourceUnchanged)),
+		},
+		{
+			name: "preparation may have begun",
+			err: executor.SuspendedSourceFailure(prepare(errors.New("cuinterpose coordinator: exit status 1")),
+				executor.SuspendedSource{GPUPIDs: []int{os.Getpid()}, CuInterposePrepared: true}),
+			wantEnded: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := makeWorkOrder("content-a", "node-a", "a")
+			w := makeNodeController(t, &fakeCheckpointer{}, content)
+			w.config.Checkpoint.DefaultRetryLimit = ptr.To(2)
+			signalled := 0
+			w.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error {
+				signalled++
+				return nil
+			}
+			attempts := 0
+			w.checkpointFn = func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+				attempts++
+				return nil, fmt.Errorf("checkpoint: %w", tc.err)
+			}
+
+			require.NoError(t, w.runCheckpoint(context.Background(), content, makeSourcePod(),
+				"main", "cid", os.Getpid(), true, string(content.UID), t.TempDir()))
+
+			assert.Equal(t, 1, attempts)
+			ended := sawEventReason(w.clientset.(*fake.Clientset), reasonSourcePodTerminated)
+			assert.Equal(t, tc.wantEnded, ended, "whether the owner is told the source was ended")
+			if tc.wantEnded {
+				assert.Equal(t, 1, signalled)
+			} else {
+				assert.Zero(t, signalled, "a source that preparation left unchanged must not be signalled")
+			}
+			got := getContent(t, w, content.Name)
+			require.True(t, isContentFailed(got))
+			assert.Equal(t, reasonCheckpointFailed,
+				meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed).Reason)
+		})
+	}
 }
 
 // The attempt that ends the capture fails like any other, and its cause is the
@@ -445,6 +641,34 @@ func TestRunCheckpointDoesNotSpendARetryTheDeadlineCancels(t *testing.T) {
 	assert.Contains(t, events[0].Message, "broker restarting", "the last cause, not just the timeout")
 	assert.Empty(t, eventsForReason(w.clientset.(*fake.Clientset), reasonCheckpointFailed),
 		"the last attempt's own reason would point at the wrong cause")
+}
+
+// The work order can end while the loop waits for the next attempt. The attempt
+// that followed would dump and stop a source for a request that is gone.
+func TestRunCheckpointDoesNotStartAnAttemptForAWorkOrderThatEndedDuringTheWait(t *testing.T) {
+	content := makeWorkOrder("content-a", "node-a", "a")
+	w := makeNodeController(t, &fakeCheckpointer{}, content)
+	w.config.Checkpoint.DefaultRetryLimit = ptr.To(3)
+	waited := false
+	waitForRetryOriginal := waitForRetry
+	t.Cleanup(func() { waitForRetry = waitForRetryOriginal })
+	// The work order is deleted while the loop waits for the next attempt, after the loop checked
+	// it for the first time.
+	waitForRetry = func(context.Context, time.Duration) {
+		waited = true
+		assert.NoError(t, w.contentIndexer.Delete(content))
+	}
+	attempts := 0
+	w.checkpointFn = func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+		attempts++
+		return nil, pagebroker.NewFailureError(pagebroker.Failure_UNAVAILABLE, "broker restarting")
+	}
+
+	require.NoError(t, w.runCheckpoint(context.Background(), content, makeSourcePod(),
+		"main", "cid", os.Getpid(), false, string(content.UID), t.TempDir()))
+
+	assert.True(t, waited, "the loop waited for a retry")
+	assert.Equal(t, 1, attempts, "no attempt dumps a source for a work order that is gone")
 }
 
 // A settled failure ended the checkpoint on its own terms. Reporting that the
@@ -636,8 +860,9 @@ func TestRunCheckpointDoesNotRetryAFullStagingDumpWhoseAbortFailed(t *testing.T)
 	w := makeNodeController(t, &fakeCheckpointer{}, content)
 	w.config.Checkpoint.DefaultRetryLimit = ptr.To(2)
 	w.config.PageBroker.StagingPath = staging
-	w.stagingCapacityFn = func(string) (int64, error) { return 8 << 30, nil }
-	w.minimumImageSizeFn = func(string, []int) (int64, error) { return 1 << 30, nil }
+	w.staging.path = staging
+	w.staging.capacity = func(string) (int64, error) { return 8 << 30, nil }
+	w.staging.minimumSize = func(string, []int) (int64, error) { return 1 << 30, nil }
 
 	attempts := 0
 	w.checkpointFn = func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
@@ -673,4 +898,25 @@ func TestSettleAttemptOutranksARefinedFailure(t *testing.T) {
 	assert.False(t, settled.failure.retryable, "a failed abort outranks the refinement")
 	assert.Equal(t, reasonStagingUnavailable, settled.failure.reason,
 		"the shortage is still named for the operator")
+}
+
+func TestCheckpointRequestCarriesStoreAndStagingCheck(t *testing.T) {
+	t.Log("Build a request with the resolved store, origin record, and staging check")
+	backend := &pagebroker.StorageBackend{}
+	capacityErr := errors.New("staging cannot hold the image")
+	pod := makeSourcePod()
+	pod.Spec.HostNetwork = true
+	req := checkpointRequest("node-a", nil, CheckpointParams{
+		Pod: pod, ContainerName: "main", StoreID: testStoreID,
+		Storage: backend, Origin: []byte("origin"),
+		CheckStagingCapacity: func() error { return capacityErr },
+	})
+
+	assert.Equal(t, string(pod.UID), req.PodUID)
+	assert.True(t, req.HostNetwork)
+	assert.Equal(t, testStoreID, req.StoreID)
+	assert.Same(t, backend, req.Storage)
+	assert.Equal(t, []byte("origin"), req.Origin)
+	require.NotNil(t, req.CheckStagingCapacity)
+	assert.ErrorIs(t, req.CheckStagingCapacity(), capacityErr)
 }

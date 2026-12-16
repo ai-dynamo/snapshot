@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
+	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
@@ -132,7 +133,7 @@ func TestSnapshotJobReconcileCreatesPodSnapshotForUnscheduledPod(t *testing.T) {
 	sj := minimalSnapshotJob()
 	sj.UID = types.UID("sj-uid")
 
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
 
@@ -166,7 +167,7 @@ func TestSnapshotJobReconcileSetsPodPendingWhenPodDoesNotExistYet(t *testing.T) 
 	sj := minimalSnapshotJob()
 	sj.UID = types.UID("sj-uid")
 
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
 
@@ -189,6 +190,43 @@ func TestSnapshotJobReconcileSetsPodPendingWhenPodDoesNotExistYet(t *testing.T) 
 	assert.Equal(t, "waiting for the source Job to create a pod", cond.Message)
 }
 
+// TestSnapshotJobReconcileFailsRefusedTemplateBeforePodSnapshotCreate covers a
+// SnapshotJob stored before the controller reserved a label its template sets.
+// Its source Job is already bound, so the controller first refuses the
+// template when it builds the PodSnapshot to create, and that refusal fails the
+// SnapshotJob as it does on adoption.
+func TestSnapshotJobReconcileFailsRefusedTemplateBeforePodSnapshotCreate(t *testing.T) {
+	s := snapshotJobReconcilerScheme()
+	sj := minimalSnapshotJob()
+	sj.UID = types.UID("sj-uid")
+
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
+	require.NoError(t, err)
+	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
+	job.UID = types.UID("source-job-uid")
+	pod := sourcePodForJob(job)
+
+	sj.Spec.PodSnapshotTemplate.Metadata = &snapshotv1alpha1.PodSnapshotTemplateMetadata{
+		Labels: map[string]string{snapshotv1alpha1.SnapshotJobOwnerLabel: "caller"},
+	}
+	sj.Status.SourceJobUID = job.UID
+	r := makeSnapshotJobReconciler(s, sj, job, pod)
+
+	_, err = r.Reconcile(context.Background(), reconcileRequest(sj))
+	require.NoError(t, err, "a refused template must fail the SnapshotJob, not retry")
+
+	snaps := &snapshotv1alpha1.PodSnapshotList{}
+	require.NoError(t, r.List(context.Background(), snaps))
+	assert.Empty(t, snaps.Items)
+
+	updated := &snapshotv1alpha1.SnapshotJob{}
+	require.NoError(t, r.Get(context.Background(), reconcileRequest(sj).NamespacedName, updated))
+	assert.True(t, snapshotv1alpha1.IsSnapshotJobFailed(updated))
+	cond := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionFailed)
+	require.NotNil(t, cond)
+	assert.Equal(t, snapshotv1alpha1.ReasonInvalidSpec, cond.Reason)
+}
+
 // TestSnapshotJobReconcileObserveRecoversPodSnapshotIdentity covers a status-write
 // conflict after PodSnapshot creation. The next reconcile must reconstruct the
 // name and UID from the observed resource.
@@ -197,7 +235,7 @@ func TestSnapshotJobReconcileObserveRecoversPodSnapshotIdentity(t *testing.T) {
 	sj := minimalSnapshotJob()
 	sj.UID = types.UID("sj-uid")
 
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
 	pod := sourcePodForJob(job)
@@ -229,7 +267,7 @@ func TestSnapshotJobReconcileRecoversPendingCapturedCondition(t *testing.T) {
 		Reason: snapshotv1alpha1.ReasonCaptureCompleted, Message: "stale status",
 	})
 
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
 	pod := sourcePodForJob(job)
@@ -255,7 +293,7 @@ func TestSnapshotJobReconcileCapturedTrueOnPodSnapshotReady(t *testing.T) {
 	sj := minimalSnapshotJob()
 	sj.UID = types.UID("sj-uid")
 
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
 	pod := sourcePodForJob(job)
@@ -284,7 +322,7 @@ func TestSnapshotJobReconcileFailedOnPodSnapshotFailed(t *testing.T) {
 	sj := minimalSnapshotJob()
 	sj.UID = types.UID("sj-uid")
 
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
 	job.Status.Ready = ptr.To(int32(1))
@@ -326,7 +364,7 @@ func TestSnapshotJobReconcileRestartDoesNotOverwriteTerminalFailure(t *testing.T
 	s := snapshotJobReconcilerScheme()
 	sj := minimalSnapshotJob()
 	sj.UID = types.UID("sj-uid")
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
 	pod := sourcePodForJob(job)
@@ -378,7 +416,7 @@ func TestSnapshotJobReconcileFailureTargetWinsOverCaptureFailure(t *testing.T) {
 	sj := minimalSnapshotJob()
 	sj.UID = types.UID("sj-uid")
 
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
 	job.Status.Conditions = append(job.Status.Conditions, batchv1.JobCondition{
@@ -532,6 +570,19 @@ func TestClassifyExistingPodSnapshot(t *testing.T) {
 		assert.ErrorIs(t, err, errPodSnapshotNameConflict)
 	})
 
+	t.Run("group membership is refused on adoption", func(t *testing.T) {
+		desired, err := buildPodSnapshot(sj, pod)
+		require.NoError(t, err)
+		existing := desired.DeepCopy()
+		existing.Spec.PodGroup = &snapshotv1alpha1.PodGroupSnapshotMembership{
+			ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "group", UID: "group-uid"},
+			MemberID:       "worker-0",
+		}
+		r := makeSnapshotJobReconciler(s, existing)
+		_, err = r.classifyExistingPodSnapshot(context.Background(), sj, desired, errors.New("AlreadyExists"))
+		require.ErrorIs(t, err, errPodSnapshotNameConflict)
+	})
+
 	t.Run("cache lag: NotFound surfaces the original AlreadyExists for requeue", func(t *testing.T) {
 		r := makeSnapshotJobReconciler(s) // nothing seeded
 		desired, err := buildPodSnapshot(sj, pod)
@@ -551,7 +602,7 @@ func TestSnapshotJobReconcileRecordedPodSnapshotMissingFailsWithoutRecreation(t 
 	sj.Status.PodSnapshotName = sj.Name
 	sj.Status.PodSnapshotUID = types.UID("original-snapshot-uid")
 
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	job.UID = sj.Status.SourceJobUID
 	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
@@ -579,7 +630,7 @@ func TestSnapshotJobReconcileRecordedPodSnapshotCacheMissUsesAuthoritativeReader
 	sj.Status.PodSnapshotName = sj.Name
 	sj.Status.PodSnapshotUID = types.UID("pod-snapshot-uid")
 
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	job.UID = sj.Status.SourceJobUID
 	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
@@ -610,7 +661,7 @@ func TestSnapshotJobReconcileRecordedPodSnapshotAuthoritativeReadErrorRetries(t 
 	sj.Status.PodSnapshotName = sj.Name
 	sj.Status.PodSnapshotUID = types.UID("pod-snapshot-uid")
 
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	job.UID = sj.Status.SourceJobUID
 	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
@@ -637,7 +688,7 @@ func TestSnapshotJobReconcileRejectsSameNamePodSnapshotReplacement(t *testing.T)
 	sj.Status.PodSnapshotName = sj.Name
 	sj.Status.PodSnapshotUID = types.UID("original-snapshot-uid")
 
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	job.UID = sj.Status.SourceJobUID
 	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
@@ -689,7 +740,7 @@ func TestSnapshotJobReconcileRejectsPodSnapshotSpecDriftBeforeUIDBinding(t *test
 			s := snapshotJobReconcilerScheme()
 			sj := minimalSnapshotJob()
 			sj.Status.SourceJobUID = types.UID("source-job-uid")
-			job, err := buildSourceJob(sj)
+			job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 			require.NoError(t, err)
 			job.UID = sj.Status.SourceJobUID
 			require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
@@ -722,7 +773,7 @@ func TestValidatePodSnapshotForAdoptionIgnoresMutableMetadata(t *testing.T) {
 		Labels:      map[string]string{"dynamo.nvidia.com/worker-generation": "abc123"},
 		Annotations: map[string]string{"dynamo.nvidia.com/gms-mode": "enabled"},
 	}
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	job.UID = types.UID("job-uid")
 	pod := sourcePodForJob(job)
@@ -742,7 +793,7 @@ func TestValidatePodSnapshotForAdoptionIgnoresMutableMetadata(t *testing.T) {
 func TestFindSourcePod(t *testing.T) {
 	s := snapshotJobReconcilerScheme()
 	sj := minimalSnapshotJob()
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	job.UID = types.UID("job-uid")
 
@@ -799,7 +850,7 @@ func TestSnapshotJobReconcileSourcePodLookupIsCacheFirst(t *testing.T) {
 	s := snapshotJobReconcilerScheme()
 	sj := minimalSnapshotJob()
 	sj.UID = types.UID("sj-uid")
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
 	pod := sourcePodForJob(job)

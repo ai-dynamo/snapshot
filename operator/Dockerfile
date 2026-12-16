@@ -2,14 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Build context is the repository root so the Go workspace can resolve the
-# api/ and agent/ modules used by the operator.
-# Tracks the toolchain pinned in go.work, the three go.mod files, hack/tools.mk,
+# api/ and agent/ modules used by the operator. Every module go.work lists is
+# copied, used or not, or the workspace fails to load.
+# Tracks the toolchain pinned in go.work, every go.mod file, hack/tools.mk,
 # agent/Dockerfile, and the workflows. Move them together, never this one alone.
-FROM golang:1.27-alpine@sha256:eb61c3873c97416fff0116553fff65d67a3549f72e11d9758849a689cdd8b523 AS builder
+FROM golang:1.27.5-alpine3.24@sha256:b06f2e2c1335c73a9a528db388690cf5190e2d93d1352bfe962ddd2cfc21b968 AS builder
 ARG GO_BUILD_TAGS
 WORKDIR /workspace
 COPY go.work go.work.sum ./
 COPY api/ api/
+COPY coordinator/ coordinator/
 COPY agent/ agent/
 COPY operator/ operator/
 WORKDIR /workspace/operator
@@ -27,7 +29,7 @@ COPY operator/compliance/gen-attribution.sh /tmp/gen-attribution.sh
 COPY hack/compliance/go-licenses.sh /tmp/go-licenses.sh
 RUN sh /tmp/gen-attribution.sh /sources/go/vendor /legal/THIRD-PARTY.txt /tmp/go-licenses.sh
 
-FROM nvcr.io/nvidia/distroless/go:v4.1.8@sha256:676c150ccfb5987f58bbee9accfa506d5519d4acf4252f799d311476a0a7f1b5
+FROM nvcr.io/nvidia/distroless/go:v4.2.6@sha256:f3b845a60f1ccccffb8e13b05b89e8c9a7dd0d785a6295a7654f56106da0fce8
 COPY --from=builder /workspace/operator/bin/manager /manager
 COPY --from=builder /workspace/operator/bin/crd-installer /crd-installer
 COPY --from=sources /sources /legal/source
