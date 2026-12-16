@@ -74,34 +74,6 @@ func (w *NodeController) skipRequestedAfterRefusal(pod *corev1.Pod) bool {
 	return restoreRefused(pod) && w.compatibility.skipCompatCheckRequested(pod)
 }
 
-// reopensOnSkipRequest reports a refused pod whose restore the skip request
-// opens again.
-//
-// A pod that cold started is not reopened. Its container runs its own command,
-// and a restore would work on that process, not on the restore proxy. The
-// request is not dropped without a word: the user gets an event, once.
-func (w *NodeController) reopensOnSkipRequest(ctx context.Context, pod *corev1.Pod) bool {
-	if !w.skipRequestedAfterRefusal(pod) {
-		return false
-	}
-	if mayRunOwnCommand(pod) {
-		w.reportIgnoredSkipRequest(ctx, pod)
-		return false
-	}
-	return true
-}
-
-// reportIgnoredSkipRequest tells the user that a skip request on a pod that
-// cold started changed nothing. It reports once for each pod, so a resync does
-// not repeat the event.
-func (w *NodeController) reportIgnoredSkipRequest(ctx context.Context, pod *corev1.Pod) {
-	if _, reported := w.ignoredSkipRequests.LoadOrStore(string(pod.UID), struct{}{}); reported {
-		return
-	}
-	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreSkipRequestIgnoredReason,
-		"The skip request is ignored: the container already cold started and runs its own command. Create a new restore Pod to restore it")
-}
-
 // podEnvironment reads what one container of a pod runs as and is allowed. It serves
 // both sides of a comparison: what a capture records about the source pod, and
 // what a restore target offers.

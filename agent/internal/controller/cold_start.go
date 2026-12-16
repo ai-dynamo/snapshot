@@ -452,3 +452,14 @@ func (op *restoreOperation) holdForColdStart(ctx context.Context, restoreErr err
 	op.log.Info("Holding the container for a cold start", "pid", state.proxyPID)
 	return &heldForColdStartError{err: restoreErr, pid: state.proxyPID, containerID: op.containerID, refused: !releasable}
 }
+
+// reportIgnoredSkipRequest tells the user that a skip request on a Pod that cold
+// started changed nothing. It reports once for each Pod, so a resync does not
+// repeat the event.
+func (w *NodeController) reportIgnoredSkipRequest(ctx context.Context, pod *corev1.Pod) {
+	if _, reported := w.ignoredSkipRequests.LoadOrStore(string(pod.UID), struct{}{}); reported {
+		return
+	}
+	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreSkipRequestIgnoredReason,
+		"The skip request is ignored: the container already cold started and runs its own command. Create a new restore Pod to restore it")
+}
