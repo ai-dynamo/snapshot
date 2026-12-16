@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -158,6 +159,16 @@ ReplaceDirectory(const Path& from, const Path& to)
   fs::remove_all(previous, cleanup_error);
 }
 }  // namespace
+
+// A failed query is a storage error, not a full disk.
+uintmax_t
+AvailableBytes(const Path& filesystem)
+{
+  struct statvfs stat {};
+  if (statvfs(filesystem.c_str(), &stat) != 0)
+    throw std::system_error(errno, std::generic_category(), "query filesystem disk space");
+  return uintmax_t(stat.f_bavail) * stat.f_frsize;
+}
 
 void
 ValidateArtifactIdentity(std::string_view uid, std::string_view container)
