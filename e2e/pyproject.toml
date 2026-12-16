@@ -22,6 +22,7 @@ markers = [
   "snapshot_failure: functional snapshot/restore failure checks",
   "gpu: tests that require a GPU workload",
   "cpu: tests that run on a CPU-only cluster",
+  "pod_group: tests that require two nodes with pod groups enabled",
   "serial: must not run beside other tests; the CPU job runs these after the rest",
   "workload: cluster-free checks of the workload scripts themselves",
   "framework: checkpoint/restore of an inference framework guide workload",
