@@ -36,7 +36,7 @@ func Emit(ctx context.Context, client kubernetes.Interface, now time.Time, event
 	if event.ReportingInstance == "" {
 		event.ReportingInstance = event.ReportingController
 	}
-	event.ReportingInstance = truncateUTF8(event.ReportingInstance, eventReportingInstanceLengthLimit)
+	event.ReportingInstance = TruncateUTF8(event.ReportingInstance, eventReportingInstanceLengthLimit)
 	event.Message = truncateEventMessage(event.Message)
 	event.Source.Component = event.ReportingController
 	event.Action = event.Reason
@@ -55,11 +55,11 @@ func truncateEventMessage(message string) string {
 		return message
 	}
 	const marker = "..."
-	return truncateUTF8(message, eventMessageLengthLimit-len(marker)) + marker
+	return TruncateUTF8(message, eventMessageLengthLimit-len(marker)) + marker
 }
 
-// truncateUTF8 cuts s to at most limit bytes without splitting a rune.
-func truncateUTF8(s string, limit int) string {
+// TruncateUTF8 cuts s to at most limit bytes without splitting a rune.
+func TruncateUTF8(s string, limit int) string {
 	if len(s) <= limit {
 		return s
 	}

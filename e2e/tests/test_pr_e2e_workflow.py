@@ -128,6 +128,24 @@ def test_a_rerun_replaces_the_recorded_digests(jobs):
     assert publish["with"]["overwrite"] is True
 
 
+def test_pod_group_job_uses_the_same_cpu_install_and_requires_both_tests(jobs):
+    single = jobs["cpu"]
+    group = jobs["cpu_pod_groups"]
+    assert group["needs"] == single["needs"]
+    assert group["uses"] == single["uses"]
+    assert group["with"] == {**single["with"], "pod_groups": True}
+    called = yaml.safe_load((ROOT / group["uses"]).read_text())
+    job = called["jobs"]["cpu-e2e"]
+    suite = step(job, "Run two-node CPU checkpoint/restore and coordinator authentication tests")
+    assert suite["if"] == "${{ inputs.pod_groups }}"
+    assert set(suite["env"]["SNAPSHOT_E2E_REQUIRED_TESTS"].split(",")) == {
+        "test_pod_group_restores_on_swapped_nodes",
+        "test_pod_group_coordinator_tokens",
+    }
+    assert "-m pod_group" in suite["run"]
+    assert step(job, "Run CPU checkpoint/restore tests")["if"] == "${{ !inputs.pod_groups }}"
+
+
 def test_pr_e2e_requires_every_other_job(jobs):
     # A job left out here could fail without failing the required check.
     aggregator = jobs["pr-e2e"]
