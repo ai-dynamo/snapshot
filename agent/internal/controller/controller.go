@@ -771,6 +771,15 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 	} else if isRestoreTerminal(pod) {
 		requeue = w.handleTerminalRestorePod(ctx, pod)
 		return
+	} else if coldStarted(pod) {
+		// The agent recorded a cold start, and restarted before it wrote the
+		// result. The container may already run its own command, so the agent
+		// must not restore into it. This reads the record, not the condition.
+		// A restore that is still running does not reach this point, and the
+		// agent holds a finished result in memory (restoreCompletions) until it
+		// is written.
+		requeue = w.finishColdStartedPod(ctx, pod)
+		return
 	}
 	if pod.DeletionTimestamp != nil {
 		requeue = w.removeRestoreFinalizerWithEvent(ctx, pod)
@@ -1111,7 +1120,7 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 	}
 	workers.Wait()
 
-	w.startPassColdStarts(ctx, pod, plan.artifact.SnapshotName, results)
+	w.startPassColdStarts(ctx, pod, results)
 	return w.recordRestoreResults(ctx, pod, plan.artifact, results)
 }
 
@@ -1877,26 +1886,14 @@ func (w *NodeController) applyFencedRestoredCondition(ctx context.Context, pod *
 	})
 }
 
-// applyUIDFencedRestoredCondition applies the condition only to the Pod that has
-// this UID. A Pod that was replaced under the same name is a different Pod, and
-// the write fails. Unlike applyFencedRestoredCondition, it does not fence the
-// resource version, which the kubelet changes all the time.
-func (w *NodeController) applyUIDFencedRestoredCondition(ctx context.Context, pod *corev1.Pod, status corev1.ConditionStatus, reason, message string) (*corev1.Pod, error) {
-	config := restoredConditionApply(pod, status, reason, message).WithUID(pod.UID)
-	return w.clientset.CoreV1().Pods(pod.Namespace).ApplyStatus(ctx, config, metav1.ApplyOptions{
-		FieldManager: restoreStatusFieldManager, Force: true,
-	})
-}
-
 // writeRestoreCompletion retries only the status write for a completed restore.
 func (w *NodeController) writeRestoreCompletion(ctx context.Context, current *corev1.Pod, completion restoreCompletion) error {
 	verdict := completion.verdict
 	var conflict error
 	for range restoreCompletionConflictLimit {
 		// The desired condition can already be in the API: a lost reply left it
-		// there, or a cold start published it before it wrote the trigger. In
-		// both cases the completion event was not emitted yet, because it
-		// follows the write that this pass did not make.
+		// there. The completion event was not emitted yet, because it follows
+		// the write that this pass did not make.
 		condition := findRestoredCondition(current)
 		if condition != nil && condition.Status == verdict.status && condition.Reason == verdict.reason && condition.Message == verdict.message {
 			w.restoreCompletions.Delete(completion.request.uid)

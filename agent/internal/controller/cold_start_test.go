@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes/fake"
 	clientgotesting "k8s.io/client-go/testing"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/coldstartstatus"
@@ -582,17 +583,30 @@ func TestReportColdStartBlockedSaysWhyOnlyForAPodThatAsked(t *testing.T) {
 	}
 }
 
-// heldColdStartHarness records the triggers the pass writes, the Pod condition
-// at each write, and the destinations it ends the old way. A destination is ended
+// heldColdStartHarness records the triggers the pass writes, whether the Pod had a
+// condition write at each trigger, and the destinations it ends the old way. A destination is ended
 // the old way when its container is killed.
 type heldColdStartHarness struct {
 	*gatedRestore
-	writes     []string
-	conditions []string
-	released   []string
-	failPIDs   map[int]error
+	writes []string
+	// conditionBeforeTrigger is, for each trigger, whether the agent had already
+	// written the condition.
+	conditionBeforeTrigger []bool
+	released               []string
+	failPIDs               map[int]error
 	// destinations maps the PID of a held container to its destination.
 	destinations map[int]string
+}
+
+// statusApplyCount counts the writes of the Pod status.
+func statusApplyCount(w *NodeController) int {
+	count := 0
+	for _, action := range w.clientset.(*fake.Clientset).Actions() {
+		if patch, ok := action.(clientgotesting.PatchAction); ok && patch.GetSubresource() == "status" {
+			count++
+		}
+	}
+	return count
 }
 
 func newHeldColdStartHarness(t *testing.T) *heldColdStartHarness {
@@ -604,7 +618,7 @@ func newHeldColdStartHarness(t *testing.T) *heldColdStartHarness {
 			return nil
 		}
 		h.writes = append(h.writes, fmt.Sprintf("%d %s", pid, name))
-		h.conditions = append(h.conditions, string(lastPodStatusApply(t, h.controller).GetPatch()))
+		h.conditionBeforeTrigger = append(h.conditionBeforeTrigger, hasPodStatusApply(h.controller))
 		return h.failPIDs[pid]
 	}
 	h.controller.sendSignalFn = func(_ logr.Logger, pid int, _ syscall.Signal, _ string) error {
@@ -631,7 +645,7 @@ func (h *heldColdStartHarness) held(destination string, pid int) restoreResult {
 }
 
 func (h *heldColdStartHarness) record(results ...restoreResult) bool {
-	h.controller.startPassColdStarts(context.Background(), h.pod, h.artifact.SnapshotName, results)
+	h.controller.startPassColdStarts(context.Background(), h.pod, results)
 	return h.controller.recordRestoreResults(context.Background(), h.pod, h.artifact, results)
 }
 
@@ -643,42 +657,32 @@ func (h *heldColdStartHarness) stored(destination string) restoreResult {
 	return value.(restoreResult)
 }
 
-func TestPassPublishesTheConditionBeforeItWritesTheTrigger(t *testing.T) {
+func TestPassWritesTheConditionOnceAfterTheTrigger(t *testing.T) {
 	h := newHeldColdStartHarness(t)
 
 	requeue := h.record(h.held("main", 77))
 
 	assert.False(t, requeue)
 	assert.Equal(t, []string{"77 " + podcontract.ColdStartFile}, h.writes, "one trigger, to the PID that was checked")
-	require.Len(t, h.conditions, 1)
-	assert.Contains(t, h.conditions[0], "Falling back to the container command.",
-		"the Pod already had the fallback sentence when the trigger was written")
+	assert.Equal(t, []bool{false}, h.conditionBeforeTrigger,
+		"the record guards the Pod before the trigger, so the condition waits for the final result")
 	condition := h.condition(t)
 	assert.Equal(t, podcontract.RestoreReasonFailed, condition.Reason, "the reason is the one the counts give")
 	assert.Contains(t, condition.Message, "main: boom. Falling back to the container command.")
+	assert.Equal(t, 1, statusApplyCount(h.controller), "the condition is written once")
 	assert.Empty(t, h.released, "a cold start releases nothing")
 	assert.Len(t, h.events(t, coldStartRequestedReason), 1)
-	assert.Len(t, h.events(t, podcontract.RestoreReasonFailed), 1,
-		"the condition was published before the trigger, and its event still follows")
+	assert.Len(t, h.events(t, podcontract.RestoreReasonFailed), 1)
 	assert.Empty(t, h.events(t, coldStartNotPossibleReason))
 	assert.True(t, h.stored("main").coldStart.requested)
 }
 
-func TestPassFencesTheConditionToThePodItRestores(t *testing.T) {
-	h := newHeldColdStartHarness(t)
-	require.NotEmpty(t, h.pod.UID)
-
-	h.record(h.held("main", 77))
-
-	require.Len(t, h.conditions, 1)
-	assert.Contains(t, h.conditions[0], fmt.Sprintf(`"uid":%q`, string(h.pod.UID)),
-		"the record of the cold start must not land on a Pod that replaced this one")
-}
-
 func TestPassWritesNoTriggerWhenThePodWasReplaced(t *testing.T) {
 	h := newHeldColdStartHarness(t)
+	// The record is fenced to the UID of the Pod, so a Pod that replaced this one
+	// rejects it.
 	h.clientset(t).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
-		if action.GetSubresource() != "status" {
+		if action.GetSubresource() == "status" {
 			return false, nil, nil
 		}
 		return true, nil, apierrors.NewInvalid(schema.GroupKind{Kind: "Pod"}, h.pod.Name, nil)
@@ -708,7 +712,7 @@ func (h *heldColdStartHarness) patchOrder(t *testing.T) []string {
 	return order
 }
 
-func TestPassRecordsTheHeldDestinationsBeforeItPublishesTheCondition(t *testing.T) {
+func TestPassRecordsTheHeldDestinationsBeforeTheConditionAndTheTriggers(t *testing.T) {
 	h := newHeldColdStartHarness(t)
 	refused := h.held("b", 78)
 	refused.state = restoreResultIncompatible
@@ -754,23 +758,6 @@ func TestPassMarksAReleasedDestinationAsEnded(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, types.ColdStartHeld, status["a"].State)
 	assert.Equal(t, types.ColdStartEnded, status["b"].State, "b ended the old way, so it is not a cold start")
-}
-
-func TestPassDoesNotReleaseADestinationWhoseTriggerIsWritten(t *testing.T) {
-	h := newHeldColdStartHarness(t)
-	h.clientset(t).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
-		if action.GetSubresource() != "status" {
-			return false, nil, nil
-		}
-		return true, nil, errors.New("the API server is down")
-	})
-	written := h.held("main", 77)
-	written.coldStart.requested = true
-
-	h.controller.startPassColdStarts(context.Background(), h.pod, h.artifact.SnapshotName, []restoreResult{written})
-
-	assert.Empty(t, h.released, "its command may already run")
-	assert.Empty(t, h.writes)
 }
 
 func TestPassDoesNotWriteATriggerAgainInALaterPass(t *testing.T) {
@@ -847,10 +834,8 @@ func TestPassKeepsThePartiallySucceededReasonWhenADestinationColdStarts(t *testi
 	assert.Equal(t, []string{"2 " + podcontract.ColdStartFile}, h.writes)
 }
 
-func TestPassEndsEveryHeldDestinationAsBeforeWhenItCannotRecordTheCondition(t *testing.T) {
+func TestPassKeepsTheTriggersWhenItCannotWriteTheCondition(t *testing.T) {
 	h := newHeldColdStartHarness(t)
-	// Only the condition write fails. The record of the held destinations is a
-	// write of the Pod itself, and it has to succeed to reach the condition.
 	h.clientset(t).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
 		if action.GetSubresource() != "status" {
 			return false, nil, nil
@@ -860,10 +845,11 @@ func TestPassEndsEveryHeldDestinationAsBeforeWhenItCannotRecordTheCondition(t *t
 
 	requeue := h.record(h.held("a", 1), h.held("b", 2))
 
-	assert.True(t, requeue, "the pass tries again, because it could not publish")
-	assert.Empty(t, h.writes, "without the record, the agent writes no trigger")
-	assert.ElementsMatch(t, []string{"a", "b"}, h.released)
-	assert.Contains(t, h.stored("a").coldStart.failure, "record the restore status: ")
+	assert.True(t, requeue, "the pass tries again, because it could not write the condition")
+	assert.Equal(t, []string{"1 " + podcontract.ColdStartFile, "2 " + podcontract.ColdStartFile}, h.writes)
+	assert.Empty(t, h.released, "the commands may already run, so the agent ends nothing")
+	_, held := h.controller.restoreCompletions.Load(h.pod.UID)
+	assert.True(t, held, "the agent keeps the verdict in memory and writes it again")
 	assert.NotEmpty(t, h.events(t, restoreStatusUpdateFailedReason))
 }
 
@@ -1073,8 +1059,8 @@ var gpuCountMismatch = compat.Mismatch{Check: "gpu-count", Source: "1", Target: 
 
 const restartedFallbackMessage = "Restore of container main failed: artifact is missing. Falling back to the container command."
 
-// restartedAfterTheRecord is a Pod whose agent restarted after it published the
-// cold start, and before it knew that the proxy ran the command. It has no
+// restartedAfterTheRecord is a Pod whose agent restarted after it wrote the
+// result of the restore, and before it knew that the proxy ran the command. It has no
 // cold start status until a test gives it one.
 func restartedAfterTheRecord(t *testing.T) *holdHarness {
 	t.Helper()
@@ -1257,4 +1243,72 @@ func TestColdStartedReadsTheStatusOfThePod(t *testing.T) {
 			assert.Equal(t, tt.want, coldStarted(set(tt.value)))
 		})
 	}
+}
+
+// restartedBeforeTheResult is a Pod whose agent restarted after it recorded a
+// cold start, and before it wrote the result of the restore. The Pod has no
+// terminal condition. A restore into its container must never run.
+func restartedBeforeTheResult(t *testing.T) *holdHarness {
+	t.Helper()
+	h := newHoldHarness(t, string(podcontract.RestoreFailurePolicyColdStart), nil)
+	h.pod.Finalizers = []string{restorePodFinalizer}
+	h.controller.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+		t.Error("the agent restored into a container that cold starts")
+		return executor.RestoreResult{}, errors.New("must not run")
+	}
+	return h
+}
+
+func TestARestartBeforeTheResultDoesNotRestoreAgainAndWritesTheVerdict(t *testing.T) {
+	h := restartedBeforeTheResult(t)
+	h.recorded(t, h.heldEntry())
+	h.controller.controlSentinelExistsFn = func(_ int, name string) (bool, error) {
+		return name == podcontract.ColdStartFile, nil
+	}
+
+	h.reconcile(t)
+
+	assert.Empty(t, h.writes)
+	assert.Empty(t, h.kills)
+	condition := h.condition(t)
+	assert.Equal(t, corev1.ConditionFalse, condition.Status)
+	assert.Equal(t, podcontract.RestoreReasonFailed, condition.Reason)
+	assert.Equal(t, "The agent restarted before it wrote the restore result. Falling back to the container command for main.",
+		condition.Message)
+	assert.Equal(t, types.ColdStartStarted, h.coldStartState(t))
+}
+
+func TestARestartBeforeTheResultDoesNotNameADestinationThatEnded(t *testing.T) {
+	h := restartedBeforeTheResult(t)
+	h.recorded(t, h.heldEntry())
+
+	h.reconcile(t)
+
+	assert.Equal(t, []int{4242}, h.kills, "no trigger was written, so the destination ends as it does without the feature")
+	assert.Equal(t, "The agent restarted before it wrote the restore result.", h.condition(t).Message)
+	assert.Equal(t, types.ColdStartEnded, h.coldStartState(t))
+}
+
+func TestARestartBeforeTheResultUsesTheReasonOfARefusal(t *testing.T) {
+	h := restartedBeforeTheResult(t)
+	entry := h.heldEntry()
+	entry.Refused = true
+	h.recorded(t, entry)
+	h.controller.controlSentinelExistsFn = func(_ int, name string) (bool, error) {
+		return name == podcontract.ColdStartFile, nil
+	}
+
+	h.reconcile(t)
+
+	assert.Equal(t, podcontract.RestoreReasonIncompatible, h.condition(t).Reason)
+}
+
+func TestARestartBeforeTheResultSaysWhenItCannotReadTheRecord(t *testing.T) {
+	h := restartedBeforeTheResult(t)
+	h.pod.Annotations[coldstartstatus.Annotation] = "not json"
+
+	h.reconcile(t)
+
+	assert.Contains(t, h.condition(t).Message, "cannot read the cold start record")
+	assert.Empty(t, h.kills, "the agent does not touch a container that it cannot tell about")
 }

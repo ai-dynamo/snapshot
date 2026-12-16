@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -131,4 +132,51 @@ func (w *NodeController) checkColdStart(ctx context.Context, pod *corev1.Pod, de
 		return "", ""
 	}
 	return types.ColdStartEnded, agentRestartedBeforeColdStart
+}
+
+// finishColdStartedPod ends a Pod that a restart cut off after it recorded a
+// cold start and before it wrote the result. The container may run its own
+// command, so the agent does not restore into it.
+//
+// It first checks each held destination, as for a terminal Pod. Then it writes
+// the condition, from the record. The record has no result per destination, so
+// the verdict is coarse: see verdictFromColdStartRecord.
+func (w *NodeController) finishColdStartedPod(ctx context.Context, pod *corev1.Pod) (requeue bool) {
+	if w.checkColdStartsAfterRestart(ctx, pod) && pod.DeletionTimestamp == nil {
+		return true
+	}
+	verdict := w.verdictFromColdStartRecord(pod)
+	return w.finishRestore(ctx, pod, verdict.status, verdict.reason, verdict.message) != nil
+}
+
+// verdictFromColdStartRecord is the verdict of a Pod whose result the agent lost
+// in a restart. The record says which destinations the agent held for a cold
+// start, and whether the node refused them. It does not say what happened to the
+// other destinations, so a Pod that also restored a destination gets the reason
+// of a failed restore, not RestorePartiallySucceeded. The message says that the
+// agent restarted, so a reader knows the verdict is not the full result.
+func (w *NodeController) verdictFromColdStartRecord(pod *corev1.Pod) restoreVerdict {
+	verdict := restoreVerdict{status: corev1.ConditionFalse, reason: podcontract.RestoreReasonFailed}
+	status, err := w.coldStartStatus.Load(pod)
+	if err != nil {
+		verdict.message = "The agent restarted before it wrote the restore result, and it cannot read the cold start record of this Pod."
+		return verdict
+	}
+	var coldStarted []string
+	allRefused := len(status) != 0
+	for _, destination := range slices.Sorted(maps.Keys(status)) {
+		entry := status[destination]
+		allRefused = allRefused && entry.Refused
+		if entry.State != types.ColdStartEnded {
+			coldStarted = append(coldStarted, destination)
+		}
+	}
+	if allRefused {
+		verdict.reason = podcontract.RestoreReasonIncompatible
+	}
+	verdict.message = "The agent restarted before it wrote the restore result."
+	if len(coldStarted) != 0 {
+		verdict.message += " " + fallbackSentence + " for " + strings.Join(coldStarted, ", ") + "."
+	}
+	return verdict
 }

@@ -235,47 +235,32 @@ func (t coldStartTask) held() bool { return t.pid != 0 }
 
 // startPassColdStarts starts the held cold starts once the pass is over. It runs
 // before the record, so the record sees the outcome.
-func (w *NodeController) startPassColdStarts(ctx context.Context, pod *corev1.Pod, snapshotName string, results []restoreResult) {
+func (w *NodeController) startPassColdStarts(ctx context.Context, pod *corev1.Pod, results []restoreResult) {
 	tally := tallyRestoreResults(results)
 	if len(tally.pending) != 0 || len(tally.coldStarted) == 0 {
 		return
 	}
-	w.startColdStarts(ctx, pod, results, tally.outcomeVerdict(snapshotName))
+	w.startColdStarts(ctx, pod, results)
 }
 
 // startColdStarts starts the cold start of each held destination, in order:
-//  1. Record the held destinations on the Pod. A restarted agent reads that record
-//     to finish the cold starts that its restart cut off.
-//  2. Publish the condition, which tells people what the Pod does.
-//  3. Write each trigger, once.
-//  4. Release a destination whose write failed.
+//  1. Record the held destinations on the Pod.
+//  2. Write each trigger, once.
+//  3. Release a destination whose write failed.
 //
-// If a step before the triggers fails, it releases every held destination that
-// has no trigger yet. A destination whose trigger is written is never released
-// by a later failure to publish: its command may already run.
+// The condition is not written here. The caller writes it once, after the
+// triggers, with the outcome of the whole Pod.
 //
-// base is the verdict without the cold-start sentences.
-func (w *NodeController) startColdStarts(ctx context.Context, pod *corev1.Pod, results []restoreResult, base restoreVerdict) {
-	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
+// The record is what keeps the agent from restoring into a container that cold
+// starts. An agent that restarts before the caller writes the condition finds the
+// record, and finishColdStartedPod ends the Pod from it. So the record must be
+// written before the first trigger. If it cannot be written, the agent writes no
+// trigger and releases every held destination.
+func (w *NodeController) startColdStarts(ctx context.Context, pod *corev1.Pod, results []restoreResult) {
 	if err := w.recordColdStarts(ctx, pod, results); err != nil {
-		w.log.Error(err, "Cannot record the cold start; ending the held destinations without it", "pod", podKey)
+		w.log.Error(err, "Cannot record the cold start; ending the held destinations without it",
+			"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name))
 		w.releaseColdStarts(ctx, pod, results, unrequestedCauses(results, fmt.Sprintf("record the cold start: %v", err)))
-		return
-	}
-	verdict := tallyRestoreResults(results).withColdStart(base)
-	// This is the first of two writes of the condition. recordRestoreResults
-	// writes the final verdict later. When it equals this one, that write is
-	// skipped, and only the event and the finalizer follow.
-	//
-	// The write is fenced to this Pod's UID. A Pod that was replaced while the
-	// agent waited for its containers must not get the verdict of the old one, and
-	// a failed write also stops the triggers.
-	if _, err := w.applyUIDFencedRestoredCondition(ctx, pod, verdict.status, verdict.reason, verdict.message); err != nil {
-		w.log.Error(err, "Cannot publish the cold start; ending the held destinations without it",
-			"pod", podKey, "reason", verdict.reason)
-		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason,
-			fmt.Sprintf("Failed to record %s restore status: %v", verdict.reason, err))
-		w.releaseColdStarts(ctx, pod, results, unrequestedCauses(results, fmt.Sprintf("record the restore status: %v", err)))
 		return
 	}
 	w.releaseColdStarts(ctx, pod, results, w.requestColdStarts(ctx, pod, results))
@@ -399,7 +384,7 @@ func (w *NodeController) coldStartAfterRefusal(ctx context.Context, pod *corev1.
 		reason:  podcontract.RestoreReasonIncompatible,
 		message: refusalMessage(reason),
 	}
-	w.startColdStarts(ctx, pod, results, base)
+	w.startColdStarts(ctx, pod, results)
 	verdict := tallyRestoreResults(results).withColdStart(base)
 	return w.finishRestore(ctx, pod, verdict.status, verdict.reason, verdict.message) != nil, true
 }
