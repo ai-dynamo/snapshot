@@ -18,8 +18,8 @@ from pathlib import Path
 from typing import Any
 
 CONTROL_DIR = Path(os.environ.get("SNAPSHOT_CONTROL_DIR", "/snapshot-control"))
-READY_FOR_SNAPSHOT = Path("/tmp/snapshot/ready-for-snapshot")
-RESTORE_COMPLETE = Path("/tmp/snapshot/restore-complete")
+READY_FOR_SNAPSHOT = Path("/tmp/snapshot-status/ready-for-snapshot")
+RESTORE_COMPLETE = Path("/tmp/snapshot-status/restore-complete")
 
 
 def parse_args() -> argparse.Namespace:

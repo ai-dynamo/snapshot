@@ -31,7 +31,7 @@ func CheckWritePath(pod *corev1.Pod, container, filePath string) error {
 	if !podcontract.IsReservedControlFile(path.Base(filePath)) {
 		return nil
 	}
-	if path.Dir(filePath) == podcontract.SentinelDirPath {
+	if path.Dir(filePath) == podcontract.StatusDirPath {
 		return fmt.Errorf("path %s is a file Snapshot writes itself; use another name", filePath)
 	}
 	for _, m := range c.VolumeMounts {

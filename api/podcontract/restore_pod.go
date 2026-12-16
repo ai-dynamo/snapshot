@@ -488,7 +488,7 @@ func ensureRestoreStartupProbe(container *corev1.Container, failureThreshold int
 func canonicalRestoreStartupProbe(failureThreshold int32) *corev1.Probe {
 	return &corev1.Probe{
 		ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{
-			Command: []string{"cat", path.Join(SentinelDirPath, RestoreCompleteFile)},
+			Command: []string{"cat", path.Join(StatusDirPath, RestoreCompleteFile)},
 		}},
 		TimeoutSeconds:   1,
 		PeriodSeconds:    1,

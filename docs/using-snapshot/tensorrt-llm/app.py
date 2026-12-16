@@ -22,8 +22,8 @@ os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
 from tensorrt_llm import LLM, SamplingParams
 
 CONTROL_DIR = Path(os.environ.get("SNAPSHOT_CONTROL_DIR", "/snapshot-control"))
-READY_FOR_SNAPSHOT = Path("/tmp/snapshot/ready-for-snapshot")
-RESTORE_COMPLETE = Path("/tmp/snapshot/restore-complete")
+READY_FOR_SNAPSHOT = Path("/tmp/snapshot-status/ready-for-snapshot")
+RESTORE_COMPLETE = Path("/tmp/snapshot-status/restore-complete")
 # Small single-GPU sizing so the example fits alongside other GPU tenants and
 # keeps the checkpoint artifact small. Override through the Pod template.
 MAX_NUM_TOKENS = int(os.environ.get("TRTLLM_MAX_NUM_TOKENS", "1024"))

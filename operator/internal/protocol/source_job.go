@@ -75,7 +75,7 @@ func NewSourceJob(podTemplate *corev1.PodTemplateSpec, opts SourceJobOptions) (*
 	// Snapshot contract: control volume + ready-file readiness probe. The
 	// agent reads the pod's Ready condition before starting CRIU dump, so
 	// the workload signals "model loaded, safe to checkpoint" by writing
-	// /tmp/snapshot/ready-for-snapshot. Any per-container
+	// /tmp/snapshot-status/ready-for-snapshot. Any per-container
 	// liveness/startup probes are cleared — a source job runs to a
 	// quiesce-and-sit state, not a long-lived serving state.
 	EnsureControlVolume(&podTemplate.Spec, targetContainer)
