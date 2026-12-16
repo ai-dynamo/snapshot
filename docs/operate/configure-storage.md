@@ -124,6 +124,11 @@ bucket instead, set `storage.type: s3`.
 > `storage.type` also has an `oci` value that is reserved for future use. It is
 > not supported today.
 
+With `storage.type: s3` and an empty `storage.pvc.claimNames`, the operator
+manager runs as a non-root user. See
+[Install on OpenShift](../get-started/installation.md#install-on-openshift)
+for the operator manager's user and group settings.
+
 ### S3 Requirements
 
 - `storage.type: s3` requires `operator.bindNewContents: true`, because S3 has no
