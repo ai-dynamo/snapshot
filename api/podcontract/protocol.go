@@ -151,6 +151,10 @@ const (
 	// PodGroupRestore that released a group target. A standalone restore omits it.
 	RestoreCompleteAttemptKey = "attempt"
 
+	// RestoreCompleteContainerIDKey names the container instance released by a
+	// group restore.
+	RestoreCompleteContainerIDKey = "containerID"
+
 	// RestoreProxyBinaryName is the PID 1 process Snapshot runs in restore
 	// destination containers. It waits for RestoreCompleteFile, then follows
 	// the restored process and exits with its status.
@@ -210,6 +214,10 @@ type RestoreComplete struct {
 	// Attempt is the UID of the PodGroupRestore that released a group target, and
 	// empty for a standalone restore.
 	Attempt types.UID
+
+	// ContainerID is the runtime ID of the destination without its CRI scheme.
+	// Standalone restores and older agents omit it.
+	ContainerID string
 }
 
 // FormatRestoreComplete renders the content of RestoreCompleteFile. The
@@ -219,6 +227,9 @@ func FormatRestoreComplete(rc RestoreComplete) []byte {
 	content := RestoreCompletePIDKey + "=" + strconv.Itoa(rc.PID) + "\n"
 	if rc.Attempt != "" {
 		content += RestoreCompleteAttemptKey + "=" + string(rc.Attempt) + "\n"
+		if rc.ContainerID != "" {
+			content += RestoreCompleteContainerIDKey + "=" + rc.ContainerID + "\n"
+		}
 	}
 	return []byte(content)
 }
@@ -254,6 +265,14 @@ func ParseRestoreComplete(data []byte) (RestoreComplete, error) {
 				return RestoreComplete{}, fmt.Errorf("invalid %s %s %q", RestoreCompleteFile, key, value)
 			}
 			rc.Attempt = types.UID(value)
+		case RestoreCompleteContainerIDKey:
+			if rc.ContainerID != "" {
+				return RestoreComplete{}, fmt.Errorf("duplicate %s key %q", RestoreCompleteFile, key)
+			}
+			if value == "" {
+				return RestoreComplete{}, fmt.Errorf("invalid %s %s %q", RestoreCompleteFile, key, value)
+			}
+			rc.ContainerID = value
 		}
 	}
 	if rc.PID == 0 {

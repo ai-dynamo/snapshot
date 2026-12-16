@@ -297,6 +297,19 @@ bool HasMapping(const Path& path)
   return false;
 }
 
+// The staging thread releases a mapping after it sees its submission complete, on its own schedule,
+// so a test waits for the release.
+bool WaitForNoMapping(const Path& path, std::chrono::milliseconds timeout = 5000ms)
+{
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (HasMapping(path)) {
+    if (std::chrono::steady_clock::now() >= deadline)
+      return false;
+    std::this_thread::sleep_for(5ms);
+  }
+  return true;
+}
+
 // Tests run sequentially. Declare before the coordinator so its worker joins
 // before the process-wide mask is restored, including on assertion failure.
 class ScopedUmask {
@@ -995,6 +1008,39 @@ TEST_F(ModelStreamerSessionTest, RestoresManyFilesWithStableSourcesAndPermission
   }
 }
 
+TEST_F(ModelStreamerSessionTest, RestoreWithoutPreallocationSizesFilesWithoutReserving)
+{
+  auto inventory = Inventory(8);
+  inventory.files[3].size_bytes = 0;
+  for (auto& file : inventory.files)
+    file.permissions = fs::perms::owner_read;
+  auto settings = RestoreSettings(kDefaultRestoreBatchBytes);
+  settings.restore_preallocate = false;
+  ModelStreamerRestore restore({}, kDefaultModelStreamerSubmissionTimeout, settings);
+  ASSERT_NO_THROW(restore.Stage(inventory, root_ / "unreserved"));
+  EXPECT_EQ(state.allocation_calls, 0U);
+  EXPECT_EQ(state.submitted, 1U);
+  EXPECT_FALSE(HasMapping(root_ / "unreserved"));
+  for (const auto& file : inventory.files) {
+    const Path staged = root_ / "unreserved" / file.relative_path;
+    EXPECT_EQ(fs::file_size(staged), file.size_bytes);
+    EXPECT_EQ(fs::status(staged).permissions(), file.permissions);
+    if (file.size_bytes != 0) {
+      char data = 0;
+      std::ifstream(staged).get(data);
+      EXPECT_EQ(data, 'd');
+    }
+  }
+}
+
+TEST_F(ModelStreamerSessionTest, RestoreReservesFilesByDefault)
+{
+  auto inventory = Inventory(4);
+  ModelStreamerRestore restore;
+  ASSERT_NO_THROW(restore.Stage(inventory, root_ / "reserved"));
+  EXPECT_EQ(state.allocation_calls, 4U);
+}
+
 TEST_F(ModelStreamerSessionTest, SplitsOneInventoryAtByteBudgetWithEmptyFiles)
 {
   state.sparse_allocations = true;
@@ -1114,7 +1160,7 @@ TEST_F(ModelStreamerSessionTest, LaterBatchFailureReleasesMappingsAndStopsInvent
     EXPECT_TRUE(state.changed.wait_for(lock, 5s, [] { return state.ends_entered == 1; }));
   }
   EXPECT_EQ(result.wait_for(0ms), std::future_status::timeout);
-  EXPECT_FALSE(HasMapping(root_ / "partial/0"));
+  EXPECT_TRUE(WaitForNoMapping(root_ / "partial/0"));
   EXPECT_TRUE(HasMapping(root_ / "partial/1"));
   // C may already be preparing; hold it until B's failed native session ends.
   EXPECT_FALSE(fs::exists(root_ / "partial/3"));

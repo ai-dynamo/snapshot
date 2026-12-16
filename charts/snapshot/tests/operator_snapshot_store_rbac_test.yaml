@@ -21,6 +21,10 @@ tests:
             - apiGroups: [""]
               resources: ["secrets", "configmaps"]
               verbs: ["get", "list", "watch"]
+            - apiGroups: ["rbac.authorization.k8s.io"]
+              resources: ["roles"]
+              resourceNames: ["snapshot-agent-snapshot-stores"]
+              verbs: ["get", "update"]
 
   - it: binds that Role to the operator service account
     documentSelector:
