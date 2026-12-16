@@ -48,6 +48,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	"github.com/ai-dynamo/snapshot/agent/internal/restorelogs"
 	"github.com/ai-dynamo/snapshot/agent/internal/retrystatus"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
@@ -77,6 +78,8 @@ type NodeController struct {
 	sendSignalFn              func(logr.Logger, int, syscall.Signal, string) error
 	// hostProcPath is where the agent reads the node's processes; tests point it elsewhere.
 	hostProcPath string
+	// restoreLogs keeps a copy of each restore log. Nil when off.
+	restoreLogs *restorelogs.Store
 
 	reviveGPUProcessesFn func(context.Context, []int, string, logr.Logger) error
 	restoreQueue         workqueue.TypedRateLimitingInterface[client.ObjectKey]
@@ -252,6 +255,7 @@ type restoreOperation struct {
 	containerID       string
 	startedAt         time.Time
 	log               logr.Logger
+	restoreLog        *restorelogs.Attempt
 }
 
 const (
@@ -378,6 +382,9 @@ func newDefaultController(
 		w.artifacts.nodeCacheBasePath = types.NodeCacheBasePath
 	}
 	w.captureLimiter = captureLimiter
+	if logs := cfg.Restore.PreserveLogs; logs.Enabled {
+		w.restoreLogs = restorelogs.New(types.RestoreLogsBasePath, logs.MaxTotalBytes, logs.MaxFiles)
+	}
 	w.requeueCaptureFn = w.captureQueue.AddAfter
 	w.snapshotBoundFn = w.snapshotBoundToContent
 	w.storage.resolveStoreFn = func(binding *snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
@@ -424,6 +431,12 @@ func (w *NodeController) Run(ctx context.Context) error {
 		"node", w.config.NodeName,
 		"restore_from_annotation", podcontract.RestoreFromAnnotation,
 	)
+
+	if w.restoreLogs != nil {
+		go w.restoreLogs.Run(w.log)
+		// Runs after the pod groups' drain, whose restores can still add logs.
+		defer w.drainRestoreLogs(ctx)
+	}
 
 	w.log.Info("Watching pods cluster-wide (all namespaces)")
 
@@ -553,6 +566,17 @@ func (w *NodeController) Run(ctx context.Context) error {
 	w.captureQueue.ShutDown()
 	w.retryStatusQueue.ShutDown()
 	return nil
+}
+
+// drainRestoreLogs gives the restores that still run at shutdown time to end,
+// and their logs time to be copied. The container a log comes from can be gone
+// before the next agent starts.
+func (w *NodeController) drainRestoreLogs(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreShutdownDrainBudget)
+	defer cancel()
+	if err := w.restoreLogs.Drain(ctx); err != nil {
+		w.log.Error(err, "Stopping before every restore log was kept")
+	}
 }
 
 func groupRestoreUIDIndex(obj any) ([]string, error) {
@@ -1417,6 +1441,10 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 	}
 
 	attemptCtx, endAttempt := op.watchContainer(restoreCtx, record)
+	op.restoreLog = w.restoreLogs.Begin(op.log, restorelogs.Source{
+		ContentUID: op.artifact.ContentUID, PodNamespace: pod.Namespace, PodName: pod.Name, Container: destination,
+	})
+	defer op.restoreLog.End(false)
 	restored, err := op.executeRestore(attemptCtx)
 	containerStopped := endAttempt()
 	if err != nil {
@@ -1440,6 +1468,7 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 	if err := op.completeRestore(ctx, restored); err != nil {
 		return err
 	}
+	op.restoreLog.End(true)
 	if err := op.notifyPostRestore(restoreCtx); err != nil {
 		return op.failPostRestore(ctx, err)
 	}
@@ -1529,6 +1558,7 @@ func (op *restoreOperation) executeRestore(ctx context.Context) (executor.Restor
 		PageBrokerControlSocketPath: w.config.PageBroker.ControlSocketPath,
 		PageBrokerRestoreMode:       op.artifact.RestoreMode,
 		PublishedArtifact:           op.artifact.PublishedArtifact,
+		RestoreLog:                  op.restoreLog.Socket(),
 	}
 	return w.restoreFn(ctx, w.runtime, op.log, req, w.injector)
 }

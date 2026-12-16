@@ -2244,7 +2244,7 @@ func stubRestoredProcess(t *testing.T, validateErr error) {
 	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
 		return &RestoreInNamespaceResult{RestoredPID: 4242}, nil
 	}
-	validateRestoredProcessFunc = func(string, int, logr.Logger) error { return validateErr }
+	validateRestoredProcessFunc = func(string, int, string, logr.Logger) error { return validateErr }
 }
 
 // serveStagedRestore answers one request per step: "stage", "commit",

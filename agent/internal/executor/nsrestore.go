@@ -14,10 +14,12 @@ import (
 
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	"github.com/ai-dynamo/snapshot/agent/internal/restorelogs"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -39,6 +41,9 @@ type RestoreOptions struct {
 	// Relay, for a member of a pod group, runs the cuInterpose coordinator as
 	// its Pod's relay in the group.
 	Relay *cuda.CuInterposeRelay
+	// RestoreLog, when set, is the socket that takes the restore log to the
+	// agent, which keeps a copy.
+	RestoreLog *os.File
 }
 
 // RestoreInNamespaceProgress is a line nsrestore writes on stdout ahead of its
@@ -56,6 +61,8 @@ type RestoreInNamespaceResult struct {
 	CRIUPrepareDuration    time.Duration `json:"criuPrepareDuration"`
 	CRIURestoreDuration    time.Duration `json:"criuRestoreDuration"`
 	CUDARestoreDuration    time.Duration `json:"cudaRestoreDuration"`
+	// RestoreLog is the name of CRIU's log in its work directory.
+	RestoreLog string `json:"restoreLog,omitempty"`
 	// Error is set, with every other field empty, when nsrestore exits non-zero.
 	// Step names the part of the in-namespace restore it came from, when known.
 	// Code is the PageBroker failure code, when PageBroker reported the failure.
@@ -147,6 +154,7 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 		CRIUPrepareDuration:    executeTimings.criuPrepareDuration,
 		CRIURestoreDuration:    executeTimings.criuRestoreDuration,
 		CUDARestoreDuration:    executeTimings.cudaRestoreDuration,
+		RestoreLog:             criuOpts.GetLogFile(),
 	}
 	if cleanupErr != nil {
 		result.CleanupError = &CleanupError{
@@ -348,6 +356,16 @@ func runCRIURestore(
 			log.Error(err, "failed to remove the LSM mounts for CRIU")
 		}
 	}()
+	if opts.RestoreLog != nil {
+		name, err := restorelogs.Send(opts.RestoreLog, m.CRIUDump.CRIU.WorkDir)
+		if err != nil {
+			// Not an error line: the agent can take the last one for the cause
+			// of a failed restore.
+			log.Info("Warning: the restore log will not be kept", "reason", err.Error())
+		} else {
+			criuOpts.LogFile = proto.String(name)
+		}
+	}
 	pid, cleanup, prepare, restore, err := executeCRIURestoreFunc(criuOpts, m, opts.CheckpointPath, opts.BundleDir, hideLSM, log)
 	if err != nil {
 		return 0, nil, 0, 0, failStep(StepRestoreCRIU, err)

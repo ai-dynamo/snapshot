@@ -416,6 +416,8 @@ config:
       - "*/.cache/huggingface"
       - "*/__pycache__"
       - "*.pyc"
+      # Logs of earlier restores, with restore.preserveLogs enabled.
+      - /var/criu-work/restore-*.log
 
   checkpoint:
     # Maximum seconds before the agent marks a checkpoint failed. A pod group
@@ -443,6 +445,19 @@ config:
     # restore can opt out with the nvidia.com/snapshot-skip-compat-check
     # annotation on the restore pod.
     skipCompatCheck: false
+    # Keep a copy of each restore attempt's log on the node, so a restore can
+    # be investigated after its Pod is gone. Off by default. See
+    # docs/troubleshooting/restores.md.
+    preserveLogs:
+      enabled: false
+      # Directory on the node. The same path is used on every node that runs
+      # the agent, and the directory is created where it is missing.
+      path: /var/lib/snapshot/restore-logs
+      # Limits for the whole directory on one node. The oldest logs are
+      # removed to make room for a new one. A log larger than maxTotalBytes
+      # is not kept.
+      maxTotalBytes: 1073741824
+      maxFiles: 200
 
   criu:
     # Path to the criu binary

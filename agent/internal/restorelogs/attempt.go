@@ -1,0 +1,158 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package restorelogs
+
+import (
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+
+	"github.com/go-logr/logr"
+	"golang.org/x/sys/unix"
+)
+
+// Source is the restore a log comes from.
+type Source struct {
+	ContentUID   string
+	PodNamespace string
+	PodName      string
+	Container    string
+}
+
+// Attempt is a restore attempt whose log is to be kept. The log is in the
+// placeholder's filesystem, so nsrestore opens it and sends the open file over
+// a socket. The agent looks up no path there, which could hang or lead to
+// another container, and can still read the log once the container is gone.
+// A nil Attempt is one whose log is not kept.
+type Attempt struct {
+	store     *Store
+	log       logr.Logger
+	source    Source
+	agent     *os.File
+	nsrestore *os.File
+	ended     bool
+}
+
+// endedAttempt is a log that waits for its copy to path in the store.
+type endedAttempt struct {
+	log  logr.Logger
+	src  *os.File
+	path string
+}
+
+// Begin registers an attempt, which Drain waits for until it ends. It returns
+// nil if s is nil, as no logs are kept then.
+func (s *Store) Begin(log logr.Logger, source Source) *Attempt {
+	if s == nil {
+		return nil
+	}
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		log.Error(err, "Failed to keep the restore log")
+		return nil
+	}
+	s.attempts.Add(1)
+	return &Attempt{
+		store: s, log: log, source: source,
+		agent:     os.NewFile(uintptr(fds[0]), "restore-log-agent"),
+		nsrestore: os.NewFile(uintptr(fds[1]), "restore-log-nsrestore"),
+	}
+}
+
+// Socket returns the end of the socket that nsrestore passes to Send.
+func (a *Attempt) Socket() *os.File {
+	if a == nil {
+		return nil
+	}
+	return a.nsrestore
+}
+
+// End queues the log that nsrestore sent, if any, and does not wait for its
+// copy. Only the first call counts. A log that cannot be kept is reported in
+// the agent log and does not change the restore's result.
+func (a *Attempt) End(succeeded bool) {
+	if a == nil || a.ended {
+		return
+	}
+	a.ended = true
+	src, err := a.receive()
+	_ = a.agent.Close()
+	_ = a.nsrestore.Close()
+	switch {
+	case err != nil:
+		a.log.Error(err, "Failed to keep the restore log")
+	case src == nil:
+		a.log.Info("No restore log to keep: nsrestore sent none")
+	default:
+		outcome := "failed"
+		if succeeded {
+			outcome = "succeeded"
+		}
+		name := fmt.Sprintf("%s-%s-%s.log", a.source.Container, rand.Text(), outcome)
+		path := filepath.Join(a.source.ContentUID, a.source.PodNamespace, a.source.PodName, name)
+		select {
+		case a.store.waiting <- endedAttempt{log: a.log, src: src, path: path}:
+			return
+		default:
+			_ = src.Close()
+			a.log.Info("Warning: restore log not kept", "reason", fmt.Sprintf("%d logs already wait for their copy", maxWaiting))
+		}
+	}
+	a.store.attempts.Add(-1)
+}
+
+// receive returns the log that nsrestore sent, or nil if it sent none. It
+// does not wait for one.
+func (a *Attempt) receive() (*os.File, error) {
+	control := make([]byte, unix.CmsgSpace(4))
+	_, n, _, _, err := unix.Recvmsg(int(a.agent.Fd()), make([]byte, 1), control, unix.MSG_DONTWAIT|unix.MSG_CMSG_CLOEXEC)
+	if errors.Is(err, unix.EAGAIN) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("receive the restore log: %w", err)
+	}
+	messages, err := unix.ParseSocketControlMessage(control[:n])
+	if err != nil {
+		return nil, fmt.Errorf("receive the restore log: %w", err)
+	}
+	for _, message := range messages {
+		if fds, err := unix.ParseUnixRights(&message); err == nil && len(fds) == 1 {
+			return os.NewFile(uintptr(fds[0]), "restore-log"), nil
+		}
+	}
+	return nil, errors.New("receive the restore log: the message holds no file")
+}
+
+var sentName = regexp.MustCompile(`^restore-[0-9]+\.log$`)
+
+// ValidName reports whether name is one that Send can return.
+func ValidName(name string) bool {
+	return sentName.MatchString(name)
+}
+
+// Send creates a file in workDir for CRIU to write its log to, sends it to the
+// agent over socket, and returns its name. The file is new for each attempt,
+// as restores can share a work directory.
+func Send(socket *os.File, workDir string) (string, error) {
+	if workDir == "" {
+		return "", errors.New("the snapshot was taken without config.criu.workDir, so CRIU writes the log next to the checkpoint images")
+	}
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		return "", err
+	}
+	file, err := os.CreateTemp(workDir, "restore-*.log")
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	if err := unix.Sendmsg(int(socket.Fd()), []byte{0}, unix.UnixRights(int(file.Fd())), nil, 0); err != nil {
+		_ = os.Remove(file.Name())
+		return "", fmt.Errorf("send the restore log: %w", err)
+	}
+	return filepath.Base(file.Name()), nil
+}

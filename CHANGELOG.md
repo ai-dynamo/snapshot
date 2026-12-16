@@ -81,6 +81,11 @@ commit-level history for each release is on its
   Off by default. Deploy the matching agent and PageBroker images together. See
   [Node Cache](docs/operate/configure-storage.md#node-cache).
 
+- Restore logs: with `config.restore.preserveLogs.enabled`, the agent keeps a
+  copy of the log of each restore attempt on the restore Pod's node, within a
+  limit on total size and on the number of files. Off by default. See
+  [The Agent Log Has Only Part of the Restore Log](docs/troubleshooting/restores.md#the-agent-log-has-only-part-of-the-restore-log).
+
 - Lifecycle hooks: `PodSnapshot.spec.containers` and
   `SnapshotJob.spec.podSnapshotTemplate.containers` can set a
   `checkpointReadinessProbe`, which decides when to checkpoint instead of the

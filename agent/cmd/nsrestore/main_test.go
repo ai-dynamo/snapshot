@@ -282,3 +282,25 @@ func TestRestoreReceivesRelayFromCommandLine(t *testing.T) {
 		})
 	}
 }
+
+func TestRestoreReceivesTheRestoreLogSocketFromCommandLine(t *testing.T) {
+	oldFlags, oldArgs := flag.CommandLine, os.Args
+	t.Cleanup(func() { flag.CommandLine, os.Args = oldFlags, oldArgs })
+	flag.CommandLine = flag.NewFlagSet("nsrestore", flag.ExitOnError)
+	t.Setenv("PATH", os.Getenv("PATH"))
+	t.Setenv("LD_LIBRARY_PATH", os.Getenv("LD_LIBRARY_PATH"))
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	require.NoError(t, err)
+	defer unix.Close(fds[0])
+	os.Args = []string{"nsrestore", "--checkpoint-path", "/checkpoint", "--restore-log-fd", strconv.Itoa(fds[1])}
+
+	run(func(_ context.Context, opts executor.RestoreOptions, _ logr.Logger) (*executor.RestoreInNamespaceResult, error) {
+		require.NotNil(t, opts.RestoreLog)
+		defer opts.RestoreLog.Close()
+		require.Equal(t, uintptr(fds[1]), opts.RestoreLog.Fd())
+		flags, err := unix.FcntlInt(opts.RestoreLog.Fd(), unix.F_GETFD, 0)
+		require.NoError(t, err)
+		require.NotZero(t, flags&unix.FD_CLOEXEC, "CRIU and the restored process must not inherit the socket")
+		return &executor.RestoreInNamespaceResult{}, nil
+	})
+}

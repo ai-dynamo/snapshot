@@ -29,6 +29,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/logging"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	"github.com/ai-dynamo/snapshot/agent/internal/restorelogs"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
@@ -149,6 +150,10 @@ type RestoreRequest struct {
 	// WithoutProxy restores into a container whose PID 1 is its own command,
 	// on a node without the restore proxy. Otherwise PID 1 must be the proxy.
 	WithoutProxy bool
+
+	// RestoreLog, when set, is the socket on which nsrestore sends this
+	// attempt's restore log.
+	RestoreLog *os.File
 }
 
 // RestoreResult identifies the processes a successful restore leaves behind.
@@ -408,7 +413,7 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 				return err
 			}
 		}
-		return validateRestoredProcessFunc(snap.TargetRoot, result.RestoredPID, log)
+		return validateRestoredProcessFunc(snap.TargetRoot, result.RestoredPID, restoreLogName(req, result), log)
 	}
 	if err := validateRestored(); err != nil {
 		return RestoreResult{}, &changedContainerError{err: failStep(StepValidateRestored, err)}
@@ -555,10 +560,27 @@ func remainingDuration(wall time.Duration, parts ...time.Duration) time.Duration
 	return wall - sum
 }
 
-func validateRestoredProcess(targetRoot string, restoredPID int, log logr.Logger) error {
+// restoreLogName returns the name of this attempt's restore log in the
+// container, or "" when nsrestore did not report a valid one.
+func restoreLogName(req RestoreRequest, result *RestoreInNamespaceResult) string {
+	if req.RestoreLog == nil {
+		return criu.RestoreLogFilename
+	}
+	if !restorelogs.ValidName(result.RestoreLog) {
+		return ""
+	}
+	return result.RestoreLog
+}
+
+func validateRestoredProcess(targetRoot string, restoredPID int, restoreLog string, log logr.Logger) error {
 	procRoot := filepath.Join(targetRoot, "proc")
 	if err := snapshotruntime.ValidateProcessState(procRoot, restoredPID); err != nil {
-		restoreLogPath := filepath.Join(targetRoot, "var", "criu-work", criu.RestoreLogFilename)
+		restoreLogPath := ""
+		if restoreLog != "" {
+			restoreLogPath = filepath.Join(targetRoot, "var", "criu-work", restoreLog)
+		} else {
+			log.Info("The restore log is not available: nsrestore did not report its name")
+		}
 		logging.LogProcessDiagnostics(procRoot, restoredPID, restoreLogPath, log)
 		return err
 	}
@@ -857,6 +879,9 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 	}
 
 	cmd.Args = append(cmd.Args, args...)
+	if req.RestoreLog != nil {
+		inheritRestoreLogSocket(cmd, req.RestoreLog)
+	}
 	if req.Group != nil {
 		relay, err := req.Group.OpenRelay(ctx)
 		if err != nil {
@@ -906,6 +931,13 @@ func inheritRelay(cmd *exec.Cmd, relay *group.Relay) {
 	cmd.Args = append(cmd.Args, "--relay-session-fd", strconv.Itoa(firstExtraFileDescriptor+len(cmd.ExtraFiles)),
 		"--relay-args", strings.Join(relay.Args, " "))
 	cmd.ExtraFiles = append(cmd.ExtraFiles, relay.File)
+}
+
+// inheritRestoreLogSocket gives nsrestore, which cmd runs, the socket on which
+// it sends the restore log.
+func inheritRestoreLogSocket(cmd *exec.Cmd, socket *os.File) {
+	cmd.Args = append(cmd.Args, "--restore-log-fd", strconv.Itoa(firstExtraFileDescriptor+len(cmd.ExtraFiles)))
+	cmd.ExtraFiles = append(cmd.ExtraFiles, socket)
 }
 
 func addCustomStorageFiles(ctx context.Context, cmd *exec.Cmd, execution *pagebroker.CustomStorageExecution, hostProc *os.File) (func(), error) {

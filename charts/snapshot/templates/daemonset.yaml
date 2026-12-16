@@ -187,6 +187,10 @@ spec:
               mountPath: {{ include "snapshot.nodeCacheMountPath" . }}
               readOnly: true
             {{- end }}
+            {{- if (.Values.config.restore.preserveLogs | default dict).enabled }}
+            - name: restore-logs
+              mountPath: {{ include "snapshot.restoreLogsMountPath" . }}
+            {{- end }}
             # Mount the runtime socket directory. Derived from runtime.socketPath
             # so overrides stay reachable inside the container.
             - name: runtime-run
@@ -391,6 +395,12 @@ spec:
           hostPath:
             path: {{ include "snapshot.nodeCacheHostPath" . | quote }}
             type: {{ ternary "DirectoryOrCreate" "Directory" .Values.storage.nodeCache.createIfMissing }}
+        {{- end }}
+        {{- if (.Values.config.restore.preserveLogs | default dict).enabled }}
+        - name: restore-logs
+          hostPath:
+            path: {{ include "snapshot.restoreLogsHostPath" . | quote }}
+            type: DirectoryOrCreate
         {{- end }}
         {{- if eq .Values.storage.type "s3" }}
         # Written by the operator (ensurePageBrokerS3Config), not this chart:

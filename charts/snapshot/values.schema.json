@@ -49,6 +49,43 @@
             "defaultRetryLimit": {
               "type": "integer",
               "minimum": 0
+            },
+            "preserveLogs": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "maxTotalBytes": {
+                  "type": "integer",
+                  "maximum": 9007199254740991
+                },
+                "maxFiles": {
+                  "type": "integer",
+                  "maximum": 9007199254740991
+                }
+              },
+              "if": {
+                "required": ["enabled"],
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "maxTotalBytes": {
+                    "minimum": 1
+                  },
+                  "maxFiles": {
+                    "minimum": 1
+                  }
+                }
+              }
             }
           }
         }
