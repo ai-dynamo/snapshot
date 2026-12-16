@@ -2309,6 +2309,77 @@ def wait_for_pod_phase(config: k8s.E2EConfig, pod: str, phase: str) -> None:
     )
 
 
+# The agent records the destinations it promised a cold start in this Pod
+# annotation, as JSON: destination -> {state, containerID, refused, podUID}. A
+# restarted agent reads it back, so it never reads the text of the condition.
+COLD_START_STATUS_ANNOTATION = "nvidia.com/restore-cold-start-status"
+SKIP_COMPAT_CHECK_ANNOTATION = "nvidia.com/snapshot-skip-compat-check"
+
+
+def cold_start_status(config: k8s.E2EConfig, pod: str) -> dict[str, Any]:
+    raw = (k8s.read_pod(config.namespace, pod).metadata.annotations or {}).get(
+        COLD_START_STATUS_ANNOTATION
+    )
+    return json.loads(raw) if raw else {}
+
+
+def running_container_id(config: k8s.E2EConfig, pod: str, container: str) -> str:
+    for status in k8s.read_pod(config.namespace, pod).status.container_statuses or []:
+        if status.name == container:
+            return status.container_id.split("://", 1)[-1]
+    raise AssertionError(f"{pod} has no status for container {container}")
+
+
+def assert_cold_start_recorded(
+    config: k8s.E2EConfig,
+    pod: str,
+    destinations: list[str],
+    *,
+    refused: bool,
+    states: tuple[str, ...] = ("held", "started"),
+) -> None:
+    """The agent wrote down each cold start before it asked for it.
+
+    The entry names the container that was held, so a restarted agent leaves a
+    container that kubelet started again alone. refused is true for a
+    destination whose restore preflight refused: its restore proxy keeps running
+    and the agent never ends it.
+    """
+    status = cold_start_status(config, pod)
+    assert sorted(status) == sorted(destinations), status
+    pod_uid = k8s.read_pod(config.namespace, pod).metadata.uid
+    for destination in destinations:
+        entry = status[destination]
+        assert entry["state"] in states, entry
+        assert entry["containerID"] == running_container_id(config, pod, destination), entry
+        assert entry.get("refused", False) is refused, entry
+        assert entry["podUID"] == pod_uid, entry
+
+
+def annotate_pod(config: k8s.E2EConfig, pod: str, annotations: dict[str, str]) -> None:
+    client.CoreV1Api().patch_namespaced_pod(
+        pod, config.namespace, {"metadata": {"annotations": annotations}}
+    )
+
+
+def restart_agent(config: k8s.E2EConfig, node: str, timeout: int = 180) -> None:
+    """Delete the node's agent and wait for its replacement to be ready."""
+    old = snap.checkpoint_agent_pod(config, node)
+    k8s.delete_pod(config.namespace, old)
+
+    def replaced() -> bool | None:
+        agents = [
+            agent
+            for agent in k8s.list_snapshot_pods(config.namespace, config.release, "snapshot-agent")
+            if agent.spec.node_name == node
+            and agent.metadata.name != old
+            and agent.metadata.deletion_timestamp is None
+        ]
+        return True if len(agents) == 1 and k8s.pod_containers_ready(agents[0]) else None
+
+    snap.wait_for(f"a new agent on {node}", replaced, timeout=timeout, poll_interval=3)
+
+
 @pytest.mark.cpu
 @pytest.mark.snapshot_failure
 def test_failed_restore_starts_the_container_command_when_the_pod_asked_for_a_cold_start(
@@ -2332,6 +2403,7 @@ def test_failed_restore_starts_the_container_command_when_the_pod_asked_for_a_co
         message = restored_message(pod)
         assert message.endswith(f"{FALLBACK_SENTENCE}."), message
         wait_for_cold_start(config, run.restore_pod)
+        assert_cold_start_recorded(config, run.restore_pod, [snap.CONTAINER], refused=False)
         assert_restore_events(
             config.namespace, run.restore_pod, {"RestoreFailed", "ColdStartRequested"}
         )
@@ -2367,6 +2439,7 @@ def test_failed_restore_does_not_cold_start_when_the_pod_did_not_ask(
         )
 
         assert FALLBACK_SENTENCE not in restored_message(pod)
+        assert cold_start_status(config, run.restore_pod) == {}, "nothing was promised"
         assert_restore_events(config.namespace, run.restore_pod, {"RestoreFailed"})
         # Without a cold start the restore ends the container: the Pod fails. A
         # cold started command would keep the Pod running.
@@ -2406,6 +2479,7 @@ def test_restore_that_changed_the_container_is_not_cold_started_even_when_the_po
         )
 
         assert FALLBACK_SENTENCE not in restored_message(pod)
+        assert cold_start_status(config, run.restore_pod) == {}, "nothing was promised"
         assert_restore_events(
             config.namespace, run.restore_pod, {"RestoreFailed", "ColdStartNotPossible"}
         )
@@ -2460,6 +2534,7 @@ def test_refused_restore_starts_the_container_command_when_the_pod_asked_for_a_c
         assert "memory-limit" in message, "the reason keeps saying why the restore was refused"
         assert message.endswith(f"{FALLBACK_SENTENCE}."), message
         wait_for_cold_start(config, run.restore_pod)
+        assert_cold_start_recorded(config, run.restore_pod, [snap.CONTAINER], refused=True)
         assert_restore_events(
             config.namespace, run.restore_pod, {"RestoreIncompatible", "ColdStartRequested"}
         )
@@ -2491,10 +2566,79 @@ def test_failed_restore_of_two_containers_cold_starts_both_when_the_pod_asked(
         assert message.endswith(f"{FALLBACK_SENTENCE} for engine-0, engine-1."), message
         for destination in ("engine-0", "engine-1"):
             wait_for_cold_start(config, run.restore_pod, destination)
+        assert_cold_start_recorded(
+            config, run.restore_pod, ["engine-0", "engine-1"], refused=False
+        )
         assert_restore_events(
             config.namespace, run.restore_pod, {"RestoreFailed", "ColdStartRequested"}
         )
         assert restore_event_count(config.namespace, run.restore_pod, "ColdStartRequested") == 2
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_failure
+@pytest.mark.serial  # restarts the agent of the node, which other restores use
+def test_cold_started_pod_keeps_its_command_through_a_skip_request_and_an_agent_restart(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    """Nothing that happens after a cold start takes the command away.
+
+    A skip request on a refused Pod that cold started does not open the restore
+    again, because a restore would work on the user's command and not on the
+    restore proxy. The agent says so in an event. A restarted agent reads the
+    cold start status that it recorded and finds that the command runs.
+    """
+    if not snap.restore_proxy():
+        pytest.skip("a cold start needs the restore proxy")
+    try:
+        _, source_node, _ = create_valid_checkpoint(
+            config, run, gpu=False, memory_limit=CAPTURE_MEMORY_LIMIT
+        )
+        k8s.delete_pod(config.namespace, run.source_pod)
+        snap.wait_for_pod_deleted(config.namespace, run.source_pod)
+        k8s.create_pod(
+            asking_for_cold_start(
+                snap.restore_pod(
+                    config=config,
+                    run=run,
+                    gpu=False,
+                    source_node=source_node,
+                    memory_limit=SMALLER_MEMORY_LIMIT,
+                )
+            )
+        )
+        snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "False", "RestoreIncompatible"
+        )
+        wait_for_cold_start(config, run.restore_pod)
+
+        annotate_pod(config, run.restore_pod, {SKIP_COMPAT_CHECK_ANNOTATION: "true"})
+        assert_restore_events(config.namespace, run.restore_pod, {"RestoreSkipRequestIgnored"})
+        assert (
+            restore_event_count(config.namespace, run.restore_pod, "RestoreSkipRequestIgnored")
+            == 1
+        )
+        wait_for_cold_start(config, run.restore_pod)
+        pod = k8s.read_pod(config.namespace, run.restore_pod)
+        assert snap.pod_condition(pod, snap.RESTORED_CONDITION).reason == "RestoreIncompatible"
+        assert not snap.file_present(config.namespace, run.restore_pod, RESTORE_FAILED_FILE)
+
+        restart_agent(config, source_node)
+        snap.wait_for(
+            f"the agent to find the cold start of {run.restore_pod} started",
+            lambda: True
+            if cold_start_status(config, run.restore_pod).get(snap.CONTAINER, {}).get("state")
+            == "started"
+            else None,
+            timeout=120,
+            poll_interval=3,
+        )
+        wait_for_cold_start(config, run.restore_pod)
+        assert not snap.file_present(config.namespace, run.restore_pod, RESTORE_FAILED_FILE)
     except Exception:
         snap.debug_dump(config, run)
         raise
