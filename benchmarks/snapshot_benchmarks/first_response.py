@@ -14,7 +14,7 @@ PROMPT = "The capital city of France is"
 # This client runs through exec in the workload's container on both paths.
 # Its monotonic clock measures HTTP only, excluding exec setup and polling.
 CLIENT = r"""
-import json, time, urllib.request
+import json, os, time, urllib.request
 from pathlib import Path
 deadline = time.monotonic() + BUDGET
 attempts = []
@@ -42,7 +42,8 @@ packet = dict(outcome=outcome, attempts=attempts, application_ready_ns=None,
 # Metadata failures must not discard completed HTTP attempts. Return the
 # packet even if a timing file is truncated or a cache report is unreadable.
 try:
-    serving = Path('/snapshot-control/serving-events.jsonl')
+    control = Path(os.environ.get('SNAPSHOT_CONTROL_DIR', '/snapshot-control'))
+    serving = control / 'serving-events.jsonl'
     events = [json.loads(line) for line in serving.read_text().splitlines()] if serving.exists() else []
     packet['application_ready_ns'] = events[-1]['wall_ns'] if events else None
 except Exception as error:
@@ -56,7 +57,7 @@ print('BENCHMARK_JSON '+json.dumps(packet))
 """
 
 
-def observe(cfg, pod_name, role, samples, folder, *, timeout):
+def observe(cfg, pod_name, role, samples, folder, *, container_name, timeout):
     """Append before waiting, retaining a sample even when no container starts."""
     sample = dict(role=role, outcome="failed", attempts=[])
     samples.append(sample)
@@ -76,7 +77,7 @@ def observe(cfg, pod_name, role, samples, folder, *, timeout):
         lifecycle.wait_for_container_running(
             cfg.workload_namespace,
             pod_name,
-            "main",
+            container_name,
             timeout=timeout,
         )
         sample.update(
@@ -84,9 +85,10 @@ def observe(cfg, pod_name, role, samples, folder, *, timeout):
                 cfg.workload_namespace,
                 pod_name,
                 f"BUDGET={timeout!r}\nPROMPT={PROMPT!r}\nROLE={role!r}\n" + CLIENT,
+                container=container_name,
             )
         )
-        sample.update(_pod_metadata(cfg, pod_name))
+        sample.update(_pod_metadata(cfg, pod_name, container_name))
         if sample.get("collection_errors"):
             raise RuntimeError(
                 f"Client metadata collection failed: {sample['collection_errors']}"
@@ -124,18 +126,18 @@ def observe(cfg, pod_name, role, samples, folder, *, timeout):
             )
 
 
-def _pod_metadata(cfg, pod_name):
+def _pod_metadata(cfg, pod_name, container_name):
     """Collect Pod clocks, runtime identity and image-cache observations."""
     pod = k8s.read_pod(cfg.workload_namespace, pod_name)
     created = pod.metadata.creation_timestamp
     scheduled = lifecycle.pod_condition(pod, "PodScheduled")
     ready = lifecycle.pod_condition(pod, "Ready")
-    main = next(c for c in pod.status.container_statuses if c.name == "main")
+    main = next(c for c in pod.status.container_statuses if c.name == container_name)
     started = main.state.running.started_at if main.state.running else None
     identity = metadata.collect_gpu_identity(
-        cfg.workload_namespace, pod_name, "main", pod.spec.node_name
+        cfg.workload_namespace, pod_name, container_name, pod.spec.node_name
     )
-    container = next(c for c in pod.spec.containers if c.name == "main")
+    container = next(c for c in pod.spec.containers if c.name == container_name)
     main_image = container.image
     try:
         pulls = benchmark.parse_image_pull_events(

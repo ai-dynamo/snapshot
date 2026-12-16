@@ -176,7 +176,7 @@ def test_timeout_before_container_starts_is_serialized(tmp_path):
                 "cold",
                 samples,
                 tmp_path,
-                timeout=1,
+                container_name="main", timeout=1,
             )
     packet = json.loads((tmp_path / "first-response.json").read_text())
     assert packet["outcome"] == "timed_out"
@@ -220,10 +220,10 @@ def test_client_timeout_preserves_attempts(client_clock):
 def test_remote_failure_preserves_outcome_and_attempts(tmp_path, outcome, error_type):
     stamp = datetime.datetime.fromisoformat("2026-12-07T12:00:00+00:00")
     container = SimpleNamespace(
-        name="main", image="test", resources=SimpleNamespace(limits={})
+        name="inference", image="test", resources=SimpleNamespace(limits={})
     )
     status = SimpleNamespace(
-        name="main", image_id="test", state=SimpleNamespace(running=None)
+        name="inference", image_id="test", state=SimpleNamespace(running=None)
     )
     pod = SimpleNamespace(
         metadata=SimpleNamespace(creation_timestamp=stamp, uid="test"),
@@ -233,8 +233,8 @@ def test_remote_failure_preserves_outcome_and_attempts(tmp_path, outcome, error_
     packet = dict(outcome=outcome, attempts=[dict(outcome="failed", error="URLError")])
     samples = []
     with (
-        patch.object(first.lifecycle, "wait_for_container_running", return_value=pod),
-        patch.object(first.measurement, "remote_json", return_value=packet),
+        patch.object(first.lifecycle, "wait_for_container_running", return_value=pod) as running,
+        patch.object(first.measurement, "remote_json", return_value=packet) as remote,
         patch.object(first.k8s, "read_pod", return_value=pod),
         patch.object(first.lifecycle, "pod_condition", return_value=None),
         patch.object(first.k8s, "list_events", return_value=[]),
@@ -251,8 +251,10 @@ def test_remote_failure_preserves_outcome_and_attempts(tmp_path, outcome, error_
             "cold",
             samples,
             tmp_path,
-            timeout=1,
+            container_name="inference", timeout=1,
         )
+    running.assert_called_once_with("ns", "pod", "inference", timeout=1)
+    assert remote.call_args.kwargs["container"] == "inference"
     saved = json.loads((tmp_path / "first-response.json").read_text())
     assert saved["outcome"] == outcome
     assert saved["attempts"] == packet["attempts"]
@@ -262,7 +264,7 @@ def test_remote_failure_preserves_outcome_and_attempts(tmp_path, outcome, error_
 def test_runner_observes_cold_response_before_checkpoint_readiness(tmp_path):
     with cluster() as mocks:
 
-        def observe(cfg, pod, role, samples, folder, *, timeout):
+        def observe(cfg, pod, role, samples, folder, *, container_name, timeout):
             if role == "cold":
                 # The source cannot become checkpoint-ready until its cold
                 # listener has served this request and closed.
@@ -297,7 +299,7 @@ def test_runner_observes_cold_response_before_checkpoint_readiness(tmp_path):
 
 
 def test_runner_retains_timed_out_source_in_report_input(tmp_path):
-    def observe(cfg, pod, role, samples, folder, *, timeout):
+    def observe(cfg, pod, role, samples, folder, *, container_name, timeout):
         samples.append(dict(role=role, outcome="timed_out", attempts=[]))
         raise TimeoutError("source did not serve")
 
@@ -374,7 +376,7 @@ def test_metadata_failure_invalidates_successful_http_sample(tmp_path):
     ):
         first.observe(
             SimpleNamespace(workload_namespace="ns"), "pod", "cold", samples,
-            tmp_path, timeout=1,
+            tmp_path, container_name="main", timeout=1,
         )
     assert caught.value is error
     saved = json.loads((tmp_path / "first-response.json").read_text())
@@ -394,7 +396,7 @@ def test_evidence_write_failure_preserves_collection_error(tmp_path, error):
     ):
         first.observe(
             SimpleNamespace(workload_namespace="ns"), "pod", "cold", samples,
-            tmp_path, timeout=1,
+            tmp_path, container_name="main", timeout=1,
         )
     assert caught.value is error
     assert "disk full" in samples[0]["evidence_error"]
@@ -414,7 +416,7 @@ def test_evidence_write_failure_invalidates_otherwise_successful_sample(tmp_path
     ):
         first.observe(
             SimpleNamespace(workload_namespace="ns"), "pod", "cold", samples,
-            tmp_path, timeout=1,
+            tmp_path, container_name="main", timeout=1,
         )
     assert samples[0]["outcome"] == "failed"
     assert samples[0]["attempts"][0]["outcome"] == "passed"
@@ -447,7 +449,7 @@ def test_observer_gates_restore_exec_without_delaying_cold_client(tmp_path, role
         ),
         patch.object(first, "_pod_metadata", return_value={}),
     ):
-        first.observe(config(), "pod", role, [], tmp_path, timeout=7)
+        first.observe(config(), "pod", role, [], tmp_path, container_name="main", timeout=7)
     assert calls == (["restored", "exec"] if role == "restore" else ["exec"])
     if role == "restore":
         restored.assert_called_once_with(
@@ -467,7 +469,7 @@ def test_restore_failure_retains_sample_without_exec(tmp_path):
         patch.object(first, "_pod_metadata") as metadata,
         pytest.raises(TimeoutError),
     ):
-        first.observe(config(), "pod", "restore", samples, tmp_path, timeout=1)
+        first.observe(config(), "pod", "restore", samples, tmp_path, container_name="main", timeout=1)
     running.assert_not_called()
     remote.assert_not_called()
     metadata.assert_not_called()
@@ -480,12 +482,14 @@ def test_client_metadata_error_retains_http_attempts(client_clock, field):
     output = io.StringIO()
 
     def read_file(path):
-        if "serving-events" in str(path):
+        if path.name == "serving-events.jsonl":
+            assert str(path.parent) == "/test-control-dir"
             return "invalid JSON" if field == "application_ready" else '{"wall_ns":1}'
         return "invalid JSON" if field == "cache_control" else '{"success":true}'
 
     with (
         patch("urllib.request.urlopen", return_value=io.BytesIO(b'{"text":"Paris"}')),
+        patch.dict("os.environ", SNAPSHOT_CONTROL_DIR="/test-control-dir"),
         patch("pathlib.Path.exists", return_value=True),
         patch("pathlib.Path.read_text", autospec=True, side_effect=read_file),
         contextlib.redirect_stdout(output),
@@ -506,7 +510,7 @@ def test_client_collection_error_invalidates_sample_but_keeps_attempts(tmp_path)
         patch.object(first, "_pod_metadata", return_value={}),
         pytest.raises(RuntimeError, match="Client metadata collection failed"),
     ):
-        first.observe(config(), "pod", "cold", samples, tmp_path, timeout=1)
+        first.observe(config(), "pod", "cold", samples, tmp_path, container_name="main", timeout=1)
     saved = json.loads((tmp_path / "first-response.json").read_text())
     assert saved["attempts"][0]["outcome"] == "passed"
     assert saved["outcome"] == "failed"
@@ -575,7 +579,7 @@ def test_different_model_files_still_separate_groups(field, value):
 def test_effective_runtime_overrides_control_grouping(tmp_path):
     records = []
 
-    def observe(cfg, pod, role, samples, folder, *, timeout):
+    def observe(cfg, pod, role, samples, folder, *, container_name, timeout):
         samples.append(sample(role))
 
     for index, threads in enumerate(("1", "1", "8")):

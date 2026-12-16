@@ -14,8 +14,8 @@ start = time.monotonic()
 
 def mark(stage):
     if stage == "application_ready":
-        control = Path("/snapshot-control/serving-events.jsonl")
-        with control.open("a") as stream:
+        control = Path(os.environ.get("SNAPSHOT_CONTROL_DIR", "/snapshot-control"))
+        with (control / "serving-events.jsonl").open("a") as stream:
             stream.write(json.dumps(dict(stage=stage, wall_ns=time.time_ns())) + "\n")
     print(
         "COLD_BENCH "

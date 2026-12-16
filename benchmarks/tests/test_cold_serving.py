@@ -47,9 +47,14 @@ def test_sync_server_closes_cold_listener_before_return(tmp_path, framework, col
         def __init__(self, address, handler):
             self.handler = handler
             self.closed = False
+            self.connections = 0
             servers.append(self)
 
         def handle_request(self):
+            self.connections += 1
+            assert self.connections <= (2 if cold else 1)
+            if cold and self.connections == 1:
+                return  # A connection closed before sending a request.
             request = self.handler.__new__(self.handler)
             request.path = "/generate"
             body = json.dumps(dict(prompt="capital?")).encode()
@@ -85,6 +90,7 @@ def test_sync_server_closes_cold_listener_before_return(tmp_path, framework, col
     serve(object(), "warmup", cold=cold)
     assert events == ["application_ready", 200]
     assert servers[0].closed == cold
+    assert servers[0].connections == (2 if cold else 1)
     assert bool(list(tmp_path.glob("*-restore-ready"))) == (not cold)
 
 
