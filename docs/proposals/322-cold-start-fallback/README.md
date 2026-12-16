@@ -126,8 +126,8 @@ sequenceDiagram
     A->>A: the restore has failed
     A->>A: policy is cold-start + the container can cold start
     A->>A: 1. record the cold start on the Pod
-    A->>A: 2. publish Restored=False + fallback sentence
-    A->>F: 3. write the cold-start trigger
+    A->>F: 2. write the cold-start trigger
+    A->>A: 3. publish Restored=False + fallback sentence
     P->>F: 4. sees the trigger, removes it
     P->>P: 5. exec the command from the Pod spec
     Note over P: the Pod spec's command is now PID 1
@@ -220,7 +220,7 @@ when the restore of destination D has failed:
 
 The agent does not start the cold start of a destination at once. It holds the
 destination until every destination of the Pod has a result, because the Pod
-has one condition. It then does four steps, in this order:
+has one condition. It then does these steps, in this order:
 
 1. **Record the cold start on the Pod.** The agent writes the annotation
    `nvidia.com/restore-cold-start-status`. It has one entry for each held
@@ -228,18 +228,9 @@ has one condition. It then does four steps, in this order:
    and the UID of the Pod. This record is what the agent finds again after a
    restart (see [If the agent restarts midway](#if-the-agent-restarts-midway)).
    The record comes first, so no trigger exists that the record does not name.
-2. **Publish the terminal condition.** It sets `nvidia.com/Restored` to
-   `False`. This is not a new status, and it is terminal. The reason is the
-   one that the outcome of the whole Pod has: `RestoreFailed`,
-   `RestoreIncompatible`, or `RestorePartiallySucceeded` when some destinations
-   restored (see [Several destination containers](#several-destination-containers)).
-   The message ends with `Falling back to the container command.` A Pod with
-   several destinations has a sentence that names the ones that cold start:
-   `Falling back to the container command for <names>.` The write is a
-   server-side apply on the status subresource, so conditions owned by the
-   kubelet are untouched. It is tied to the UID of the Pod, so a Pod that was
-   replaced does not get the result of the old one.
-3. **Write the triggers.** For each held destination, the agent writes
+   If the agent cannot write the record, it writes no trigger. It ends every
+   held destination as it does without cold start.
+2. **Write the triggers.** For each held destination, the agent writes
    `cold-start` into the destination container's control directory and emits
    the "cold start requested" event. It writes once, as the agent does for
    `restore-complete` and `restore-failed`. The agent writes the file through
@@ -247,24 +238,34 @@ has one condition. It then does four steps, in this order:
    volume. The agent has no second way to write it by the path of that volume on
    the node. That path is for a container with no process, and then no proxy
    exists to read the file.
-4. **End a destination whose trigger could not be written.** The agent emits
+3. **End a destination whose trigger could not be written.** The agent emits
    the "cold start not possible" event for it and goes on with the others. When
    it has tried every write, it ends the restore of each such destination as it
    does without cold start (`restore-failed`, then the kill) and sets its entry
-   in the record to `ended`. The final condition then ends with `Fallback could
-   not be prepared for <name>: <cause>.` There is one `<name>: <cause>` pair for
-   each such destination, separated by `;`. With one destination, it is
-   `Fallback could not be prepared: <cause>.` The fallback sentence names only
-   the destinations that have a trigger, so the final condition does not promise
-   a cold start that does not happen.
+   in the record to `ended`. A destination whose trigger is written is never
+   ended by a later failure: its command may already run.
+4. **Publish the terminal condition.** It sets `nvidia.com/Restored` to
+   `False`. This is not a new status, and it is terminal. The reason is the
+   one that the outcome of the whole Pod has: `RestoreFailed`,
+   `RestoreIncompatible`, or `RestorePartiallySucceeded` when some destinations
+   restored (see [Several destination containers](#several-destination-containers)).
+   The message ends with `Falling back to the container command.` A Pod with
+   several destinations has a sentence that names the ones that cold start:
+   `Falling back to the container command for <names>.` If a trigger write
+   failed, the message also ends with `Fallback could not be prepared for
+   <name>: <cause>.` There is one `<name>: <cause>` pair for each such
+   destination, separated by `;`. With one destination, it is `Fallback could
+   not be prepared: <cause>.` The fallback sentence names only the destinations
+   that have a trigger, so the condition does not promise a cold start that does
+   not happen. The write is a server-side apply on the status subresource, so
+   conditions owned by the kubelet are untouched. The agent writes the condition
+   once, after the triggers.
 
-If step 1 or step 2 fails, the agent has written no trigger. It then ends every
-held destination as it does without cold start, and sets their entries to
-`ended`. A destination whose trigger is written is never ended by a later
-failure: its command may already run.
-
-The record comes before the condition because it is the record of what is owed.
-The condition is text for people. No code reads it to decide what to do.
+The record is the guard, not the condition. If the agent restarts after step 2
+and before step 4, the Pod has no terminal condition yet. The agent reads the
+record, does not restore into the container, and writes the condition from the
+record (see [If the agent restarts midway](#if-the-agent-restarts-midway)). The
+condition is text for people. No code reads it to decide what to do.
 
 **What changes without a cold start.** Without a cold start, the agent writes `restore-failed`, kills PID 1
 (the proxy), and then publishes the condition. The proxy also exits 112 on its
@@ -366,8 +367,8 @@ all of them:
   that names them.
 - The agent holds back the kill and `restore-failed` for a destination that can
   cold start until all destinations are done. It then records the cold start,
-  publishes the condition, and writes the triggers. The wait is needed because
-  the condition is one record for the Pod, and it comes before the triggers.
+  writes the triggers, and publishes the condition. The wait is needed because
+  the condition is one record for the whole Pod.
 - Each destination has its own trigger and its own proxy.
 
 The agent does not check that a restored destination and a cold-started one
@@ -390,6 +391,18 @@ Each entry of the record has a state:
 | `held` | The agent chose a cold start. The trigger may not be written yet. |
 | `started` | The agent checked, after a restart, that the container takes or runs the cold start, or is gone. |
 | `ended` | The cold start did not happen. The destination ended as it does without cold start. |
+
+The record also covers a Pod that has no terminal condition yet. The agent can
+restart after it wrote the triggers and before it wrote the condition. The Pod
+then still looks as if its restore runs. A Pod that is not terminal and has an
+entry that is not `ended` is not restored again, because its container may run
+its own command. The agent checks its destinations as below, and then writes
+the condition from the record. The record has no result for each destination.
+The reason is therefore `RestoreFailed`, or `RestoreIncompatible` when the node
+refused every recorded destination. The message says that the agent restarted
+before it wrote the result, and names the destinations that cold start. A Pod
+that restored some destinations gets the reason `RestoreFailed`, not
+`RestorePartiallySucceeded`. A rare restart can give this coarser verdict.
 
 After a restart, the agent checks each destination in the state `held`. It looks
 at the container that it held, found by the container ID in the entry, and not
@@ -417,8 +430,8 @@ in this order:
 6. **The agent cannot tell.** It cannot read the container state or the
    trigger. The entry stays `held`, and the agent checks again on its next look.
 
-The agent does not change the condition after a restart. The condition keeps
-the fallback sentence for a destination that case 5 ended. The event and the
+The agent does not change a condition that it already wrote. The condition
+keeps the fallback sentence for a destination that case 5 ended. The event and the
 record show what happened to it. The sentence is the decision that was
 published, not a promise that the command runs (see
 [What the reason of the condition tells the reader](#what-the-reason-of-the-condition-tells-the-reader)).
@@ -452,13 +465,14 @@ source of every gap in the table.
 | # | Reader | Where in the flow | Reads | All cold start | Partial | Gap |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | Agent, terminal Pod handler (`handleTerminalRestorePod`) | A terminal Pod reaches the agent again, for example after an agent restart. It runs before any restore worker. | The record, then the condition. | Checks each `held` entry (see [If the agent restarts midway](#if-the-agent-restarts-midway)). Then reports the outcome in an event with the message of the condition, and removes the finalizer. | The same, with the event for a partial outcome. | None. It reads the record, not the reason. |
-| 2 | Agent, retries (`nvidia.com/restore-retry-limit`) | Inside the restore worker, before the result of a destination is final. | The retry limit and the attempts used. | A destination is held for a cold start only after its attempts are used up. | The same. | None |
-| 3 | Agent, restore in progress (`restoreInProgress`, `recoverCompletedRestore`) | While the restore runs, before the condition is terminal. | Only the reason `RestoreInProgress`. | Not reached. The condition is terminal before any trigger is written. | Not reached, for the same reason. | None |
-| 4 | Agent, skip request (`nvidia.com/skip-compat-check`) | In the dispatch of a Pod, before the terminal handler. It is the only way to open a terminal restore again. | The reason `RestoreIncompatible`. | The node refused every destination, so the reason is `RestoreIncompatible`. A Pod that cold started has the same reason, so a skip request would open a restore on a container that runs its own command. | The reason is `RestorePartiallySucceeded`. The reader does not act. | **Yes, for all cold start.** The reason says "refused", and does not say that nothing runs. See [Gaps](#gaps-in-how-the-condition-is-read). |
-| 5 | Agent, group restore (`nvidia.com/restore-from-group`) | The group path, instead of the restore worker. | `Restored` and `GroupRestoreFailed`. | Not reached. A group member never cold starts. | Not reached, for the same reason. | None. Group restore is a [non-goal](#non-goals). |
-| 6 | Operator, `PodGroupRestore` status | After the members are terminal. | The reason of `Restored` for each member. | The same as without cold start, because a group member never cold starts. | The same. | None |
-| 7 | Operator, Pod cache | Always. | The `Restored` condition. | The same. | The same. | None |
-| 8 | Users, the CLI, and tools that wait for `Restored` | After the Pod is terminal. | The status and the reason. | `Restored=False` with `RestoreFailed` or `RestoreIncompatible` means that the container ended. With a cold start, the container runs its own command. | `RestorePartiallySucceeded` means that some containers ended. With a cold start, they run their own command. | **Yes, for both.** The reason does not tell the two cases apart. See [Gaps](#gaps-in-how-the-condition-is-read). |
+| 2 | Agent, Pod with a cold start record and no terminal condition (`finishColdStartedPod`) | The same dispatch, after the terminal check. It is reached only after an agent restart, because the agent keeps a finished result in memory until it writes it. | The record. Not the condition. | Checks each `held` entry, never restores into the container, and writes the condition from the record. The reason is `RestoreFailed`, or `RestoreIncompatible` when the node refused every recorded destination. | The same. The reason is `RestoreFailed`, because the record has no result for a destination that restored. | **Yes, for partial.** The verdict is coarser than the one the agent lost. The message says that the agent restarted. |
+| 3 | Agent, retries (`nvidia.com/restore-retry-limit`) | Inside the restore worker, before the result of a destination is final. | The retry limit and the attempts used. | A destination is held for a cold start only after its attempts are used up. | The same. | None |
+| 4 | Agent, restore in progress (`restoreInProgress`, `recoverCompletedRestore`) | While the restore runs, before the condition is terminal. | Only the reason `RestoreInProgress`. | Not reached. A cold start starts only when no destination is pending. | Not reached, for the same reason. | None |
+| 5 | Agent, skip request (`nvidia.com/skip-compat-check`) | In the dispatch of a Pod, before the terminal handler. It is the only way to open a terminal restore again. | The reason `RestoreIncompatible`. | The node refused every destination, so the reason is `RestoreIncompatible`. A Pod that cold started has the same reason, so a skip request would open a restore on a container that runs its own command. | The reason is `RestorePartiallySucceeded`. The reader does not act. | **Yes, for all cold start.** The reason says "refused", and does not say that nothing runs. See [Gaps](#gaps-in-how-the-condition-is-read). |
+| 6 | Agent, group restore (`nvidia.com/restore-from-group`) | The group path, instead of the restore worker. | `Restored` and `GroupRestoreFailed`. | Not reached. A group member never cold starts. | Not reached, for the same reason. | None. Group restore is a [non-goal](#non-goals). |
+| 7 | Operator, `PodGroupRestore` status | After the members are terminal. | The reason of `Restored` for each member. | The same as without cold start, because a group member never cold starts. | The same. | None |
+| 8 | Operator, Pod cache | Always. | The `Restored` condition. | The same. | The same. | None |
+| 9 | Users, the CLI, and tools that wait for `Restored` | After the Pod is terminal. | The status and the reason. | `Restored=False` with `RestoreFailed` or `RestoreIncompatible` means that the container ended. With a cold start, the container runs its own command. | `RestorePartiallySucceeded` means that some containers ended. With a cold start, they run their own command. | **Yes, for both.** The reason does not tell the two cases apart. See [Gaps](#gaps-in-how-the-condition-is-read). |
 
 #### What the reason of the condition tells the reader
 
@@ -478,7 +492,7 @@ has several destinations. A Pod with one destination has the sentence without a
 name.
 
 The fallback sentence is the decision that the agent published. It does not say
-that the command runs. The agent publishes it before it writes the trigger. A
+that the command runs. The agent publishes it after it writes the trigger, and the proxy runs the command later. A
 failure after that is not written into the sentence: the proxy that cannot run
 the command exits (see `docs/reference/restore-pod-contract.md`), and an agent
 restart that ends a destination (case 5 of
@@ -490,7 +504,7 @@ Each gap comes from the same fact: `Restored=False` while a container runs its
 own command. The reason does not cause it, so a different reason for a mixed Pod
 would not close any of them.
 
-- **Skip request on a refused Pod (row 4).** A Pod that cold started must not
+- **Skip request on a refused Pod (row 5).** A Pod that cold started must not
   open its restore again, because the container is not the container that the
   restore expects.
   - *How we solve it:* the agent reads the record, not the reason or the
@@ -498,7 +512,7 @@ would not close any of them.
     destination whose entry is not `ended`, and emits the event
     `RestoreSkipRequestIgnored`. A test covers this. To restore again, the user
     creates a new restore Pod.
-- **Readers outside the agent (row 8).** `Restored=False` does not mean that
+- **Readers outside the agent (row 9).** `Restored=False` does not mean that
   the container is down.
   - *How we solve it:* the restore Pod contract and the CLI reference say so.
     They give the fallback sentence as the way to tell the two cases apart.
@@ -585,16 +599,21 @@ Tracking: #322 (design), #689 (implementation), #244 (feature).
   `restore-complete` and `restore-failed`; no `--`, or no command after it,
   exits 113; a command whose own arguments start with `--` is passed on whole; program not found exits 127; `exec` failure exits 126; and without a
   trigger it behaves as today.
-- Starting a cold start: the record is written before the condition, and the
-  condition before the trigger; the trigger is written once; a trigger write
-  failure ends the restore as today, with the "could not be prepared" message;
-  and a failure to write the record or the condition ends every held
-  destination as today, with no trigger written.
+- Starting a cold start: the record is written before the trigger, and the
+  condition after it; the condition is written once; the trigger is written
+  once; a trigger write failure ends the restore as today, with the "could not
+  be prepared" message; a failure to write the record ends every held
+  destination as today, with no trigger written; and a failure to write the
+  condition keeps the triggers, ends nothing, and writes the condition again.
 - Restart recovery, one case for each of the six cases of
   [If the agent restarts midway](#if-the-agent-restarts-midway): the container
   that the entry names is checked, not the container that runs now; a destination
   that the node refused is not killed; a container whose PID 1 is not the proxy
-  is never killed; and the condition is not changed.
+  is never killed; and a condition that was written is not changed.
+- A Pod that has a record and no terminal condition is not restored again. The
+  agent writes the condition from the record: the reason `RestoreFailed`, or
+  `RestoreIncompatible` when every recorded destination was refused, and a
+  message that names the destinations that cold start.
 - The gate: each of the two conditions false on its own gives today's result.
 - A refused Pod that cold started ignores a later `nvidia.com/skip-compat-check`,
   and its container is not touched. The agent emits `RestoreSkipRequestIgnored`
