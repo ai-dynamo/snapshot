@@ -138,6 +138,30 @@ def test_snapshot_operator_hook_uses_configured_input(monkeypatch) -> None:
     assert k8s.snapshot_operator_test_hook_enabled("snapshot-e2e", "snapshot")
 
 
+def test_exec_command_runs_the_requested_shell(monkeypatch) -> None:
+    commands = []
+
+    def stream(_, pod, namespace, *, command, **__):
+        commands.append(command)
+        return ""
+
+    monkeypatch.setattr(k8s, "stream", stream)
+    monkeypatch.setattr(
+        k8s.client, "CoreV1Api", lambda: SimpleNamespace(connect_get_namespaced_pod_exec=None)
+    )
+
+    k8s.exec_command("snapshot-e2e", "pod", "true")
+    k8s.exec_command("snapshot-e2e", "pod", "true", shell=("sh", "-c"))
+    with pytest.raises(AssertionError):
+        k8s.exec_payload("snapshot-e2e", "pod", "true", shell=("sh", "-c"))
+
+    assert commands == [
+        ["/bin/bash", "-lc", "true"],
+        ["sh", "-c", "true"],
+        ["sh", "-c", f"echo {k8s.PAYLOAD_MARKER}; true"],
+    ]
+
+
 def test_file_present_executes_in_requested_container(monkeypatch) -> None:
     calls = []
 
