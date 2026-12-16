@@ -91,7 +91,7 @@ func TestNewSourceJob(t *testing.T) {
 	if main.ReadinessProbe == nil || main.ReadinessProbe.Exec == nil {
 		t.Fatalf("expected ready-file readiness probe, got %#v", main.ReadinessProbe)
 	}
-	expectedProbe := []string{"cat", podcontract.SnapshotControlMountPath + "/" + podcontract.ReadyForSnapshotFile}
+	expectedProbe := []string{"test", "-e", "/tmp/snapshot-status/ready-for-snapshot", "-o", "-e", "/snapshot-control/ready-for-snapshot"}
 	if strings.Join(main.ReadinessProbe.Exec.Command, " ") != strings.Join(expectedProbe, " ") {
 		t.Fatalf("expected readiness probe %#v, got %#v", expectedProbe, main.ReadinessProbe.Exec.Command)
 	}

@@ -439,7 +439,9 @@ def test_control_file_names_match_the_guide_program(spec: frameworks.FrameworkSp
         sentinels.append(error_file)
     for path in sentinels:
         name = path.rsplit("/", 1)[-1]
-        assert f'"{name}"' in program, f"{spec.name}/app.py does not write {name!r}"
+        assert f'"{path}"' in program or f'"{name}"' in program, (
+            f"{spec.name}/app.py does not write {name!r}"
+        )
 
 
 @pytest.mark.workload
