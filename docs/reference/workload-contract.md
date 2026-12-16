@@ -205,18 +205,12 @@ A workload that uses them:
 - **MUST** put the `postRestore` file in the container's own filesystem, such
   as under `/tmp`, or delete it after it reads it, and **MUST NOT** create it
   before the restore. Snapshot takes an existing file as the notification, so
-  the application is never notified. A container that starts again gets a new
-  filesystem with no file, and the checkpoint leaves the file out of the
-  snapshot. A snapshot taken by an earlier release can still hold the file,
-  when its source was itself restored and notified. Take such a snapshot again.
-  A file on a volume, such as an `emptyDir`, stays there after the
-  restore, and also when the container ends before the workload deletes it. A
-  container that starts again and finds the file is not restored again. With
-  the restore proxy, it exits with code 112. Without the proxy, it keeps its
-  own command. See
-  [Restoring Again](restore-pod-contract.md#restoring-again). When several
-  destination containers of a restore Pod keep the file on a shared volume,
-  give each its own path, for example with `subPath`.
+  the application is never notified. A container that starts again with the
+  file is not restored again. A snapshot taken by an earlier release can hold
+  the file when its source was itself restored and notified; take it again.
+  When several destination containers of a restore Pod keep the file on a
+  shared volume, give each its own path, for example with `subPath`. See
+  [Restoring Again](restore-pod-contract.md#restoring-again).
 - **MUST** answer HTTP on all of the container's addresses, not only the source
   Pod's IP: requests go to the Pod IP, which changes on restore. A NetworkPolicy
   must let the node agent reach the port.
