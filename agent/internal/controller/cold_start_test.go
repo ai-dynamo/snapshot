@@ -760,6 +760,21 @@ func TestPassMarksAReleasedDestinationAsEnded(t *testing.T) {
 	assert.Equal(t, types.ColdStartEnded, status["b"].State, "b ended the old way, so it is not a cold start")
 }
 
+func TestPassKeepsADestinationHeldWhenItsCleanupFails(t *testing.T) {
+	h := newHeldColdStartHarness(t)
+	h.failPIDs[1] = errors.New("gone")
+	h.controller.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error {
+		return errors.New("operation not permitted")
+	}
+
+	h.record(h.held("a", 1))
+
+	status, err := h.controller.coldStartStatus.Load(h.pod)
+	require.NoError(t, err)
+	assert.Equal(t, types.ColdStartHeld, status["a"].State, "the proxy may still wait, so the record must not say ended")
+	assert.Contains(t, h.condition(t).Message, "Fallback could not be prepared", "the user still sees that the fallback failed")
+}
+
 func TestPassDoesNotWriteATriggerAgainInALaterPass(t *testing.T) {
 	h := newHeldColdStartHarness(t)
 	require.False(t, h.record(h.held("main", 77)))

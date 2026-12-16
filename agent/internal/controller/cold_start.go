@@ -312,7 +312,9 @@ func (w *NodeController) requestColdStarts(ctx context.Context, pod *corev1.Pod,
 	return failures
 }
 
-// releaseColdStarts ends the old way each held destination that has a cause.
+// releaseColdStarts ends the old way each held destination that has a cause. A
+// destination whose cleanup failed stays held in the record, so that the check
+// after an agent restart ends it.
 func (w *NodeController) releaseColdStarts(ctx context.Context, pod *corev1.Pod, results []restoreResult, causes map[string]string) {
 	var released []string
 	for i, result := range results {
@@ -320,11 +322,13 @@ func (w *NodeController) releaseColdStarts(ctx context.Context, pod *corev1.Pod,
 		if !result.coldStart.held() || !failed {
 			continue
 		}
-		w.endHeldRestore(ctx, pod, result.destination, result.coldStart)
+		ended := w.endHeldRestore(ctx, pod, result.destination, result.coldStart)
 		result.coldStart = coldStartTask{failure: cause}
 		results[i] = result
 		w.finishedRestoreDestinations.Store(restoreContainerKey(pod.UID, result.destination), result)
-		released = append(released, result.destination)
+		if ended {
+			released = append(released, result.destination)
+		}
 	}
 	if len(released) == 0 {
 		return
@@ -337,14 +341,18 @@ func (w *NodeController) releaseColdStarts(ctx context.Context, pod *corev1.Pod,
 
 // endHeldRestore ends the restore of a held destination the old way: restore-failed,
 // then the kill. It does nothing for a refused destination, which keeps running.
-func (w *NodeController) endHeldRestore(ctx context.Context, pod *corev1.Pod, destination string, task coldStartTask) {
+// It returns false when the cleanup failed. The proxy may still wait then, so the
+// caller keeps the destination held in the record.
+func (w *NodeController) endHeldRestore(ctx context.Context, pod *corev1.Pod, destination string, task coldStartTask) bool {
 	if task.refused {
-		return
+		return true
 	}
 	op := w.newRestoreOperation(pod, &restorePlan{artifact: &restoreArtifact{}}, destination, task.containerID, time.Now())
 	if err := op.failRestore(ctx, task.restoreErr); err != task.restoreErr {
-		op.log.Error(err, "Failed to end the restore after its cold start could not start")
+		op.log.Error(err, "Failed to end the restore after its cold start could not start; the destination stays held")
+		return false
 	}
+	return true
 }
 
 // coldStartAfterRefusal cold starts the destinations of a refused Pod, if it asked.
