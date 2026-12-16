@@ -67,7 +67,7 @@ for process in Path(sys.argv[1]).glob("[0-9]*"):
         continue
     if not args or args[0].rsplit(b"/", 1)[-1] not in {b"python", b"python3"}:
         continue
-    if b"/snapshot-app/app.py" not in args[1:3]:
+    if sys.argv[3].encode() not in args[1:3]:
         continue
     current = {}
     for name in ("libcuinterpose.so", "libcuinterpose_core.so"):
@@ -77,12 +77,20 @@ for process in Path(sys.argv[1]).glob("[0-9]*"):
         raise RuntimeError("guide processes have different libraries")
     libraries = current
 if libraries is None:
-    raise RuntimeError("no running /snapshot-app/app.py guide process")
+    raise RuntimeError(f"no running {sys.argv[3]} guide process")
 print(json.dumps(libraries))
 '''
 
 
-def cuinterpose_library_hashes(config: k8s.E2EConfig, pod: client.V1Pod) -> dict[str, str]:
+def guide_process(source: client.V1Pod) -> str:
+    """The argument that names the guide's process: its program, or the module
+    a stock server runs. It ends the source's command."""
+    return next(c for c in source.spec.containers if c.name == CONTAINER).command[-1]
+
+
+def cuinterpose_library_hashes(
+    config: k8s.E2EConfig, pod: client.V1Pod, program: str
+) -> dict[str, str]:
     """Require both delivered libraries to remain readable by the guide process."""
     container_id = next(
         status.container_id for status in pod.status.container_statuses
@@ -96,7 +104,8 @@ def cuinterpose_library_hashes(config: k8s.E2EConfig, pod: client.V1Pod) -> dict
     output = k8s.exec_payload(
         config.namespace, agent,
         f"timeout 30s nsenter -t 1 -m -r -w -- /usr/bin/python3 -c "
-        f"{shlex.quote(CUINTERPOSE_LIBRARY_PROBE)} /proc {shlex.quote(runtime_id)}",
+        f"{shlex.quote(CUINTERPOSE_LIBRARY_PROBE)} /proc {shlex.quote(runtime_id)} "
+        f"{shlex.quote(program)}",
     )
     try:
         return json.loads(output)
@@ -186,6 +195,14 @@ def app_configmap(
         "metadata": {"name": spec.app_configmap_name, "namespace": config.namespace},
         "data": {"app.py": spec.app_py.read_text(encoding="utf-8")},
     }
+
+
+def podsnapshot_containers(spec: FrameworkSpec) -> list[dict[str, Any]] | None:
+    """The per-container settings, such as lifecycle hooks, of the guide's
+    PodSnapshot, or None when the guide has no PodSnapshot manifest."""
+    if not spec.podsnapshot_manifest.is_file():
+        return None
+    return load_manifest(spec.podsnapshot_manifest)["spec"].get("containers")
 
 
 def model_cache_pvc(
