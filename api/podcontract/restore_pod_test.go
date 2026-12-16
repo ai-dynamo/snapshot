@@ -490,3 +490,35 @@ func removeRestoreEnv(env []corev1.EnvVar, name string) []corev1.EnvVar {
 	}
 	return result
 }
+
+func TestIsControlEnvironment(t *testing.T) {
+	tests := []struct {
+		name    string
+		envName string
+		want    bool
+	}{
+		{name: "control directory", envName: SnapshotControlDirEnv, want: true},
+		{name: "legacy control directory", envName: "DYN_SNAPSHOT_CONTROL_DIR", want: true},
+		{name: "workload variable", envName: "HF_HUB_OFFLINE"},
+		{name: "empty name", envName: ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsControlEnvironment(tc.envName); got != tc.want {
+				t.Errorf("IsControlEnvironment(%q) = %t, want %t", tc.envName, got, tc.want)
+			}
+		})
+	}
+
+	// Every variable Build sets must be one IsControlEnvironment reports.
+	shaped, err := Build(restorePodFixture(), restoreRequest(), Options{})
+	if err != nil {
+		t.Fatalf("Build() failed: %v", err)
+	}
+	for _, env := range shaped.Spec.Containers[0].Env {
+		if !IsControlEnvironment(env.Name) {
+			t.Errorf("Build set %s, which IsControlEnvironment does not report", env.Name)
+		}
+	}
+}

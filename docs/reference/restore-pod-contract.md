@@ -195,6 +195,80 @@ and its proxy exits with code 112. With `restartPolicy: Always` or `OnFailure`,
 as in a Deployment, the container then ends in `CrashLoopBackOff` once the
 restored workload exits. Delete the Pod to restore again.
 
+## Restore Keys
+
+To find the Pod templates that can restore from the same `PodSnapshot`, call
+`compat.RestoreKey` for each template and for the target it will run on:
+
+```go
+key, err := compat.RestoreKey(&template.Spec, container, compat.Target{
+    CPUArch:       "amd64",
+    KernelVersion: kernelVersion,
+    CPUFeatures:   cpuFlags,
+    GPU:           compat.GPUInfo{DriverVersion: driverVersion, Devices: gpus},
+})
+```
+
+Two templates with the same key give two promises:
+
+- A snapshot of one template passes, for the other, the compatibility checks on
+  the CPU architecture, instruction sets, kernel, pinned image digest, CPU and
+  memory limits, mount paths, GPU model and count, and driver.
+- The two templates run the same workload. The key also reads the container's
+  command, arguments, working directory, environment as written, resources,
+  resource claims, AppArmor profile, and SELinux options.
+
+The key does not read metadata, other containers, probes, scheduling, the
+volume sources behind mounts, security context fields other than AppArmor and
+SELinux (such as `runAsUser` and `capabilities`), or the changes that
+`podcontract.Build` makes. Compare keys of the same kind of
+object, for example two templates. The API server sets defaults on a Pod that
+it does not set on a template, such as requests from limits.
+
+Set `CPUArch` as Go spells it, for example `amd64`. This field is required.
+Set `CPUFeatures` to the flags in `/proc/cpuinfo`, for example `avx2`. Node
+labels do not give these flags, and Node Feature Discovery labels, such as
+`AVX512F`, are not accepted. Read `/proc/cpuinfo` on the node, for example from
+a DaemonSet, or use `status.source.node.cpuFeatures` from a
+`PodSnapshotContent` captured on the same node pool.
+
+Set `GPU` to the GPUs allocated to the container, not to all GPUs on the node.
+The number of devices is the container's allocation, for example
+`nvidia.com/gpu: 1` or its DRA claim, not `nvidia.com/gpu.count`. Set each
+`ProductName` from the `nvidia.com/gpu.product` label. Either spelling works:
+`NVIDIA-L4` from the label and `NVIDIA L4` from the agent give the same key.
+
+An empty field groups targets that differ in it, and the agent then refuses the
+restores that do not match.
+
+`RestoreKey` returns an error when no snapshot can restore into the template on
+the target: a kernel or driver below the
+[baseline](../get-started/prerequisites.md#baseline-prerequisites), a Pod
+with `hostUsers: false`, or a control variable that `podcontract.Build`
+refuses.
+
+The key cannot see these values, so the node agent still runs the checks at
+restore. See [Runtime Compatibility](workload-contract.md#runtime-compatibility).
+
+- The image digest when the image reference is a tag.
+- Mounts that the snapshot recorded outside the template.
+- A `Target` field that you leave empty.
+- MIG slices, and process security labels that the snapshot did not record.
+- Environment values that resolve outside the template. The key reads these
+  sources by reference only:
+  - ConfigMap and Secret contents, from `valueFrom` and `envFrom`.
+  - File contents, from `fileKeyRef`.
+  - Metadata and status fields, and `spec.nodeName`, from `fieldRef`.
+
+  The agent does not compare these values, because the restored process keeps
+  the environment of the source. The key reads the value of
+  `spec.serviceAccountName` and of the container resource that a
+  `resourceFieldRef` selects.
+
+Each key starts with a version, such as `v1-`. Keys with the same version can
+be compared. A Snapshot release that changes the key of a template changes the
+version.
+
 ## Cold start
 
 The agent can ask the proxy to give up on the restore and run the container's
