@@ -13,6 +13,9 @@ This page lists every page in the Snapshot documentation, grouped by section.
 - [Core Concepts](overview/core-concepts.md) - Checkpoint and restore, resources, the workload contract, the snapshot store, and multi-GPU.
 - [Architecture](overview/architecture-overview.md) - The components, the Kubernetes resources that drive them, and how a checkpoint and a restore proceed.
 - [Performance](overview/performance.md) - Cold start and restore times for vLLM, SGLang, and TensorRT-LLM on one to eight B200 GPUs.
+- [Serving Performance With io_uring Restrictions and
+  Restore](../benchmarks/io-uring/REPORT.md) - Warmed serving throughput and
+  latency on H100 GPUs.
 - [Limitations and Known Issues](overview/limitations.md) - Current limitations and what is on the roadmap.
 - [Roadmap](roadmap.md) - Where Snapshot is heading, one quarter at a time.
 
@@ -26,6 +29,7 @@ This page lists every page in the Snapshot documentation, grouped by section.
 
 - [Using Snapshot](using-snapshot/README.md) - The checkpoint and restore flow, with a recipe for each inference framework.
 - [Prepare a vLLM Workload](using-snapshot/supported-frameworks/vllm.md) - Make a vLLM workload snapshot-ready.
+- [Prepare a vLLM Workload with ModelExpress](using-snapshot/supported-frameworks/vllm-modelexpress.md) - Make a vLLM workload snapshot-ready without its weights in the snapshot.
 - [Prepare an SGLang Workload](using-snapshot/supported-frameworks/sglang.md) - Make an SGLang workload snapshot-ready.
 - [Prepare a TensorRT-LLM Workload](using-snapshot/supported-frameworks/tensorrt-llm.md) - Make a TensorRT-LLM workload snapshot-ready.
 - [Prepare a Triton Inference Server Workload](using-snapshot/supported-frameworks/triton.md) - Make a Triton Inference Server workload snapshot-ready from its stock image.
@@ -35,8 +39,10 @@ This page lists every page in the Snapshot documentation, grouped by section.
 
 ## Operate
 
+- [Deploy Model Revisions With Argo CD](operate/argocd.md) - Checkpoint each revision once and restore its replicas.
 - [Configure Storage](operate/configure-storage.md) - The shared snapshot volume and how to configure it.
 - [Tune Storage](operate/tune-storage/README.md) - Storage option tuning and examples.
+- [Share Snapshots Across Namespaces and Clusters](operate/share-snapshots.md) - Restore a snapshot in a namespace or a cluster that did not take it, with a `SharedSnapshot`.
 - [Upgrade Snapshot and the CRDs](operate/upgrade.md) - Upgrade with `helm upgrade`; the operator updates the CRDs.
 - [Check the CUDA User-Mode Driver](operate/cuda-driver.md) - Find the `libcuda.so` each process loads, and select a newer one.
 

@@ -34,7 +34,7 @@ func checkpointSpec(ids ...string) *snapshotv1alpha1.PodGroupSnapshotSpec {
 	for _, id := range ids {
 		spec.Members = append(spec.Members, snapshotv1alpha1.PodGroupSnapshotMember{
 			ID: id,
-			Source: snapshotv1alpha1.PodSnapshotSource{PodRef: snapshotv1alpha1.PodReference{
+			Source: snapshotv1alpha1.PodSnapshotSource{PodRef: &snapshotv1alpha1.PodReference{
 				Name: "pod-" + id, UID: types.UID("pod-uid-" + id), Containers: []string{"main"},
 			}},
 		})

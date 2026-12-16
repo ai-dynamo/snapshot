@@ -10,6 +10,11 @@ See the [benchmark guide](../docs/development/benchmarks-guide.md) for setup and
 commands, and [Performance Benchmarks](../docs/overview/performance.md) for
 published results.
 
+See [Serving Performance With io_uring Restrictions and
+Restore](io-uring/REPORT.md) for warmed serving throughput and latency.
+[io_uring Benchmark Analysis](io-uring/README.md) contains the supporting data
+and reproduction instructions.
+
 ## Requirements
 
 - `uv`
@@ -21,21 +26,27 @@ published results.
 
 ## Layout
 
-The runner uses the engine guide workloads and the `snapshot_e2e.k8s` and
+The runner uses the engine guide workloads, or for SGLang their copy in
+`workloads/sglang/`, and the `snapshot_e2e.k8s` and
 `snapshot_e2e.lifecycle` helpers. Benchmarks need large engine images and take minutes
 per model, so they run manually, outside the e2e CI suite.
 
 - `snapshot_benchmarks/schema.py` — the `RunResult` data model written to disk
 - `snapshot_benchmarks/run.py` — runs one model and engine configuration
 - `snapshot_benchmarks/engines/` — vLLM, SGLang and TRT-LLM adapters that load
-  the corresponding guide deployment templates
+  the corresponding guide deployment templates, or for SGLang their copy in
+  `workloads/sglang/`
+- `workloads/sglang/` — the SGLang `app.py` program and manifests that the
+  benchmarks run, kept apart from the SGLang guide so the guide can change on
+  its own
 - `snapshot_benchmarks/measurement.py` — collects clocks, artifact sizes and inference checks
 - `snapshot_benchmarks/timing.py` — computes restore phases from agent and application clocks
 - `snapshot_benchmarks/analysis/` — classifies startup spans
 - `snapshot_benchmarks/workload.py` — benchmark mounts and fresh caches added
   to those guide pods
 - `instrumentation/` — timers projected alongside the guide application;
-  used with `docs/using-snapshot/<engine>/app.py`
+  used with `docs/using-snapshot/<engine>/app.py`, or for SGLang
+  `workloads/sglang/app.py`
 - `snapshot_benchmarks/logs.py` — parses the node agent's "Restore timing
   summary" log line for sub-second-precision phase timing
 - `snapshot_benchmarks/metadata.py` — collects GPU/driver/storage/placement

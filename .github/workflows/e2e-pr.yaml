@@ -37,7 +37,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      e2e: ${{ steps.filter.outputs.e2e }}
+      e2e: ${{ steps.classify.outputs.e2e }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,36 +52,19 @@ jobs:
         id: filter
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
+          list-files: json
           filters: |
-            e2e:
-              - "agent/**"
-              - "api/**"
-              - "charts/snapshot/**"
-              - "e2e/**"
-              - "operator/**"
-              - "go.work"
-              - "go.work.sum"
-              - "**/go.mod"
-              - "**/go.sum"
-              - "Makefile"
-              - "hack/tools.mk"
-              # A named build context of the agent image, so it changes that image.
-              - "hack/compliance/**"
-              - "hack/k3d-cpu-e2e.sh"
-              - "hack/verify-bundle-glibc.sh"
-              - "hack/ci-build-image.sh"
-              - "hack/ci-prepare-cpu-e2e.sh"
-              - "hack/ci-cache-flags.sh"
-              - "hack/ci-phase.sh"
-              - "hack/ci-phase-summary.sh"
-              - ".github/actions/**"
-              - ".github/workflows/e2e-pr.yaml"
-              - ".github/workflows/e2e-cpu.yaml"
-              - ".github/workflows/e2e-cpu-stores.yaml"
-              - ".github/workflows/e2e.yaml"
-              - ".github/workflows/e2e-frameworks.yaml"
-              # The framework workloads' programs and manifests.
-              - "docs/using-snapshot/**"
+            all:
+              - "**"
+
+      # Skip automatic E2E only when every changed file is prose documentation
+      # or known non-executable repository metadata; unknown file types default
+      # to running E2E.
+      - name: Classify changed files
+        id: classify
+        env:
+          CHANGED_FILES_JSON: ${{ steps.filter.outputs.all_files }}
+        run: python3 hack/e2e-change-filter.py
 
   # The pull_request run of ci.yml checks the same commit, but this run cannot
   # wait on another workflow, and a commit failing lint or govulncheck must not
@@ -400,6 +383,19 @@ jobs:
     permissions:
       contents: read
 
+  cpu_pod_groups:
+    name: CPU pod groups
+    needs: [candidate, operator_test_hooks]
+    uses: ./.github/workflows/e2e-cpu.yaml
+    with:
+      pod_groups: true
+      snapshot_tag: ${{ needs.candidate.outputs.tag }}
+      image_digests: ${{ needs.candidate.outputs.digests }}
+      operator_artifact: pr-e2e-operator-test-hooks
+    permissions:
+      contents: read
+      packages: read
+
   gpu:
     name: GPU
     needs: [check, cpu, cpu_stores, images, agent_bundle, candidate]
@@ -429,7 +425,7 @@ jobs:
   # cancelled or a job it depends on did not succeed.
   pr-e2e:
     name: PR E2E
-    needs: [changes, check, cpu, cpu_stores, images, agent_bundle, operator_test_hooks, candidate, gpu, frameworks]
+    needs: [changes, check, cpu, cpu_stores, cpu_pod_groups, images, agent_bundle, operator_test_hooks, candidate, gpu, frameworks]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -444,7 +440,7 @@ jobs:
           set -euo pipefail
           jq -e --arg e2e "${E2E}" '
             .changes.result == "success" and
-            ([.check, .cpu, .cpu_stores, .images, .agent_bundle, .operator_test_hooks, .candidate, .gpu, .frameworks] | if $e2e == "true"
+            ([.check, .cpu, .cpu_stores, .cpu_pod_groups, .images, .agent_bundle, .operator_test_hooks, .candidate, .gpu, .frameworks] | if $e2e == "true"
                then all(.result == "success")
                else all(.result == "skipped") end)
           ' <<< "${RESULTS}"

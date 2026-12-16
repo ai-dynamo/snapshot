@@ -1,0 +1,78 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: agent content users policy
+release:
+  name: snapshot
+tests:
+  - it: applies to status writes of PodSnapshotContent by the agent service account
+    template: templates/agent-content-users-policy.yaml
+    documentSelector:
+      path: kind
+      value: ValidatingAdmissionPolicy
+    asserts:
+      - equal:
+          path: metadata.name
+          value: snapshot-agent-content-users
+      - equal:
+          path: spec.matchConstraints.resourceRules[0].resources
+          value: ["podsnapshotcontents/status"]
+      - equal:
+          path: spec.matchConditions[0].expression
+          value: request.userInfo.username == "system:serviceaccount:NAMESPACE:snapshot"
+      - equal:
+          path: spec.failurePolicy
+          value: Fail
+
+  - it: follows a custom agent service account name
+    template: templates/agent-content-users-policy.yaml
+    set:
+      serviceAccount.name: node-agent
+    documentSelector:
+      path: kind
+      value: ValidatingAdmissionPolicy
+    asserts:
+      - equal:
+          path: spec.matchConditions[0].expression
+          value: request.userInfo.username == "system:serviceaccount:NAMESPACE:node-agent"
+
+  - it: names the default service account when the chart creates none
+    template: templates/agent-content-users-policy.yaml
+    set:
+      serviceAccount.create: false
+    documentSelector:
+      path: kind
+      value: ValidatingAdmissionPolicy
+    asserts:
+      - equal:
+          path: spec.matchConditions[0].expression
+          value: request.userInfo.username == "system:serviceaccount:NAMESPACE:default"
+
+  - it: refuses an agent service account with the name of the operator's
+    template: templates/agent-content-users-policy.yaml
+    set:
+      serviceAccount.name: snapshot-operator
+    asserts:
+      - failedTemplate:
+          errorMessage: 'serviceAccount.name "snapshot-operator" is reserved for the operator: name a different agent ServiceAccount'
+
+  - it: binds the policy with the Deny action
+    template: templates/agent-content-users-policy.yaml
+    documentSelector:
+      path: kind
+      value: ValidatingAdmissionPolicyBinding
+    asserts:
+      - equal:
+          path: spec.policyName
+          value: snapshot-agent-content-users
+      - equal:
+          path: spec.validationActions
+          value: ["Deny"]
+
+  - it: renders nothing when RBAC is not created
+    template: templates/agent-content-users-policy.yaml
+    set:
+      rbac.create: false
+    asserts:
+      - hasDocuments:
+          count: 0
