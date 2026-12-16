@@ -60,6 +60,9 @@ class Broker {
   const TransferEngine& FilesystemArtifactEngine(const IOEngine* engine = nullptr) const;
   Response Metadata(const Request& request);
   Response FillNodeCache(const Request& request);
+  // Caller holds transaction.mutex(); the transaction owns any created staging.
+  uintmax_t StageNodeCacheFillLocked(const v1::FillNodeCacheRequest& fill, const TransferEngine& engine,
+      Transaction& transaction, const Path& fill_directory);
   TransactionHandle CreateOrGetTransaction(const std::string& transaction_id);
   TransactionHandle FindTransaction(const std::string& transaction_id);
   // Acquires transactions_mutex_ and removes only the matching transaction instance.

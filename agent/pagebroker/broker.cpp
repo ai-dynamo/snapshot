@@ -153,6 +153,15 @@ EnsureNodeCacheDirectory(const Path& directory)
     throw TransferError(Failure::STORAGE_ERROR, "node cache path must be a directory");
 }
 
+bool
+NodeCacheCopyExists(const Path& directory)
+{
+  const auto status = fs::symlink_status(directory.parent_path());
+  if (fs::exists(status) && !fs::is_directory(status))
+    throw TransferError(Failure::STORAGE_ERROR, "node cache artifacts path must be a directory");
+  return fs::exists(fs::symlink_status(directory));
+}
+
 Failure::Code
 NodeCacheFailureCode(const std::exception& error)
 {
@@ -742,45 +751,23 @@ Broker::FillNodeCache(const Request& request)
     throw std::invalid_argument("node cache root is required");
   const auto store_kind = ValidateNodeCacheFill(fill);
 
-  const Path fill_root = node_cache_root_ / kNodeCacheFillDirectory;
-  const Path fill_directory = fill_root / (fill.content_uid() + "." + request.transaction_id());
-  const Path artifacts_root = node_cache_root_ / kArtifactsDirectory;
-  const Path final_directory = artifacts_root / fill.content_uid();
+  const Path fill_directory = node_cache_root_ / kNodeCacheFillDirectory /
+      (fill.content_uid() + "." + request.transaction_id());
+  const Path final_directory = node_cache_root_ / kArtifactsDirectory / fill.content_uid();
   auto transaction = CreateOrGetTransaction(request.transaction_id());
   std::lock_guard lock(transaction->mutex());
   if (transaction->state() != Transaction::State::NEW)
     return Fail(request, Failure::TRANSACTION_CONFLICT, "node cache fill transaction conflicts");
 
   try {
-    const auto artifacts_status = fs::symlink_status(artifacts_root);
-    if (fs::exists(artifacts_status) && !fs::is_directory(artifacts_status))
-      throw TransferError(Failure::STORAGE_ERROR, "node cache artifacts path must be a directory");
-    if (fs::exists(fs::symlink_status(final_directory)))
+    if (NodeCacheCopyExists(final_directory))
       return RejectBeforeOwnership(request, transaction, Failure::TRANSACTION_CONFLICT, "node cache copy already exists");
 
     const auto lifetime = fill.lifetime_seconds() == 0 ? lifetime_ : std::chrono::seconds(fill.lifetime_seconds());
     transaction->PrepareTransfer(nullptr, 0, nullptr, lifetime);
     transaction->set_state(Transaction::State::PREPARING);
-    const auto cancellation = transaction->cancellation();
     const auto& engine = store_kind == StorageBackend::kS3 ? ArtifactEngine() : FilesystemArtifactEngine();
-
-    std::vector<PreparedRestore> publications;
-    const auto size_bytes = PrepareNodeCacheSources(fill, engine, cancellation, publications);
-    if (AvailableBytes(node_cache_root_) < size_bytes)
-      throw TransferError(Failure::INSUFFICIENT_STORAGE, "insufficient node cache disk space");
-
-    cancellation.ThrowIfCancelled();
-    EnsureNodeCacheDirectory(fill_root);
-    transaction->CreateFillDirectory(fill_directory);
-    const Path container_root = fill_directory / kContainersDirectory;
-    fs::create_directory(container_root);
-    for (int i = 0; i < fill.sources_size(); ++i) {
-      cancellation.ThrowIfCancelled();
-      engine.StageRestore(std::move(publications[i]), container_root / fill.sources(i).container_name(), cancellation);
-    }
-    cancellation.ThrowIfCancelled();
-    filesystem_storage::SyncFilesystem(fill_directory);
-    cancellation.ThrowIfCancelled();
+    const auto size_bytes = StageNodeCacheFillLocked(fill, engine, *transaction, fill_directory);
 
     auto response = Reply(request);
     response.mutable_fill_node_cache_complete()->set_size_bytes(size_bytes);
@@ -796,6 +783,33 @@ Broker::FillNodeCache(const Request& request)
     }
     return AbortStaging(request, *transaction, fill_directory, TransferError(code, error.what()));
   }
+}
+
+uintmax_t
+Broker::StageNodeCacheFillLocked(const v1::FillNodeCacheRequest& fill, const TransferEngine& engine,
+    Transaction& transaction, const Path& fill_directory)
+{
+  const auto cancellation = transaction.cancellation();
+
+  std::vector<PreparedRestore> publications;
+  const auto size_bytes = PrepareNodeCacheSources(fill, engine, cancellation, publications);
+  if (AvailableBytes(node_cache_root_) < size_bytes)
+    throw TransferError(Failure::INSUFFICIENT_STORAGE, "insufficient node cache disk space");
+
+  cancellation.ThrowIfCancelled();
+  EnsureNodeCacheDirectory(fill_directory.parent_path());
+  transaction.CreateFillDirectory(fill_directory);
+  const Path container_root = fill_directory / kContainersDirectory;
+  fs::create_directory(container_root);
+  for (int i = 0; i < fill.sources_size(); ++i) {
+    cancellation.ThrowIfCancelled();
+    engine.StageRestore(std::move(publications[i]), container_root / fill.sources(i).container_name(), cancellation);
+  }
+  cancellation.ThrowIfCancelled();
+  filesystem_storage::SyncFilesystem(fill_directory);
+  cancellation.ThrowIfCancelled();
+
+  return size_bytes;
 }
 
 Response
