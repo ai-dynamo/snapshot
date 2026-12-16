@@ -172,6 +172,23 @@ def apply_configmap(namespace: str, body: dict[str, Any]) -> client.V1ConfigMap:
         return api.replace_namespaced_config_map(name=name, namespace=namespace, body=body)
 
 
+def ensure_secret(namespace: str, name: str, data: dict[str, str]) -> None:
+    """Create the Secret unless it exists.
+
+    An existing Secret keeps its value: a Pod restored from a checkpoint keeps
+    the value its source read, so replacing it could split the two.
+    """
+    body = client.V1Secret(
+        metadata=client.V1ObjectMeta(name=name, namespace=namespace),
+        string_data=data,
+    )
+    try:
+        client.CoreV1Api().create_namespaced_secret(namespace=namespace, body=body)
+    except ApiException as exc:
+        if exc.status != 409:
+            raise
+
+
 def read_pod(namespace: str, name: str) -> client.V1Pod:
     return client.CoreV1Api().read_namespaced_pod(name=name, namespace=namespace)
 
