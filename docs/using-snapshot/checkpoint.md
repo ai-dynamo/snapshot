@@ -74,9 +74,15 @@ describes.
    The `PodSnapshot` name matches `$SNAPSHOT_NAME`, the name a `SnapshotJob` uses
    for your recipe, so the restore step finds it whichever method you use.
 
-   For SGLang, copy the `PodSnapshot` of your recipe instead, for example
-   `sglang/capture/qwen3-0.6b-podsnapshot.yaml`, and replace `<pod-id>` in the
-   copy. It also sets the `postRestore` hook that resumes the restored server.
+   For SGLang, copy the `PodSnapshot` of your recipe instead. It also sets the
+   `postRestore` hook that resumes the restored server. The command for Qwen3
+   0.6B is:
+
+   ```bash
+   cp sglang/capture/qwen3-0.6b-podsnapshot.yaml sglang-qwen3-0-6b-snapshot.yaml
+   ```
+
+   Replace `<pod-id>` in the copy, and apply the copy in step 3.
 
 3. Apply it and wait until the `PodSnapshot` is ready:
 
