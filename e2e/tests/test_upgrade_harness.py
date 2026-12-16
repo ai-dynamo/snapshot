@@ -184,9 +184,9 @@ def test_restore_proxy_starts_with_0_2(tag: str, proxy: bool) -> None:
     ("tag", "restore_done"),
     [
         ("v0.3.0", "/snapshot-control/restore-complete"),
-        ("v0.4.0-rc.1", "/tmp/snapshot/restore-complete"),
-        ("v0.4.0", "/tmp/snapshot/restore-complete"),
-        ("v0.0.0-g1a2b3c4d", "/tmp/snapshot/restore-complete"),
+        ("v0.4.0-rc.1", "/tmp/snapshot-status/restore-complete"),
+        ("v0.4.0", "/tmp/snapshot-status/restore-complete"),
+        ("v0.0.0-g1a2b3c4d", "/tmp/snapshot-status/restore-complete"),
     ],
 )
 def test_restore_sentinels_move_to_the_container_with_0_4(tag: str, restore_done: str) -> None:
@@ -198,9 +198,9 @@ def test_restore_sentinels_move_to_the_container_with_0_4(tag: str, restore_done
     ("tag", "source_ready"),
     [
         ("v0.3.0", "/snapshot-control/ready-for-snapshot"),
-        ("v0.4.0-rc.1", "/tmp/snapshot/ready-for-snapshot"),
-        ("v0.4.0", "/tmp/snapshot/ready-for-snapshot"),
-        ("v0.0.0-g1a2b3c4d", "/tmp/snapshot/ready-for-snapshot"),
+        ("v0.4.0-rc.1", "/tmp/snapshot-status/ready-for-snapshot"),
+        ("v0.4.0", "/tmp/snapshot-status/ready-for-snapshot"),
+        ("v0.0.0-g1a2b3c4d", "/tmp/snapshot-status/ready-for-snapshot"),
     ],
 )
 def test_ready_for_snapshot_moves_to_the_container_with_0_4(tag: str, source_ready: str) -> None:

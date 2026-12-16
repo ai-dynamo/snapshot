@@ -17,7 +17,7 @@ CONTAINER = "main"
 CONTROL_DIR = "/snapshot-control"
 CHECKPOINT_DIR = "/checkpoints"
 # Sentinels live in the container's own filesystem.
-SENTINEL_DIR = "/tmp/snapshot"
+SENTINEL_DIR = "/tmp/snapshot-status"
 SOURCE_READY = f"{SENTINEL_DIR}/ready-for-snapshot"
 # Where workloads for releases before 0.4 write ready-for-snapshot. The upgrade
 # tests create a SnapshotJob with such an operator before the upgrade.

@@ -94,7 +94,7 @@ spec:
             exec:
               command:
                 - cat
-                - /tmp/snapshot/ready-for-snapshot
+                - /tmp/snapshot-status/ready-for-snapshot
             periodSeconds: 1
             failureThreshold: 3600
           volumeMounts:
