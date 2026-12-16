@@ -17,6 +17,10 @@ def command(role: str, *args: str) -> list[str]:
     return ["perl", "-e", Path(__file__).with_suffix(".pl").read_text(), role, *args]
 
 
+# The agent's CRIU, and the copy that nsrestore runs from the restore bundle.
+CHECKPOINT_CRIU = "/usr/local/sbin/criu"
+RESTORE_CRIU = "/snapshot-binaries/criu"
+
 # Both the agent and nsrestore invoke CRIU as a service worker. Delay this
 # exec only. The restore bundle is a read-only bind mount of the agent's
 # directory, so restoring the original there releases either kind of worker.
@@ -44,16 +48,10 @@ class Agent:
 
     @contextmanager
     def pause_criu(self, *, restore: bool = False, fail: bool = False):
-        path = "/snapshot-binaries/criu" if restore else "/usr/local/sbin/criu"
+        path = RESTORE_CRIU if restore else CHECKPOINT_CRIU
         wrapper = _GATE + ('exit 1\n' if fail else 'exec "$0" "$@"\n')
-        self.shell(
-            'test ! -e "$1.original"\n'
-            'printf "%s" "$2" > "$1.wrapper"\n'
-            'chmod 755 "$1.wrapper"\n'
-            'ln "$1" "$1.original"\n'
-            'mv "$1.wrapper" "$1"',
-            path, wrapper,
-        )
+        # Another pause owns an existing backup. Leave it alone.
+        self.shell('test ! -e "$1.original"', path)
 
         def wait_for_worker() -> None:
             # The agent shares the node's PID namespace, so this also sees
@@ -66,9 +64,24 @@ class Agent:
             )
 
         try:
+            self.shell(
+                'printf "%s" "$2" > "$1.wrapper"\n'
+                'chmod 755 "$1.wrapper"\n'
+                'ln "$1" "$1.original"\n'
+                'mv "$1.wrapper" "$1"',
+                path, wrapper,
+            )
             yield wait_for_worker
         finally:
-            self.shell('mv "$1.original" "$1"', path)
+            # Undo as much of the install as ran. If it stopped after the
+            # backup link, both names are still the original binary.
+            self.shell(
+                'rm -f "$1.wrapper"\n'
+                'if [ ! -e "$1.original" ]; then exit 0; fi\n'
+                'if [ "$1" -ef "$1.original" ]; then rm "$1.original"\n'
+                'else mv "$1.original" "$1"; fi',
+                path,
+            )
 
     def links(self) -> set[str]:
         # A source hold owns exactly two unpinned cgroup BPF links. CRIU

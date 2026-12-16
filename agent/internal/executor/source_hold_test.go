@@ -374,7 +374,8 @@ func TestGroupCheckpointFailsBeforeAnyDumpWhenNetworkPreparationFails(t *testing
 				PageBroker: types.PageBrokerSpec{ControlSocketPath: serveCheckpointStaging(t, t.TempDir())},
 			}
 			req := CheckpointRequest{ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
-			_, err := checkpoint(groupTestContext(t), checkpointImageRuntime{}, testr.New(t), req, cfg, inspectNothing(t))
+			// The lift logs after the test may have ended.
+			_, err := checkpoint(groupTestContext(t), checkpointImageRuntime{}, logr.Discard(), req, cfg, inspectNothing(t))
 			require.ErrorContains(t, err, tc.wantError)
 			assert.Equal(t, StepHoldSourceTraffic, StepOf(err))
 			require.ErrorIs(t, (<-peerEnded).err, &session.AbortError{Reason: session.ReasonMemberFailed})
@@ -540,7 +541,14 @@ func TestAwaitSourceEnd(t *testing.T) {
 	events := filepath.Join(cgroup, "cgroup.events")
 	require.NoError(t, os.WriteFile(events, []byte("populated 1\nfrozen 0\n"), 0o600))
 	var reports atomic.Int32
-	log := funcr.New(func(string, string) { reports.Add(1) }, funcr.Options{})
+	reported := make(chan struct{}, 1)
+	log := funcr.New(func(string, string) {
+		reports.Add(1)
+		select {
+		case reported <- struct{}{}:
+		default:
+		}
+	}, funcr.Options{})
 	ended := make(chan struct{})
 	go func() {
 		awaitSourceEnd(log, cgroup)
@@ -552,6 +560,14 @@ func TestAwaitSourceEnd(t *testing.T) {
 	case <-time.After(3 * sourceEndPollInterval):
 	}
 	require.NoError(t, os.Remove(events))
+	// Wait for the first report rather than assume the poller ran in time.
+	select {
+	case <-reported:
+	case <-ended:
+		t.Fatal("the hold ended while the source cgroup still existed and its state was unknown")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the unreadable cgroup was not reported")
+	}
 	select {
 	case <-ended:
 		t.Fatal("the hold ended while the source cgroup still existed and its state was unknown")
