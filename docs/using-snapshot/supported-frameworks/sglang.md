@@ -18,8 +18,8 @@ Before you start, complete [Before You Start](../README.md#before-you-start) and
 
 ### Before the Checkpoint
 
-The server loads the model selected in the capture manifest, runs one warmup
-generation, and then `--checkpoint-prepare-on-startup` pauses generation and
+The server loads the model selected in the capture manifest and runs one warmup
+generation. Then `--checkpoint-prepare-on-startup` pauses generation and
 releases the KV cache, as `POST /checkpoint/prepare` does, while keeping model
 weights on the GPU. `GET /health` returns a 200 status only after both
 operations succeed. The paused server runs no generation until it resumes.
@@ -44,7 +44,7 @@ To check that the restore worked, see
 
 ### Image and Settings
 
-The capture manifests run the tested SGLang nightly image unmodified, and read
+The capture manifests run the tested SGLang nightly image unmodified. They read
 the admin API key from the `sglang-admin-api-key` Secret created in
 [Create the Admin API Key Secret](#create-the-admin-api-key-secret). SGLang
 1.0.0 and earlier do not have the `/checkpoint` routes.
@@ -83,8 +83,8 @@ kubectl create secret generic sglang-admin-api-key \
 
 `kubectl create secret` fails if the Secret already exists. All SGLang recipes
 in the namespace use the same Secret. Keep the same key in it from the
-checkpoint to the restore, because the restored server keeps the key that it
-read when it started.
+checkpoint to the restore. The restored server keeps the key that it read when
+it started.
 
 ## Choose the Model
 
@@ -110,8 +110,9 @@ containers:
 
 To run another model, change the model name in both places in a copy of the
 manifest: the `model-cache` init container, which downloads the model, and the
-`main` container's `--model-path` argument. The main container runs offline from the
-model cache, so it can only load a model the init container has downloaded.
+`main` container's `--model-path` argument. The main container runs offline
+from the model cache, so it can only load a model the init container has
+downloaded.
 
 ### Engine Sizing
 

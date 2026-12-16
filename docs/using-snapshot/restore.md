@@ -95,7 +95,7 @@ whichever method you used:
 On nodes without NRI v0.10 or newer, there is no restore proxy. Before applying the
 profile, edit it:
 
-- Change the container's command to `["sleep", "infinity"]`
+- Change the `main` container's command to `["sleep", "infinity"]`
 - Remove its `args`
 - Add a liveness probe on the framework's API
 
