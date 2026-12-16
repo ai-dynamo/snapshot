@@ -463,3 +463,21 @@ func TestManifestRequiresContainerName(t *testing.T) {
 		t.Fatalf("expected missing container name error, got %v", err)
 	}
 }
+
+func TestArtifactManifestMatches(t *testing.T) {
+	manifest := ArtifactManifest{ContentUID: "content", ContainerName: "main"}
+	for _, tc := range []struct {
+		name, uid, container string
+		want                 bool
+	}{
+		{"match", "content", "main", true},
+		{"other content", "other", "main", false},
+		{"other container", "content", "other", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := manifest.Matches(tc.uid, tc.container); got != tc.want {
+				t.Fatalf("Matches(%q, %q) = %t, want %t", tc.uid, tc.container, got, tc.want)
+			}
+		})
+	}
+}

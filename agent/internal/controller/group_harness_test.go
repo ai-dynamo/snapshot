@@ -486,7 +486,7 @@ func (h *groupHarness) buildController() (*NodeController, <-chan struct{}) {
 	hooks := h.hooks
 	// These scenarios supply work orders and publications directly.
 	w.snapshotBoundFn = snapshotAlwaysBound
-	w.storage = storeAccess{}
+	w.storage = storeAccess{resolveStorage: testStoreResolver(nil, nil)}
 	if hooks.storage != nil {
 		w.storage = *hooks.storage
 	}

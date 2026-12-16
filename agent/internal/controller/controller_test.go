@@ -233,7 +233,7 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 	w.nowFn = time.Now
 	w.requeueCaptureFn = w.captureQueue.AddAfter
 	w.snapshotBoundFn = snapshotAlwaysBound
-	w.storage = storeAccess{}
+	w.storage = storeAccess{resolveStorage: testStoreResolver(nil, nil)}
 	t.Cleanup(w.restoreQueue.ShutDown)
 	t.Cleanup(w.captureQueue.ShutDown)
 	w.memberCapture = w.newMemberCapture()
