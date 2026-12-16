@@ -47,6 +47,12 @@ func (w *NodeController) keepRestoreRecord(pod *corev1.Pod, record map[string]st
 	w.handledRestores.Store(string(pod.UID), record)
 }
 
+// hasRestoreRecord reports whether the Pod already carries record.
+func hasRestoreRecord(pod *corev1.Pod, record map[string]string) bool {
+	value, ok := pod.Annotations[podcontract.RestoreContainerIDsAnnotation]
+	return ok && value == podcontract.FormatRestoreContainerIDs(record)
+}
+
 // writeRestoreRecord writes record to the Pod's RestoreContainerIDsAnnotation,
 // fenced on the Pod's UID and, when it has one, on its resource version. It
 // returns the written Pod.
