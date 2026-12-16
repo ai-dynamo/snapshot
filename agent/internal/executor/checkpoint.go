@@ -950,10 +950,10 @@ func dumpCheckpoint(
 	// dump did rather than what the node was expected to allow.
 	data.CRIUDump.LSMLabels, err = criu.RecordedLSMLabels(checkpointDir)
 	if err != nil {
-		return fmt.Errorf("read the dump's security labels: %w", err)
+		return failStep(StepReadSecurityLabels, err)
 	}
 	if err := types.WriteManifest(checkpointDir, data); err != nil {
-		return fmt.Errorf("failed to write checkpoint manifest: %w", err)
+		return failStep(StepUpdateManifest, err)
 	}
 
 	if state.UpperDir != "" {

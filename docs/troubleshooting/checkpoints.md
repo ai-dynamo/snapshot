@@ -349,7 +349,7 @@ file out of the container and checks that it lists every GPU.
 ### configuring CRIU dump and writing checkpoint manifest
 
 The agent builds CRIU's dump options from the inspected container and writes
-`manifest.json` into the staging directory.
+`manifest.yaml` into the staging directory.
 
 **Likely causes:**
 
@@ -462,6 +462,22 @@ CRIU logged.
 
 The agent log carries the CRIU error. Check the source pod against the
 [supported frameworks](../using-snapshot/README.md).
+
+### reading security labels from the dump
+
+CRIU stopped the source, but the agent could not read the security labels
+from the dumped core images. Check the agent log for the image name and
+the read or decode error. Check that the agent can read the staging
+directory. If an image is incomplete, check the storage for I/O errors.
+Correct the problem and take a new checkpoint from a fresh replica.
+
+### updating the checkpoint manifest
+
+After the dump, the agent updates `manifest.yaml` to record whether CRIU
+saved security labels. Check the agent log for the underlying error.
+For a write failure, check the free space and write permissions in the
+staging directory. The dump stopped the source, so take a new checkpoint
+from a fresh replica after you correct the problem.
 
 ### capturing rootfs diff
 

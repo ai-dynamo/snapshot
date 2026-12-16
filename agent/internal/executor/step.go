@@ -48,6 +48,8 @@ const (
 	StepFreezeSource          Step = "freezing the source container"
 	StepHoldSourceTraffic     Step = "holding the source container's traffic"
 	StepDumpCRIU              Step = "dumping with CRIU"
+	StepReadSecurityLabels    Step = "reading security labels from the dump"
+	StepUpdateManifest        Step = "updating the checkpoint manifest"
 	StepCaptureOverlay        Step = "capturing rootfs diff"
 	StepCommitCheckpoint      Step = "committing PageBroker checkpoint"
 
