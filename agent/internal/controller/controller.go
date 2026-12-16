@@ -771,7 +771,7 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 	} else if isRestoreTerminal(pod) {
 		requeue = w.handleTerminalRestorePod(ctx, pod)
 		return
-	} else if coldStarted(pod) {
+	} else if mayRunOwnCommand(pod) {
 		// The agent recorded a cold start, and restarted before it wrote the
 		// result. The container may already run its own command, so the agent
 		// must not restore into it. This reads the record, not the condition.

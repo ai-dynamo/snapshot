@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
@@ -89,7 +90,7 @@ func (s *AnnotationStore) Load(pod *corev1.Pod) (types.ColdStartStatus, error) {
 	if err != nil {
 		return nil, err
 	}
-	return clone(status), nil
+	return maps.Clone(status), nil
 }
 
 // Record adds an entry for each destination that has none, and writes the
@@ -131,7 +132,7 @@ func (s *AnnotationStore) update(ctx context.Context, pod *corev1.Pod, change fu
 	if err != nil {
 		return err
 	}
-	status := clone(current)
+	status := maps.Clone(current)
 	change(status)
 	if len(status) == 0 {
 		return nil
@@ -175,12 +176,4 @@ func (s *AnnotationStore) statusLocked(pod *corev1.Pod) (types.ColdStartStatus, 
 	}
 	s.statuses[pod.UID] = status
 	return status, nil
-}
-
-func clone(status types.ColdStartStatus) types.ColdStartStatus {
-	copied := make(types.ColdStartStatus, len(status))
-	for destination, entry := range status {
-		copied[destination] = entry
-	}
-	return copied
 }

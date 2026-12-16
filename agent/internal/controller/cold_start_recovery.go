@@ -23,12 +23,12 @@ import (
 // agentRestartedBeforeColdStart is the cause for a cold start that a restart cut off.
 const agentRestartedBeforeColdStart = "the agent restarted before the cold start was requested"
 
-// coldStarted reports a Pod that has a destination which was held for a cold
-// start and did not end the old way: it may now run its own command. It reads
-// the cold start status of the Pod, not the text of the condition. A status it
-// cannot read counts as a cold start, because the safe answer is to not restore
-// into a container that may run.
-func coldStarted(pod *corev1.Pod) bool {
+// mayRunOwnCommand reports a Pod that has a destination which was held for a
+// cold start and did not end the old way: the container may run its own command,
+// or soon will. It reads the cold start status of the Pod, not the text of the
+// condition. A status it cannot read gives true, because the safe answer is to
+// not restore into a container that may run.
+func mayRunOwnCommand(pod *corev1.Pod) bool {
 	status, err := coldstartstatus.Parse(pod)
 	if err != nil {
 		return true
@@ -77,20 +77,24 @@ func (w *NodeController) checkColdStartsAfterRestart(ctx context.Context, pod *c
 			unresolved = true
 		}
 	}
-	for _, mark := range []struct {
-		state        types.ColdStartState
-		destinations []string
-	}{{types.ColdStartStarted, started}, {types.ColdStartEnded, ended}} {
-		if len(mark.destinations) == 0 {
-			continue
-		}
-		if err := w.coldStartStatus.Mark(ctx, pod, mark.state, mark.destinations...); err != nil {
-			w.log.Error(err, "Cannot record the result of the cold start check; will check again",
-				"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "destinations", mark.destinations)
-			unresolved = true
-		}
-	}
+	// Each call runs first, so a failure of one mark does not skip the other.
+	unresolved = !w.markColdStarts(ctx, pod, types.ColdStartStarted, started) || unresolved
+	unresolved = !w.markColdStarts(ctx, pod, types.ColdStartEnded, ended) || unresolved
 	return unresolved
+}
+
+// markColdStarts records the state of the destinations. It returns false when it
+// could not write the record.
+func (w *NodeController) markColdStarts(ctx context.Context, pod *corev1.Pod, state types.ColdStartState, destinations []string) bool {
+	if len(destinations) == 0 {
+		return true
+	}
+	if err := w.coldStartStatus.Mark(ctx, pod, state, destinations...); err != nil {
+		w.log.Error(err, "Cannot record the result of the cold start check; will check again",
+			"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "destinations", destinations)
+		return false
+	}
+	return true
 }
 
 // checkColdStart checks one held destination. It returns the state to record, and

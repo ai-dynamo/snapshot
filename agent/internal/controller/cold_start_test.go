@@ -1214,7 +1214,7 @@ func TestARestartKeepsCheckingWhenItCannotTellWhatHappened(t *testing.T) {
 	}
 }
 
-func TestColdStartedReadsTheStatusOfThePod(t *testing.T) {
+func TestMayRunOwnCommandReadsTheStatusOfThePod(t *testing.T) {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod-uid", Annotations: map[string]string{}}}
 	set := func(value string) *corev1.Pod {
 		copied := pod.DeepCopy()
@@ -1240,7 +1240,7 @@ func TestColdStartedReadsTheStatusOfThePod(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, coldStarted(set(tt.value)))
+			assert.Equal(t, tt.want, mayRunOwnCommand(set(tt.value)))
 		})
 	}
 }

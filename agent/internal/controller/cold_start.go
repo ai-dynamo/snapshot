@@ -338,7 +338,7 @@ func (w *NodeController) releaseColdStarts(ctx context.Context, pod *corev1.Pod,
 // endHeldRestore ends the restore of a held destination the old way: restore-failed,
 // then the kill. It does nothing for a refused destination, which keeps running.
 func (w *NodeController) endHeldRestore(ctx context.Context, pod *corev1.Pod, destination string, task coldStartTask) {
-	if task.refused || task.containerID == "" {
+	if task.refused {
 		return
 	}
 	op := w.newRestoreOperation(pod, &restorePlan{artifact: &restoreArtifact{}}, destination, task.containerID, time.Now())
