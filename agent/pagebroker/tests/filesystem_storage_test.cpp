@@ -126,6 +126,86 @@ Contents(const Path& path)
 }
 }  // namespace
 
+TEST(FilesystemStorageTest, CopyInventoryIncludesGpuFiles)
+{
+  test::TemporaryDirectory root;
+  const auto publication = Publication(root.path());
+  const Path source = publication.filesystem().directory();
+  fs::create_directories(source / "gpu");
+  std::ofstream(source / "gpu/memory") << "gpu data";
+  std::ofstream(source / "cpu.img") << "cpu data";
+
+  const auto copy = filesystem_storage::PrepareRestore(publication, root.path(), TransferMode::FullCopy);
+  ASSERT_EQ(copy.inventory.files.size(), 2u);
+  EXPECT_EQ(copy.inventory.files[0].relative_path, "cpu.img");
+  EXPECT_EQ(copy.inventory.files[1].relative_path, "gpu/memory");
+
+  const auto staged = filesystem_storage::PrepareRestore(publication, root.path(), TransferMode::Staged);
+  ASSERT_EQ(staged.inventory.files.size(), 1u);
+  EXPECT_EQ(staged.inventory.files[0].relative_path, "cpu.img");
+  EXPECT_TRUE(staged.inventory.directories.empty());
+}
+
+TEST(FilesystemStorageTest, CopiesPublicationContentsAndModes)
+{
+  test::TemporaryDirectory root;
+  const auto source = root.path() / "source";
+  const auto destination = root.path() / "copy";
+  fs::create_directories(source / "gpu");
+  std::ofstream(source / "gpu/memory") << "gpu data";
+
+  const auto root_mode = fs::perms::owner_all | fs::perms::group_exec;
+  const auto directory_mode = fs::perms::owner_read | fs::perms::owner_exec;
+  const auto file_mode = fs::perms::owner_read | fs::perms::group_read;
+  fs::permissions(source, root_mode);
+  fs::permissions(source / "gpu", directory_mode);
+  fs::permissions(source / "gpu/memory", file_mode);
+
+  const auto inventory = filesystem_storage::BuildCheckpointInventory(source);
+  filesystem_storage::CopyPublication(inventory, destination);
+
+  EXPECT_EQ(Contents(destination / "gpu/memory"), "gpu data");
+  EXPECT_EQ(fs::status(destination).permissions(), root_mode);
+  EXPECT_EQ(fs::status(destination / "gpu").permissions(), directory_mode);
+  EXPECT_EQ(fs::status(destination / "gpu/memory").permissions(), file_mode);
+}
+
+TEST(FilesystemStorageTest, CopyCancelledBeforeStartCreatesNoFiles)
+{
+  test::TemporaryDirectory root;
+  const auto source = root.path() / "source";
+  const auto destination = root.path() / "copy";
+  fs::create_directory(source);
+  std::ofstream(source / "cpu.img") << "cpu data";
+  const auto inventory = filesystem_storage::BuildCheckpointInventory(source);
+  Cancellation cancellation;
+  cancellation.Cancel();
+
+  EXPECT_THROW(filesystem_storage::CopyPublication(inventory, destination, cancellation), CancellationError);
+  EXPECT_FALSE(fs::exists(destination));
+}
+
+TEST(FilesystemStorageTest, RenameNoReplaceKeepsExistingDestination)
+{
+  test::TemporaryDirectory root;
+  const auto source = root.path() / "source";
+  const auto destination = root.path() / "published";
+  fs::create_directory(source);
+  fs::create_directory(destination);
+  std::ofstream(source / "image") << "new";
+
+  // A plain rename would replace the empty destination directory.
+  try {
+    filesystem_storage::RenameNoReplace(source, destination);
+    FAIL() << "existing destination was replaced";
+  }
+  catch (const TransferError& error) {
+    EXPECT_EQ(error.code, Failure::TRANSACTION_CONFLICT);
+  }
+  EXPECT_EQ(Contents(source / "image"), "new");
+  EXPECT_TRUE(fs::is_empty(destination));
+}
+
 TEST(FilesystemStorageTest, WritesTheOriginRecordBesideTheContainers)
 {
   test::TemporaryDirectory root;
@@ -222,3 +302,40 @@ TEST(FilesystemStorageTest, RefusesAnOriginOutsideTheArtifactLayoutOrBehindALink
   EXPECT_TRUE(fs::is_empty(root.path() / "target"));
 }
 }  // namespace snapshot::pagebroker
+
+namespace snapshot::pagebroker {
+TEST(FilesystemStorageTest, CopyRejectsANonRegularSourceAfterInventory)
+{
+  test::TemporaryDirectory root;
+  const auto source = root.path() / "source";
+  fs::create_directory(source);
+  std::ofstream(source / "image") << "data";
+  const auto inventory = filesystem_storage::BuildCheckpointInventory(source);
+  fs::remove(source / "image");
+  fs::create_directory(source / "image");
+  try {
+    filesystem_storage::CopyPublication(inventory, root.path() / "copy");
+    FAIL() << "accepted a directory in place of a file";
+  }
+  catch (const TransferError& error) {
+    EXPECT_EQ(error.code, Failure::ARTIFACT_CORRUPT);
+  }
+}
+
+TEST(FilesystemStorageTest, CopyPreservesSourceOpenErrors)
+{
+  test::TemporaryDirectory root;
+  const auto source = root.path() / "source";
+  fs::create_directory(source);
+  std::ofstream(source / "image") << "data";
+  const auto inventory = filesystem_storage::BuildCheckpointInventory(source);
+  fs::remove(source / "image");
+  try {
+    filesystem_storage::CopyPublication(inventory, root.path() / "copy");
+    FAIL() << "accepted a missing source file";
+  }
+  catch (const std::system_error& error) {
+    EXPECT_EQ(error.code(), std::errc::no_such_file_or_directory);
+  }
+}
+}

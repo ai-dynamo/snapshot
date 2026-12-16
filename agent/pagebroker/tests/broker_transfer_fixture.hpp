@@ -40,6 +40,10 @@ class InterruptingEngine : public TransferEngine {
   using Callback = std::function<void(Boundary, Cancellation)>;
   InterruptingEngine(const Path& storage, Callback callback) : posix_(storage), callback_(std::move(callback)) {}
   IoEngine type() const override { return IoEngine::POSIX_COPY; }
+  void ValidateArtifact(const PublishedArtifact& artifact, const StorageBackend& storage) const override
+  {
+    posix_.ValidateArtifact(artifact, storage);
+  }
   PreparedRestore PrepareRestore(const StorageBackend& source, Cancellation cancellation,
       const PublishedArtifact* artifact, bool metadata_only, TransferMode mode) const override
   {
@@ -81,6 +85,20 @@ class InterruptingEngine : public TransferEngine {
  private:
   PosixCopyEngine posix_;
   Callback callback_;
+};
+
+// Overrides queries for one cache path on this thread. Other paths use statvfs.
+class ScopedStatvfsHook {
+ public:
+  ScopedStatvfsHook(Path path, uintmax_t available, int error = 0);
+  ~ScopedStatvfsHook();
+};
+
+// Intercepts cleanup on this thread. The hook may fail or pause before removal.
+class ScopedRemoveStagingHook {
+ public:
+  explicit ScopedRemoveStagingHook(std::function<void(const Path&)> hook);
+  ~ScopedRemoveStagingHook();
 };
 
 // Installs the current thread's directory-creation callback for this scope.

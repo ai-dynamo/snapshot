@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -16,6 +17,7 @@
 
 #include "checkpoint_transaction_descriptor.hpp"
 #include "cancellation.hpp"
+#include "node_cache_fill_descriptor.hpp"
 #include "restore_transaction_descriptor.hpp"
 #include "gpu/engine.hpp"
 #include "transaction_defaults.hpp"
@@ -40,7 +42,8 @@ class Transaction {
   Transaction(const Transaction&) = delete;
   Transaction& operator=(const Transaction&) = delete;
   enum class State { NEW, PREPARING, STAGED, ABORTING, COMMITTED, ABORTED };
-  using Descriptor = std::variant<std::monostate, RestoreTransactionDescriptor, CheckpointTransactionDescriptor>;
+  using Descriptor =
+      std::variant<std::monostate, RestoreTransactionDescriptor, CheckpointTransactionDescriptor, NodeCacheFillDescriptor>;
 
   struct GpuRequest {
     gpu::Direction direction;
@@ -84,6 +87,18 @@ class Transaction {
       std::chrono::steady_clock::duration lifetime = kDefaultTransactionLifetime, std::string origin = {});
   // Records exclusive ownership after the capture directory has been created.
   void OwnDirectory(const Path& directory);
+  // Renames an owned directory and drops ownership of its former name.
+  void RenameStaging(const Path& directory, const Path& destination);
+
+  // Mark the fill under the maintenance lock so cleanup can
+  // identify it before staging starts.
+  void MarkNodeCacheFill() { node_cache_fill_.store(true); }
+  bool is_node_cache_fill() const { return node_cache_fill_.load(); }
+
+  // The caller holds mutex() and starts with no owned directory. Record
+  // ownership without allocating after exclusive creation succeeds.
+  void CreateFillDirectory(Path directory);
+  bool OwnsDirectory(const Path& directory) const;
 
   void Reserve(uintmax_t bytes);
   Cancellation cancellation() const { return cancellation_.WithDeadline(deadline_); }
@@ -115,5 +130,6 @@ class Transaction {
   std::optional<CheckpointPublication> publication_;
   Path transfer_directory_;
   bool transfer_expired_ = false;
+  std::atomic<bool> node_cache_fill_{false};
 };
 }  // namespace snapshot::pagebroker
