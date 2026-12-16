@@ -1822,7 +1822,13 @@ func (w *NodeController) writeRestoreCompletion(ctx context.Context, current *co
 		}
 
 		// Use the returned Pod for finalizer cleanup only after the fenced write.
-		written, err := w.writeRestoreRecord(ctx, current, completion.record)
+		written := current
+		var err error
+		if !hasRestoreRecord(current, completion.record) {
+			// Writing the same record again still changes the Pod, and a vCluster
+			// syncer answers each change with a status write that conflicts with ours.
+			written, err = w.writeRestoreRecord(ctx, current, completion.record)
+		}
 		if err == nil {
 			written, err = w.applyFencedRestoredCondition(ctx, written, verdict.status, verdict.reason, verdict.message)
 		}
