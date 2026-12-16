@@ -220,35 +220,20 @@ To restore that Pod, first correct the cause: the `PodSnapshot` that
 `nvidia.com/restore-from` names and its `PodSnapshotContent` must both exist.
 Then delete the Pod and create it again.
 
-A destination container whose `/tmp` is a volume is not restored again. The
-volume keeps `restore-complete` or `restore-failed` in `/tmp/snapshot-status`
-from the earlier container. The agent finds that result in the new container,
-writes `restore-failed` there, and sets `nvidia.com/Restored` to `False`. The
-message says that the new container already has an earlier restore result.
-With the restore proxy, the container exits with code 112. Without the proxy,
-it keeps its own command.
-
-A destination container that already has its `lifecycle.postRestore` file
-when it starts again is not restored again. A file on a volume, such as an
-`emptyDir`, stays there after a successful restore, and the restored process
-would resume before its restore ends. Before the agent restores a destination
-again, it looks for the file in the new container, as the container's user.
-When the file is there, or when the agent cannot look for it, the agent writes
-`restore-failed` in the container, and its restore proxy exits with code 112.
-The agent sets `nvidia.com/Restored` to `False` with a message that names the
-file. The reason is `RestoreFailed`, or `RestorePartiallySucceeded` when another
-destination is restored again. After a failed restore, the file does not stop
-the restore of the next container, unless the file is still on the volume from
-an earlier container. To restore such a container again, put the file
-in the container's own filesystem, or delete it after the application reads it.
-A container that ends before the application deletes the file leaves it on the
-volume. To restore that Pod again, delete it and create it again, which also
-deletes its `emptyDir`. When the volume outlives the Pod, such as a
-`PersistentVolumeClaim`, do these steps in this order. First, delete the Pod.
-Then remove the file from the volume, and, when the volume is mounted at
-`/tmp`, the `/tmp/snapshot-status` directory. Then create the Pod again. A
-Pod that starts before you remove them is not restored. See
-[Lifecycle Hooks](workload-contract.md#lifecycle-hooks).
+A destination container is not restored again when a volume kept a file from
+the earlier container: its `lifecycle.postRestore` file, or, when a volume is
+mounted at `/tmp`, `restore-complete` or `restore-failed` in
+`/tmp/snapshot-status`. With the `postRestore` file, the restored process would
+resume before its restore ends. Before the agent restores a destination again,
+it looks for these files in the new container, for the `postRestore` file as
+the container's user. When a file is there, or when the agent cannot look for
+the `postRestore` file, the agent writes `restore-failed` in the container and
+sets `nvidia.com/Restored` to `False`. With the restore proxy, the container
+exits with code 112. Without the proxy, it keeps its own command. After a
+failed restore, the `postRestore` file does not stop the restore of the next
+container, unless a volume still keeps it from an earlier container. To restore
+such a Pod again, see
+[A Restarted Container Exits with Code 112 and `Restored` Turns `False`](../troubleshooting/restores.md#a-restarted-container-exits-with-code-112-and-restored-turns-false).
 
 ## Cold start
 

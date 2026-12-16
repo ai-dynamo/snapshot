@@ -71,6 +71,29 @@ For a pod group restore, a member that cannot use its store fails before it
 joins the attempt. Its Pod reports `StoreUnavailable`. A member that has
 already released can finish its post-restore action without the store.
 
+## A Restarted Container Exits with Code 112 and `Restored` Turns `False`
+
+A destination container started again after its restore ended, and the agent
+did not restore it again. Without the restore proxy, the container keeps its
+own command. A volume kept a file from the earlier container: the
+`lifecycle.postRestore` file, or, when a volume is mounted at `/tmp`,
+`restore-complete` or `restore-failed` in `/tmp/snapshot-status`. The reason is
+`RestoreFailed`, or `RestorePartiallySucceeded` when another destination of the
+Pod is restored again. The message names each container and what it found:
+
+```bash
+kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.conditions[?(@.type=="nvidia.com/Restored")].message}'
+```
+
+Put the `postRestore` file in the container's own filesystem, or delete it
+after the application reads it, and do not mount a volume at `/tmp`. Then
+delete the Pod and create it again, which also deletes its `emptyDir`. When the
+volume outlives the Pod, such as a `PersistentVolumeClaim`, do these steps in
+this order: delete the Pod, remove the file from the volume, and, when the
+volume is mounted at `/tmp`, the `/tmp/snapshot-status` directory, then create
+the Pod again. A Pod that starts before you remove them is not restored. See
+[Restoring Again](../reference/restore-pod-contract.md#restoring-again).
+
 ## A Group Restore Pod Stays at `GroupPending`
 
 Check that the Pod names a `PodGroupSnapshot` in its namespace and carries the
