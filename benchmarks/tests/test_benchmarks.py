@@ -204,8 +204,8 @@ class BenchmarkTests(unittest.TestCase):
                 )
                 self.assertEqual(os.environ["TORCHINDUCTOR_COMPILE_THREADS"], "1")
 
-    def test_sglang_guide_keeps_kv_only_policy(self):
-        path = Path(__file__).parents[2] / "docs/using-snapshot/sglang/app.py"
+    def test_sglang_workload_keeps_kv_only_policy(self):
+        path = Path(__file__).parents[2] / "benchmarks/workloads/sglang/app.py"
         fn = next(
             n
             for n in ast.parse(path.read_text()).body
