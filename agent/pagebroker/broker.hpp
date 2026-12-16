@@ -9,13 +9,13 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <shared_mutex>
 #include <system_error>
 #include <optional>
 #include <unordered_map>
 #include <vector>
 
 #include "checkpoint_transaction_descriptor.hpp"
+#include "node_cache.hpp"
 #include "pagebroker_types.hpp"
 #include "restore_transaction_descriptor.hpp"
 #include "transaction.hpp"
@@ -61,13 +61,8 @@ class Broker {
   const TransferEngine& FilesystemArtifactEngine(const IOEngine* engine = nullptr) const;
   Response Metadata(const Request& request);
   Response FillNodeCache(const Request& request);
-  // Caller holds transaction.mutex(); the transaction owns any created staging.
-  uintmax_t StageNodeCacheFillLocked(const v1::FillNodeCacheRequest& fill, const TransferEngine& engine,
-      Transaction& transaction, const Path& fill_directory);
   Response DeleteNodeCacheCopy(const Request& request);
   Response CleanNodeCacheFills(const Request& request);
-  // Returns a reader when the restore source is a node cache copy, else null.
-  std::unique_ptr<NodeCacheReader> HoldNodeCacheReader(const StorageBackend& source) const;
   TransactionHandle CreateOrGetTransaction(const std::string& transaction_id);
   TransactionHandle FindTransaction(const std::string& transaction_id);
   // Acquires transactions_mutex_ and removes only the matching transaction instance.
@@ -104,10 +99,7 @@ class Broker {
   Response Abort(const Request& request);
   std::chrono::seconds lifetime_;
   Path staging_root_;
-  Path node_cache_root_;
-  std::shared_ptr<NodeCacheReaders> node_cache_readers_ = std::make_shared<NodeCacheReaders>();
-  // The cleanup sweep excludes fill admission and deletion until it finishes.
-  std::shared_mutex node_cache_maintenance_mutex_;
+  NodeCache node_cache_;
   Engines io_engines_;
   // True when the daemon started with an S3 store for requests that name no storage.
   bool startup_store_ = false;
