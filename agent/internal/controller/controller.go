@@ -766,10 +766,7 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		}
 		return
 	}
-	// A skip request on a Pod that cold started is not a way back. Say so once,
-	// then let the Pod end as it did.
-	w.reportIgnoredSkipRequest(ctx, pod)
-	if w.skipRequestedAfterRefusal(pod) {
+	if w.reopensOnSkipRequest(ctx, pod) {
 		// The skip request is the way back for a pod the gates turned down, so
 		// it has to clear the in-process marker as well as the condition below.
 		w.handledRestores.Delete(string(pod.UID))

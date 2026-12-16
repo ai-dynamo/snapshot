@@ -70,21 +70,31 @@ func restoreRefused(pod *corev1.Pod) bool {
 // skipRequestedAfterRefusal reports a pod that the gates turned down and that
 // has since asked for them to be skipped. Nothing else reopens a terminal
 // restore, which is what makes the skip request an escape hatch and not a retry.
-//
-// A Pod that cold started is not reopened. Its container runs its own command,
-// and a restore would work on that process, not on the restore proxy. The
-// request is not dropped without a word: see reportIgnoredSkipRequest.
 func (w *NodeController) skipRequestedAfterRefusal(pod *corev1.Pod) bool {
-	return restoreRefused(pod) && !mayRunOwnCommand(pod) && w.compatibility.skipCompatCheckRequested(pod)
+	return restoreRefused(pod) && w.compatibility.skipCompatCheckRequested(pod)
 }
 
-// reportIgnoredSkipRequest tells the user that a skip request on a Pod that
-// cold started changed nothing. It reports once for each Pod, so a resync does
+// reopensOnSkipRequest reports a refused pod whose restore the skip request
+// opens again.
+//
+// A pod that cold started is not reopened. Its container runs its own command,
+// and a restore would work on that process, not on the restore proxy. The
+// request is not dropped without a word: the user gets an event, once.
+func (w *NodeController) reopensOnSkipRequest(ctx context.Context, pod *corev1.Pod) bool {
+	if !w.skipRequestedAfterRefusal(pod) {
+		return false
+	}
+	if mayRunOwnCommand(pod) {
+		w.reportIgnoredSkipRequest(ctx, pod)
+		return false
+	}
+	return true
+}
+
+// reportIgnoredSkipRequest tells the user that a skip request on a pod that
+// cold started changed nothing. It reports once for each pod, so a resync does
 // not repeat the event.
 func (w *NodeController) reportIgnoredSkipRequest(ctx context.Context, pod *corev1.Pod) {
-	if !restoreRefused(pod) || !coldStarted(pod) || !w.compatibility.skipCompatCheckRequested(pod) {
-		return
-	}
 	if _, reported := w.ignoredSkipRequests.LoadOrStore(string(pod.UID), struct{}{}); reported {
 		return
 	}
