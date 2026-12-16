@@ -92,6 +92,7 @@ func checkpointRequest(node string, pods kubernetes.Interface, params Checkpoint
 		Pod:                  podEnvironment(params.Pod, params.ContainerName),
 		Clientset:            pods,
 		CuInterposeRequested: params.CuInterposeRequested,
+		PostRestoreFile:      params.PostRestoreFile,
 		StoreID:              params.StoreID,
 		Storage:              params.Storage,
 		Origin:               params.Origin,
