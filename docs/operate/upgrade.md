@@ -52,10 +52,24 @@ agent needs.
 
 ### Pod Groups
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:64ae340946085ca16a436c720c245a1cd5620703ba5adee5ed593c0aa208fd8c -->
+
 Pod groups require one node agent per node. The default DaemonSet rolling
 update uses `maxSurge: 0`, so the old agent stops before its replacement
 starts. You can also hold the agents with `OnDelete`. Keep `maxSurge` at zero
 if you set the agent's rolling update strategy yourself.
+
+When you upgrade from pod group protocol `v2` to `v3`, the
+[operator checks each member's node](../../operator/internal/controller/podgroup_reconciler.go#L191).
+Every agent Pod on those nodes must be Ready, must not be terminating, and must
+advertise the protocol version the operator requires. A `v2` agent blocks group
+checkpoint admission with `AgentNotReady` and group restore formation with
+`NodeNotGroupCapable`. Finish the agent rollout before starting new group work.
+See [Pod Group Conditions](../reference/api.md#pod-group-conditions).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 With `podGroups.enabled`, the coordinator DaemonSet rolls out independently
 of the agent. Helm can finish before all coordinator Pods are ready, even with
@@ -94,6 +108,15 @@ Review: Oz and Dan to confirm. These points come from the upgrade e2e tests
   and CRDs, while the rollout completes. Until the CRDs are updated, an agent
   that fails an interrupted checkpoint cannot stop its source container. If
   that container stays stopped, delete the source Pod.
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:55ce90a3968efc0a92d989641a205f118395cea9a117358efe09cf4001e4a4dd -->
+
+During a mixed version rollout, [Pod Groups](#pod-groups) wait for compatible
+agents on their member nodes.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## How the CRDs Are Updated
 
