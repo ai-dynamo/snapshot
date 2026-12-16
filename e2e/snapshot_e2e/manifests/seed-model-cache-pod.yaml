@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The idle Pod that seed_model_cache copies a model through, with the shared
+# model cache's claim mounted. metadata, the mount path and the claim name are
+# filled in by seed_model_cache.resources().
+apiVersion: v1
+kind: Pod
+metadata:
+  name: PLACEHOLDER
+  namespace: PLACEHOLDER
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 1800
+  # The e2e Pods mount the cache from GPU nodes, and the chart already pulls this image there.
+  nodeSelector:
+    nvidia.com/gpu.present: "true"
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+    - key: dedicated
+      operator: Exists
+      effect: NoSchedule
+    - key: CriticalAddonsOnly
+      operator: Exists
+      effect: NoSchedule
+  containers:
+    - name: main
+      image: busybox:1.37.0@sha256:9db7b59979c38555a39def84a31fb98b5296952f9e3afd4f6f11f05b07adfab0
+      command: ["sleep", "1800"]
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+      volumeMounts:
+        - name: cache
+          mountPath: PLACEHOLDER
+  volumes:
+    - name: cache
+      persistentVolumeClaim:
+        claimName: PLACEHOLDER
