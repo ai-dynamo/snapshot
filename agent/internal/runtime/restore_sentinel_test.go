@@ -18,7 +18,7 @@ func fakeContainer(t *testing.T) (procRoot string, pid int, sentinelDir string) 
 	t.Helper()
 	procRoot = t.TempDir()
 	pid = 4242
-	sentinelDir = filepath.Join(procRoot, "4242", "root", "tmp", "snapshot")
+	sentinelDir = filepath.Join(procRoot, "4242", "root", "tmp", "snapshot-status")
 	if err := os.MkdirAll(filepath.Dir(sentinelDir), 0o1777); err != nil {
 		t.Fatal(err)
 	}
