@@ -91,18 +91,23 @@ def test_vcluster_restores_only_its_own_pods(mode, expected):
 
 
 @pytest.mark.parametrize(
-    "cpu_only,mode", [(False, "ReadWriteMany"), (True, "ReadWriteOnce")]
+    "cpu_only,pod_groups,nodes,mode",
+    [(False, False, None, "ReadWriteMany"), (True, False, 1, "ReadWriteOnce"),
+     (True, True, 2, "ReadWriteMany")],
 )
-def test_installer_requests_configured_checkpoint_mode(monkeypatch, cpu_only, mode):
+def test_installer_requests_configured_checkpoint_mode(
+    monkeypatch, cpu_only, pod_groups, nodes, mode,
+):
     from kubernetes import client
     from snapshot_e2e import k8s
 
     monkeypatch.setenv("SNAPSHOT_E2E_CPU_ONLY", "true" if cpu_only else "false")
+    monkeypatch.setenv("SNAPSHOT_E2E_POD_GROUPS", "true" if pod_groups else "false")
     args = setup.parse_args(["--snapshot-tag", "test", "--mode", "direct"])
     context = setup.setup_context(args)
     seen = []
     monkeypatch.setattr(setup.preflight, "load_config", lambda *args: None)
-    monkeypatch.setattr(k8s, "require_single_cpu_node", lambda: seen.append("single-node"))
+    monkeypatch.setattr(k8s, "require_cpu_nodes", seen.append)
     monkeypatch.setattr(setup, "ensure_target_namespace", lambda *args: None)
     monkeypatch.setattr(
         setup, "ensure_snapshot_release_can_own_cluster_resources", lambda *args: None
@@ -118,7 +123,7 @@ def test_installer_requests_configured_checkpoint_mode(monkeypatch, cpu_only, mo
 
     monkeypatch.setattr(client.CoreV1Api, "create_namespaced_persistent_volume_claim", create)
     setup.setup_snapshot_install(args, context)
-    assert seen == (["single-node", [mode]] if cpu_only else [[mode]])
+    assert seen == ([nodes, [mode]] if cpu_only else [[mode]])
 
 
 @pytest.mark.parametrize(
