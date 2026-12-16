@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -200,4 +201,41 @@ func TestForgetDropsWhatTheStoreKeeps(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, status, "the Pod object in this test has no annotation to read back")
 	assert.Len(t, applies(clientset), 1)
+}
+
+// A write holds the lock of its Pod while it calls the API. The fake clientset
+// serializes its own calls, so the test holds that lock itself, as a stuck write
+// does.
+func TestAWriteInFlightForOnePodDoesNotBlockAnotherPod(t *testing.T) {
+	stuck, other := newStorePod(), newStorePod()
+	other.Name, other.UID = "other", "other-pod-uid"
+	clientset := fake.NewClientset(stuck.DeepCopy(), other.DeepCopy())
+	store := NewAnnotationStore(clientset, testFieldManager)
+	ctx := context.Background()
+
+	state := store.stateOf(stuck.UID)
+	state.mu.Lock()
+	stuckDone := make(chan error, 1)
+	go func() {
+		stuckDone <- store.Record(ctx, stuck, types.ColdStartStatus{"a": heldEntry(stuck, "c")})
+	}()
+
+	otherDone := make(chan error, 1)
+	go func() {
+		otherDone <- store.Record(ctx, other, types.ColdStartStatus{"a": heldEntry(other, "d")})
+	}()
+	select {
+	case err := <-otherDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the write of another Pod waits for a write that is stuck")
+	}
+	select {
+	case <-stuckDone:
+		t.Fatal("the write of the Pod did not wait for its own lock")
+	default:
+	}
+
+	state.mu.Unlock()
+	require.NoError(t, <-stuckDone)
 }

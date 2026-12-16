@@ -37,11 +37,23 @@ type AnnotationStore struct {
 	clientset    kubernetes.Interface
 	fieldManager string
 
+	// mu guards pods. It is never held across an API call.
+	mu   sync.Mutex
+	pods map[ktypes.UID]*podState
+}
+
+// podState is what the store keeps of one Pod. Its mutex serializes the reads
+// and writes of that Pod, including the API call of a write, so a slow write
+// for one Pod does not block the other Pods of the node.
+type podState struct {
 	mu sync.Mutex
-	// statuses holds, per Pod UID, the status the store wrote or read last.
-	statuses map[ktypes.UID]types.ColdStartStatus
-	// written holds, per Pod UID, the value the store wrote last.
-	written map[ktypes.UID]string
+	// status is the status the store wrote or read last. It is nil until the
+	// store reads or writes the Pod.
+	status types.ColdStartStatus
+	// written is the value the store wrote last.
+	written string
+	// wasWritten is true once the store has written the Pod.
+	wasWritten bool
 }
 
 // NewAnnotationStore returns a store that writes through clientset as
@@ -50,8 +62,7 @@ func NewAnnotationStore(clientset kubernetes.Interface, fieldManager string) *An
 	return &AnnotationStore{
 		clientset:    clientset,
 		fieldManager: fieldManager,
-		statuses:     map[ktypes.UID]types.ColdStartStatus{},
-		written:      map[ktypes.UID]string{},
+		pods:         map[ktypes.UID]*podState{},
 	}
 }
 
@@ -84,9 +95,10 @@ func Parse(pod *corev1.Pod) (types.ColdStartStatus, error) {
 // Load returns the entries the Pod has. The store keeps them, so a later Record
 // or Mark adds to them.
 func (s *AnnotationStore) Load(pod *corev1.Pod) (types.ColdStartStatus, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	status, err := s.statusLocked(pod)
+	state := s.stateOf(pod.UID)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	status, err := state.statusLocked(pod)
 	if err != nil {
 		return nil, err
 	}
@@ -121,14 +133,27 @@ func (s *AnnotationStore) Mark(ctx context.Context, pod *corev1.Pod, state types
 func (s *AnnotationStore) Forget(uid ktypes.UID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.statuses, uid)
-	delete(s.written, uid)
+	delete(s.pods, uid)
+}
+
+// stateOf returns what the store keeps of the Pod, and makes it when there is
+// none.
+func (s *AnnotationStore) stateOf(uid ktypes.UID) *podState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state, found := s.pods[uid]
+	if !found {
+		state = &podState{}
+		s.pods[uid] = state
+	}
+	return state
 }
 
 func (s *AnnotationStore) update(ctx context.Context, pod *corev1.Pod, change func(types.ColdStartStatus)) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	current, err := s.statusLocked(pod)
+	state := s.stateOf(pod.UID)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	current, err := state.statusLocked(pod)
 	if err != nil {
 		return err
 	}
@@ -142,8 +167,8 @@ func (s *AnnotationStore) update(ctx context.Context, pod *corev1.Pod, change fu
 		return fmt.Errorf("format %s: %w", Annotation, err)
 	}
 	value := string(data)
-	if written, wasWritten := s.written[pod.UID]; wasWritten && written == value {
-		s.statuses[pod.UID] = status
+	if state.wasWritten && state.written == value {
+		state.status = status
 		return nil
 	}
 	configuration := corev1apply.Pod(pod.Name, pod.Namespace).
@@ -156,16 +181,17 @@ func (s *AnnotationStore) update(ctx context.Context, pod *corev1.Pod, change fu
 	if err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
-	s.statuses[pod.UID] = status
-	s.written[pod.UID] = value
+	state.status = status
+	state.written = value
+	state.wasWritten = true
 	return nil
 }
 
 // statusLocked returns the status the store holds for the Pod, from the Pod's
-// Annotation if the store holds none. The caller holds mu.
-func (s *AnnotationStore) statusLocked(pod *corev1.Pod) (types.ColdStartStatus, error) {
-	if status, found := s.statuses[pod.UID]; found {
-		return status, nil
+// Annotation if the store holds none. The caller holds state.mu.
+func (state *podState) statusLocked(pod *corev1.Pod) (types.ColdStartStatus, error) {
+	if state.status != nil {
+		return state.status, nil
 	}
 	status, err := Parse(pod)
 	if err != nil {
@@ -174,6 +200,6 @@ func (s *AnnotationStore) statusLocked(pod *corev1.Pod) (types.ColdStartStatus, 
 	if status == nil {
 		status = types.ColdStartStatus{}
 	}
-	s.statuses[pod.UID] = status
+	state.status = status
 	return status, nil
 }
