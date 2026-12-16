@@ -33,11 +33,18 @@ only the baseline.
 
 | Feature | Requirement | Details |
 | --- | --- | --- |
+| Argo CD guide | Argo CD 3.0 or newer | [Argo CD Guide](#argo-cd-guide) |
 | GPU CustomStorage | CUDA driver API 13.4 or newer (user-mode driver `libcuda.so` 615 or newer) | [GPU CustomStorage](#gpu-customstorage) |
 | Multi-GPU workloads | Same as GPU CustomStorage | [Multi-GPU Workloads](#multi-gpu-workloads) |
 | Multicast placement check for grouped FABRIC restore | Node `nvidia-smi` 615 or newer | [Grouped FABRIC Restore](../overview/limitations.md#grouped-fabric-restore) |
 | Restore proxy | containerd 2.2 or newer, with NRI v0.10 or newer enabled | [Restore Proxy](#restore-proxy) |
 | Pod groups | HTTPS ServiceAccount issuer and agent access to `coordinator.port` | [Pod Groups](#pod-groups) |
+
+### Argo CD Guide
+
+Use `argocd version` to check the server version. Configure resource health
+before syncing the workload `Application`. Follow [Deploy Model Revisions With
+Argo CD](../operate/argocd.md).
 
 ### Cleanup Markers in a Snapshot Store
 
