@@ -849,7 +849,12 @@ func TestPassKeepsThePartiallySucceededReasonWhenADestinationColdStarts(t *testi
 
 func TestPassEndsEveryHeldDestinationAsBeforeWhenItCannotRecordTheCondition(t *testing.T) {
 	h := newHeldColdStartHarness(t)
-	h.clientset(t).PrependReactor("patch", "pods", func(clientgotesting.Action) (bool, runtime.Object, error) {
+	// Only the condition write fails. The record of the held destinations is a
+	// write of the Pod itself, and it has to succeed to reach the condition.
+	h.clientset(t).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "status" {
+			return false, nil, nil
+		}
 		return true, nil, errors.New("apiserver down")
 	})
 
