@@ -229,7 +229,10 @@ the command's own, or 128 plus the number of the signal that ended it.
 
 ## Restore Retries
 
-Which failed attempts the agent retries, and how many times, is in
+With a retry limit above 0, the agent can retry a failed attempt in the same
+container. The startup gate's budget, and any liveness probe delay, must cover
+every attempt and the waits between them. A container that stops during an
+attempt ends the restore. How retries work is in
 [Restore Retry](../design/restore-retry/README.md).
 
 ## Nodes Without the Restore Proxy
