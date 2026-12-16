@@ -1920,6 +1920,37 @@ func TestRestoreRecordsTheContainerBeforeTheCondition(t *testing.T) {
 	assert.Equal(t, map[string]string{"main": testContainerID}, record)
 }
 
+func TestRestoreDoesNotWriteTheRecordAgainAfterAConflict(t *testing.T) {
+	w, pod := succeedingRestore(t)
+	clientset := w.clientset.(*fake.Clientset)
+	conflicted := false
+	clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+		patch := action.(clientgotesting.PatchAction)
+		if conflicted || patch.GetSubresource() != "status" || !strings.Contains(string(patch.GetPatch()), podcontract.RestoreReasonSucceeded) {
+			return false, nil, nil
+		}
+		conflicted = true
+		return true, nil, apierrors.NewConflict(patch.GetResource().GroupResource(), pod.Name, errors.New("a syncer wrote the status"))
+	})
+
+	processQueuedRestorePod(t, w, pod)
+
+	records := 0
+	for _, action := range clientset.Actions() {
+		if patch, ok := action.(clientgotesting.PatchAction); ok && strings.Contains(string(patch.GetPatch()), podcontract.RestoreContainerIDsAnnotation) {
+			records++
+		}
+	}
+	assert.True(t, conflicted)
+	assert.Equal(t, 1, records)
+	live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	condition := restoredPodCondition(live)
+	require.NotNil(t, condition)
+	assert.Equal(t, podcontract.RestoreReasonSucceeded, condition.Reason)
+	assert.Equal(t, "main="+testContainerID, live.Annotations[podcontract.RestoreContainerIDsAnnotation])
+}
+
 func TestRestoreDoesNotEndWhenTheRecordFails(t *testing.T) {
 	w, pod := succeedingRestore(t)
 	w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
