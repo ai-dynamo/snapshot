@@ -9,7 +9,7 @@ and ready without cold-starting.
 
 | Phase | What you do | Page |
 |-------|-------------|------|
-| Prepare the workload | Create the ConfigMap with the framework's `app.py`, if it has one, and deploy the source replica | [vLLM](supported-frameworks/vllm.md), [vLLM with ModelExpress](supported-frameworks/vllm-modelexpress.md), [SGLang](supported-frameworks/sglang.md), [TensorRT-LLM](supported-frameworks/tensorrt-llm.md), [Triton](supported-frameworks/triton.md) |
+| Prepare the workload | Create the ConfigMap or Secret that the framework page creates, if any, and deploy the source replica | [vLLM](supported-frameworks/vllm.md), [vLLM with ModelExpress](supported-frameworks/vllm-modelexpress.md), [SGLang](supported-frameworks/sglang.md), [TensorRT-LLM](supported-frameworks/tensorrt-llm.md), [Triton](supported-frameworks/triton.md) |
 | Checkpoint a running pod | Create a snapshot of the source replica, with a `PodSnapshot` or a `SnapshotJob` | [Checkpoint a Pod](checkpoint.md) |
 | Restore a new pod from the snapshot | Start a new replica from the snapshot | [Restore a Pod](restore.md) |
 
@@ -52,9 +52,10 @@ values they use.
    | File | What it is |
    |---|---|
    | `model-cache-pvc.yaml` | The model cache PVC, shared by all recipes. |
-   | `<framework>/app.py` | The program that prepares the framework for checkpoint and resumes it after restore. Triton has none. |
+   | `<framework>/app.py` | The program that prepares the framework for checkpoint and resumes it after restore. SGLang and Triton have none. |
    | `<framework>/capture/<model>.yaml` | The source Deployment, for a `PodSnapshot`. |
    | `<framework>/capture/<model>-snapshotjob.yaml` | The `SnapshotJob`. |
+   | `<framework>/capture/<model>-podsnapshot.yaml` | The `PodSnapshot`, for a recipe that needs a `postRestore` hook. Only SGLang has one. |
    | `<framework>/restore/1-gpu.yaml`, `8-gpu.yaml` | The restore Deployments, by GPU count. |
    | `vllm-modelexpress/Dockerfile` | The file that builds the image of the vLLM with ModelExpress recipe. |
 
