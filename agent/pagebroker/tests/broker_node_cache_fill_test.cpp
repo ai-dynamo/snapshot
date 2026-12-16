@@ -1,0 +1,475 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+#include "tests/broker_transfer_fixture.hpp"
+#include "transfer/engine/model_streamer/model_streamer_transfer_engine.hpp"
+#include "transfer/filesystem/filesystem_storage.hpp"
+
+#include <initializer_list>
+#include <iterator>
+#include <system_error>
+#include <thread>
+
+namespace snapshot::pagebroker {
+namespace {
+std::string
+Contents(const Path& path)
+{
+  std::ifstream input(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+}
+PublishedArtifact S3Publication()
+{
+  PublishedArtifact artifact;
+  artifact.set_store_id("s3-store");
+  artifact.set_artifact_handle("artifacts/source-uid/containers/main");
+  artifact.mutable_storage()->mutable_s3()->set_bucket("test-bucket");
+  return artifact;
+}
+
+class NodeCacheS3Engine : public TransferEngine {
+ public:
+  explicit NodeCacheS3Engine(bool fail_download = false) : fail_download_(fail_download) {}
+
+  IoEngine type() const override { return IoEngine::MODEL_STREAMER; }
+
+  void ValidateArtifact(const PublishedArtifact& artifact, const StorageBackend& storage) const override
+  {
+    EXPECT_EQ(artifact.artifact_handle(), "artifacts/source-uid/containers/main");
+    EXPECT_EQ(storage.s3().bucket(), "test-bucket");
+    validated_ = true;
+  }
+
+  PreparedRestore PrepareRestore(const StorageBackend& source, Cancellation cancellation,
+      const PublishedArtifact* artifact, bool metadata_only, TransferMode mode) const override
+  {
+    EXPECT_TRUE(validated_);
+    EXPECT_EQ(source.s3().bucket(), "test-bucket");
+    EXPECT_NE(artifact, nullptr);
+    EXPECT_FALSE(metadata_only);
+    EXPECT_EQ(mode, TransferMode::FullCopy);
+    cancellation.ThrowIfCancelled();
+    PreparedRestore prepared;
+    prepared.mode = mode;
+    prepared.inventory.directories.push_back({"gpu"});
+    prepared.inventory.files.push_back({"s3://test-bucket/manifest.yaml", "manifest.yaml", 8});
+    prepared.inventory.files.push_back({"s3://test-bucket/gpu/memory", "gpu/memory", 9});
+    return prepared;
+  }
+
+  RestoreAccess StageRestore(PreparedRestore prepared, const Path& destination, Cancellation cancellation) const override
+  {
+    EXPECT_EQ(prepared.mode, TransferMode::FullCopy);
+    cancellation.ThrowIfCancelled();
+    fs::create_directories(destination / "gpu");
+    std::ofstream(destination / "manifest.yaml") << "manifest";
+    if (fail_download_)
+      throw TransferError(Failure::STORAGE_UNAVAILABLE, "S3 download failed");
+    std::ofstream(destination / "gpu/memory") << "gpu bytes";
+    return {destination, destination, FileDescriptor(-1)};
+  }
+
+ private:
+  const bool fail_download_;
+  mutable bool validated_ = false;
+};
+}  // namespace
+
+class BrokerNodeCacheFillTest : public BrokerTransferTest {
+ protected:
+  void SetUp() override
+  {
+    BrokerTransferTest::SetUp();
+    fs::create_directory(cache_);
+  }
+
+  PublishedArtifact Publish(const std::string& container, bool has_gpu = false)
+  {
+    auto request = RequestFor("publish-" + container);
+    auto* target = request.mutable_prepare_staged_checkpoint()->mutable_target();
+    target->set_store_id("test-store");
+    target->mutable_artifact()->set_artifact_uid("content-uid");
+    target->mutable_artifact()->set_container_name(container);
+    target->mutable_storage()->mutable_filesystem()->set_directory((storage_ / "claim" / "prod").string());
+
+    const auto prepared = broker_.HandleRequest(request);
+    if (!prepared.has_staged_checkpoint_directory()) {
+      ADD_FAILURE() << prepared.DebugString();
+      return {};
+    }
+    const Path output(prepared.staged_checkpoint_directory().image_directory());
+    std::ofstream(output / "manifest.yaml") << "manifest";
+    std::ofstream(output / "pages.img") << container;
+    if (has_gpu) {
+      fs::create_directory(output / "gpu");
+      std::ofstream(output / "gpu/memory") << "gpu bytes";
+    }
+
+    request.mutable_commit();
+    const auto committed = broker_.HandleRequest(request);
+    EXPECT_TRUE(committed.has_commit_complete()) << committed.DebugString();
+    return committed.commit_complete().published_artifact();
+  }
+
+  Request Fill(std::initializer_list<std::pair<std::string, PublishedArtifact>> sources)
+  {
+    auto request = RequestFor("fill");
+    auto* fill = request.mutable_fill_node_cache();
+    fill->set_content_uid("content-uid");
+    fill->set_free_bytes(4096);
+    for (const auto& [container, artifact] : sources) {
+      auto* source = fill->add_sources();
+      source->set_container_name(container);
+      *source->mutable_artifact() = artifact;
+    }
+    return request;
+  }
+
+  void ExpectChangedSourceFails(const std::string& replacement, bool initially_empty = false)
+  {
+    const auto publication = Publish("main");
+    const auto source = Path(filesystem_storage::ArtifactDirectory(publication).filesystem().directory()) / "pages.img";
+    if (initially_empty)
+      std::ofstream(source).close();
+    auto request = Fill({{"main", publication}});
+    request.mutable_fill_node_cache()->set_free_bytes(initially_empty ? 8 : 12);
+    bool changed = false;
+    test::ScopedMkdirHook hook([&](const char* path) {
+      if (Path(path) != fills_ / "content-uid.fill")
+        return;
+      std::ofstream output(source);
+      output << replacement;
+      output.close();
+      EXPECT_TRUE(output.good());
+      changed = true;
+    });
+    const auto response = broker_.HandleRequest(request);
+    EXPECT_TRUE(changed);
+    EXPECT_EQ(response.failure().code(), Failure::ARTIFACT_CORRUPT) << response.DebugString();
+    EXPECT_FALSE(fs::exists(published_));
+    EXPECT_FALSE(fs::exists(fills_ / "content-uid.fill"));
+    request.mutable_commit();
+    EXPECT_TRUE(broker_.HandleRequest(request).has_failure());
+    EXPECT_FALSE(fs::exists(published_));
+  }
+
+  const Path cache_ = root_.path() / "cache";
+  const Path fills_ = cache_ / ".fill";
+  const Path published_ = cache_ / "artifacts/content-uid";
+  Broker broker_{staging_, storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, cache_};
+};
+
+TEST_F(BrokerNodeCacheFillTest, CommitPublishesAllContainersTogether)
+{
+  const auto main = Publish("main", true);
+  const auto sidecar = Publish("sidecar");
+  auto request = Fill({{"main", main}, {"sidecar", sidecar}});
+
+  const auto filled = broker_.HandleRequest(request);
+  ASSERT_TRUE(filled.has_fill_node_cache_complete()) << filled.DebugString();
+  EXPECT_EQ(filled.fill_node_cache_complete().size_bytes(), 36u);
+  EXPECT_FALSE(fs::exists(published_));
+  EXPECT_EQ(Contents(fills_ / "content-uid.fill/containers/main/gpu/memory"), "gpu bytes");
+
+  request.mutable_commit();
+  const auto committed = broker_.HandleRequest(request);
+  ASSERT_TRUE(committed.has_commit_complete()) << committed.DebugString();
+  EXPECT_EQ(Contents(published_ / "containers/main/manifest.yaml"), "manifest");
+  EXPECT_EQ(Contents(published_ / "containers/main/pages.img"), "main");
+  EXPECT_EQ(Contents(published_ / "containers/main/gpu/memory"), "gpu bytes");
+  EXPECT_EQ(Contents(published_ / "containers/sidecar/manifest.yaml"), "manifest");
+  EXPECT_EQ(Contents(published_ / "containers/sidecar/pages.img"), "sidecar");
+  EXPECT_TRUE(fs::is_empty(fills_));
+  EXPECT_TRUE(broker_.HandleRequest(request).has_commit_complete());
+}
+
+TEST_F(BrokerNodeCacheFillTest, SizeLimitRejectsTheCombinedSizeBeforeCreatingAFill)
+{
+  const auto main = Publish("main");
+  const auto sidecar = Publish("sidecar");
+  auto request = Fill({{"main", main}, {"sidecar", sidecar}});
+  request.mutable_fill_node_cache()->set_free_bytes(20);
+
+  EXPECT_EQ(broker_.HandleRequest(request).failure().code(), Failure::NODE_CACHE_SIZE_LIMIT);
+  EXPECT_TRUE(fs::is_empty(cache_));
+}
+
+TEST_F(BrokerNodeCacheFillTest, AbortRemovesTheStagedCopy)
+{
+  auto request = Fill({{"main", Publish("main")}});
+  ASSERT_TRUE(broker_.HandleRequest(request).has_fill_node_cache_complete());
+  request.mutable_abort();
+
+  EXPECT_TRUE(broker_.HandleRequest(request).has_abort_complete());
+  EXPECT_TRUE(fs::is_empty(fills_));
+  EXPECT_FALSE(fs::exists(published_));
+}
+
+TEST_F(BrokerNodeCacheFillTest, ExpiryAfterTheFillRemovesTheStagedCopy)
+{
+  auto request = Fill({{"main", Publish("main")}});
+  ASSERT_TRUE(broker_.HandleRequest(request).has_fill_node_cache_complete());
+
+  broker_.ReapExpiredTransactions(Cancellation::Clock::now() + kDefaultTransactionLifetime);
+  EXPECT_TRUE(fs::is_empty(fills_));
+  request.mutable_commit();
+  EXPECT_TRUE(broker_.HandleRequest(request).has_failure());
+  EXPECT_FALSE(fs::exists(published_));
+}
+
+TEST_F(BrokerNodeCacheFillTest, AMissingCacheRootIsAStorageError)
+{
+  const auto request = Fill({{"main", Publish("main")}});
+  fs::remove(cache_);
+
+  EXPECT_EQ(broker_.HandleRequest(request).failure().code(), Failure::STORAGE_ERROR);
+  EXPECT_FALSE(fs::exists(cache_));
+}
+
+TEST_F(BrokerNodeCacheFillTest, ExpiryAtTheCopyBoundaryRemovesTheStagedFiles)
+{
+  auto request = Fill({{"main", Publish("main")}, {"sidecar", Publish("sidecar")}});
+  request.mutable_fill_node_cache()->set_lifetime_seconds(1);
+  bool copied_first_container = false;
+  Intercept(broker_, [&](test::Boundary boundary, Cancellation cancellation) {
+    if (boundary != test::Boundary::StageRestore)
+      return;
+    copied_first_container = true;
+    EXPECT_TRUE(fs::is_regular_file(fills_ / "content-uid.fill/containers/main/pages.img"));
+    EXPECT_FALSE(fs::exists(fills_ / "content-uid.fill/containers/sidecar"));
+    ASSERT_LE(cancellation.Deadline(), Cancellation::Clock::now() + std::chrono::seconds(1));
+    std::this_thread::sleep_until(cancellation.Deadline());
+  });
+
+  const auto filled = broker_.HandleRequest(request);
+  EXPECT_TRUE(copied_first_container);
+  EXPECT_EQ(filled.failure().code(), Failure::TRANSACTION_EXPIRED) << filled.DebugString();
+  EXPECT_TRUE(fs::is_empty(fills_));
+  EXPECT_FALSE(fs::exists(published_));
+}
+
+TEST_F(BrokerNodeCacheFillTest, DiskFullWhileCopyingRemovesTheStagedFiles)
+{
+  const auto request = Fill({{"main", Publish("main")}});
+  Intercept(broker_, [](test::Boundary boundary, Cancellation) {
+    if (boundary == test::Boundary::StageRestore)
+      throw std::system_error(std::make_error_code(std::errc::no_space_on_device), "write publication file");
+  });
+
+  const auto filled = broker_.HandleRequest(request);
+  EXPECT_EQ(filled.failure().code(), Failure::INSUFFICIENT_STORAGE) << filled.DebugString();
+  EXPECT_TRUE(fs::is_empty(fills_));
+  EXPECT_FALSE(fs::exists(published_));
+}
+
+TEST_F(BrokerNodeCacheFillTest, FillRefusesAnExistingCopy)
+{
+  const auto request = Fill({{"main", Publish("main")}});
+  fs::create_directories(published_);
+  std::ofstream(published_ / "original") << "keep";
+
+  EXPECT_EQ(broker_.HandleRequest(request).failure().code(), Failure::TRANSACTION_CONFLICT);
+  EXPECT_EQ(Contents(published_ / "original"), "keep");
+  EXPECT_FALSE(fs::exists(fills_));
+}
+
+TEST_F(BrokerNodeCacheFillTest, CommitCanRetryWhenACopyAppearsAfterFill)
+{
+  auto request = Fill({{"main", Publish("main")}});
+  ASSERT_TRUE(broker_.HandleRequest(request).has_fill_node_cache_complete());
+  fs::create_directories(published_);
+  request.mutable_commit();
+
+  EXPECT_EQ(broker_.HandleRequest(request).failure().code(), Failure::TRANSACTION_CONFLICT);
+  EXPECT_TRUE(fs::is_empty(published_));
+  EXPECT_TRUE(fs::exists(fills_ / "content-uid.fill"));
+  fs::remove(published_);
+  EXPECT_TRUE(broker_.HandleRequest(request).has_commit_complete());
+  EXPECT_EQ(Contents(published_ / "containers/main/pages.img"), "main");
+  EXPECT_TRUE(fs::is_empty(fills_));
+}
+
+TEST_F(BrokerNodeCacheFillTest, RefusesASymbolicLinkForTheFillDirectory)
+{
+  const auto request = Fill({{"main", Publish("main")}});
+  const auto outside = root_.path() / "outside";
+  fs::create_directory(outside);
+  fs::create_directory_symlink(outside, fills_);
+
+  EXPECT_EQ(broker_.HandleRequest(request).failure().code(), Failure::STORAGE_ERROR);
+  EXPECT_TRUE(fs::is_empty(outside));
+  EXPECT_FALSE(fs::exists(published_));
+}
+
+TEST_F(BrokerNodeCacheFillTest, CommitPublishesTheS3Download)
+{
+  UseEngine(broker_, std::make_unique<NodeCacheS3Engine>());
+  auto request = Fill({{"main", S3Publication()}});
+
+  const auto filled = broker_.HandleRequest(request);
+  ASSERT_TRUE(filled.has_fill_node_cache_complete()) << filled.DebugString();
+  EXPECT_EQ(filled.fill_node_cache_complete().size_bytes(), 17u);
+  EXPECT_FALSE(fs::exists(published_));
+
+  request.mutable_commit();
+  ASSERT_TRUE(broker_.HandleRequest(request).has_commit_complete());
+  EXPECT_EQ(Contents(published_ / "containers/main/manifest.yaml"), "manifest");
+  EXPECT_EQ(Contents(published_ / "containers/main/gpu/memory"), "gpu bytes");
+  EXPECT_TRUE(fs::is_empty(fills_));
+}
+
+TEST_F(BrokerNodeCacheFillTest, FailedS3DownloadRemovesThePartialCopy)
+{
+  UseEngine(broker_, std::make_unique<NodeCacheS3Engine>(true));
+  const auto request = Fill({{"main", S3Publication()}});
+
+  const auto filled = broker_.HandleRequest(request);
+  EXPECT_EQ(filled.failure().code(), Failure::STORAGE_UNAVAILABLE) << filled.DebugString();
+  EXPECT_FALSE(fs::exists(published_));
+  EXPECT_TRUE(fs::is_empty(fills_));
+}
+
+TEST_F(BrokerNodeCacheFillTest, RefusesMixedStoreKinds)
+{
+  const auto filesystem = Publish("sidecar");
+  const auto s3 = S3Publication();
+  for (const auto& request : {Fill({{"main", s3}, {"sidecar", filesystem}}),
+                             Fill({{"sidecar", filesystem}, {"main", s3}})}) {
+    EXPECT_EQ(broker_.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
+    EXPECT_TRUE(fs::is_empty(cache_));
+  }
+}
+
+TEST_F(BrokerNodeCacheFillTest, RefusesASourceWithNoStore)
+{
+  PublishedArtifact artifact;
+  artifact.set_store_id("test-store");
+  const auto request = Fill({{"main", artifact}});
+
+  EXPECT_EQ(broker_.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
+  EXPECT_TRUE(fs::is_empty(cache_));
+}
+
+TEST_F(BrokerNodeCacheFillTest, RefusesDuplicateContainers)
+{
+  const auto artifact = Publish("main");
+  const auto request = Fill({{"main", artifact}, {"main", artifact}});
+
+  EXPECT_EQ(broker_.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
+  EXPECT_TRUE(fs::is_empty(cache_));
+}
+
+TEST_F(BrokerNodeCacheFillTest, RequiresANodeCacheRoot)
+{
+  const auto request = Fill({{"main", Publish("main")}});
+  Broker without_cache(staging_ / "without-cache", storage_);
+
+  EXPECT_EQ(without_cache.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
+}
+}  // namespace snapshot::pagebroker
+
+namespace snapshot::pagebroker {
+TEST_F(BrokerNodeCacheFillTest, RejectsSourceGrowthAfterInventory)
+{
+  ExpectChangedSourceFails(std::string(8192, 'x'));
+}
+TEST_F(BrokerNodeCacheFillTest, RejectsSourceTruncationAfterInventory)
+{
+  ExpectChangedSourceFails("x");
+}
+TEST_F(BrokerNodeCacheFillTest, RejectsGrowthOfAnEmptySourceAfterInventory)
+{
+  ExpectChangedSourceFails("x", true);
+}
+TEST_F(BrokerNodeCacheFillTest, ExactBudgetFitsIncludingAnEmptyFile)
+{
+  const auto publication = Publish("main");
+  const auto directory = Path(filesystem_storage::ArtifactDirectory(publication).filesystem().directory());
+  std::ofstream(directory / "empty").close();
+  auto request = Fill({{"main", publication}});
+  request.mutable_fill_node_cache()->set_free_bytes(12);
+  const auto response = broker_.HandleRequest(request);
+  ASSERT_TRUE(response.has_fill_node_cache_complete()) << response.DebugString();
+  EXPECT_EQ(response.fill_node_cache_complete().size_bytes(), 12u);
+  request.mutable_commit();
+  ASSERT_TRUE(broker_.HandleRequest(request).has_commit_complete());
+  EXPECT_EQ(fs::file_size(published_ / "containers/main/empty"), 0u);
+  EXPECT_EQ(fs::file_size(published_ / "containers/main/pages.img"), 4u);
+}
+TEST_F(BrokerNodeCacheFillTest, LowDiskSpaceIsNotAPolicyRefusal)
+{
+  const auto request = Fill({{"main", Publish("main")}});
+  test::ScopedStatvfsHook hook(cache_, 0);
+  EXPECT_EQ(broker_.HandleRequest(request).failure().code(), Failure::INSUFFICIENT_STORAGE);
+  EXPECT_FALSE(fs::exists(published_));
+  EXPECT_FALSE(fs::exists(fills_));
+}
+TEST_F(BrokerNodeCacheFillTest, DiskSpaceQueryFailureIsAStorageError)
+{
+  const auto request = Fill({{"main", Publish("main")}});
+  test::ScopedStatvfsHook hook(cache_, 0, EIO);
+  EXPECT_EQ(broker_.HandleRequest(request).failure().code(), Failure::STORAGE_ERROR);
+  EXPECT_FALSE(fs::exists(published_));
+  EXPECT_FALSE(fs::exists(fills_));
+}
+}
+
+namespace snapshot::pagebroker {
+class InterruptedNodeCacheS3Engine : public NodeCacheS3Engine {
+ public:
+  explicit InterruptedNodeCacheS3Engine(bool expired) : expired_(expired) {}
+  RestoreAccess StageRestore(PreparedRestore prepared, const Path& destination, Cancellation cancellation) const override
+  {
+    if (expired_)
+      cancellation = cancellation.WithDeadline(Cancellation::Clock::now());
+    else
+      cancellation.Cancel();
+    ModelStreamerTransferEngine engine(S3TransferOptions{}, {});
+    return engine.StageRestore(std::move(prepared), destination, cancellation);
+  }
+ private:
+  bool expired_;
+};
+TEST_F(BrokerNodeCacheFillTest, InterruptedS3FillPreservesTheBrokerFailureCodeAndCleansUp)
+{
+  for (const bool expired : {false, true}) {
+    SCOPED_TRACE(expired ? "deadline" : "cancelled");
+    UseEngine(broker_, std::make_unique<InterruptedNodeCacheS3Engine>(expired));
+    auto request = Fill({{"main", S3Publication()}});
+    request.set_transaction_id(expired ? "expired-s3-fill" : "cancelled-s3-fill");
+    const auto response = broker_.HandleRequest(request);
+    EXPECT_EQ(response.failure().code(), expired ? Failure::TRANSACTION_EXPIRED : Failure::UNAVAILABLE) << response.DebugString();
+    EXPECT_FALSE(fs::exists(published_));
+    EXPECT_TRUE(fs::is_empty(fills_));
+    request.mutable_commit();
+    EXPECT_TRUE(broker_.HandleRequest(request).has_failure());
+    EXPECT_FALSE(fs::exists(published_));
+  }
+}
+
+TEST_F(BrokerNodeCacheFillTest, RefusesAnExistingFillDirectoryWithoutRemovingIt)
+{
+  auto request = Fill({{"main", Publish("main")}});
+  const auto existing = fills_ / "content-uid.fill";
+  fs::create_directories(existing);
+  std::ofstream(existing / "sentinel") << "keep";
+
+  const auto filled = broker_.HandleRequest(request);
+  EXPECT_EQ(filled.failure().code(), Failure::TRANSACTION_CONFLICT) << filled.DebugString();
+  EXPECT_EQ(Contents(existing / "sentinel"), "keep");
+  EXPECT_FALSE(fs::exists(published_));
+  request.mutable_commit();
+  EXPECT_TRUE(broker_.HandleRequest(request).has_failure());
+  EXPECT_EQ(Contents(existing / "sentinel"), "keep");
+}
+
+TEST_F(BrokerNodeCacheFillTest, DiskQueryFailureRefusesStagedRestoreAdmission)
+{
+  const auto request = Restore();
+  test::ScopedStatvfsHook hook(staging_, 0, EIO);
+  const auto response = broker_.HandleRequest(request);
+  EXPECT_EQ(response.failure().code(), Failure::INSUFFICIENT_STORAGE) << response.DebugString();
+  EXPECT_FALSE(fs::exists(staging_ / "restore/restore"));
+  EXPECT_TRUE(fs::is_regular_file(source_ / "image"));
+}
+}
