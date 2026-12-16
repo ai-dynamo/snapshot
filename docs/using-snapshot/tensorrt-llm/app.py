@@ -51,8 +51,11 @@ def generate_text(llm: LLM, prompts: list[str]) -> list[str]:
 
 
 def serve_api(llm: LLM, restored_text: str, *, cold: bool = False) -> None:
+    response_sent = False
+
     class GenerateHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
+            nonlocal response_sent
             if self.path != "/generate":
                 self.send_error(404)
                 return
@@ -84,12 +87,15 @@ def serve_api(llm: LLM, restored_text: str, *, cold: bool = False) -> None:
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            response_sent = True
 
     server = HTTPServer(("0.0.0.0", 8000), GenerateHandler)
     mark("application_ready")
     if cold:
         try:
-            server.handle_request()
+            # Ignore connections that did not get a generated response.
+            while not response_sent:
+                server.handle_request()
         finally:
             server.server_close()
         return
@@ -145,7 +151,7 @@ def main() -> None:
     mark("first_inference_complete")
     # Close the cold listener before the semantic checks and checkpoint.
     if globals().get("benchmark_first_response", False):
-        serve_api(llm, text, cold=True)
+        serve_api(llm, "", cold=True)
 
     if benchmark_token:
         for prompt, expected in [

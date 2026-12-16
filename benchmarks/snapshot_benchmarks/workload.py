@@ -208,7 +208,8 @@ def instrument_pod(pod, cfg, engine, model, run_id, *, restore=False):
                         "python3",
                         "-c",
                         "import json; from pathlib import Path; from page_cache import prepare; "
-                        "prepare(json.loads(Path('/startup-spans/cache-control.json').read_text())['model_directory'])",
+                        "inventory = json.loads(Path('/startup-spans/cache-control.json').read_text()); "
+                        "prepare(inventory['model_directory'], revision=inventory['requested_revision'])",
                     ],
                     env=[dict(name="PYTHONPATH", value="/snapshot-app")],
                     securityContext=dict(privileged=True, runAsUser=0),

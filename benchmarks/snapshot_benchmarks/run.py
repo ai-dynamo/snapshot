@@ -305,7 +305,15 @@ def run_benchmark(
         source_created = True
 
         if cfg.first_response:
-            first_response.observe(cfg, source_name, "cold", result.first_responses, folder, timeout=timeout)
+            first_response.observe(
+                cfg,
+                source_name,
+                "cold",
+                result.first_responses,
+                folder,
+                container_name=engine.container_name,
+                timeout=timeout,
+            )
 
         progress(f"[{run_id}] waiting for source pod Ready (cold start)")
         source_pod = _wait_for_pod_condition(
@@ -413,7 +421,13 @@ def run_benchmark(
                 result.restore_attempts.append(timing)
                 if cfg.first_response:
                     first_response.observe(
-                        cfg, restore_name, "restore", result.first_responses, restore_folder, timeout=timeout,
+                        cfg,
+                        restore_name,
+                        "restore",
+                        result.first_responses,
+                        restore_folder,
+                        container_name=engine.container_name,
+                        timeout=timeout,
                     )
                 lifecycle.wait_for_pod_event(
                     cfg.workload_namespace,
