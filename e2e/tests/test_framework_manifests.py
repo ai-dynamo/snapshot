@@ -55,6 +55,18 @@ def spec(request: pytest.FixtureRequest) -> frameworks.FrameworkSpec:
     return frameworks.FRAMEWORKS[request.param]
 
 
+def _specs(*, guide_program: bool) -> pytest.MarkDecorator:
+    """Runs a test for the frameworks with, or without, a guide program."""
+    names = sorted(
+        name for name, spec in frameworks.FRAMEWORKS.items()
+        if spec.has_guide_program == guide_program
+    )
+    return pytest.mark.parametrize("spec", [frameworks.FRAMEWORKS[name] for name in names], ids=names)
+
+
+with_guide_program = _specs(guide_program=True)
+
+
 def pods(spec: frameworks.FrameworkSpec) -> tuple[dict, dict, workloads.TestRun]:
     run = workloads.TestRun.new("manifest")
     source = fw.source_pod(config=CONFIG, run=run, spec=spec, image=IMAGE)
@@ -122,17 +134,25 @@ def test_guide_pods_satisfy_restore_pod_contract(spec: frameworks.FrameworkSpec)
 
 
 @pytest.mark.workload
-def test_source_pod_is_checkpointable_and_unannotated(spec: frameworks.FrameworkSpec) -> None:
+def test_source_pod_is_unannotated(spec: frameworks.FrameworkSpec) -> None:
     source, _, _ = pods(spec)
     main = fw.main_container(source)
-    # Ready == checkpointable: the test waits for pod readiness before creating
-    # the PodSnapshot, which is only sound if readiness is gated on the file.
-    assert main["readinessProbe"]["exec"]["command"] == ["cat", workloads.SOURCE_READY]
     assert fw.env_value(main, "SNAPSHOT_RESTORE_STANDBY") is None
     assert source["metadata"]["annotations"] == {}
 
 
 @pytest.mark.workload
+@with_guide_program
+def test_source_pod_is_ready_only_once_checkpointable(spec: frameworks.FrameworkSpec) -> None:
+    source, _, _ = pods(spec)
+    main = fw.main_container(source)
+    # Ready == checkpointable: the test waits for pod readiness before creating
+    # the PodSnapshot, which is only sound if readiness is gated on the file.
+    assert main["readinessProbe"]["exec"]["command"] == ["cat", workloads.SOURCE_READY]
+
+
+@pytest.mark.workload
+@with_guide_program
 def test_source_pod_mounts_app_py_from_the_named_configmap(
     spec: frameworks.FrameworkSpec,
 ) -> None:
@@ -148,6 +168,7 @@ def test_source_pod_mounts_app_py_from_the_named_configmap(
 
 
 @pytest.mark.workload
+@with_guide_program
 def test_restore_pod_also_mounts_the_app_configmap(
     spec: frameworks.FrameworkSpec,
 ) -> None:
@@ -164,6 +185,7 @@ def test_restore_pod_also_mounts_the_app_configmap(
 
 
 @pytest.mark.workload
+@with_guide_program
 def test_app_configmap_matches_the_guide_program(
     spec: frameworks.FrameworkSpec,
 ) -> None:
@@ -233,6 +255,7 @@ def test_auto_mode_fails_when_the_agent_says_neither(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.workload
+@with_guide_program
 def test_guide_deploys_the_expected_model(spec: frameworks.FrameworkSpec) -> None:
     source, restore, _ = pods(spec)
     assert frameworks.guide_model(fw.main_container(source)["args"])[0] == spec.model
@@ -309,6 +332,7 @@ def test_shared_model_cache_replaces_guide_download(spec: frameworks.FrameworkSp
 
 
 @pytest.mark.workload
+@with_guide_program
 def test_control_file_names_match_the_guide_program(spec: frameworks.FrameworkSpec) -> None:
     """The sentinel paths in FrameworkSpec are copies of literals in the guide's
     app.py. A rename on either side would otherwise surface only as a GPU run
