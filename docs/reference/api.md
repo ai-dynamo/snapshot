@@ -474,6 +474,8 @@ unless `/tmp` is a volume:
 |-------------------------------------------|------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `/tmp/snapshot-status/ready-for-snapshot` | Workload   | The model is loaded and it is safe to checkpoint. The source readiness probe gates on this. Until v0.7.0, the probe that a `SnapshotJob` adds also accepts the deprecated `/snapshot-control/ready-for-snapshot`. |
 | `/tmp/snapshot-status/restore-complete`   | Node agent | The restore finished and the workload may resume. Deprecated as a signal to the workload: use a `lifecycle.postRestore` action instead.                                                                           |
+| `/tmp/snapshot-status/restore-failed`     | Node agent | The restore failed. The agent writes it before it stops the destination container; the restore proxy then exits with code 112. See [Exit codes](restore-pod-contract.md#exit-codes).                              |
+| `/tmp/snapshot-status/cold-start`         | Node agent | Tells the restore proxy to give up on the restore and run the container's own command. See [Cold start](restore-pod-contract.md#cold-start).                                                                      |
 
 A checkpoint always terminates the source process, so there is no
 `snapshot-complete` sentinel. Checkpointing also requires a seccomp profile that
