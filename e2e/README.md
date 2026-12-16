@@ -546,6 +546,15 @@ readiness replaces the sentinel files, and a KServe v2 inference that gives the
 source's output replaces `/generate`. The eight-GPU Triton recipe has no e2e
 case: `SNAPSHOT_E2E_RECIPE` accepts only `glm-5.3` and `deepseek-v4.1-flash`.
 
+Any guide that runs a stock server has no program, so its `FrameworkSpec`
+sets no restore files and names the server's API in `inference_api`, such as
+the OpenAI-compatible `POST /v1/completions`. Its source pod is Ready when the
+server's own readiness probe passes. The test creates the Secrets that the
+framework's `FrameworkSpec` names, with random values, and copies the hooks of
+the guide's `PodSnapshot` if the guide has one. The restored pod's readiness
+takes the place of the restore-ready file, and the `inference_api` route
+takes the place of `POST /generate`.
+
 ```bash
 # one framework (CI runs one per matrix job); omit the variable for all of them
 SNAPSHOT_E2E_FRAMEWORK=vllm \
@@ -608,7 +617,8 @@ The required durations use these stable boundaries:
 - `restore.to_traffic.duration`: the Snapshot agent's timestamp for the
   `RestoreRequested` event until the framework writes its restore-ready
   sentinel, which happens after its API is listening and its first
-  post-restore generation completes.
+  post-restore generation completes. For a stock server, the end is when the
+  restored pod is Ready.
 - `restore.pod_create_to_traffic.duration`: immediately before restore pod
   creation until the same traffic-ready sentinel. This secondary measurement
   includes scheduling and target discovery.
@@ -795,8 +805,8 @@ The framework e2e workloads use the programs and manifests under
 `docs/using-snapshot/<framework>/` (`vllm`, `sglang`, `tensorrt-llm`). Each
 framework runs the upstream image unmodified. The exact image reference is
 `spec.template.spec.containers[0].image` in that framework's own
-capture manifest, with `app.py` mounted from a ConfigMap (`kubectl create
-configmap <framework>-app --from-file=app.py -n
+capture manifest. A guide with a program has its `app.py` mounted from a
+ConfigMap (`kubectl create configmap <framework>-app --from-file=app.py -n
 "${SNAPSHOT_E2E_TEST_NAMESPACE:-snapshot-e2e}"`) rather than baked into a
 Snapshot-built image. `frameworks.framework_image()` reads the engine image
 straight from that capture manifest, and
