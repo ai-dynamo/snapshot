@@ -535,16 +535,27 @@ check that the restored process continues running after restore.
 
 ## Framework Tests
 
-`tests/test_frameworks.py` checkpoints and restores each framework guide
-workload (`vllm`, `sglang`, `tensorrt-llm`) with the guide's own program and
-manifests: source pod Ready (`ready-for-snapshot`, written only after a
-pre-capture generation) → `PodSnapshot` → restore pod pinned to the source node
-→ `nvidia.com/Restored=RestoreSucceeded` → `<framework>-restore-ready` →
-`POST /generate` answers → the placeholder never loaded a model itself.
-`triton` runs the one-GPU stock Triton recipe, which has no guide program: Pod
-readiness replaces the sentinel files, and a KServe v2 inference that gives the
-source's output replaces `/generate`. The eight-GPU Triton recipe has no e2e
-case: `SNAPSHOT_E2E_RECIPE` accepts only `glm-5.3` and `deepseek-v4.1-flash`.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:af028f2597e7eb34cbaced5bb017cb0c661c17be3807332ea25920fcfb115f58 -->
+
+[The framework test](tests/test_frameworks.py) checkpoints and restores the
+guide workloads for vLLM, SGLang, TensorRT-LLM, and Triton. For workloads with
+a guide program, the source Pod writes `ready-for-snapshot` after its first
+generation. The test creates a `PodSnapshot` and pins the restore Pod to the
+source node. After `nvidia.com/Restored` reports `RestoreSucceeded`, the test
+waits for the restore-ready file and checks the answers from `POST /generate`.
+
+`triton` runs the one-GPU stock Triton recipe. The test uses Pod readiness and
+compares KServe v2 inference outputs before and after restore. It fails if the
+restore Pod log contains `Started HTTPService`, which indicates a cold start.
+The eight-GPU Triton recipe has no E2E case. `SNAPSHOT_E2E_RECIPE` accepts only
+`glm-5.3` and `deepseek-v4.1-flash`.
+
+To run only Triton in the [E2E Framework Tests workflow](../.github/workflows/e2e-frameworks.yaml),
+set the manual dispatch input `framework` to `triton`.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```bash
 # one framework (CI runs one per matrix job); omit the variable for all of them
@@ -601,34 +612,42 @@ versioned JSON result. CI uploads the JSON as a 30-day artifact even when the
 functional test fails. Set `SNAPSHOT_E2E_BENCHMARK_DIR` to choose the local
 output directory; without it, results go under the system temporary directory.
 
-The required durations use these stable boundaries:
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7927ca7a8716e5b2158441196e2e665fb50288dd07c2e4debb65e0e039576f76 -->
+
+The required durations use these boundaries:
 
 - `checkpoint.duration`: immediately before the `PodSnapshot` create request
   until both `PodSnapshot` and its bound `PodSnapshotContent` report Ready.
-- `restore.to_traffic.duration`: the Snapshot agent's timestamp for the
-  `RestoreRequested` event until the framework writes its restore-ready
-  sentinel, which happens after its API is listening and its first
-  post-restore generation completes.
-- `restore.pod_create_to_traffic.duration`: immediately before restore pod
-  creation until the same traffic-ready sentinel. This secondary measurement
-  includes scheduling and target discovery.
+- `restore.to_traffic.duration`: from the Snapshot agent's timestamp for
+  `RestoreRequested` until the test observes traffic readiness.
+- `restore.pod_create_to_traffic.duration`: from immediately before restore Pod
+  creation until the same traffic readiness signal. This measurement includes
+  scheduling and target discovery.
 - `test.total.duration` (`Full E2E test` in the console): entry into the test
-  body through restored inference verification and the no-cold-start
-  assertion. Failure diagnostics, fixture cleanup, and post-test benchmark
-  metadata collection are excluded.
+  body through restored inference verification and the cold start check.
+  Failure diagnostics, fixture cleanup, and post-test benchmark metadata
+  collection are excluded.
+
+The [restore readiness check](snapshot_e2e/lifecycle.py) polls once per second.
+After `nvidia.com/Restored` reports `RestoreSucceeded`, it checks for the
+restore-ready file if the framework has a guide program. The program writes
+the file after its API is listening and its first post-restore generation
+completes. The test checks the file only after restore to avoid taking a PID
+that the agent must restore. For Triton, the check waits for the restore Pod's
+containers to report ready. The Triton inference comparison runs after this
+timing boundary.
 
 The same result separates system work from test-observation overhead with the
 agent's structured durations. `checkpoint.agent.duration` and
 `restore.agent.duration` are the agent totals; every reported agent phase is
 also emitted as `<operation>.<phase>.duration`, including
 `checkpoint.criu_dump.duration` and `restore.criu_restore.duration`.
-`restore.agent_complete_to_traffic.duration` shows framework wake-up time after
-the agent completes. Restore success and the traffic sentinel are watched in
-one one-second polling loop. The sentinel check execs into the restore pod, so
-it starts only after the `nvidia.com/Restored` condition reports
-`RestoreSucceeded`: the agent restores the checkpointed process tree with its
-original PIDs, and an exec session in that PID namespace during the restore
-could collide with one of them. The one-second poll bounds the delay this adds.
+`restore.agent_complete_to_traffic.duration` shows the time from agent
+completion to observed traffic readiness.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 `source.image_pull.duration` and `restore.image_pull.duration` come from the
 kubelet's `Pulled` events. The companion `*_including_wait.duration` includes
@@ -791,17 +810,19 @@ one-time GitHub Pages configuration.
 
 ## Framework Images
 
-The framework e2e workloads use the programs and manifests under
-`docs/using-snapshot/<framework>/` (`vllm`, `sglang`, `tensorrt-llm`). Each
-framework runs the upstream image unmodified. The exact image reference is
-`spec.template.spec.containers[0].image` in that framework's own
-capture manifest, with `app.py` mounted from a ConfigMap (`kubectl create
-configmap <framework>-app --from-file=app.py -n
-"${SNAPSHOT_E2E_TEST_NAMESPACE:-snapshot-e2e}"`) rather than baked into a
-Snapshot-built image. `frameworks.framework_image()` reads the engine image
-straight from that capture manifest, and
-`framework_workloads.app_configmap()` builds the ConfigMap from the same
-`app.py`.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6c21a924ecea0c1184c041403b200d767bc85087e127afbc420900bf7a9bd813 -->
+
+The framework E2E workloads use the manifests under
+`docs/using-snapshot/<framework>/` (`vllm`, `sglang`, `tensorrt-llm`, and
+`triton`). By default, [the image selector](snapshot_e2e/frameworks.py) reads
+`spec.template.spec.containers[0].image` from the framework's capture manifest.
+Triton uses the image pinned in [`densenet-onnx.yaml`](../docs/using-snapshot/triton/capture/densenet-onnx.yaml).
+For frameworks with a guide program, the workload mounts `app.py` from a
+ConfigMap. Triton runs its stock server without an app ConfigMap.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Point `SNAPSHOT_E2E_FRAMEWORK_IMAGE` at a different image to test an
 unpublished change (a fork of `vllm/vllm-openai`, for example) without
