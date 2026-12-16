@@ -28,23 +28,57 @@ func restoreRecordOf(results []restoreResult) map[string]string {
 	return record
 }
 
+// handledRestore is what this agent keeps for the Pod's ended restore: its
+// record and, when this agent's Restored condition landed, the completion it
+// wrote.
+type handledRestore struct {
+	record    map[string]string
+	published *restoreCompletion
+}
+
 // restoreRecord returns the record this agent keeps for the Pod's ended
 // restore.
 func (w *NodeController) restoreRecord(pod *corev1.Pod) (map[string]string, bool) {
-	record, ok := w.handledRestores.Load(string(pod.UID))
+	handled, ok := w.handledRestores.Load(string(pod.UID))
 	if !ok {
 		return nil, false
 	}
-	return record.(map[string]string), true
+	return handled.(handledRestore).record, true
 }
 
 // keepRestoreRecord marks the Pod's restore as ended and handled. A nil
 // record is kept as an empty one.
 func (w *NodeController) keepRestoreRecord(pod *corev1.Pod, record map[string]string) {
-	if record == nil {
-		record = map[string]string{}
+	w.keepHandledRestore(pod, handledRestore{record: record})
+}
+
+// keepPublishedRestore marks the Pod's restore as ended and handled once the
+// completion's Restored condition landed.
+func (w *NodeController) keepPublishedRestore(pod *corev1.Pod, completion restoreCompletion) {
+	w.restoreCompletions.Delete(completion.request.uid)
+	w.keepHandledRestore(pod, handledRestore{record: completion.record, published: &completion})
+}
+
+func (w *NodeController) keepHandledRestore(pod *corev1.Pod, handled handledRestore) {
+	if handled.record == nil {
+		handled.record = map[string]string{}
 	}
-	w.handledRestores.Store(string(pod.UID), record)
+	w.handledRestores.Store(string(pod.UID), handled)
+}
+
+// revertedRestoreCompletion returns the completion this agent wrote when the
+// Pod's Restored condition no longer shows an ended restore, as when another
+// writer copies an earlier status of the Pod back over it.
+func (w *NodeController) revertedRestoreCompletion(pod *corev1.Pod) (restoreCompletion, bool) {
+	handled, ok := w.handledRestores.Load(string(pod.UID))
+	if !ok || pod.DeletionTimestamp != nil || isRestoreTerminal(pod) {
+		return restoreCompletion{}, false
+	}
+	published := handled.(handledRestore).published
+	if published == nil || !published.request.matches(pod) {
+		return restoreCompletion{}, false
+	}
+	return *published, true
 }
 
 // writeRestoreRecord writes record to the Pod's RestoreContainerIDsAnnotation,

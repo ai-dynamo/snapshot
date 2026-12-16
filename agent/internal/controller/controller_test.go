@@ -1841,6 +1841,86 @@ func TestRestoreRecordsTheContainerBeforeTheCondition(t *testing.T) {
 	assert.Equal(t, map[string]string{"main": testContainerID}, record)
 }
 
+func countPodStatusPatches(w *NodeController) int {
+	count := 0
+	for _, action := range w.clientset.(*fake.Clientset).Actions() {
+		if patch, ok := action.(clientgotesting.PatchAction); ok && patch.GetSubresource() == "status" {
+			count++
+		}
+	}
+	return count
+}
+
+func TestRestoreWritesTheConditionAgainWhenItIsSetBack(t *testing.T) {
+	w, pod := succeedingRestore(t)
+	processQueuedRestorePod(t, w, pod)
+
+	t.Log("Write an earlier status back over the Restored condition")
+	pods := w.clientset.CoreV1().Pods(pod.Namespace)
+	live, err := pods.Get(context.Background(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	condition := restoredPodCondition(live)
+	require.NotNil(t, condition)
+	require.Equal(t, podcontract.RestoreReasonSucceeded, condition.Reason)
+	condition.Status, condition.Reason, condition.Message = corev1.ConditionFalse, podcontract.RestoreReasonInProgress, ""
+	live, err = pods.UpdateStatus(context.Background(), live, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	processQueuedRestorePod(t, w, live)
+
+	live, err = pods.Get(context.Background(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	condition = restoredPodCondition(live)
+	require.NotNil(t, condition)
+	assert.Equal(t, corev1.ConditionTrue, condition.Status)
+	assert.Equal(t, podcontract.RestoreReasonSucceeded, condition.Reason)
+	assert.Equal(t, "main="+testContainerID, live.Annotations[podcontract.RestoreContainerIDsAnnotation])
+	_, held := w.restoreCompletions.Load(pod.UID)
+	assert.False(t, held)
+	assert.True(t, w.restoreHandled(live))
+}
+
+func TestRestoreDoesNotWriteTheConditionAgainFromAStaleCache(t *testing.T) {
+	w, pod := succeedingRestore(t)
+	processQueuedRestorePod(t, w, pod)
+	written := countPodStatusPatches(w)
+
+	t.Log("Reconcile the Pod as the cache read it before the restore ended")
+	processQueuedRestorePod(t, w, pod)
+
+	assert.Equal(t, written, countPodStatusPatches(w))
+	live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	condition := restoredPodCondition(live)
+	require.NotNil(t, condition)
+	assert.Equal(t, podcontract.RestoreReasonSucceeded, condition.Reason)
+	_, held := w.restoreCompletions.Load(pod.UID)
+	assert.False(t, held)
+}
+
+func TestRestoreLeavesATerminalConditionThatItDidNotWrite(t *testing.T) {
+	w, pod := succeedingRestore(t)
+	processQueuedRestorePod(t, w, pod)
+
+	t.Log("Another writer ends the restore with a different verdict")
+	pods := w.clientset.CoreV1().Pods(pod.Namespace)
+	live, err := pods.Get(context.Background(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	condition := restoredPodCondition(live)
+	require.NotNil(t, condition)
+	condition.Status, condition.Reason, condition.Message = corev1.ConditionFalse, podcontract.RestoreReasonFailed, "failed elsewhere"
+	live, err = pods.UpdateStatus(context.Background(), live, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	written := countPodStatusPatches(w)
+
+	processQueuedRestorePod(t, w, live)
+
+	assert.Equal(t, written, countPodStatusPatches(w))
+	live, err = pods.Get(context.Background(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, podcontract.RestoreReasonFailed, restoredPodCondition(live).Reason)
+}
+
 func TestRestoreDoesNotEndWhenTheRecordFails(t *testing.T) {
 	w, pod := succeedingRestore(t)
 	w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {

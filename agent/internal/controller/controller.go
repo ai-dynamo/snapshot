@@ -759,6 +759,11 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		w.handledRestores.Delete(string(pod.UID))
 		forgetPodContainers(&w.finishedRestoreDestinations, pod.UID)
 	} else if w.restoreHandled(pod) {
+		if completion, reverted := w.revertedRestoreCompletion(pod); reverted {
+			w.restoreCompletions.Store(pod.UID, completion)
+			requeue = w.retryRestoreCompletion(ctx, pod, completion) != nil
+			return
+		}
 		requeue = w.removeRestoreFinalizerWithEvent(ctx, pod)
 		return
 	} else if isRestoreTerminal(pod) {
@@ -1812,8 +1817,7 @@ func (w *NodeController) writeRestoreCompletion(ctx context.Context, current *co
 		// A lost reply may have left the desired condition in the API.
 		condition := findRestoredCondition(current)
 		if condition != nil && condition.Status == verdict.status && condition.Reason == verdict.reason && condition.Message == verdict.message {
-			w.restoreCompletions.Delete(completion.request.uid)
-			w.keepRestoreRecord(current, completion.record)
+			w.keepPublishedRestore(current, completion)
 			return w.finishRestoreFinalizer(ctx, current)
 		}
 
@@ -1826,8 +1830,7 @@ func (w *NodeController) writeRestoreCompletion(ctx context.Context, current *co
 		case err == nil:
 			// Keep the Pod used by the current pass in sync with the recorded condition.
 			current.Status.Conditions = written.Status.Conditions
-			w.restoreCompletions.Delete(completion.request.uid)
-			w.keepRestoreRecord(written, completion.record)
+			w.keepPublishedRestore(written, completion)
 			return w.finishRestoreReport(ctx, written, verdict.status, verdict.reason, verdict.message, nil)
 		case apierrors.IsNotFound(err):
 			w.restoreCompletions.Delete(completion.request.uid)
