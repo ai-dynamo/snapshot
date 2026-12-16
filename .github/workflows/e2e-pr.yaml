@@ -57,6 +57,7 @@ jobs:
               - "agent/**"
               - "api/**"
               - "charts/snapshot/**"
+              - "coordinator/**"
               - "e2e/**"
               - "operator/**"
               - "go.work"
@@ -400,6 +401,19 @@ jobs:
     permissions:
       contents: read
 
+  cpu_pod_groups:
+    name: CPU pod groups
+    needs: [candidate, operator_test_hooks]
+    uses: ./.github/workflows/e2e-cpu.yaml
+    with:
+      pod_groups: true
+      snapshot_tag: ${{ needs.candidate.outputs.tag }}
+      image_digests: ${{ needs.candidate.outputs.digests }}
+      operator_artifact: pr-e2e-operator-test-hooks
+    permissions:
+      contents: read
+      packages: read
+
   gpu:
     name: GPU
     needs: [check, cpu, cpu_stores, images, agent_bundle, candidate]
@@ -429,7 +443,7 @@ jobs:
   # cancelled or a job it depends on did not succeed.
   pr-e2e:
     name: PR E2E
-    needs: [changes, check, cpu, cpu_stores, images, agent_bundle, operator_test_hooks, candidate, gpu, frameworks]
+    needs: [changes, check, cpu, cpu_stores, cpu_pod_groups, images, agent_bundle, operator_test_hooks, candidate, gpu, frameworks]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -444,7 +458,7 @@ jobs:
           set -euo pipefail
           jq -e --arg e2e "${E2E}" '
             .changes.result == "success" and
-            ([.check, .cpu, .cpu_stores, .images, .agent_bundle, .operator_test_hooks, .candidate, .gpu, .frameworks] | if $e2e == "true"
+            ([.check, .cpu, .cpu_stores, .cpu_pod_groups, .images, .agent_bundle, .operator_test_hooks, .candidate, .gpu, .frameworks] | if $e2e == "true"
                then all(.result == "success")
                else all(.result == "skipped") end)
           ' <<< "${RESULTS}"
