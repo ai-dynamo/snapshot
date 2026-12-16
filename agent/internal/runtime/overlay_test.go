@@ -195,6 +195,27 @@ func TestFindWhiteoutFiles(t *testing.T) {
 		want  []string
 	}{
 		{
+			name: "kernel whiteouts keep their original relative paths",
+			setup: func(t *testing.T, dir string) {
+				t.Helper()
+				if err := os.Mkdir(filepath.Join(dir, "etc"), 0755); err != nil {
+					t.Fatal(err)
+				}
+				for _, name := range []string{"deleted", "etc/stale.lock"} {
+					if err := unix.Mknod(filepath.Join(dir, name), unix.S_IFCHR, 0); err != nil {
+						if errors.Is(err, unix.EPERM) {
+							t.Skipf("cannot create overlay whiteout: %v", err)
+						}
+						t.Fatal(err)
+					}
+				}
+				if err := os.Symlink("deleted", filepath.Join(dir, "link")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: []string{"deleted", "etc/stale.lock"},
+		},
+		{
 			name: "top-level .wh. file is an ordinary file",
 			setup: func(t *testing.T, dir string) {
 				t.Helper()
