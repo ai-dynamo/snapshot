@@ -31,6 +31,7 @@ from vllm.usage.usage_lib import UsageContext
 from vllm.v1.engine.async_llm import AsyncLLM
 
 CONTROL_DIR = Path(os.environ.get("SNAPSHOT_CONTROL_DIR", "/snapshot-control"))
+RESTORE_COMPLETE = Path("/tmp/snapshot-restore/restore-complete")
 # Small single-GPU sizing so the example fits alongside other GPU tenants and
 # keeps the checkpoint artifact small. Override through the Pod template.
 MAX_MODEL_LEN = int(os.environ.get("VLLM_MAX_MODEL_LEN", "2048"))
@@ -151,10 +152,10 @@ async def main() -> None:
     )
 
     while True:
-        if CONTROL_DIR.joinpath("restore-complete").exists():
+        if RESTORE_COMPLETE.exists():
             # The restore connects this process's output to the restore
             # container's log. Also record a failure in the control directory,
-            # next to the success sentinel, where tools can read it.
+            # where tools can read it.
             try:
                 progress = CONTROL_DIR.joinpath("vllm-restore-progress")
                 with phase("wake"):
