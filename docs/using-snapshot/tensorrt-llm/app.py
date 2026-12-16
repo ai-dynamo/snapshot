@@ -50,10 +50,18 @@ def generate_text(llm: LLM, prompts: list[str]) -> list[str]:
         return texts
 
 
-def serve_api(llm: LLM, restored_text: str, *, cold: bool = False) -> None:
+def serve_api(
+    llm: LLM, restored_text: str, *, cold_timeout: float | None = None
+) -> None:
+    deadline = time.monotonic() + cold_timeout if cold_timeout is not None else None
     response_sent = False
 
     class GenerateHandler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            if deadline is not None:
+                self.request.settimeout(max(0.0, deadline - time.monotonic()))
+            super().setup()
+
         def do_POST(self) -> None:
             nonlocal response_sent
             if self.path != "/generate":
@@ -91,10 +99,13 @@ def serve_api(llm: LLM, restored_text: str, *, cold: bool = False) -> None:
 
     server = HTTPServer(("0.0.0.0", 8000), GenerateHandler)
     mark("application_ready")
-    if cold:
+    if deadline is not None:
         try:
-            # Ignore connections that did not get a generated response.
             while not response_sent:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("The cold listener did not send a successful response")
+                server.timeout = remaining
                 server.handle_request()
         finally:
             server.server_close()
@@ -151,7 +162,9 @@ def main() -> None:
     mark("first_inference_complete")
     # Close the cold listener before the semantic checks and checkpoint.
     if globals().get("benchmark_first_response", False):
-        serve_api(llm, "", cold=True)
+        serve_api(
+            llm, "", cold_timeout=globals()["benchmark_first_response_timeout"]
+        )
 
     if benchmark_token:
         for prompt, expected in [

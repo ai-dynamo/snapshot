@@ -44,6 +44,11 @@ print(
 )
 from cr_timing import phase, RUN_TOKEN
 
+first_response = os.environ.get("SNAPSHOT_BENCHMARK_FIRST_RESPONSE") == "true"
+first_response_timeout = (
+    int(os.environ["SNAPSHOT_BENCHMARK_FIRST_RESPONSE_TIMEOUT"]) if first_response else None
+)
+
 runpy.run_path(
     "/snapshot-app/app.py",
     run_name="__main__",
@@ -51,6 +56,7 @@ runpy.run_path(
         benchmark_mark=mark,
         benchmark_phase=phase,
         benchmark_token=RUN_TOKEN,
-        benchmark_first_response=os.environ.get("SNAPSHOT_BENCHMARK_FIRST_RESPONSE") == "true",
+        benchmark_first_response=first_response,
+        benchmark_first_response_timeout=first_response_timeout,
     ),
 )

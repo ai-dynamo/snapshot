@@ -31,6 +31,7 @@ from snapshot_e2e import lifecycle
 
 from snapshot_benchmarks import logs, metadata, measurement, results, first_response
 from snapshot_benchmarks.workload import (
+    DEFAULT_TIMEOUT,
     FIRST_RESPONSE_ENV_KEYS,
     app_configmap,
     instrument_pod,
@@ -48,8 +49,6 @@ from snapshot_benchmarks.schema import (
     RestoreTiming,
     RunResult,
 )
-
-DEFAULT_TIMEOUT = 1800  # models up to 145GB can take a while to load
 
 
 @dataclasses.dataclass(frozen=True)
@@ -277,7 +276,9 @@ def run_benchmark(
             image_pull_policy=image_pull_policy,
             tolerations=tolerations,
         )
-        source_manifest = instrument_pod(source_manifest, cfg, engine, model, run_id)
+        source_manifest = instrument_pod(
+            source_manifest, cfg, engine, model, run_id, timeout=timeout
+        )
         if cfg.first_response:
             main = next(c for c in source_manifest["spec"]["containers"] if c["name"] == engine.container_name)
             environment = {

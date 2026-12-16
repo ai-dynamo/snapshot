@@ -232,6 +232,9 @@ To measure the first HTTP response, add `--first-response --repetitions 3` to
 the `run` command. This measures the first complete, non-streaming response for
 cold and restored workloads, rather than time to first token.
 
+The cold listener uses `--timeout` as its response deadline. If no successful
+response arrives, the cold workload fails before it signals checkpoint readiness.
+
 Both paths use the same image, model, GPU allocation, engine arguments, prompt,
 and request handler. Each generates a warm-up answer before the measured
 request. The warm-up

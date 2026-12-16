@@ -39,9 +39,11 @@ def serve_function(framework, namespace):
 
 
 @pytest.mark.parametrize("framework", ["sglang", "tensorrt-llm"])
-@pytest.mark.parametrize("cold", [False, True])
-def test_sync_server_closes_cold_listener_before_return(tmp_path, framework, cold):
+@pytest.mark.parametrize("scenario", ["restore", "disconnect", "error", "timeout"])
+def test_sync_server_closes_cold_listener_before_return(tmp_path, framework, scenario):
     events, servers = [], []
+    clock = NS(now=0.0)
+    cold = scenario != "restore"
 
     class Server:
         def __init__(self, address, handler):
@@ -53,18 +55,23 @@ def test_sync_server_closes_cold_listener_before_return(tmp_path, framework, col
         def handle_request(self):
             self.connections += 1
             assert self.connections <= (2 if cold else 1)
-            if cold and self.connections == 1:
-                return  # A connection closed before sending a request.
+            if scenario == "timeout":
+                clock.now += self.timeout
+                return
+            if scenario == "disconnect" and self.connections == 1:
+                return
             request = self.handler.__new__(self.handler)
             request.path = "/generate"
             body = json.dumps(dict(prompt="capital?")).encode()
             request.headers = {"Content-Length": str(len(body))}
             request.rfile, request.wfile = io.BytesIO(body), io.BytesIO()
             request.send_response = lambda code: events.append(code)
+            request.send_error = lambda code, *_: events.append(code)
             request.send_header = lambda *args: None
             request.end_headers = lambda: None
             request.do_POST()
-            assert json.loads(request.wfile.getvalue())["text"] == "Paris"
+            if events[-1] == 200:
+                assert json.loads(request.wfile.getvalue())["text"] == "Paris"
 
         def serve_forever(self):
             self.handle_request()
@@ -73,6 +80,8 @@ def test_sync_server_closes_cold_listener_before_return(tmp_path, framework, col
             self.closed = True
 
     def generate(engine, prompt):
+        if scenario == "error" and servers[0].connections == 1:
+            raise RuntimeError("Generation failed")
         return ["Paris"] if framework == "tensorrt-llm" else "Paris"
 
     serve = serve_function(
@@ -85,16 +94,26 @@ def test_sync_server_closes_cold_listener_before_return(tmp_path, framework, col
             generate_text=generate,
             benchmark_token="fake-state-token",
             mark=events.append,
+            time=NS(monotonic=lambda: clock.now),
         ),
     )
-    serve(object(), "warmup", cold=cold)
-    assert events == ["application_ready", 200]
+    if scenario == "timeout":
+        with pytest.raises(TimeoutError, match="cold listener"):
+            serve(object(), "warmup", cold_timeout=2)
+        assert events == ["application_ready"]
+        assert clock.now == 2
+    else:
+        serve(object(), "warmup", cold_timeout=2 if cold else None)
+        assert events == (
+            ["application_ready", 500, 200] if scenario == "error"
+            else ["application_ready", 200]
+        )
     assert servers[0].closed == cold
-    assert servers[0].connections == (2 if cold else 1)
+    assert servers[0].connections == (2 if scenario in {"disconnect", "error"} else 1)
     assert bool(list(tmp_path.glob("*-restore-ready"))) == (not cold)
 
 
-@pytest.mark.parametrize("client_delay", [0, .11])
+@pytest.mark.parametrize("client_delay", [0, .11, None])
 def test_async_cold_server_awaits_shutdown(tmp_path, client_delay):
     events = []
 
@@ -112,6 +131,8 @@ def test_async_cold_server_awaits_shutdown(tmp_path, client_delay):
 
         async def serve(self):
             self.started = True
+            if client_delay is None:
+                await asyncio.Event().wait()
             # Exercise requests before and after the startup polling loop.
             await asyncio.sleep(client_delay)
             answer = await self.app.handler(NS(prompt="capital?"))
@@ -135,6 +156,11 @@ def test_async_cold_server_awaits_shutdown(tmp_path, client_delay):
             mark=events.append,
         ),
     )
-    asyncio.run(serve(object(), "warmup", cold=True))
-    assert events == ["application_ready", "shutdown"]
+    if client_delay is None:
+        with pytest.raises(TimeoutError, match="cold listener"):
+            asyncio.run(serve(object(), "warmup", cold_timeout=0.01))
+        assert events == ["application_ready"]
+    else:
+        asyncio.run(serve(object(), "warmup", cold_timeout=2))
+        assert events == ["application_ready", "shutdown"]
     assert not list(tmp_path.glob("*-restore-ready"))

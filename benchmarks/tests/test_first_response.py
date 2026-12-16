@@ -279,6 +279,7 @@ def test_runner_observes_cold_response_before_checkpoint_readiness(tmp_path):
                 image="test",
                 evidence_dir=tmp_path,
                 run_id="responses",
+                timeout=37,
                 progress=lambda _: None,
             )
         assert [s["role"] for s in record.first_responses] == [
@@ -288,6 +289,9 @@ def test_runner_observes_cold_response_before_checkpoint_readiness(tmp_path):
         ]
         assert record.outcome == "passed"
         manifests = [call.args[0] for call in mocks["k8s.create_pod"].call_args_list]
+        container = manifests[0]["spec"]["containers"][0]
+        env = {entry["name"]: entry["value"] for entry in container["env"] if "value" in entry}
+        assert env["SNAPSHOT_BENCHMARK_FIRST_RESPONSE_TIMEOUT"] == "37"
         for manifest in manifests[1:]:
             helper = next(
                 c
@@ -318,8 +322,15 @@ def test_runner_retains_timed_out_source_in_report_input(tmp_path):
     assert len(files) == 1
     record = json.loads(files[0].read_text())
     assert record["outcome"] == "timed_out"
-    assert record["first_responses"][0]["outcome"] == "timed_out"
-    assert "0/0/1" in report.render([record])
+    samples = record["first_responses"]
+    assert samples[0]["outcome"] == "timed_out"
+    assert samples[0]["attempts"] == []
+    assert analysis.summarize(samples) == {
+        "samples": 1,
+        "passed": 0,
+        "measured": 0,
+        "median_seconds": None,
+    }
 
 
 def test_cli_repeats_sequentially_and_retains_failed_runs(tmp_path):
