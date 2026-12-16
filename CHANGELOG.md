@@ -239,6 +239,12 @@ commit-level history for each release is on its
 
 ### Changed
 
+- `helm install` and `helm upgrade` now check the agent modes, the checkpoint
+  and restore timeouts, and conflicting TCP settings. The agent also refuses an
+  unknown `config.criu.manageCgroupsMode` at startup, not at the first
+  checkpoint. Before upgrading, convert timeout strings to whole decimal
+  seconds without leading zeros, separators, or exponents. See
+  [Agent Config](docs/reference/helm-values.md#agent-config-config).
 - A node agent that stops during a restore attempt, as in a DaemonSet roll, no
   longer fails the restore. The next agent on the node runs the attempt again.
   With a retry limit above 0, the attempt keeps its deadline. See

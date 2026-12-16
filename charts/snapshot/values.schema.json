@@ -2,7 +2,22 @@
   "$schema": "https://json-schema.org/draft-07/schema#",
   "$comment": "SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\nSPDX-License-Identifier: Apache-2.0",
   "type": "object",
-  "required": ["coordinator"],
+  "required": ["coordinator", "config"],
+  "definitions": {
+    "timeoutSeconds": {
+      "$comment": "Rendered unquoted, so a --set-string number reaches the agent as an integer. 9223372036 is the largest second count a time.Duration holds.",
+      "anyOf": [
+        {"type": "integer", "minimum": 1, "maximum": 9223372036},
+        {"type": "string", "pattern": "^[ \\t]*\\+?([1-9][0-9]{0,8}|[1-8][0-9]{9}|9[01][0-9]{8}|92[01][0-9]{7}|922[0-2][0-9]{6}|9223[0-2][0-9]{5}|92233[0-6][0-9]{4}|922337[01][0-9]{3}|92233720[0-2][0-9]|922337203[0-6])[ \\t]*(\\r?\\n)*$"}
+      ]
+    },
+    "yamlTrue": {
+      "anyOf": [
+        {"const": true},
+        {"type": "string", "pattern": "^[ \\t]*(true|True|TRUE|y|Y|yes|Yes|YES|on|On|ON)[ \\t]*(\\r?\\n)*$"}
+      ]
+    }
+  },
   "properties": {
     "storage": {
       "type": "object",
@@ -32,6 +47,7 @@
     },
     "config": {
       "type": "object",
+      "required": ["restore"],
       "properties": {
         "checkpoint": {
           "type": "object",
@@ -40,15 +56,52 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 10
+            },
+            "timeoutSeconds": {
+              "$comment": "Null, or a string that renders as YAML null, leaves the agent on its default.",
+              "anyOf": [
+                {"$ref": "#/definitions/timeoutSeconds"},
+                {"type": "null"},
+                {"type": "string", "pattern": "^[ \\t]*(~|null|Null|NULL)?[ \\t]*(\\r?\\n)*$"}
+              ]
             }
           }
         },
         "restore": {
           "type": "object",
+          "required": ["timeoutSeconds"],
           "properties": {
             "defaultRetryLimit": {
               "type": "integer",
               "minimum": 0
+            },
+            "timeoutSeconds": {
+              "$ref": "#/definitions/timeoutSeconds"
+            }
+          }
+        },
+        "criu": {
+          "type": "object",
+          "properties": {
+            "manageCgroupsMode": {
+              "type": ["string", "null"],
+              "pattern": "^[\\t\\n\\v\\f\\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*([Ii][Gg][Nn][Oo][Rr][Ee]|[Ss][Oo][Ff][Tt]|[Ff][Uu][Ll][Ll]|[Ss][Tt][Rr][Ii][Cc][Tt])?[\\t\\n\\v\\f\\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$"
+            },
+            "imageIoMode": {
+              "type": ["string", "null"],
+              "pattern": "^[\\t\\n\\v\\f\\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*([Ww][Rr][Ii][Tt][Ee][Bb][Aa][Cc][Kk]|[Dd][Ii][Rr][Ee][Cc][Tt])?[\\t\\n\\v\\f\\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$"
+            }
+          },
+          "$comment": "The agent refuses tcpClose and tcpEstablished both true.",
+          "if": {
+            "required": ["tcpClose"],
+            "properties": {
+              "tcpClose": {"$ref": "#/definitions/yamlTrue"}
+            }
+          },
+          "then": {
+            "properties": {
+              "tcpEstablished": {"not": {"$ref": "#/definitions/yamlTrue"}}
             }
           }
         }
@@ -133,6 +186,10 @@
     "pageBroker": {
       "type": "object",
       "properties": {
+        "restoreMode": {
+          "type": ["string", "null"],
+          "pattern": "^[\\t\\n\\v\\f\\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*([Ss][Tt][Aa][Gg][Ee][Dd]|[Dd][Ii][Rr][Ee][Cc][Tt])?[\\t\\n\\v\\f\\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$"
+        },
         "maxConcurrentRequests": {
           "type": "integer",
           "minimum": 1,

@@ -99,10 +99,22 @@ func TestParseManageCgroupsMode(t *testing.T) {
 		{raw: "", wantMode: criurpc.CriuCgMode_SOFT},
 		// Invalid
 		{raw: "bogus", wantErr: true},
+		{raw: "soft strict", wantErr: true},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.raw, func(t *testing.T) {
+			// Agent startup must accept exactly what the parser accepts, or a bad
+			// mode passes startup and fails the first checkpoint instead.
+			cfg := &types.AgentConfig{
+				Storage:    types.StorageSpec{BasePath: types.CheckpointBasePath},
+				PageBroker: types.PageBrokerSpec{ControlSocketPath: "/pagebroker.sock"},
+				Restore:    types.RestoreSpec{TimeoutSeconds: 60},
+				CRIU:       types.CRIUSettings{ManageCgroupsMode: tc.raw},
+			}
+			if validateErr := cfg.Validate(); (validateErr != nil) != tc.wantErr {
+				t.Errorf("Validate(%q) error = %v, want error %v", tc.raw, validateErr, tc.wantErr)
+			}
 			mode, _, err := parseManageCgroupsMode(tc.raw)
 			if tc.wantErr {
 				if err == nil {
