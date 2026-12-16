@@ -45,7 +45,8 @@ and what follows:
   the container, or the container stopped. The restore ends.
 - `no retries left` or another `not retried: <reason>`: the restore ends.
 
-The `nvidia.com/restore-retry-status` annotation holds the last failure:
+To see each failed attempt and the last failure, read the events and the
+`nvidia.com/restore-retry-status` annotation:
 
 ```bash
 kubectl get events -n <ns> --field-selector involvedObject.name=<restore-pod>,reason=RestoreAttemptFailed
