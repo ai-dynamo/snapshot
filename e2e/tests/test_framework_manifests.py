@@ -188,7 +188,7 @@ def test_stock_server_is_ready_through_its_own_http_route(
     assert port in {declared["name"] for declared in source_main["ports"]}
     restore_main = fw.main_container(restore)
     assert restore_main["startupProbe"]["exec"]["command"] == [
-        "cat", f"{workloads.CONTROL_DIR}/restore-complete",
+        "cat", workloads.RESTORE_DONE,
     ]
     assert restore_main["readinessProbe"]["httpGet"]["port"] == port
 
