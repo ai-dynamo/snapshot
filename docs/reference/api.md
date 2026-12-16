@@ -467,7 +467,8 @@ Sentinel files inside the volume:
 | `cuda-checkpoint-job` | Node agent | The persisted CUDA checkpoint job file.                                        |
 
 The other sentinel files are outside the volume, in `/tmp/snapshot-status` in
-the container's own filesystem, so a container that starts again finds none:
+the container's own filesystem, so a container that starts again finds none,
+unless `/tmp` is a volume:
 
 | File                                      | Written by | Meaning                                                                                                                                                                                                           |
 |-------------------------------------------|------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
