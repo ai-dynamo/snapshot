@@ -379,8 +379,8 @@ def setup_snapshot_install(args: argparse.Namespace, context: SetupContext) -> N
     if not args.snapshot_tag:
         raise SetupError("--snapshot-tag or SNAPSHOT_E2E_SNAPSHOT_TAG is required")
     preflight.load_config(context.target_kubeconfig_value or None, None)
-    if k8s.cpu_only_mode():
-        k8s.require_single_cpu_node()
+    config = k8s.E2EConfig.from_env(mode=args.mode)
+    config.check_cpu_nodes()
     ensure_snapshot_release_can_own_cluster_resources(
         args.test_namespace,
         args.snapshot_release,
@@ -391,7 +391,7 @@ def setup_snapshot_install(args: argparse.Namespace, context: SetupContext) -> N
         name=args.pvc_name,
         size=args.pvc_size,
         storage_class=args.storage_class,
-        access_mode="ReadWriteOnce" if k8s.cpu_only_mode() else "ReadWriteMany",
+        access_mode=config.pvc_access_mode,
     )
     helm_overrides = snapshot_helm_overrides(
         args.mode, context.host_namespace, args.helm_set
@@ -402,7 +402,7 @@ def setup_snapshot_install(args: argparse.Namespace, context: SetupContext) -> N
             name=args.extra_pvc_name,
             size=args.pvc_size,
             storage_class=args.storage_class,
-            access_mode="ReadWriteOnce" if k8s.cpu_only_mode() else "ReadWriteMany",
+            access_mode=config.pvc_access_mode,
         )
         wait_for_pvc_bound(args.test_namespace, args.extra_pvc_name, args.storage_class)
         # First, so the user's overrides still win.
@@ -1499,6 +1499,16 @@ def wait_for_snapshot_readiness(
         timeout_seconds=timeout_seconds,
         description="Snapshot agent",
     )
+    if k8s.pod_groups_mode():
+        wait_for_daemonset_rollout_by_selector(
+            namespace=namespace,
+            label_selector=(
+                f"{SNAPSHOT_LABEL},app.kubernetes.io/instance={release},"
+                "app.kubernetes.io/component=snapshot-coordinator"
+            ),
+            timeout_seconds=timeout_seconds,
+            description="Snapshot coordinator",
+        )
     print_pods(namespace, SNAPSHOT_LABEL)
 
 
