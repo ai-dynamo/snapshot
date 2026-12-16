@@ -21,6 +21,7 @@ type FillRequest struct {
 	TransactionID, ContentUID string
 	Binding                   *snapshotv1alpha1.CheckpointStorageBinding
 	Publications              []snapshotv1alpha1.PublishedContainerArtifact
+	Containers                []string
 	FreeBytes                 uint64
 	Lifetime                  time.Duration
 }
@@ -29,10 +30,12 @@ type FillRequest struct {
 // classifications. Unclassified backend errors are never copied into status.
 // Abort succeeds for a transaction that PageBroker does not hold.
 type Broker interface {
+	StoreReady() bool
 	Clean(context.Context, string) error
 	Stage(context.Context, FillRequest) (uint64, error)
 	Commit(context.Context, string) error
 	Abort(context.Context, string) error
+	Delete(context.Context, string, string) error
 }
 
 type cacheFill struct {
@@ -54,9 +57,13 @@ const (
 	cacheWorkClean cacheWorkKind = iota
 	cacheWorkProbe
 	cacheWorkFill
+	cacheWorkRemove
 )
 
 type cacheWorkResult struct {
+	removal              *cacheRemoval
+	removalAccepted      bool
+	refusedFree          uint64
 	kind                 cacheWorkKind
 	fill                 *cacheFill
 	probe                *cacheProbe
@@ -99,7 +106,7 @@ func (c *Controller) startFill(ctx context.Context, fill *cacheFill) {
 }
 
 func (c *Controller) runFill(ctx context.Context, f *cacheFill) cacheWorkResult {
-	result := cacheWorkResult{}
+	result := cacheWorkResult{refusedFree: f.freeBytes}
 	staged := false
 	request, err := c.fillRequest(ctx, f)
 	if f.invalid && !errors.Is(err, errCacheWithdrawn) {
@@ -123,6 +130,8 @@ func (c *Controller) runFill(ctx context.Context, f *cacheFill) cacheWorkResult 
 			if sizeErr != nil {
 				err = errCacheAccounting
 			} else if result.size > free {
+				result.refusedFree = free
+
 				err = errCacheSizeLimit
 			}
 		}
@@ -211,10 +220,25 @@ func (c *Controller) fillRequest(ctx context.Context, f *cacheFill) (FillRequest
 	if string(content.UID) != f.snapshot.ContentUID || !content.DeletionTimestamp.IsZero() || !snapshotv1alpha1.IsPodSnapshotContentSucceeded(content) {
 		return request, errCacheUnavailable
 	}
-	if content.Spec.Storage == nil || content.Status.Storage == nil {
-		return request, errCacheLegacy
+	if len(content.Spec.Source.PodRef.Containers) == 0 {
+		return request, errCacheUnavailable
 	}
-	if content.Spec.Storage.StoreID == "" || len(content.Spec.Source.PodRef.Containers) == 0 {
+	seen := make(map[string]bool)
+	for _, container := range content.Spec.Source.PodRef.Containers {
+		if container == "" || seen[container] {
+			return request, errCacheUnavailable
+		}
+		seen[container] = true
+	}
+	request.Containers = append([]string(nil), content.Spec.Source.PodRef.Containers...)
+	f.expectedContainers = append([]string(nil), request.Containers...)
+	if content.Spec.Storage == nil {
+		if content.Status.Storage != nil {
+			return request, errCacheUnavailable
+		}
+		return request, nil
+	}
+	if content.Status.Storage == nil || content.Spec.Storage.StoreID == "" {
 		return request, errCacheUnavailable
 	}
 	publications := make(map[string]snapshotv1alpha1.PublishedContainerArtifact)
@@ -258,6 +282,8 @@ func cacheSafeFailure(err error) error {
 func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 	r.inspection.at = c.clock.Now()
 	switch r.kind {
+	case cacheWorkRemove:
+		c.acceptRemoval(ctx, r)
 	case cacheWorkClean:
 		var safe error
 		if r.err != nil {
@@ -283,10 +309,32 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 		if c.object == nil || c.identity != r.probe.cacheUID {
 			return
 		}
+		if r.probe.missing != nil {
+			c.acceptMissing(ctx, r.probe, r.inspection)
+			return
+		}
+		if cacheProbeInconclusive(r.inspection) {
+			r.inspection.retryAt = r.inspection.at.Add(cacheProbeRetryInterval)
+		}
+		if r.probe.unselected {
+			uid := r.probe.snapshot.ContentUID
+			if cacheSelection(c.object, uid) != nil || !cacheRowsEqual(cacheRow(c.object, uid), r.probe.before) {
+				return
+			}
+			c.unselectedChecks[uid] = r.inspection
+			if r.inspection.err != nil {
+				return
+			}
+			if r.inspection.absent {
+				c.changes[uid] = &cacheStatusChange{cacheUID: c.identity, before: r.probe.before}
+			} else {
+				c.removals[uid] = &cacheRemoval{cacheUID: c.identity, uid: uid, before: r.probe.before}
+			}
+			return
+		}
 		if recovery := r.probe.recovery; recovery != nil {
 			if cacheProbeInconclusive(r.inspection) {
 				recovery.inspection = r.inspection
-				recovery.inspection.retryAt = c.clock.Now().Add(cacheProbeRetryInterval)
 				return
 			}
 			c.unresolved = nil
@@ -299,6 +347,10 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 			}
 			return
 		}
+		if c.removalExcluded(r.probe.snapshot.ContentUID) {
+			delete(c.probes, r.probe.snapshot.ContentUID)
+			return
+		}
 		selected := cacheSelection(c.object, r.probe.snapshot.ContentUID)
 		if selected == nil {
 			return
@@ -307,9 +359,6 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 			return
 		}
 		r.inspection.attemptChecked = r.probe.attempt && cacheGrantMatches(c.object, r.probe.snapshot)
-		if cacheProbeInconclusive(r.inspection) {
-			r.inspection.retryAt = c.clock.Now().Add(cacheProbeRetryInterval)
-		}
 		c.probes[selected.ContentUID] = r.inspection
 		if r.inspection.err == nil && !r.inspection.absent {
 			c.queueReady(*selected, r.probe.before, r.inspection.size, false)
@@ -356,6 +405,10 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 			c.changes[r.fill.snapshot.ContentUID] = &cacheStatusChange{cacheUID: c.identity, before: before, after: r.fill.previous}
 			return
 		}
-		c.queueFailure(r.fill.snapshot, before, r.err, errors.Is(r.err, errCacheSizeLimit))
+		if errors.Is(r.err, errCacheSizeLimit) {
+			c.queueSizeRefusal(r.fill.snapshot, before, r.fill.previous, r.refusedFree)
+		} else {
+			c.queueFailure(r.fill.snapshot, before, r.err, false)
+		}
 	}
 }

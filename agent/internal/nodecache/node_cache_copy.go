@@ -30,13 +30,15 @@ type cacheProbeResult struct {
 	retryAt          time.Time
 }
 type cacheProbe struct {
-	attempt  bool
-	recovery *cacheWorkResult
-	expected []string
-	cacheUID ktypes.UID
-	snapshot snapshotv1alpha1.NodeCacheSnapshot
-	before   *snapshotv1alpha1.NodeCacheSnapshotStatus
-	cancel   context.CancelFunc
+	attempt    bool
+	missing    *cacheMiss
+	unselected bool
+	recovery   *cacheWorkResult
+	expected   []string
+	cacheUID   ktypes.UID
+	snapshot   snapshotv1alpha1.NodeCacheSnapshot
+	before     *snapshotv1alpha1.NodeCacheSnapshotStatus
+	cancel     context.CancelFunc
 }
 
 func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, expected []string) cacheProbeResult {
@@ -173,7 +175,18 @@ func (c *Controller) launchProbe(ctx context.Context, p *cacheProbe) {
 	p.cancel = cancel
 	c.probe = p
 	go func() {
-		result := c.inspectCopy(probeCtx, p.snapshot, p.expected)
+		var result cacheProbeResult
+		switch {
+		case p.missing != nil:
+			result = c.inspectMissing(probeCtx, p)
+		case p.unselected:
+			result = c.inspectWithdrawnCopy(probeCtx, p.snapshot.ContentUID)
+		default:
+			result = c.inspectCopy(probeCtx, p.snapshot, p.expected)
+		}
+		if probeCtx.Err() != nil {
+			result.err = probeCtx.Err()
+		}
 		select {
 		case c.results <- cacheWorkResult{kind: cacheWorkProbe, probe: p, inspection: result}:
 		case <-ctx.Done():
@@ -181,6 +194,10 @@ func (c *Controller) launchProbe(ctx context.Context, p *cacheProbe) {
 	}()
 }
 func (c *Controller) queueReady(s snapshotv1alpha1.NodeCacheSnapshot, before *snapshotv1alpha1.NodeCacheSnapshotStatus, size uint64, filled bool) {
+	if c.removalExcluded(s.ContentUID) {
+		delete(c.probes, s.ContentUID)
+		return
+	}
 	row := cachePending(s, nil)
 	row.State = snapshotv1alpha1.NodeCacheCopyReady
 	row.Size = resource.NewQuantity(int64(size), resource.BinarySI)

@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
+
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy/testutil"
 
 	"github.com/go-logr/logr"
@@ -229,5 +231,59 @@ func TestNodeCacheSettingReachesTheController(t *testing.T) {
 		t.Cleanup(w.restoreQueue.ShutDown)
 
 		assert.Equal(t, want, w.artifacts.nodeCacheBasePath, document)
+	}
+}
+
+type nodeCacheTestAccess struct {
+	decision localcopy.Decision
+	missing  []localcopy.Decision
+}
+
+func (a *nodeCacheTestAccess) Lookup(string) localcopy.Decision { return a.decision }
+func (a *nodeCacheTestAccess) ReportMissing(d localcopy.Decision, _ string) {
+	a.missing = append(a.missing, d)
+}
+
+func TestResolveRestoreArtifactUsesManagedCacheDecision(t *testing.T) {
+	for _, mode := range []string{"unsynced", "removing", "missing", "hit", "manual"} {
+		t.Run(mode, func(t *testing.T) {
+			w, content := nodeCacheController(t)
+			w.config.PageBroker.RestoreMode = "staged"
+			access := &nodeCacheTestAccess{decision: localcopy.Decision{Synced: true, Selected: true, Tracked: true, Ready: true, CacheUID: "cache", ContentUID: "content-uid", ContentName: "content", Version: 3}}
+			w.artifacts.nodeCacheAccess = access
+			wantMiss := ""
+			if mode != "missing" {
+				testutil.WriteNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, "content-uid", "content-uid", "main")
+			}
+			switch mode {
+			case "unsynced":
+				access.decision.Synced = false
+				wantMiss = "node cache state is not available"
+			case "removing":
+				access.decision.Removing = true
+				wantMiss = "the copy on this node is being removed"
+			case "missing":
+				wantMiss = "this node holds no copy"
+			case "manual":
+				w.artifacts.nodeCacheAccess = nil
+			}
+			artifact, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
+			require.NoError(t, err)
+			if wantMiss == "" {
+				assert.True(t, artifact.NodeCache)
+				assert.Equal(t, "direct", artifact.RestoreMode)
+				require.NotNil(t, artifact.Manifest)
+			} else {
+				assert.False(t, artifact.NodeCache)
+				assert.Equal(t, wantMiss, artifact.NodeCacheMiss)
+				assert.Equal(t, "staged", artifact.RestoreMode)
+				require.NotNil(t, artifact.PublishedArtifact)
+			}
+			if mode == "missing" {
+				assert.Equal(t, []localcopy.Decision{access.decision}, access.missing)
+			} else {
+				assert.Empty(t, access.missing)
+			}
+		})
 	}
 }

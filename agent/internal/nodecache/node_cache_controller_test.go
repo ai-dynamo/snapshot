@@ -50,14 +50,16 @@ type fakeCacheCall struct {
 	request            FillRequest
 }
 type fakeCacheBroker struct {
-	now     func() time.Time
-	mu      sync.Mutex
-	history []fakeCacheCall
-	calls   chan fakeCacheCall
-	stage   func(context.Context, FillRequest) (uint64, error)
-	commit  func(context.Context, string) error
-	clean   func(context.Context) error
-	abort   func(context.Context) error
+	storeUnavailable bool
+	delete           func(context.Context, string, string) error
+	now              func() time.Time
+	mu               sync.Mutex
+	history          []fakeCacheCall
+	calls            chan fakeCacheCall
+	stage            func(context.Context, FillRequest) (uint64, error)
+	commit           func(context.Context, string) error
+	clean            func(context.Context) error
+	abort            func(context.Context) error
 }
 
 func (b *fakeCacheBroker) record(call fakeCacheCall) {
@@ -841,6 +843,37 @@ func TestNodeCacheConflictAdoptsWithoutDownloadEvent(t *testing.T) {
 	}
 }
 
+func (b *fakeCacheBroker) Delete(ctx context.Context, id, uid string) error {
+	b.record(fakeCacheCall{operation: "delete", id: id, uid: uid})
+	if b.delete != nil {
+		return b.delete(ctx, id, uid)
+	}
+	return errCacheCopyInUse
+}
+
+// retryCall explicitly advances retry eligibility. Plain call never moves time.
+func (h *cacheHarness) retryCall(operation string) fakeCacheCall {
+	h.t.Helper()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	h.tick(time.Second)
+	for {
+		select {
+		case call := <-h.broker.calls:
+			if call.operation == operation {
+				return call
+			}
+		case <-h.progress:
+			h.tick(time.Second)
+		case <-h.patches:
+			h.tick(time.Second)
+		case <-timer.C:
+			h.t.Fatalf("expected retried broker %s", operation)
+			return fakeCacheCall{}
+		}
+	}
+}
+
 func TestCacheEnqueueUsesNodeKey(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -953,6 +986,97 @@ func TestNodeCacheFailedFillLogsSafeReason(t *testing.T) {
 	assert.NotContains(t, text, "do-not-publish")
 }
 
+func TestNodeCacheDeleteLogsSafeReason(t *testing.T) {
+	obj, content := cacheReadyFixture()
+	obj.Spec.Snapshots = nil
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	var mu sync.Mutex
+	var output strings.Builder
+	failed := make(chan struct{}, 1)
+	logger := funcr.New(func(prefix, args string) {
+		mu.Lock()
+		output.WriteString(prefix + args)
+		mu.Unlock()
+		if strings.Contains(args, "delete/content-uid") {
+			select {
+			case failed <- struct{}{}:
+			default:
+			}
+		}
+	}, funcr.Options{})
+	h.parent = log.IntoContext(context.Background(), logger)
+	h.broker.delete = func(context.Context, string, string) error {
+		return errors.New("https://secret.invalid?credential=do-not-publish")
+	}
+	h.start()
+	select {
+	case <-failed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("delete failure was not logged")
+	}
+	h.stop()
+	mu.Lock()
+	text := output.String()
+	mu.Unlock()
+	assert.Contains(t, text, "Node cache operation failed")
+	assert.Contains(t, text, errCacheUnavailable.Error())
+	assert.NotContains(t, text, "secret.invalid")
+	assert.NotContains(t, text, "do-not-publish")
+}
+
+func (b *fakeCacheBroker) StoreReady() bool { return !b.storeUnavailable }
+
+func TestNodeCacheIdleRetriesDoNotPollTheAPI(t *testing.T) {
+	for _, kind := range []string{"removal", "missing copy"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheReadyFixture()
+				if kind == "removal" {
+					obj.Spec.Snapshots = nil
+				}
+				var gets atomic.Int64
+				h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok {
+						gets.Add(1)
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				}})
+				h.broker.delete = func(context.Context, string, string) error { return errCacheCopyInUse }
+				h.start()
+				h.call("clean")
+				synctest.Wait()
+				delay := 5 * time.Second
+				if kind == "removal" {
+					h.call("delete")
+					for _, step := range []time.Duration{time.Second, 2 * time.Second} {
+						h.clock.Step(step)
+						synctest.Wait()
+					}
+					require.Equal(t, []string{"clean", "delete", "delete", "delete"}, cacheOperations(h.broker))
+					delay = 3 * time.Second
+				} else {
+					denyCacheInspection(t, h, "ancestor")
+					access := h.controller.RestoreAccess()
+					access.ReportMissing(access.Lookup("content-uid"), "main")
+					synctest.Wait()
+				}
+				before := gets.Load()
+				for elapsed := time.Second; elapsed < delay; elapsed += time.Second {
+					h.clock.Step(time.Second)
+					synctest.Wait()
+				}
+				assert.Equal(t, before, gets.Load(), "deferred work must not trigger API polling")
+				h.clock.Step(time.Second)
+				synctest.Wait()
+				assert.Greater(t, gets.Load(), before, "work must retry at its deadline")
+				if kind == "removal" {
+					assert.Equal(t, []string{"clean", "delete", "delete", "delete", "delete"}, cacheOperations(h.broker))
+				}
+			})
+		})
+	}
+}
+
 func TestNodeCacheStoppedFillLogsAtInfo(t *testing.T) {
 	for _, shutdown := range []bool{false, true} {
 		t.Run(fmt.Sprintf("shutdown-%t", shutdown), func(t *testing.T) {
@@ -1011,4 +1135,55 @@ func TestNodeCacheInspectionLogsPermissionError(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("inspection failure was not logged")
 	}
+}
+
+func TestNodeCacheFillStartsSoonAfterStoreBecomesReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		h.broker.storeUnavailable = true
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		require.NotContains(t, cacheOperations(h.broker), "stage")
+		h.broker.storeUnavailable = false
+		for range 6 {
+			h.clock.Step(time.Second)
+			synctest.Wait()
+			for _, call := range h.broker.recorded() {
+				if call.operation == "stage" {
+					return
+				}
+			}
+		}
+		require.Contains(t, cacheOperations(h.broker), "stage", "store readiness must start the fill within six seconds without a watch notification")
+	})
+}
+
+func TestNodeCacheUnsyncedStoreDoesNotPollWithoutASource(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(false)
+		var gets atomic.Int64
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok {
+				gets.Add(1)
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		}})
+		h.broker.storeUnavailable = true
+		h.start()
+		select {
+		case <-h.patches:
+		case <-time.After(10 * time.Second):
+			t.Fatal("first heartbeat missing")
+		}
+		h.call("clean")
+		synctest.Wait()
+		before := gets.Load()
+		for range 59 {
+			h.clock.Step(time.Second)
+			synctest.Wait()
+		}
+		require.Zero(t, gets.Load()-before, "a node without a source must not read while the stores sync")
+	})
 }

@@ -52,6 +52,11 @@ const (
 
 // Controller manages this node's cache copies. Construction starts no work.
 type Controller struct {
+	restore            *cacheRestoreState
+	removals           map[string]*cacheRemoval
+	activeRemoval      *cacheRemoval
+	unresolvedDeletes  map[string]bool
+	unselectedChecks   map[string]cacheProbeResult
 	lastLogged         map[string]string
 	statusSlot         chan struct{}
 	unresolved         *cacheWorkResult
@@ -88,8 +93,10 @@ type Config struct {
 
 // New constructs an idle controller. Run owns its workers and shutdown.
 func New(cfg Config, clk clock.WithTicker, live client.Client, dynamicClient dynamic.Interface, eventClient kubernetes.Interface, broker Broker) *Controller {
-	return &Controller{node: cfg.NodeName, basePath: cfg.BasePath, maxSize: cfg.MaxSize.DeepCopy(), attemptTimeout: cfg.AttemptTimeout, clock: clk, client: live, dynamic: dynamicClient, events: eventClient, broker: broker,
-		statusSlot: make(chan struct{}, 1), wake: make(chan struct{}, 1), results: make(chan cacheWorkResult, 4), reads: make(chan cacheReadResult, 1), probes: make(map[string]cacheProbeResult), changes: make(map[string]*cacheStatusChange)}
+	agent := &Controller{node: cfg.NodeName, basePath: cfg.BasePath, maxSize: cfg.MaxSize.DeepCopy(), attemptTimeout: cfg.AttemptTimeout, clock: clk, client: live, dynamic: dynamicClient, events: eventClient, broker: broker,
+		statusSlot: make(chan struct{}, 1), wake: make(chan struct{}, 1), results: make(chan cacheWorkResult, 4), reads: make(chan cacheReadResult, 1), probes: make(map[string]cacheProbeResult), changes: make(map[string]*cacheStatusChange), removals: make(map[string]*cacheRemoval), unselectedChecks: make(map[string]cacheProbeResult)}
+	agent.restore = &cacheRestoreState{entries: make(map[string]localcopy.Decision), misses: make(map[string]cacheMiss), notify: agent.notify}
+	return agent
 }
 
 func (c *Controller) notify() {
@@ -204,30 +211,47 @@ func (c *Controller) acceptRead(ctx context.Context, r cacheReadResult) {
 	}
 	if r.err != nil {
 		if apierrors.IsNotFound(r.err) {
-			c.resetObject(nil)
+			c.installObject(nil)
 			c.nextRead = now.Add(cacheHeartbeat)
 		}
 		return
 	}
 	c.lastRead = r.at
 	if !r.object.DeletionTimestamp.IsZero() {
-		c.resetObject(nil)
+		c.installObject(nil)
 		c.nextRead = now.Add(cacheHeartbeat)
 		return
 	}
-	if c.identity != r.object.UID {
-		c.resetObject(r.object)
+	c.installObject(r.object)
+	c.reconcile(ctx)
+}
+
+// installObject publishes accepted API state before status or broker I/O.
+// Patch candidates remain private until the write is confirmed.
+func (c *Controller) installObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
+	if obj != nil && !obj.DeletionTimestamp.IsZero() {
+		obj = nil
 	}
-	c.object = r.object
-	if c.fill != nil && !cacheGrantMatches(r.object, c.fill.snapshot) {
-		c.fill.cancel(errCacheWithdrawn)
+	if obj == nil || c.identity != obj.UID {
+		c.resetObject(obj)
 	}
-	for uid := range c.probes {
-		if cacheSelection(r.object, uid) == nil {
-			delete(c.probes, uid)
+	c.object = obj
+	if obj != nil {
+		if c.fill != nil && !cacheGrantMatches(obj, c.fill.snapshot) {
+			c.fill.cancel(errCacheWithdrawn)
+		}
+		for uid := range c.unselectedChecks {
+			if cacheSelection(obj, uid) != nil || cacheRow(obj, uid) == nil {
+				delete(c.unselectedChecks, uid)
+			}
+		}
+		for uid := range c.probes {
+			if cacheSelection(obj, uid) == nil || c.removalExcluded(uid) {
+				delete(c.probes, uid)
+			}
 		}
 	}
-	c.reconcile(ctx)
+	c.publishRestoreView()
 }
 
 func (c *Controller) resetObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
@@ -245,9 +269,20 @@ func (c *Controller) resetObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
 	c.probes = make(map[string]cacheProbeResult)
 	c.changes = make(map[string]*cacheStatusChange)
 	c.unresolved = nil
+	for uid, removal := range c.removals {
+		if removal.uncertain && !removal.done {
+			if c.unresolvedDeletes == nil {
+				c.unresolvedDeletes = make(map[string]bool)
+			}
+			c.unresolvedDeletes[uid] = true
+		}
+	}
+	c.removals = make(map[string]*cacheRemoval)
+	c.unselectedChecks = make(map[string]cacheProbeResult)
 }
 
 func (c *Controller) reconcile(ctx context.Context) {
+	defer c.publishRestoreView()
 	obj := c.object
 	if obj == nil {
 		return
@@ -267,6 +302,17 @@ func (c *Controller) reconcile(ctx context.Context) {
 			return
 		}
 		delete(c.changes, uid)
+		if change.removal != nil {
+			delete(c.removals, uid)
+			delete(c.probes, uid)
+		}
+		if change.missing != nil {
+			if change.missingRetry && !accepted {
+				c.restore.deferMiss(*change.missing, c.clock.Now().Add(cacheProbeRetryInterval))
+			} else {
+				c.restore.forgetMiss(*change.missing)
+			}
+		}
 		if accepted && change.start != nil && c.fill == nil && cacheGrantMatches(c.object, change.start.snapshot) {
 			c.startFill(ctx, change.start)
 		}
@@ -290,9 +336,12 @@ func (c *Controller) reconcile(ctx context.Context) {
 	if !c.cleaned {
 		return
 	}
+	c.reconcileRemovals(ctx)
 	if c.prepareCacheFill(ctx, now) {
 		return
 	}
+	c.reconcileMisses(ctx)
+	c.inspectUnselectedCopy(ctx, now)
 	c.inspectSelectedCopy(ctx, now)
 }
 
@@ -310,6 +359,9 @@ func (c *Controller) prepareCacheFill(ctx context.Context, now time.Time) bool {
 		return false
 	}
 	granted := cacheGrant(c.object)
+	if granted != nil && c.removalExcluded(granted.ContentUID) {
+		return false
+	}
 	if granted == nil {
 		return false
 	}
@@ -351,6 +403,11 @@ func (c *Controller) prepareCacheFill(ctx context.Context, now time.Time) bool {
 		c.queueFailure(*granted, row, errCacheInterrupted, false)
 		return true
 	}
+	// Local adoption and recovery need no store. A transfer waits for the shared
+	// source to synchronize without writing a durable attempt start.
+	if !c.broker.StoreReady() {
+		return false
+	}
 	free, err := cacheFreeBytes(c.object, c.maxSize)
 	c.logFailure(ctx, "accounting", err)
 	if err != nil {
@@ -362,7 +419,7 @@ func (c *Controller) prepareCacheFill(ctx context.Context, now time.Time) bool {
 		delete(c.probes, granted.ContentUID)
 	}
 	if free == 0 {
-		c.queueFailure(*granted, row, errCacheSizeLimit, true)
+		c.queueSizeRefusal(*granted, row, row, free)
 		return true
 	}
 	started := cachePending(*granted, row)
@@ -389,7 +446,7 @@ func (c *Controller) inspectSelectedCopy(ctx context.Context, now time.Time) {
 		if row == nil && len(c.object.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
 			continue
 		}
-		if c.unresolved != nil && c.unresolved.fill.snapshot.ContentUID == snapshot.ContentUID || c.fill != nil && c.fill.snapshot.ContentUID == snapshot.ContentUID {
+		if c.removalExcluded(snapshot.ContentUID) || c.unresolved != nil && c.unresolved.fill.snapshot.ContentUID == snapshot.ContentUID || c.fill != nil && c.fill.snapshot.ContentUID == snapshot.ContentUID {
 			continue
 		}
 		result, ok := c.probes[snapshot.ContentUID]
@@ -498,6 +555,11 @@ func (c *Controller) nextReadTime(now time.Time) time.Time {
 		}
 	}
 	if grant := cacheGrant(c.object); grant != nil {
+		// No event reports that the stores finished syncing. Only a node
+		// with a source waits for them, so only it reads again soon.
+		if !c.broker.StoreReady() {
+			earlier(now.Add(cacheProbeRetryInterval))
+		}
 		row := cacheRow(c.object, grant.ContentUID)
 		if row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending {
 			earlier(cacheRetryAt(row))
@@ -511,6 +573,32 @@ func (c *Controller) nextReadTime(now time.Time) time.Time {
 			earlier(probe.retryAt)
 		}
 	}
+	if c.activeRemoval != nil {
+		earlier(now.Add(cacheRetryInterval))
+	}
+	for _, removal := range c.removals {
+		if !removal.done {
+			if !now.Before(removal.next) {
+				earlier(now.Add(cacheRetryInterval))
+			} else {
+				earlier(removal.next)
+			}
+		}
+	}
+	if at, ok := c.restore.nextMissTime(); ok {
+		if !at.After(now) {
+			earlier(now.Add(cacheRetryInterval))
+		} else {
+			earlier(at)
+		}
+	}
+
+	for _, probe := range c.unselectedChecks {
+		if cacheProbeInconclusive(probe) {
+			earlier(probe.retryAt)
+		}
+	}
+
 	return next
 }
 
