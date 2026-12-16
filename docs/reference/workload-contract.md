@@ -37,7 +37,7 @@ through an environment variable and signals across it with sentinel files.
 | `restore-complete` | agent writes, workload waits | The workload's state is restored; it may resume. |
 | `refresh-environment` | agent writes, workload reads | The destination container's environment, for the workload to refresh values that must follow the restore Pod. It exists before `restore-complete`; see [Refreshing the Environment](#refreshing-the-environment). |
 | `SNAPSHOT_RESTORE_STANDBY` | deprecated | Restore containers no longer run their own command, so nothing has to stay inert. Snapshot never set it. |
-| `<framework>-restore-ready` | workload writes | A workload-chosen sentinel meaning "restored and serving." The restore pod's readiness probe gates on it. |
+| `<framework>-restore-ready` | workload writes | A workload-chosen sentinel meaning "restored and serving." The restore pod's readiness probe gates on it. The workload writes it in the container's own filesystem, such as `/tmp/vllm-restore-ready`, not in the shared directory: a file on a volume stays when the container starts again, so the probe would pass before the restored workload serves. |
 
 `/tmp/snapshot-status` is for Snapshot's files only. The checkpoint leaves out
 everything in it, so a file that the workload keeps there is missing after a
@@ -107,8 +107,9 @@ workload useful and operable.
     allocations) before resuming generation, then validate the engine responds
     correctly before serving traffic. Resuming generation before GPU memory is
     restored runs against freed memory.
-11. **SHOULD** write the `<framework>-restore-ready` sentinel only after the API
-    socket is actually listening, so readiness reflects true serving capacity.
+11. **SHOULD** write the `<framework>-restore-ready` sentinel in the container's
+    own filesystem, and only after the API socket is actually listening, so
+    readiness reflects true serving capacity.
 
 ### Refreshing the Environment
 
@@ -226,7 +227,8 @@ fields are:
 - without a `checkpointReadinessProbe`, a readiness gate on
   `/tmp/snapshot-status/ready-for-snapshot`, so the pod reports Ready only once
   it is safe to checkpoint. With one, the probe decides when to checkpoint, and
-  the pod keeps its own readiness probe; see [Lifecycle Hooks](#lifecycle-hooks).
+  the pod keeps its own readiness probe; see
+  [Lifecycle Hooks](#lifecycle-hooks).
 
 A liveness probe on the checkpointed container must not fail during the dump,
 when the workload does not answer. If it fails `failureThreshold` times, the

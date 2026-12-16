@@ -33,6 +33,7 @@ from vllm.v1.engine.async_llm import AsyncLLM
 CONTROL_DIR = Path(os.environ.get("SNAPSHOT_CONTROL_DIR", "/snapshot-control"))
 READY_FOR_SNAPSHOT = Path("/tmp/snapshot-status/ready-for-snapshot")
 RESTORE_COMPLETE = Path("/tmp/snapshot-status/restore-complete")
+RESTORE_READY = Path("/tmp/vllm-restore-ready")
 # Small single-GPU sizing so the example fits alongside other GPU tenants and
 # keeps the checkpoint artifact small. Override through the Pod template.
 MAX_MODEL_LEN = int(os.environ.get("VLLM_MAX_MODEL_LEN", "2048"))
@@ -94,7 +95,7 @@ async def serve_api(engine: AsyncLLM, restored_text: str) -> None:
             raise RuntimeError("API stopped before startup")
         await asyncio.sleep(0.1)
 
-    CONTROL_DIR.joinpath("vllm-restore-ready").write_text(
+    RESTORE_READY.write_text(
         restored_text + "\n",
         encoding="utf-8",
     )

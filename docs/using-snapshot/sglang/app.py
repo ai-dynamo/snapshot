@@ -20,6 +20,7 @@ from typing import Any
 CONTROL_DIR = Path(os.environ.get("SNAPSHOT_CONTROL_DIR", "/snapshot-control"))
 READY_FOR_SNAPSHOT = Path("/tmp/snapshot-status/ready-for-snapshot")
 RESTORE_COMPLETE = Path("/tmp/snapshot-status/restore-complete")
+RESTORE_READY = Path("/tmp/sglang-restore-ready")
 
 
 def parse_args() -> argparse.Namespace:
@@ -132,7 +133,7 @@ def serve_api(engine: Any, restored_text: str) -> None:
             self.wfile.write(body)
 
     server = HTTPServer(("0.0.0.0", 8000), GenerateHandler)
-    CONTROL_DIR.joinpath("sglang-restore-ready").write_text(
+    RESTORE_READY.write_text(
         restored_text + "\n",
         encoding="utf-8",
     )

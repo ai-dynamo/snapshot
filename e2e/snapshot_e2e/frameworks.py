@@ -116,14 +116,14 @@ FRAMEWORKS: dict[str, FrameworkSpec] = {
     "vllm": FrameworkSpec(
         name="vllm",
         model="Qwen/Qwen3-0.6B",
-        restore_ready_file="/snapshot-control/vllm-restore-ready",
+        restore_ready_file="/tmp/vllm-restore-ready",
         restore_error_file="/snapshot-control/vllm-restore-error",
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
     ),
     "sglang": FrameworkSpec(
         name="sglang",
         model="Qwen/Qwen3-0.6B",
-        restore_ready_file="/snapshot-control/sglang-restore-ready",
+        restore_ready_file="/tmp/sglang-restore-ready",
         restore_error_file="/snapshot-control/sglang-restore-error",
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
         # engine.resume_memory_occupation() has come within seconds of the
@@ -134,7 +134,7 @@ FRAMEWORKS: dict[str, FrameworkSpec] = {
     "tensorrt-llm": FrameworkSpec(
         name="tensorrt-llm",
         model="Qwen/Qwen3-0.6B",
-        restore_ready_file="/snapshot-control/trtllm-restore-ready",
+        restore_ready_file="/tmp/trtllm-restore-ready",
         restore_error_file="/snapshot-control/trtllm-restore-error",
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
     ),
