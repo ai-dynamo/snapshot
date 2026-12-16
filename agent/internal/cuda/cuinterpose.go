@@ -5,6 +5,7 @@ package cuda
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -23,7 +24,26 @@ const (
 	// its namespace PID.
 	cuInterposeSocketDir     = "/tmp"
 	CuInterposeSocketPattern = cuInterposeSocketDir + "/cuinterpose-*.sock"
+
+	// coordinatorSourceUnchangedStatus is the coordinator's exit status for a prepare
+	// that failed before it asked any process to begin a checkpoint. nsenter passes the
+	// status on, and exits with 1, 126 or 127 when it fails itself.
+	coordinatorSourceUnchangedStatus = 3
 )
+
+// ErrSourceUnchanged reports a failed preparation that asked no process to begin a
+// checkpoint, so the source runs on as the agent found it.
+var ErrSourceUnchanged = errors.New("cuinterpose preparation left the source unchanged")
+
+// sourceUnchangedError marks a coordinator failure as ErrSourceUnchanged and keeps
+// its message.
+type sourceUnchangedError struct{ cause error }
+
+func (e *sourceUnchangedError) Error() string { return e.cause.Error() }
+
+func (e *sourceUnchangedError) Unwrap() error { return e.cause }
+
+func (e *sourceUnchangedError) Is(target error) bool { return target == ErrSourceUnchanged }
 
 // CuInterposeTarget selects the source container a coordinator command runs in.
 type CuInterposeTarget struct {
@@ -34,6 +54,28 @@ type CuInterposeTarget struct {
 	// coordinator endpoints.
 	NamespacePIDs []int
 	Binary        string
+	// Relay, for a member of a pod group, runs the coordinator as its Pod's
+	// relay in the group. Nil for a Pod alone.
+	Relay *CuInterposeRelay
+}
+
+// CuInterposeRelay runs a coordinator as its Pod's relay in a pod group. The
+// coordinator inherits Session, its end of the member's session socket, and Args
+// place it in the group.
+type CuInterposeRelay struct {
+	Session *os.File
+	Args    []string
+}
+
+// inherit passes the session socket to cmd and returns the arguments that make
+// the coordinator a relay, none for a Pod alone.
+func (r *CuInterposeRelay) inherit(cmd *exec.Cmd) []string {
+	if r == nil {
+		return nil
+	}
+	fd := 3 + len(cmd.ExtraFiles)
+	cmd.ExtraFiles = append(cmd.ExtraFiles, r.Session)
+	return append([]string{"--session-fd", strconv.Itoa(fd)}, r.Args...)
 }
 
 type cuInterposeOperation string
@@ -52,9 +94,15 @@ func InspectCuInterpose(ctx context.Context, target CuInterposeTarget) error {
 }
 
 // PrepareCuInterpose removes shared mappings, so the caller must terminate the source on
-// failure.
+// failure, unless the failure is ErrSourceUnchanged. Any other failure may have changed
+// the source, including a coordinator that a signal ended, which has no exit status.
 func PrepareCuInterpose(ctx context.Context, target CuInterposeTarget, checkpointDir string) error {
-	return runCuInterposeInContainer(ctx, cuInterposePrepare, target, checkpointDir)
+	err := runCuInterposeInContainer(ctx, cuInterposePrepare, target, checkpointDir)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == coordinatorSourceUnchangedStatus {
+		return &sourceUnchangedError{cause: err}
+	}
+	return err
 }
 
 func runCuInterposeInContainer(ctx context.Context, operation cuInterposeOperation, target CuInterposeTarget, checkpointDir string) error {
@@ -79,16 +127,19 @@ func runCuInterposeInContainer(ctx context.Context, operation cuInterposeOperati
 	}
 	command := coordinatorCommand{operation: operation, checkpointDir: checkpointDir, namespacePIDs: target.NamespacePIDs}
 	cmd.Args = append(cmd.Args, command.args()...)
+	cmd.Args = append(cmd.Args, target.Relay.inherit(cmd)...)
 	return executeCoordinator(cmd)
 }
 
 // RestoreCuInterpose runs inside the restored namespaces through a binary descriptor
 // opened before CRIU.
-func RestoreCuInterpose(ctx context.Context, checkpointDir string, namespacePIDs []int, binary string) error {
+func RestoreCuInterpose(ctx context.Context, checkpointDir string, namespacePIDs []int, binary string, relay *CuInterposeRelay) error {
 	// Sharing nsrestore's process group lets cancellation by its host parent reach this
 	// coordinator even if nsrestore has already been killed.
 	command := coordinatorCommand{operation: cuInterposeRestore, checkpointDir: checkpointDir, namespacePIDs: namespacePIDs}
-	return executeCoordinator(exec.CommandContext(ctx, binary, command.args()...))
+	cmd := exec.CommandContext(ctx, binary, command.args()...)
+	cmd.Args = append(cmd.Args, relay.inherit(cmd)...)
+	return executeCoordinator(cmd)
 }
 
 func executeCoordinator(cmd *exec.Cmd) error {

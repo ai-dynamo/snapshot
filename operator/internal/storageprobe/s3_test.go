@@ -122,6 +122,22 @@ func TestS3CheckNamesTheStepThatFailed(t *testing.T) {
 	}
 }
 
+// A write-only identity can create the test object, and then it cannot read it
+// back. A snapshot needs to read, so the check stops at the read step and does
+// not call the store ready.
+func TestS3CheckFailsAtTheReadStepForCredentialsThatCanOnlyWrite(t *testing.T) {
+	denied := &smithy.GenericAPIError{Code: "AccessDenied", Message: "denied"}
+	api := &fakeObjects{failOn: StepRead, err: denied}
+
+	err := runS3Check(t.Context(), api, "bucket", "k")
+
+	var failure *Failure
+	require.ErrorAs(t, err, &failure)
+	assert.Equal(t, StepRead, failure.Step)
+	assert.False(t, failure.Credentials, "the credentials resolve; the policy denies the read")
+	assert.Equal(t, []string{StepWrite, StepRead}, api.calls, "no later step runs after the read is denied")
+}
+
 func TestS3CheckFailsWhenTheObjectReadBackDiffers(t *testing.T) {
 	err := runS3Check(t.Context(), &fakeObjects{corrupt: true}, "bucket", "k")
 	var failure *Failure
