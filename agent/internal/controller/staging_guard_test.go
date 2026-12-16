@@ -107,7 +107,7 @@ func TestReconcileCaptureRecordsImageTooLarge(t *testing.T) {
 	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 
 	got := getContent(t, w, content.Name)
-	require.True(t, isContentFailed(got))
+	require.True(t, snapshotv1alpha1.IsPodSnapshotContentFailed(got))
 	assert.Equal(t, reasonImageTooLarge,
 		meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed).Reason)
 	assert.Equal(t, captureFailure{reason: reasonImageTooLarge}, classifyCaptureFailure(fc.err))
