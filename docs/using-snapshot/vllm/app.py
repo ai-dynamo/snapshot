@@ -66,7 +66,9 @@ async def generate_text(
         return text
 
 
-async def serve_api(engine: AsyncLLM, restored_text: str, *, cold: bool = False) -> None:
+async def serve_api(
+    engine: AsyncLLM, restored_text: str, *, cold_timeout: float | None = None
+) -> None:
     app = FastAPI()
     api_ready = False
 
@@ -86,7 +88,7 @@ async def serve_api(engine: AsyncLLM, restored_text: str, *, cold: bool = False)
             request.prompt,
             f"request-{uuid4().hex}",
         )
-        if cold:
+        if cold_timeout is not None:
             server.should_exit = True
         return {
             "text": text,
@@ -108,8 +110,13 @@ async def serve_api(engine: AsyncLLM, restored_text: str, *, cold: bool = False)
         await asyncio.sleep(0.1)
 
     record_ready()
-    if cold:
-        await server_task
+    if cold_timeout is not None:
+        try:
+            await asyncio.wait_for(server_task, timeout=cold_timeout)
+        except TimeoutError as error:
+            raise TimeoutError(
+                "The cold listener did not send a successful response"
+            ) from error
         return
 
     RESTORE_READY.write_text(
@@ -148,7 +155,9 @@ async def main() -> None:
     mark("first_inference_complete")
     # Close the cold listener before the semantic checks and checkpoint.
     if globals().get("benchmark_first_response", False):
-        await serve_api(engine, text, cold=True)
+        await serve_api(
+            engine, "", cold_timeout=globals()["benchmark_first_response_timeout"]
+        )
 
     if benchmark_token:
         for prompt, expected in [

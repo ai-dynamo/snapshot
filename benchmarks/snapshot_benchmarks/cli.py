@@ -233,7 +233,8 @@ def _run_one(
             if role == "restore":
                 kwargs["snapshot_name"] = "bench-snapshot-" + run_id
             pod = instrument_pod(
-                build(**kwargs), cfg, engine, model, run_id, restore=role == "restore"
+                build(**kwargs), cfg, engine, model, run_id,
+                restore=role == "restore", timeout=args.timeout,
             )
             save(folder / (role + ".json"), pod)
         print(f"Rendered guide-based workload into {folder}; no Kubernetes calls")

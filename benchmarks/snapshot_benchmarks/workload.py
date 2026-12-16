@@ -7,6 +7,8 @@ import json
 
 from snapshot_benchmarks.engines.common import ROOT, set_env
 
+DEFAULT_TIMEOUT = 1800  # Models up to 145 GB can take a while to load.
+
 # Official multi-platform Python image; the privileged helper needs only stdlib.
 CACHE_HELPER_IMAGE = "docker.io/library/python:3.12-slim@sha256:cb33f7f771ecec2ef1225cf39b159591a040391bd73e4c01f00fdfc4c47611d2"
 
@@ -39,7 +41,9 @@ def app_configmap(engine, namespace, name):
     )
 
 
-def instrument_pod(pod, cfg, engine, model, run_id, *, restore=False):
+def instrument_pod(
+    pod, cfg, engine, model, run_id, *, restore=False, timeout=DEFAULT_TIMEOUT
+):
     if cfg.first_response:
         unsupported = set(model.env or {}) - FIRST_RESPONSE_ENV_KEYS
         if unsupported:
@@ -93,6 +97,8 @@ def instrument_pod(pod, cfg, engine, model, run_id, *, restore=False):
         SNAPSHOT_BENCHMARK_FIRST_RESPONSE="true" if cfg.first_response else "false",
         SNAPSHOT_TENSOR_PARALLEL_SIZE=str(model.tp),
     )
+    if cfg.first_response and not restore:
+        values["SNAPSHOT_BENCHMARK_FIRST_RESPONSE_TIMEOUT"] = str(timeout)
     values.update(engine.benchmark_env())
     main["args"] = [] if restore else [json.dumps(extra)]
     for key, value in values.items():

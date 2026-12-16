@@ -556,10 +556,16 @@ SNAPSHOT_E2E_DEPLOYMENT_REUSE=true SNAPSHOT_E2E_FRAMEWORK=vllm \
 ```
 
 The GPU case uses the framework manifests and inference checks. It creates a
-separate application `ConfigMap` and model cache claim, and reuses the shared
-NFS model files. By default, it restores one replica at a time. To test
-concurrent restores, set `SNAPSHOT_E2E_CONCURRENT_RESTORES=true` on a node with
-capacity for two complete replicas.
+separate application `ConfigMap` and model cache claim. To use cached weights,
+set `SNAPSHOT_E2E_MODEL_CACHE_SERVER` and `SNAPSHOT_E2E_MODEL_CACHE_PATH` to an
+NFS export that already holds the model. If both variables are unset, the guide
+downloads the model into its PVC. The source `Pod` needs DNS and egress to the
+model host. See
+[Snapshot E2E](#framework-tests) for cache setup details.
+
+By default, the test restores one replica at a time. To test concurrent
+restores, set `SNAPSHOT_E2E_CONCURRENT_RESTORES=true` on a node with capacity
+for two complete replicas.
 
 ## Framework Tests
 
