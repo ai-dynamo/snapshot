@@ -227,6 +227,14 @@ The proxy reserves these exit codes:
 Every other exit code is the restored workload's own, or, after a cold start,
 the command's own, or 128 plus the number of the signal that ended it.
 
+## Restore Retries
+
+With a retry limit above 0, the agent can retry a failed attempt in the same
+container. The startup gate's budget, and any liveness probe delay, must cover
+every attempt and the waits between them. A container that stops during an
+attempt ends the restore. How retries work is in
+[Restore Retry](../design/restore-retry/README.md).
+
 ## Nodes Without the Restore Proxy
 
 On a node whose container runtime has no NRI, or NRI older than v0.10
