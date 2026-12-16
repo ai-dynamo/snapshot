@@ -259,8 +259,6 @@ type fakeHold struct {
 	// liftErrs fails the lifts, in order.
 	liftErrs []error
 	lifts    int
-	// onLift is called by each lift, unless it is nil.
-	onLift func()
 }
 
 func (h *fakeHold) Add(c []cgrouphold.Connection) error {
