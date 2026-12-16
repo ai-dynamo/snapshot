@@ -139,6 +139,15 @@ func TestFailRestoreAfterPanicRecordsTheFailureOnThePod(t *testing.T) {
 	assert.True(t, w.restoreHandled(pod), "a recorded panic must not be replayed")
 }
 
+func TestFailRestoreAfterPanicRecordsNoContainer(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	w := makeTestController(t, pod)
+
+	w.failRestoreAfterPanic(context.Background(), client.ObjectKeyFromObject(pod), pod, errors.New("panic: boom"))
+
+	assertNoContainerRecorded(t, w, pod)
+}
+
 func TestFailRestoreAfterPanicWithoutAPodDoesNothing(t *testing.T) {
 	w := makeTestController(t, nil)
 
