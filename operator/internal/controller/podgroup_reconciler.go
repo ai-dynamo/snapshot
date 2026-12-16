@@ -33,11 +33,7 @@ import (
 // agent gate of admission. Each reconciler keeps its own short Reconcile
 // sequence: observe, derive, record, act.
 
-const (
-	// podGroupProtocolVersion is the group protocol version this operator
-	// speaks. Admission requires the agent on every member's node to list it.
-	podGroupProtocolVersion = "v1"
-)
+const podGroupProtocolVersion = snapshotv1alpha1.PodGroupProtocolVersion
 
 // addPodGroupFinalizer adds the in-use finalizer to a group when absent,
 // reporting added=true when it updated the group; the resulting watch event

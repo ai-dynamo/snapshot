@@ -89,6 +89,7 @@ func checkpointRequest(node string, pods kubernetes.Interface, params Checkpoint
 		PodNamespace:         params.Pod.Namespace,
 		PodUID:               string(params.Pod.UID),
 		PodIP:                params.Pod.Status.PodIP,
+		HostNetwork:          params.Pod.Spec.HostNetwork,
 		Pod:                  podEnvironment(params.Pod, params.ContainerName),
 		Clientset:            pods,
 		CuInterposeRequested: params.CuInterposeRequested,

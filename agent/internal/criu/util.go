@@ -48,6 +48,14 @@ func parseImageIoMode(raw string) (criurpc.CriuImageIoMode, error) {
 	}
 }
 
+// RestoresIntoCgroupRoot reports whether a restore from a capture with the
+// manageCgroupsMode mode moves the restored processes into the cgroup root
+// that it is given. Otherwise CRIU leaves them in its own cgroup.
+func RestoresIntoCgroupRoot(mode string) (bool, error) {
+	cgMode, _, err := parseManageCgroupsMode(mode)
+	return shouldSetCgroupRoot(cgMode), err
+}
+
 func shouldSetCgroupRoot(cgMode criurpc.CriuCgMode) bool {
 	switch cgMode {
 	case criurpc.CriuCgMode_SOFT, criurpc.CriuCgMode_FULL, criurpc.CriuCgMode_STRICT:

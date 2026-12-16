@@ -51,7 +51,7 @@ func withCheckpointBinding(f *checkpointFixture) {
 }
 
 func withReadyCheckpointSources(f *checkpointFixture) {
-	f.agent = testNodeAgent("node-1", true, ptr.To("v1"))
+	f.agent = testNodeAgent("node-1", true, ptr.To(podGroupProtocolVersion))
 	for _, member := range f.group.Spec.Members {
 		f.sources = append(f.sources, checkpointSourcePod(member.ID, "node-1"))
 	}

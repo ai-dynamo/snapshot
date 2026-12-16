@@ -199,7 +199,7 @@ The chart also deploys these resources:
   your own. With `rbac.create`, its Role and RoleBinding,
   `<fullname>-operator-coordinator-tls`, for the operator's ServiceAccount.
 - The agent's part: its pod group flags, and the
-  `nvidia.com/snapshot-podgroup-protocols: v1` annotation on the agent pod,
+  `nvidia.com/snapshot-podgroup-protocols: v2` annotation on the agent pod,
   which the operator reads to place groups. `daemonset.podAnnotations` cannot
   override it. With `rbac.create`, the agent's ClusterRole gains
   `get` on `PodGroupSnapshot` and `PodGroupSnapshotContent`, and
