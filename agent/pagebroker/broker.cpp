@@ -787,6 +787,8 @@ Broker::FillNodeCache(const Request& request)
       (fill.content_uid() + "." + request.transaction_id());
   const Path final_directory = node_cache_root_ / kArtifactsDirectory / fill.content_uid();
   auto transaction = CreateOrGetTransaction(request.transaction_id());
+  // Hold the transaction lock throughout staging to prevent concurrent
+  // commit or cleanup. Abort signals cancellation before acquiring this lock.
   std::lock_guard lock(transaction->mutex());
   if (transaction->state() != Transaction::State::NEW)
     return Fail(request, Failure::TRANSACTION_CONFLICT, "node cache fill transaction conflicts");
