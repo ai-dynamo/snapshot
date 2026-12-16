@@ -118,6 +118,10 @@ type NodeController struct {
 
 	handledRestores sync.Map
 
+	// ignoredSkipRequests holds the UID of each Pod whose skip request was
+	// ignored after a cold start and was already reported in an event.
+	ignoredSkipRequests sync.Map
+
 	// restoreCompletions holds a restoreCompletion per UID until its status lands.
 	restoreCompletions sync.Map
 
@@ -273,6 +277,7 @@ const (
 	restoreRequestedReason             = "RestoreRequested"
 	restoreSourceSelectedReason        = "RestoreSourceSelected"
 	restoreCompatUncheckedReason       = "RestoreCompatibilityUnchecked"
+	restoreSkipRequestIgnoredReason    = "RestoreSkipRequestIgnored"
 	controlVolumeOnDiskReason          = "ControlVolumeOnDisk"
 	restorePodFinalizer                = "snapshot/restore-protection"
 	restoreStatusFieldManager          = targetstatus.RestoreFieldManager
@@ -601,6 +606,7 @@ func (w *NodeController) forgetRestorePod(obj interface{}) {
 		return
 	}
 	w.handledRestores.Delete(string(pod.UID))
+	w.ignoredSkipRequests.Delete(string(pod.UID))
 	w.restoreCompletions.Delete(pod.UID)
 	if w.groupRestore != nil {
 		w.groupRestore.forgetGroupTarget(pod.UID)
@@ -760,6 +766,9 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		}
 		return
 	}
+	// A skip request on a Pod that cold started is not a way back. Say so once,
+	// then let the Pod end as it did.
+	w.reportIgnoredSkipRequest(ctx, pod)
 	if w.skipRequestedAfterRefusal(pod) {
 		// The skip request is the way back for a pod the gates turned down, so
 		// it has to clear the in-process marker as well as the condition below.

@@ -1404,3 +1404,50 @@ func TestSkipRequestDoesNotReopenAPodThatColdStarted(t *testing.T) {
 		})
 	}
 }
+
+func TestAnIgnoredSkipRequestIsReportedOnce(t *testing.T) {
+	refused := "Refused restore; this node cannot run the checkpoint: memory-limit: source 2Gi, target 1Gi"
+	held := fmt.Sprintf(`{"main":{"state":%q,"containerID":"c","podUID":"uid-1"}}`, types.ColdStartHeld)
+	cases := []struct {
+		name            string
+		coldStartStatus string
+		skip            bool
+		reason          string
+		wantEvents      int
+	}{
+		{name: "cold started and asked to skip", coldStartStatus: held, skip: true, reason: podcontract.RestoreReasonIncompatible, wantEvents: 1},
+		{name: "cold started and did not ask", coldStartStatus: held, reason: podcontract.RestoreReasonIncompatible},
+		{name: "refused, did not cold start, and asked to skip", skip: true, reason: podcontract.RestoreReasonIncompatible},
+		{name: "failed, cold started, and asked to skip", coldStartStatus: held, skip: true, reason: podcontract.RestoreReasonFailed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := coldStartTestPod()
+			pod.Annotations = map[string]string{}
+			if tc.skip {
+				pod.Annotations[podcontract.SkipCompatCheckAnnotation] = "true"
+			}
+			if tc.coldStartStatus != "" {
+				pod.Annotations[coldstartstatus.Annotation] = tc.coldStartStatus
+			}
+			pod.Status.Conditions = []corev1.PodCondition{{
+				Type:    corev1.PodConditionType(podcontract.RestoredCondition),
+				Status:  corev1.ConditionFalse,
+				Reason:  tc.reason,
+				Message: refused,
+			}}
+			w := makeTestController(t, pod)
+
+			// A resync reaches the check again, and it must not repeat the event.
+			w.reportIgnoredSkipRequest(context.Background(), pod)
+			w.reportIgnoredSkipRequest(context.Background(), pod)
+
+			events := eventsForReason(w.clientset.(*fake.Clientset), restoreSkipRequestIgnoredReason)
+			require.Len(t, events, tc.wantEvents)
+			if tc.wantEvents > 0 {
+				assert.Equal(t, corev1.EventTypeWarning, events[0].Type)
+				assert.Contains(t, events[0].Message, "cold started")
+			}
+		})
+	}
+}

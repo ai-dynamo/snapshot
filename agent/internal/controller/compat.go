@@ -72,9 +72,24 @@ func restoreRefused(pod *corev1.Pod) bool {
 // restore, which is what makes the skip request an escape hatch and not a retry.
 //
 // A Pod that cold started is not reopened. Its container runs its own command,
-// and a restore would work on that process, not on the restore proxy.
+// and a restore would work on that process, not on the restore proxy. The
+// request is not dropped without a word: see reportIgnoredSkipRequest.
 func (w *NodeController) skipRequestedAfterRefusal(pod *corev1.Pod) bool {
 	return restoreRefused(pod) && !mayRunOwnCommand(pod) && w.compatibility.skipCompatCheckRequested(pod)
+}
+
+// reportIgnoredSkipRequest tells the user that a skip request on a Pod that
+// cold started changed nothing. It reports once for each Pod, so a resync does
+// not repeat the event.
+func (w *NodeController) reportIgnoredSkipRequest(ctx context.Context, pod *corev1.Pod) {
+	if !restoreRefused(pod) || !coldStarted(pod) || !w.compatibility.skipCompatCheckRequested(pod) {
+		return
+	}
+	if _, reported := w.ignoredSkipRequests.LoadOrStore(string(pod.UID), struct{}{}); reported {
+		return
+	}
+	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreSkipRequestIgnoredReason,
+		"The skip request is ignored: the container already cold started and runs its own command. Create a new restore Pod to restore it")
 }
 
 // podEnvironment reads what one container of a pod runs as and is allowed. It serves
