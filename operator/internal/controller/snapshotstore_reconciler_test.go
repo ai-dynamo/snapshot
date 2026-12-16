@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -54,6 +55,7 @@ func newStoreFixture(t *testing.T, objects ...client.Object) *storeFixture {
 	scheme := runtime.NewScheme()
 	require.NoError(t, snapshotv1alpha1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, rbacv1.AddToScheme(scheme))
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
 		WithStatusSubresource(&snapshotv1alpha1.SnapshotStore{}).Build()
 	prober := &fakeProber{}
@@ -383,6 +385,7 @@ func TestS3StorePassesCredentialsAndCAFromTheSnapshotNamespace(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Namespace: storeNamespace, Name: "s3-ca"},
 			Data:       map[string]string{"ca.crt": "PEM"},
 		})
+	f.r.StartupCABundle = startupBundle("PEM")
 
 	f.reconcile(t, "default")
 
@@ -735,4 +738,120 @@ func TestStoreWatchIgnoresStatusOnlyUpdates(t *testing.T) {
 	assert.True(t, storeSpecOrDeletionChanged.Update(event.UpdateEvent{ObjectOld: store, ObjectNew: deleting}))
 	assert.True(t, storeSpecOrDeletionChanged.Create(event.CreateEvent{Object: store}))
 	assert.True(t, storeSpecOrDeletionChanged.Delete(event.DeleteEvent{Object: store}))
+}
+
+func TestStoreOnAListedClaimIsCheckedAtItsMountPath(t *testing.T) {
+	store := pvcStoreObject("team-a", baseTime)
+	store.Spec.PVC.ClaimName = "team-a-snapshots"
+	f := newStoreFixture(t, store)
+	f.r.MountPath = func(claim string) (string, bool) {
+		if claim == "team-a-snapshots" {
+			return "/checkpoints/.claims/team-a-snapshots", true
+		}
+		return "", false
+	}
+
+	f.reconcile(t, "team-a")
+
+	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "team-a").Status)
+	assert.Equal(t, &storageprobe.PVC{MountPath: "/checkpoints/.claims/team-a-snapshots", BasePath: "/team-a"}, f.prober.targets[0].PVC)
+}
+
+func s3WithCA(name, configMap string) []client.Object {
+	store := s3StoreObject(name, baseTime)
+	store.Spec.S3.CABundleConfigMapRef = &snapshotv1alpha1.ConfigMapKeyReference{Name: configMap, Key: "ca.crt"}
+	return []client.Object{store, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: storeNamespace, Name: configMap},
+		Data:       map[string]string{"ca.crt": "PEM-A"},
+	}}
+}
+
+func TestStoreWithTheStartupCABundleIsReady(t *testing.T) {
+	f := newStoreFixture(t, s3WithCA("gold", "ca-copy")...)
+	f.r.StartupCABundle = startupBundle("PEM-A")
+
+	f.reconcile(t, "gold")
+
+	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "gold").Status,
+		"two ConfigMaps with the same bundle match, because the bytes are compared")
+}
+
+func TestStoreWithAnotherCABundleCannotRestore(t *testing.T) {
+	f := newStoreFixture(t, s3WithCA("gold", "ca")...)
+	f.r.StartupCABundle = startupBundle("PEM-B")
+
+	f.reconcile(t, "gold")
+
+	cond := f.ready(t, "gold")
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, ReasonRestoreSettingsMismatch, cond.Reason)
+	assert.Contains(t, cond.Message, "sha256:")
+	assert.Empty(t, f.prober.targets, "no access check runs against a store that cannot restore")
+}
+
+func TestStoreWithNoBundleInAnInstallationWithAPrivateCAIsMismatched(t *testing.T) {
+	f := newStoreFixture(t, s3StoreObject("gold", baseTime))
+	f.r.StartupCABundle = startupBundle("PEM-B")
+
+	f.reconcile(t, "gold")
+
+	cond := f.ready(t, "gold")
+	assert.Equal(t, ReasonRestoreSettingsMismatch, cond.Reason)
+	assert.Contains(t, cond.Message, "the system roots")
+}
+
+func TestStoreBundleIsAddedToAnInstallationWithTheSystemRootsAndIsMismatched(t *testing.T) {
+	f := newStoreFixture(t, s3WithCA("gold", "ca")...)
+
+	f.reconcile(t, "gold")
+
+	assert.Equal(t, ReasonRestoreSettingsMismatch, f.ready(t, "gold").Reason)
+}
+
+func TestPVCStoreNeedsNoBundleComparison(t *testing.T) {
+	f := newStoreFixture(t, pvcStoreObject("team-a", baseTime))
+	f.r.StartupCABundle = startupBundle("PEM-B")
+
+	f.reconcile(t, "team-a")
+
+	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "team-a").Status)
+}
+
+func TestStoreBecomesReadyOnceTheStartupBundleMatches(t *testing.T) {
+	f := newStoreFixture(t, s3WithCA("gold", "ca")...)
+	f.reconcile(t, "gold")
+	require.Equal(t, ReasonRestoreSettingsMismatch, f.ready(t, "gold").Reason)
+
+	f.r.StartupCABundle = startupBundle("PEM-A") // the operator restarted with the bundle
+	f.reconcile(t, "gold")
+
+	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "gold").Status)
+}
+
+func startupBundle(pem string) func() ([]byte, error) {
+	return func() ([]byte, error) { return []byte(pem), nil }
+}
+
+func TestStartupCABundleIsReadAtEachCheck(t *testing.T) {
+	f := newStoreFixture(t, s3WithCA("gold", "ca")...)
+	current := "PEM-B"
+	f.r.StartupCABundle = func() ([]byte, error) { return []byte(current), nil }
+
+	f.reconcile(t, "gold")
+	assert.Equal(t, ReasonRestoreSettingsMismatch, f.ready(t, "gold").Reason)
+
+	current = "PEM-A" // the bundle was rotated and PageBroker restarted; the operator did not
+	f.reconcile(t, "gold")
+	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "gold").Status)
+}
+
+func TestStoreIsNotReadyWhenTheStartupCABundleCannotBeRead(t *testing.T) {
+	f := newStoreFixture(t, s3WithCA("gold", "ca")...)
+	f.r.StartupCABundle = func() ([]byte, error) { return nil, errors.New("no such file") }
+
+	f.reconcile(t, "gold")
+
+	cond := f.ready(t, "gold")
+	assert.Equal(t, ReasonStoreUnreachable, cond.Reason)
+	assert.Contains(t, cond.Message, "cannot be read")
 }

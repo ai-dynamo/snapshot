@@ -383,6 +383,9 @@ type readCost struct {
 	// waited there would hold up every smaller read behind it while the budget
 	// had room for them; past MaxConcurrentGets, one waits for a slot instead.
 	slot bool
+
+	// A GetTo read shares its caller's delivery slot until its reply arrives.
+	delivery *delivery
 }
 
 // read runs op, which reads one value, the way do runs an operation, with two
@@ -450,11 +453,15 @@ func (s *client) reserve(ctx context.Context, cost readCost) error {
 		}
 		return err
 	}
+	if cost.delivery != nil {
+		cost.delivery.holds.Add(1)
+	}
 	return nil
 }
 
 // unreserve gives back what reserve took for cost.
 func (s *client) unreserve(cost readCost) {
+	cost.delivery.release()
 	s.budget.Release(cost.bytes)
 	if cost.slot {
 		s.slots.Release(1)

@@ -334,6 +334,56 @@ TEST_F(RcloneProcessTest, ExpiredNotifiedWaiterDoesNotStrandAvailableSlot)
   ExpectReaped();
 }
 
+// Two stores have two clients. Sharing the permits keeps the operation limit,
+// and the buffer that follows from it, for the process.
+TEST_F(RcloneProcessTest, ClientsOfTwoStoresShareOnePermit)
+{
+  S3Limits limits;
+  limits.active_files = 1;
+  const auto permits = std::make_shared<S3OperationPermits>(limits.active_files);
+  auto other_store = Connection();
+  other_store.region = "eu-central-1";
+  S3Client first_client(Connection(), limits, permits);
+  S3Client second_client(other_store, limits, permits);
+
+  Cancellation first_cancellation = Deadline();
+  auto first = std::async(std::launch::async, [&] {
+    EXPECT_THROW(first_client.UploadFiles(directory.path(), {"bucket", "stubborn"}, {{"source", 8}},
+                                          first_cancellation), CancellationError);
+  });
+  const auto ready = source.string() + ".ready";
+  const auto ready_deadline = TestClock::now() + std::chrono::seconds(5);
+  while (!std::filesystem::exists(ready) && TestClock::now() < ready_deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT_TRUE(std::filesystem::exists(ready));
+
+  // A cancelled waiter leaves without a permit.
+  Cancellation cancelled = Deadline();
+  cancelled.Cancel();
+  EXPECT_THROW(second_client.Head({"bucket", "cancelled-waiter"}, cancelled), CancellationError);
+
+  Cancellation second_cancellation = Deadline();
+  AdmissionWait waiting;
+  waiting.deadline = second_cancellation.Deadline();
+  auto second = std::async(std::launch::async, [&] {
+    ObserveAdmissionWait observation(waiting);
+    second_client.UploadFiles(directory.path(), {"bucket", "literal/$(false); `false` with spaces quote'\""},
+                              {{"source", 8}}, second_cancellation);
+  });
+  // The second upload reaches the permit wait and stays there while the first runs.
+  auto entered = waiting.entered.get_future();
+  EXPECT_EQ(entered.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  EXPECT_EQ(second.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout);
+
+  first_cancellation.Cancel();
+  EXPECT_NO_THROW(first.get());
+  EXPECT_EQ(second.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  // Unblock the future even when a regression leaves the waiter asleep.
+  second_cancellation.Cancel();
+  EXPECT_NO_THROW(second.get());
+  ExpectReaped();
+}
+
 TEST_F(RcloneProcessTest, DeadlineIssuesNoWrites)
 {
   try {
