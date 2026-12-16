@@ -210,3 +210,61 @@ func TestSnapshotNodeCacheTerminatingGrantCountsAndPreventsRecreation(t *testing
 	require.Equal(t, map[string]string{"a": "uid-c1"}, storedGrants(t, cl))
 	require.Equal(t, time.Minute, result.RequeueAfter)
 }
+
+func TestSnapshotNodeCacheFailureOfOneNodeDoesNotBlockTheOthers(t *testing.T) {
+	for _, operation := range []string{"update", "create", "delete"} {
+		t.Run(operation, func(t *testing.T) {
+			var objects []client.Object
+			for _, obj := range grantObjects(queuedNode{name: "n1"}, queuedNode{name: "n2"}) {
+				if cache, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok {
+					if operation == "create" {
+						continue
+					}
+					// Both nodes need the second selected copy added to their spec.
+					cache.Spec.Snapshots = cache.Spec.Snapshots[:1]
+					if operation == "delete" && cache.Name == "n1" {
+						cache.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+					}
+				}
+				if _, ok := obj.(*corev1.Node); ok && operation == "delete" && obj.GetName() == "n1" {
+					continue
+				}
+				objects = append(objects, obj)
+			}
+			failed := errors.New("injected write failure")
+			cl := nodeCacheClient(t, objects...).WithInterceptorFuncs(interceptor.Funcs{
+				Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if operation == "update" && obj.GetName() == "n1" {
+						return failed
+					}
+					return cl.Update(ctx, obj, opts...)
+				},
+				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if operation == "create" && obj.GetName() == "n1" {
+						return failed
+					}
+					return cl.Create(ctx, obj, opts...)
+				},
+				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if operation == "delete" && obj.GetName() == "n1" {
+						return failed
+					}
+					return cl.Delete(ctx, obj, opts...)
+				},
+			}).Build()
+			result, err := nodeCacheReconciler(cl, 1).Reconcile(t.Context(), nodeCachePass)
+			require.ErrorIs(t, err, failed)
+			require.ErrorContains(t, err, operation+" SnapshotNodeCache n1")
+			require.Zero(t, result, "errors must use controller-runtime backoff rather than an explicit requeue")
+			second, err := getNodeCache(t, cl, "n2")
+			require.NoError(t, err)
+			require.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "first", "c1", "p"), cacheEntry("team-a", "second", "c2", "p")}, second.Spec.Snapshots)
+			if operation == "update" {
+				require.LessOrEqual(t, len(storedGrants(t, cl)), 1, "one free slot must not fund multiple grants after a failed update")
+			}
+			if operation == "delete" {
+				require.Equal(t, map[string]string{"n1": "uid-c1"}, storedGrants(t, cl), "a failed delete must keep consuming its slot")
+			}
+		})
+	}
+}

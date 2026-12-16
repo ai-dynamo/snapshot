@@ -6,6 +6,7 @@ package controller
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -79,6 +80,7 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 	}
 	slices.SortFunc(caches.Items, func(a, b snapshotv1alpha1.SnapshotNodeCache) int { return cmp.Compare(a.Name, b.Name) })
 
+	var failures []error
 	plans := make([]nodeCachePlan, 0, len(caches.Items))
 	for i := range caches.Items {
 		cache := &caches.Items[i]
@@ -92,7 +94,7 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 		// and the node has removed its copies.
 		if !hasNode || (!isSelected && len(cache.Status.Snapshots) == 0) {
 			if err := r.Delete(ctx, cache, client.Preconditions{UID: &cache.UID, ResourceVersion: &cache.ResourceVersion}); client.IgnoreNotFound(err) != nil {
-				return ctrl.Result{}, fmt.Errorf("delete SnapshotNodeCache %s: %w", cache.Name, err)
+				failures = append(failures, fmt.Errorf("delete SnapshotNodeCache %s: %w", cache.Name, err))
 			}
 			continue
 		}
@@ -102,6 +104,9 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 	}
 	granted := queueNodeCacheFills(plans, readyNodes, r.Now(), available)
 	if err := r.applyNodeCachePlans(ctx, plans, selected); err != nil {
+		failures = append(failures, err)
+	}
+	if err := errors.Join(failures...); err != nil {
 		return ctrl.Result{}, err
 	}
 	if storedSources > 0 || granted {
@@ -122,6 +127,7 @@ func countStoredSources(caches []snapshotv1alpha1.SnapshotNodeCache) int {
 }
 
 func (r *SnapshotNodeCacheReconciler) applyNodeCachePlans(ctx context.Context, plans []nodeCachePlan, remaining map[string]snapshotv1alpha1.SnapshotNodeCacheSpec) error {
+	var failures []error
 	for i := range plans {
 		cache := plans[i].cache
 		if apiequality.Semantic.DeepEqual(plans[i].spec, cache.Spec) {
@@ -131,7 +137,7 @@ func (r *SnapshotNodeCacheReconciler) applyNodeCachePlans(ctx context.Context, p
 		updated.Spec = plans[i].spec
 		// The live resource version refuses a write over a newer spec or status.
 		if err := r.Update(ctx, updated); err != nil {
-			return fmt.Errorf("update SnapshotNodeCache %s: %w", cache.Name, err)
+			failures = append(failures, fmt.Errorf("update SnapshotNodeCache %s: %w", cache.Name, err))
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(remaining)) {
@@ -141,10 +147,10 @@ func (r *SnapshotNodeCacheReconciler) applyNodeCachePlans(ctx context.Context, p
 			Spec:       selection,
 		}
 		if err := r.Create(ctx, cache); err != nil {
-			return fmt.Errorf("create SnapshotNodeCache %s: %w", name, err)
+			failures = append(failures, fmt.Errorf("create SnapshotNodeCache %s: %w", name, err))
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 func nodeIsReady(node *corev1.Node) bool {
