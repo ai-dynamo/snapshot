@@ -15,6 +15,9 @@
 namespace snapshot::pagebroker::filesystem_storage {
 using Path = std::filesystem::path;
 
+// A failed query is a storage error, not a full disk.
+uintmax_t AvailableBytes(const Path& filesystem);
+
 // Returns an existing source directory beneath storage_root, rejecting symlink components.
 Path SourcePath(const StorageBackend& source, const Path& storage_root);
 
