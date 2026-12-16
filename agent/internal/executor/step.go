@@ -46,6 +46,8 @@ const (
 	StepRecordStart           Step = "recording that the checkpoint started"
 	StepCheckpointGPU         Step = "checkpointing GPU state"
 	StepDumpCRIU              Step = "dumping with CRIU"
+	StepReadSecurityLabels    Step = "reading security labels from the dump"
+	StepUpdateManifest        Step = "updating the checkpoint manifest"
 	StepCaptureOverlay        Step = "capturing rootfs diff"
 	StepCommitCheckpoint      Step = "committing PageBroker checkpoint"
 

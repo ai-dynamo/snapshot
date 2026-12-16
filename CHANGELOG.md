@@ -329,6 +329,9 @@ commit-level history for each release is on its
 
 ### Fixed
 
+- Checkpoint errors now identify whether the agent failed to read security
+  labels or update the manifest after a successful CRIU dump. See
+  [Checkpoint troubleshooting](docs/troubleshooting/checkpoints.md#reading-security-labels-from-the-dump).
 - A restore failure caused by a busy `/dev/shm` is now actionable: the error
   lists possible holders found through file descriptors, working or root
   directories, and memory mappings. On nodes without the restore proxy, it also
