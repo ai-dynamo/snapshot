@@ -169,7 +169,7 @@ func TestRunWakesOnInotify(t *testing.T) {
 // The proxy starts before the agent writes anything, so it creates the
 // directory itself to watch it.
 func TestRunCreatesSentinelDirToWatch(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "tmp", "snapshot")
+	dir := filepath.Join(t.TempDir(), "tmp", "snapshot-status")
 	r := startProxyIn(t, dir, time.Hour)
 	pid := startChild(t, "exit 0")
 	r.assertRunning(t)

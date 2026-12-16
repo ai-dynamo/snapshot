@@ -315,8 +315,8 @@ func TestCaptureRootfsDiff(t *testing.T) {
 	t.Run("a restored source leaves out its restore sentinels and postRestore file", func(t *testing.T) {
 		upperDir := t.TempDir()
 		checkpointDir := t.TempDir()
-		writeUpperFile(t, upperDir, "tmp/snapshot/restore-complete", "pid=7\n")
-		writeUpperFile(t, upperDir, "tmp/snapshot/restore-failed", "failed\n")
+		writeUpperFile(t, upperDir, "tmp/snapshot-status/restore-complete", "pid=7\n")
+		writeUpperFile(t, upperDir, "tmp/snapshot-status/restore-failed", "failed\n")
 		writeUpperFile(t, upperDir, "run/app/resume", "")
 		writeUpperFile(t, upperDir, "tmp/model.json", "kept")
 
@@ -329,7 +329,7 @@ func TestCaptureRootfsDiff(t *testing.T) {
 		if err := ApplyRootfsDiff(checkpointDir, targetRoot, testBundle(t), testr.New(t)); err != nil {
 			t.Fatalf("ApplyRootfsDiff: %v", err)
 		}
-		for _, rel := range []string{"tmp/snapshot", "run/app/resume"} {
+		for _, rel := range []string{"tmp/snapshot-status", "run/app/resume"} {
 			if _, err := os.Lstat(filepath.Join(targetRoot, rel)); !os.IsNotExist(err) {
 				t.Errorf("%s was archived: %v", rel, err)
 			}
