@@ -111,11 +111,13 @@ The source pod records the engine arguments.
 
 ### 5. Generate a Report
 
-Each run writes to `benchmarks/results/<date>-<git-sha>-<id>/`. JSON files at the top
-level contain results. First-response runs also retain partial results there.
-Subdirectories contain manifests, admitted pods, logs, timing records, inference
-responses, and failure details. The report reads results from the top level. Restore values show mean ± sample standard deviation
-across the recorded attempts. Speedup uses the mean restore time:
+Each run writes to `benchmarks/results/<date>-<git-sha>-<id>/`. JSON files at
+the top level contain results. First-response runs also retain partial results
+there. Subdirectories contain manifests, admitted pods, logs, timing records,
+inference responses, and failure details.
+
+Restore values show mean ± sample standard deviation across the recorded
+attempts. Speedup uses the mean restore time:
 
 ```bash
 uv run --project benchmarks python -m snapshot_benchmarks report \
@@ -156,10 +158,10 @@ the list. Entries can set `tp`, `ep`, `engine_args` and `env`. Use the same
 cluster, image and PVC flags with `sweep`, plus `--models FILE` for a custom
 list. `--tp` and `--ep` override the list's values.
 
-With `--first-response`, model `env` overrides support the settings below.
-Other overrides fail before workload creation. Reports record effective values
-after the harness applies its settings, so different runtime settings form
-separate groups.
+With `--first-response`, model `env` overrides support the settings below. Other
+overrides fail before workload creation. Reports record effective values after
+the harness applies its settings, so different runtime settings form separate
+groups.
 
 | Settings | Environment Variables |
 | --- | --- |
@@ -191,14 +193,14 @@ files and checks residency with `mincore`. The source starts only if all checked
 weight pages are nonresident. Permission failures, unsupported weight layouts and
 failed eviction stop the run. Cache preparation is outside the cold-start timer.
 
-Weight sizes are measured from the cached model files, including when cache clearing is disabled.
-The run saves `cache-control.json`, including file sizes and page counts, with its results.
-`resident_pages_after_node_drop` is measured after the node-wide drop and before
-per-file eviction. `resident_pages_after` is measured after per-file eviction.
-This controls client page cache; it does not clear storage-server caches.
-Restore Pods clear the node page cache only with `--first-response` enabled.
-Use `--no-drop-page-cache` to skip this preparation. The run records whether
-cache preparation was skipped.
+Weight sizes are measured from the cached model files, including when cache
+clearing is disabled. The run saves `cache-control.json`, including file sizes
+and page counts, with its results. `resident_pages_after_node_drop` is measured
+after the node-wide drop and before per-file eviction. `resident_pages_after` is
+measured after per-file eviction. This controls client page cache; it does not
+clear storage-server caches. Restore Pods clear the node page cache only with
+`--first-response` enabled. Use `--no-drop-page-cache` to skip this preparation.
+The run records whether cache preparation was skipped.
 
 See [Measurement Boundaries](../overview/performance.md#measurement-boundaries) for the timing
 endpoints and stage definitions. Inference checks are outside the measured
@@ -226,48 +228,42 @@ weight backup. TRT-LLM uses its KV sleep/wakeup RPC.
 
 ### First Successful Inference Response
 
-Add `--first-response --repetitions 3` to the `run` command for matched HTTP
-response measurements. Both paths use the same image, model, GPU allocation,
-engine arguments, prompt, and request handler. The cold source serves one
-request before it pauses for the checkpoint. Each restore serves the same
-request before the existing inference checks. Both paths first generate a
-warm-up answer to `The capital city of Germany is`. The sampled HTTP request
-uses `The capital city of France is`.
+To measure the first HTTP response, add `--first-response --repetitions 3` to
+the `run` command. This measures the first complete, non-streaming response for
+cold and restored workloads, rather than time to first token.
 
-The restore-side client starts only after `RestoreSucceeded`. An exec process
-in the destination container before that point can interfere with CRIU's PID
-restoration. The cold-side client starts before checkpoint readiness, because
-the cold listener must serve its request before checkpoint preparation can
-continue.
+Both paths use the same image, model, GPU allocation, engine arguments, prompt,
+and request handler. Each generates a warm-up answer before the measured
+request. The warm-up
+prompt is `The capital city of Germany is`. The measured prompt is
+`The capital city of France is`.
 
-Disable prefix reuse explicitly for comparable request cache conditions. Use
-`--engine-args '{"enable_prefix_caching":false}'` for vLLM, or
-`--engine-args '{"disable_radix_cache":true}'` for SGLang. The TensorRT-LLM
-guide disables block reuse. Snapshots retain compiled state from the source.
-This is an intentional difference from the fresh compilation cache on cold
-starts. First-response mode clears the node page cache before every restore
-when page-cache eviction is enabled. Reports reject ratios without this
-control, or when image-cache observations differ. Preload the engine image
-on the selected node for matching image-cache conditions.
+Use the following controls for comparable results.
 
-The JSON records scheduling, container startup, application readiness, and
-first response separately. HTTP durations use the client's monotonic clock
-inside the workload container. These durations exclude exec setup. Intervals
-that use Kubernetes timestamps have second precision and cross-clock
-uncertainty. First response means a complete, non-streaming response, not
-time to first token.
+- Disable prefix reuse with `--engine-args '{"enable_prefix_caching":false}'`
+  for vLLM or `--engine-args '{"disable_radix_cache":true}'` for SGLang. The
+  TensorRT-LLM guide disables block reuse.
+- Keep page-cache eviction enabled. First-response mode clears the node page
+  cache before every restore. Snapshots retain compiled state; cold starts use a
+  fresh compilation cache.
+- Preload the engine image on the selected node to match image-cache conditions.
 
-Each sample retains its outcome and the HTTP attempts returned by the client,
-including failures and timeouts. A later client metadata error preserves those
-attempts and marks the sample as failed. If exec fails before the final JSON
-result marker arrives, completed attempts can be unavailable in the saved sample.
-Partial runs appear in the first-response report. Medians exclude
-failed or missing observations. Reports reject ratios when runtime identities
-or cache controls are missing or differ. Repeated runs with different controls
-appear in separate groups. Instrumented (`--detailed-timing`) and normal runs
-also form separate groups. Records without a known instrumentation mode cannot
-supply a comparison ratio. Inspect the saved model inventory and manifests
-before comparing results from different clusters.
+The JSON records scheduling, container startup, application readiness, and first
+response separately. Restore-side HTTP sampling starts after `RestoreSucceeded`.
+HTTP durations use the client's monotonic clock inside the workload container
+and exclude exec setup. Intervals using Kubernetes timestamps have second
+precision and cross-clock uncertainty.
+
+Reports include partial runs and count failed and timed-out samples. Medians
+exclude failed or missing observations. Saved samples include HTTP attempts even
+when a later metadata read fails. An exec failure before the final JSON marker
+can prevent completed attempts from being saved.
+
+Reports reject comparison ratios when runtime identities or cache controls are
+missing or differ. Runs with different controls or instrumentation modes
+(`--detailed-timing`) form separate groups. Records with an unknown
+instrumentation mode cannot supply a ratio. Inspect the saved model inventory
+and manifests before comparing results from different clusters.
 
 ## Interpreting Results
 

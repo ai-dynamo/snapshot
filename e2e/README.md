@@ -543,10 +543,9 @@ check that the restored process continues running after restore.
 ### Deployment Snapshot Reuse
 
 `tests/test_deployment_reuse.py` verifies that one completed `SnapshotJob`
-supplies a Deployment through scale-to-zero, restart, and Pod replacement.
-The CPU case also scales to two replicas. It runs in the CPU cluster workflow
-and checks source state in each new Pod. The tests check resource UIDs and
-snapshot bindings after each transition.
+supplies a `Deployment` through scale-to-zero, scale-up, and `Pod` replacement.
+The CPU case also scales to two replicas and runs in the CPU cluster workflow.
+Each transition checks the restored state, resource UIDs, and snapshot bindings.
 
 Run the opt-in GPU framework case sequentially with this command:
 
@@ -556,11 +555,11 @@ SNAPSHOT_E2E_DEPLOYMENT_REUSE=true SNAPSHOT_E2E_FRAMEWORK=vllm \
   -m framework -n 0 -vv -s
 ```
 
-The case uses the existing framework manifests and inference checks. It
-creates a separate application ConfigMap and model cache claim. Shared NFS
-model files remain unchanged. Set `SNAPSHOT_E2E_CONCURRENT_RESTORES=true` only
-when the selected node has capacity for two complete replicas. Without this
-setting, each restore uses the capacity of one replica.
+The GPU case uses the framework manifests and inference checks. It creates a
+separate application `ConfigMap` and model cache claim, and reuses the shared
+NFS model files. By default, it restores one replica at a time. To test
+concurrent restores, set `SNAPSHOT_E2E_CONCURRENT_RESTORES=true` on a node with
+capacity for two complete replicas.
 
 ## Framework Tests
 
