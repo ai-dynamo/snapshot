@@ -30,15 +30,16 @@ type cacheProbeResult struct {
 	retryAt          time.Time
 }
 type cacheProbe struct {
-	attempt    bool
-	missing    *cacheMiss
-	unselected bool
-	recovery   *cacheWorkResult
-	expected   []string
-	cacheUID   ktypes.UID
-	snapshot   snapshotv1alpha1.NodeCacheSnapshot
-	before     *snapshotv1alpha1.NodeCacheSnapshotStatus
-	cancel     context.CancelFunc
+	attempt      bool
+	missing      *cacheMiss
+	unselected   bool
+	detachedOnly bool
+	recovery     *cacheWorkResult
+	expected     []string
+	cacheUID     ktypes.UID
+	snapshot     snapshotv1alpha1.NodeCacheSnapshot
+	before       *snapshotv1alpha1.NodeCacheSnapshotStatus
+	cancel       context.CancelFunc
 }
 
 func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, expected []string) cacheProbeResult {
@@ -177,6 +178,8 @@ func (c *Controller) launchProbe(ctx context.Context, p *cacheProbe) {
 	go func() {
 		var result cacheProbeResult
 		switch {
+		case p.detachedOnly:
+			result.absent, result.err = c.detachedCopyAbsent(p.snapshot.ContentUID)
 		case p.missing != nil:
 			result = c.inspectMissing(probeCtx, p)
 		case p.unselected:

@@ -23,6 +23,8 @@ import (
 	ktypes "k8s.io/apimachinery/pkg/types"
 )
 
+const cacheDeleteDirectory = ".delete"
+
 var errCacheCopyInUse = errors.New("a restore is using the node cache copy")
 
 type cacheMiss struct {
@@ -291,7 +293,10 @@ func (c *Controller) acceptRemoval(ctx context.Context, r cacheWorkResult) {
 	c.logFailure(ctx, "delete/"+removal.uid, safe, "contentUID", removal.uid)
 	removal.uncertain = removal.uncertain || r.removalAccepted && r.err != nil && !errors.Is(r.err, errCacheCopyInUse)
 	if c.object == nil || c.identity != r.removal.cacheUID {
-		if removal.uncertain {
+		if r.err == nil {
+			delete(c.unresolvedDeletes, removal.uid)
+			delete(c.detachedChecks, removal.uid)
+		} else if removal.uncertain {
 			if c.unresolvedDeletes == nil {
 				c.unresolvedDeletes = make(map[string]bool)
 			}
@@ -332,7 +337,31 @@ func (c *Controller) inspectWithdrawnCopy(ctx context.Context, uid string) cache
 		result.err = errCacheInvalidCopy
 		return result
 	}
+	// A detached tree records an already authorized removal. Its manifest may
+	// have been unlinked, so do not require published-copy identity there.
+	detachedAbsent, err := c.detachedCopyAbsent(uid)
+	if err != nil {
+		result.err = err
+		return result
+	}
+	if err := ctx.Err(); err != nil {
+		result.err = err
+		return result
+	}
 	result.absent, result.err = localcopy.DirectoryAbsent(root)
+	if !detachedAbsent && result.err == nil {
+		if !result.absent {
+			result.err = errCacheUnavailable // Preserve both sides of a conflict.
+		}
+		result.absent = false
+		return result
+	}
+	if result.absent && result.err == nil && detachedAbsent {
+		// A broker that survived the agent can rename between the two probes.
+		// Confirm both paths are absent after observing publication absence.
+		result.absent, result.err = c.detachedCopyAbsent(uid)
+		return result
+	}
 	if result.absent || result.err != nil {
 		return result
 	}
@@ -371,7 +400,11 @@ func (c *Controller) inspectWithdrawnCopy(ctx context.Context, uid string) cache
 		}
 		names = append(names, entry.Name())
 	}
-	return c.inspectCopy(ctx, snapshotv1alpha1.NodeCacheSnapshot{ContentUID: uid}, names)
+	result = c.inspectCopy(ctx, snapshotv1alpha1.NodeCacheSnapshot{ContentUID: uid}, names)
+	if result.absent && result.err == nil {
+		result.absent, result.err = c.detachedCopyAbsent(uid)
+	}
+	return result
 }
 func (c *Controller) startUnselectedProbe(ctx context.Context, row *snapshotv1alpha1.NodeCacheSnapshotStatus) {
 	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, before: row.DeepCopy(), snapshot: snapshotv1alpha1.NodeCacheSnapshot{ContentUID: row.ContentUID}, unselected: true})
@@ -425,4 +458,29 @@ func (c *Controller) acceptMissing(ctx context.Context, p *cacheProbe, result ca
 	row.Size = nil
 	row.Message = "a restore found no local copy"
 	c.changes[row.ContentUID] = &cacheStatusChange{cacheUID: c.identity, before: p.before, after: row, missing: &miss, selectedContentName: miss.decision.ContentName, event: eventCopyMissing, releaseCapacity: true}
+}
+
+// Only the reserved UID path is inspected. A replacement object never grants
+// permission to remove a newly published tree on behalf of an old request.
+func (c *Controller) detachedCopyAbsent(uid string) (bool, error) {
+	if _, err := artifact.ResolveContentRoot(c.basePath, uid); err != nil {
+		return false, errCacheInvalidCopy
+	}
+	return localcopy.DirectoryAbsent(filepath.Join(c.basePath, cacheDeleteDirectory, uid))
+}
+
+func (c *Controller) inspectUnresolvedDeletes(ctx context.Context, now time.Time) {
+	if c.probe != nil {
+		return
+	}
+	for uid := range c.unresolvedDeletes {
+		if c.activeRemoval != nil && c.activeRemoval.uid == uid {
+			continue
+		}
+		if checked := c.detachedChecks[uid]; now.Before(checked.retryAt) {
+			continue
+		}
+		c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: snapshotv1alpha1.NodeCacheSnapshot{ContentUID: uid}, detachedOnly: true})
+		return
+	}
 }
