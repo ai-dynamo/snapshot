@@ -2656,6 +2656,14 @@ PAUSE_AGENT_KEY = "snapshot-e2e.nvidia.com/pause-agent"
 AGENT_RESTARTED = "the agent restarted before the cold start was requested"
 RESULT_LOST = "The agent restarted before it wrote the restore result."
 RESTORE_COMPLETE_FILE = f"{snap.CONTROL_DIR}/restore-complete"
+# While the proxy is PID 1, its command line ends with the container command
+# ("... snapshot-restore-proxy -- /bin/bash -lc exec sleep infinity"), so the
+# command alone cannot tell a waiting proxy from a command that runs.
+RESTORE_PROXY_BINARY = "snapshot-restore-proxy"
+
+
+def proxy_is_pid_1(config: k8s.E2EConfig, pod: str, container: str) -> bool:
+    return RESTORE_PROXY_BINARY in pid_1_command(config, pod, container)
 
 
 def agent_pods(config: k8s.E2EConfig) -> list[Any]:
@@ -2833,9 +2841,7 @@ def waiting_restore_pod(
     k8s.create_pod(asking_for_cold_start(restore_pod))
     wait_for_containers_running(config, run.restore_pod, destinations)
     for destination in destinations:
-        assert COLD_STARTED_COMMAND not in pid_1_command(
-            config, run.restore_pod, destination
-        )
+        assert proxy_is_pid_1(config, run.restore_pod, destination)
     return node, destinations
 
 
@@ -3005,9 +3011,7 @@ def test_agent_restart_between_the_record_and_the_condition_finishes_the_pod_fro
             # no restore went into it.
             time.sleep(RESTORE_RESYNC_SECONDS)
             for destination in destinations:
-                assert COLD_STARTED_COMMAND not in pid_1_command(
-                    config, run.restore_pod, destination
-                )
+                assert proxy_is_pid_1(config, run.restore_pod, destination)
                 assert not snap.file_present(
                     config.namespace,
                     run.restore_pod,
