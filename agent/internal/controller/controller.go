@@ -71,8 +71,9 @@ type NodeController struct {
 	log                       logr.Logger
 	checkpointFn              func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error)
 	restoreFn                 func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error)
-	writeControlSentinelFn    func(int, string, []byte) error
+	writeRestoreSentinelFn    func(int, string, []byte) error
 	writePodControlSentinelFn func(string, string, string, []byte) error
+	restoreSentinelExistsFn   func(int, string) (bool, error)
 	controlSentinelExistsFn   func(int, string) (bool, error)
 	sendSignalFn              func(logr.Logger, int, syscall.Signal, string) error
 	// hostProcPath is where the agent reads the node's processes; tests point it elsewhere.
@@ -358,8 +359,9 @@ func newDefaultController(
 		retryStatusStore: retrystatus.NewAnnotationStore(clientset, restoreStatusFieldManager),
 
 		restoreFn:                 executor.Restore,
-		writeControlSentinelFn:    snapshotruntime.WriteControlSentinel,
+		writeRestoreSentinelFn:    snapshotruntime.WriteRestoreSentinel,
 		writePodControlSentinelFn: snapshotruntime.WritePodControlSentinel,
+		restoreSentinelExistsFn:   snapshotruntime.RestoreSentinelExists,
 		controlSentinelExistsFn:   snapshotruntime.ControlSentinelExists,
 		sendSignalFn:              snapshotruntime.SendSignalToPID,
 		hostProcPath:              snapshotruntime.HostProcPath,
@@ -1477,14 +1479,19 @@ func (op *restoreOperation) recoverCompletedRestore(ctx context.Context) (bool, 
 	if err != nil {
 		return false, fmt.Errorf("resolve restore container before checking completion sentinel: %w", err)
 	}
-	exists, err := op.controller.controlSentinelExistsFn(hostPID, podcontract.RestoreCompleteFile)
+	exists, err := op.controller.restoreSentinelExistsFn(hostPID, podcontract.RestoreCompleteFile)
 	if err != nil {
 		return false, fmt.Errorf("check restore completion sentinel: %w", err)
 	}
-	if !exists {
-		return false, nil
+	if exists {
+		return true, nil
 	}
-	return true, nil
+	// An agent older than this change wrote it on the control volume. To be removed in a later release.
+	exists, err = op.controller.controlSentinelExistsFn(hostPID, podcontract.RestoreCompleteFile)
+	if err != nil {
+		return false, fmt.Errorf("check restore completion sentinel on the control volume: %w", err)
+	}
+	return exists, nil
 }
 
 func (w *NodeController) newRestoreOperation(
@@ -1554,10 +1561,10 @@ func (op *restoreOperation) failRestore(ctx context.Context, restoreErr error) e
 func (op *restoreOperation) completeRestore(ctx context.Context, restored executor.RestoreResult) error {
 	w := op.controller
 	placeholderHostPID := restored.PlaceholderHostPID
-	// Any PID inside the container mount namespace reaches the control
-	// volume through /host/proc/<pid>/root.
+	// Any PID inside the container mount namespace reaches the container's
+	// own root filesystem through /host/proc/<pid>/root.
 	contents := podcontract.FormatRestoreComplete(podcontract.RestoreComplete{PID: restored.RestoredPID})
-	if err := w.writeControlSentinelFn(placeholderHostPID, podcontract.RestoreCompleteFile, contents); err != nil {
+	if err := w.writeRestoreSentinelFn(placeholderHostPID, podcontract.RestoreCompleteFile, contents); err != nil {
 		op.log.Error(err, "Failed to write restore-complete sentinel")
 		op.markRestoreFailed(ctx, placeholderHostPID)
 		if killErr := op.killPlaceholder(placeholderHostPID, "restore sentinel failed"); killErr != nil {
@@ -1569,14 +1576,14 @@ func (op *restoreOperation) completeRestore(ctx context.Context, restored execut
 }
 
 // markRestoreFailed writes the restore-failed sentinel before the caller kills
-// the placeholder, so a restarted container sees that this Pod's one restore
-// was already used instead of waiting for a restore that will not come. It is
-// best effort: the kill must happen whether or not the marker was written.
+// the placeholder, so the restore proxy stops waiting for a restore that will
+// not come even when the kill does not land. It is best effort: the kill must
+// happen whether or not the marker was written.
 //
 // A failed attempt may already have stopped the container, so the PID the
 // runtime just reported can be gone. The marker then goes through the node.
 func (op *restoreOperation) markRestoreFailed(ctx context.Context, placeholderHostPID int) {
-	if err := op.controller.writeControlSentinelFn(placeholderHostPID, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
+	if err := op.controller.writeRestoreSentinelFn(placeholderHostPID, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
 		op.log.Error(err, "Failed to write restore-failed sentinel through the container; trying the host path")
 		op.markRestoreFailedThroughNode(ctx)
 	}

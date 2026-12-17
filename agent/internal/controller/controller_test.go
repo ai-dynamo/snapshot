@@ -203,8 +203,8 @@ func TestNewDefaultControllerSetsDefaultOperations(t *testing.T) {
 	if w.checkpointFn == nil || w.restoreFn == nil || w.podVolumes == nil || w.restoreQueue == nil || w.retryStatusQueue == nil || w.retryStatusStore == nil {
 		t.Fatal("default controller operations must be initialized")
 	}
-	if w.writeControlSentinelFn == nil || w.writePodControlSentinelFn == nil ||
-		w.controlSentinelExistsFn == nil || w.sendSignalFn == nil {
+	if w.writeRestoreSentinelFn == nil || w.writePodControlSentinelFn == nil ||
+		w.restoreSentinelExistsFn == nil || w.controlSentinelExistsFn == nil || w.sendSignalFn == nil {
 		t.Fatal("default controller must initialize standalone marker and signal operations")
 	}
 	if w.compatibility.compare == nil {
@@ -249,7 +249,8 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 	w.sendSignalFn = (&testNodeProcesses{}).Signal
 	w.reviveGPUProcessesFn = (&testNodeProcesses{}).Revive
 	w.groupStatus = targetstatus.NewWriter(w.clientset)
-	w.writeControlSentinelFn = func(int, string, []byte) error { return nil }
+	w.writeRestoreSentinelFn = func(int, string, []byte) error { return nil }
+	w.restoreSentinelExistsFn = func(int, string) (bool, error) { return false, nil }
 	w.controlSentinelExistsFn = func(int, string) (bool, error) { return false, nil }
 	w.writePodControlSentinelFn = func(uid, container, name string, data []byte) error {
 		return w.podVolumes.Write(context.Background(), uid, container, name, data)
@@ -709,7 +710,7 @@ func TestReconcileRestorePodRunsMappedDestinationsConcurrently(t *testing.T) {
 		return executor.RestoreResult{PlaceholderHostPID: 101, RestoredPID: 1}, nil
 	}
 	sentinels := make(chan int, 2)
-	w.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
+	w.writeRestoreSentinelFn = func(pid int, name string, _ []byte) error {
 		assert.Equal(t, podcontract.RestoreCompleteFile, name)
 		sentinels <- pid
 		return nil
@@ -2078,7 +2079,7 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 				return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 1}, nil
 			}
 			sentinelWritten := false
-			w.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
+			w.writeRestoreSentinelFn = func(pid int, name string, _ []byte) error {
 				assert.Equal(t, 4242, pid)
 				if tc.failed {
 					assert.Equal(t, podcontract.RestoreFailedFile, name)
@@ -2088,7 +2089,7 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 				}
 				return nil
 			}
-			w.controlSentinelExistsFn = func(pid int, name string) (bool, error) {
+			w.restoreSentinelExistsFn = func(pid int, name string) (bool, error) {
 				assert.Equal(t, 4242, pid)
 				assert.Equal(t, podcontract.RestoreCompleteFile, name)
 				return sentinelWritten, nil
@@ -2368,7 +2369,7 @@ func TestRunRestoreCleanupFailureStillCompletesRestore(t *testing.T) {
 	}
 	var sentinelPID int
 	var sentinelContents string
-	w.writeControlSentinelFn = func(pid int, _ string, contents []byte) error {
+	w.writeRestoreSentinelFn = func(pid int, _ string, contents []byte) error {
 		sentinelPID = pid
 		sentinelContents = string(contents)
 		return nil
@@ -2445,7 +2446,7 @@ func TestRunRestoreWritesRestoredPIDToCompletionSentinel(t *testing.T) {
 		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 77}, nil
 	}
 	written := map[string]string{}
-	w.writeControlSentinelFn = func(pid int, name string, contents []byte) error {
+	w.writeRestoreSentinelFn = func(pid int, name string, contents []byte) error {
 		assert.Equal(t, 4242, pid)
 		written[name] = string(contents)
 		return nil
@@ -2495,7 +2496,7 @@ func TestRunRestoreMarksFailureBeforeKillingPlaceholder(t *testing.T) {
 				return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 77}, nil
 			}
 			var calls []string
-			w.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
+			w.writeRestoreSentinelFn = func(pid int, name string, _ []byte) error {
 				assert.Equal(t, 4242, pid)
 				calls = append(calls, "write "+name)
 				if name == podcontract.RestoreFailedFile {
@@ -2540,7 +2541,7 @@ func TestRunRestoreIgnoresPlaceholderThatAlreadyExited(t *testing.T) {
 			w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
 				return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 77}, tc.restoreErr
 			}
-			w.writeControlSentinelFn = func(_ int, name string, _ []byte) error {
+			w.writeRestoreSentinelFn = func(_ int, name string, _ []byte) error {
 				if name == podcontract.RestoreCompleteFile {
 					return tc.completeErr
 				}
@@ -2582,7 +2583,7 @@ func TestRunRestoreFailureMarksUnresolvedContainerThroughHostPath(t *testing.T) 
 				written = append(written, podUID+"/"+container+"/"+name)
 				return nil
 			}
-			w.writeControlSentinelFn = func(int, string, []byte) error {
+			w.writeRestoreSentinelFn = func(int, string, []byte) error {
 				t.Error("no PID was resolved, so nothing may write through /host/proc")
 				return nil
 			}
@@ -2610,7 +2611,7 @@ func TestRunRestoreFailureMarksAStoppedContainerThroughHostPath(t *testing.T) {
 		return executor.RestoreResult{}, errors.New("criu restore failed")
 	}
 	var calls []string
-	w.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
+	w.writeRestoreSentinelFn = func(pid int, name string, _ []byte) error {
 		calls = append(calls, fmt.Sprintf("write %d %s", pid, name))
 		return fmt.Errorf("open /host/proc/%d/root: %w", pid, syscall.ENOENT)
 	}
@@ -2686,13 +2687,39 @@ func TestRunRestoreFinalizesExistingCompletionSentinelWithoutReplay(t *testing.T
 	})
 	w := makeTestController(t, pod)
 	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
-	w.controlSentinelExistsFn = func(pid int, name string) (bool, error) {
+	w.restoreSentinelExistsFn = func(pid int, name string) (bool, error) {
 		assert.Equal(t, 4242, pid)
 		assert.Equal(t, podcontract.RestoreCompleteFile, name)
 		return true, nil
 	}
 	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
 		t.Fatal("restore executor must not be replayed after the completion sentinel exists")
+		return executor.RestoreResult{}, nil
+	}
+	artifact := &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"}
+
+	err := w.runRestore(context.Background(), pod, &restorePlan{artifact: artifact}, "main", "ctr-abc", time.Time{}, true)
+	require.NoError(t, err)
+}
+
+// An agent older than this change wrote restore-complete on the control
+// volume, and stopped before it wrote the condition.
+func TestRunRestoreFinalizesCompletionSentinelOnTheControlVolumeWithoutReplay(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
+		Type:   corev1.PodConditionType(podcontract.RestoredCondition),
+		Status: corev1.ConditionFalse,
+		Reason: podcontract.RestoreReasonInProgress,
+	})
+	w := makeTestController(t, pod)
+	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
+	w.controlSentinelExistsFn = func(pid int, name string) (bool, error) {
+		assert.Equal(t, 4242, pid)
+		assert.Equal(t, podcontract.RestoreCompleteFile, name)
+		return true, nil
+	}
+	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+		t.Fatal("restore executor must not be replayed after an older agent wrote the completion sentinel")
 		return executor.RestoreResult{}, nil
 	}
 	artifact := &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"}
