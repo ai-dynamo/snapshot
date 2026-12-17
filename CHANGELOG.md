@@ -329,6 +329,10 @@ commit-level history for each release is on its
 
 ### Fixed
 
+- On hosts with automatic NUMA balancing, restore can spend seconds moving
+  temporary host pages when CUDA registers them. Snapshot now asks Linux to
+  leave those pages in place during restore.
+
 - Checkpoint errors now identify whether the agent failed to read security
   labels or update the manifest after a successful CRIU dump. See
   [Checkpoint troubleshooting](docs/troubleshooting/checkpoints.md#reading-security-labels-from-the-dump).
