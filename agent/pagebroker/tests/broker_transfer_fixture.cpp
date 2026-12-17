@@ -16,6 +16,8 @@ namespace {
 // worker owns its hook; unrelated filesystem operations remain unchanged.
 thread_local std::function<void(const char*)> mkdir_hook;
 thread_local std::function<void(const snapshot::pagebroker::Path&)> remove_staging_hook;
+std::mutex process_remove_mutex;
+std::shared_ptr<std::function<void(const snapshot::pagebroker::Path&)>> process_remove_hook;
 struct StatvfsOverride {
   snapshot::pagebroker::Path path;
   uintmax_t available;
@@ -54,8 +56,17 @@ extern "C" void __real__ZN8snapshot10pagebroker18filesystem_storage13RemoveStagi
 extern "C" void __wrap__ZN8snapshot10pagebroker18filesystem_storage13RemoveStagingERKNSt10filesystem7__cxx114pathE(
     const snapshot::pagebroker::Path& path)
 {
-  if (remove_staging_hook)
+  if (remove_staging_hook) {
     remove_staging_hook(path);
+  } else {
+    std::shared_ptr<std::function<void(const snapshot::pagebroker::Path&)>> hook;
+    {
+      std::lock_guard lock(process_remove_mutex);
+      hook = process_remove_hook;
+    }
+    if (hook)
+      (*hook)(path);
+  }
   __real__ZN8snapshot10pagebroker18filesystem_storage13RemoveStagingERKNSt10filesystem7__cxx114pathE(path);
 }
 
@@ -71,6 +82,17 @@ ScopedRemoveStagingHook::ScopedRemoveStagingHook(std::function<void(const Path&)
   remove_staging_hook = std::move(hook);
 }
 ScopedRemoveStagingHook::~ScopedRemoveStagingHook() { remove_staging_hook = {}; }
+
+ScopedProcessRemoveStagingHook::ScopedProcessRemoveStagingHook(std::function<void(const Path&)> hook)
+{
+  std::lock_guard lock(process_remove_mutex);
+  process_remove_hook = std::make_shared<std::function<void(const Path&)>>(std::move(hook));
+}
+ScopedProcessRemoveStagingHook::~ScopedProcessRemoveStagingHook()
+{
+  std::lock_guard lock(process_remove_mutex);
+  process_remove_hook.reset();
+}
 
 ScopedMkdirHook::ScopedMkdirHook(std::function<void(const char*)> hook)
 {
