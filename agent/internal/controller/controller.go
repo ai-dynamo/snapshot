@@ -118,6 +118,10 @@ type NodeController struct {
 
 	handledRestores sync.Map
 
+	// ignoredSkipRequests holds the UID of each Pod whose skip request was
+	// ignored after a cold start and was already reported in an event.
+	ignoredSkipRequests sync.Map
+
 	// restoreCompletions holds a restoreCompletion per UID until its status lands.
 	restoreCompletions sync.Map
 
@@ -273,6 +277,7 @@ const (
 	restoreRequestedReason             = "RestoreRequested"
 	restoreSourceSelectedReason        = "RestoreSourceSelected"
 	restoreCompatUncheckedReason       = "RestoreCompatibilityUnchecked"
+	restoreSkipRequestIgnoredReason    = "RestoreSkipRequestIgnored"
 	controlVolumeOnDiskReason          = "ControlVolumeOnDisk"
 	restorePodFinalizer                = "snapshot/restore-protection"
 	restoreStatusFieldManager          = targetstatus.RestoreFieldManager
@@ -601,6 +606,7 @@ func (w *NodeController) forgetRestorePod(obj interface{}) {
 		return
 	}
 	w.handledRestores.Delete(string(pod.UID))
+	w.ignoredSkipRequests.Delete(string(pod.UID))
 	w.restoreCompletions.Delete(pod.UID)
 	if w.groupRestore != nil {
 		w.groupRestore.forgetGroupTarget(pod.UID)
@@ -760,24 +766,29 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		}
 		return
 	}
-	if w.skipRequestedAfterRefusal(pod) {
-		// The skip request is the way back for a pod the gates turned down, so
-		// it has to clear the in-process marker as well as the condition below.
+	skipRequested := w.skipRequestedAfterRefusal(pod)
+	coldStarted := podColdStarted(pod) // a cold start that is held or started, or a record we cannot read
+	reopen := skipRequested && !coldStarted
+
+	// The skip request asks to restore again, but the container may run its own command, so tell the user.
+	if skipRequested && coldStarted {
+		w.reportIgnoredSkipRequest(ctx, pod)
+	}
+
+	if reopen {
+		// A refused Pod that did not cold start can still be restored, and the skip request is its way back.
 		w.handledRestores.Delete(string(pod.UID))
 		forgetPodContainers(&w.finishedRestoreDestinations, pod.UID)
 	} else if w.restoreHandled(pod) {
+		// This process already finished the Pod, so only its finalizer is left.
 		requeue = w.removeRestoreFinalizerWithEvent(ctx, pod)
 		return
 	} else if isRestoreTerminal(pod) {
+		// The Pod has its final condition, a cold-started Pod too, so report it and replay nothing.
 		requeue = w.handleTerminalRestorePod(ctx, pod)
 		return
-	} else if mayRunOwnCommand(pod) {
-		// The agent recorded a cold start, and restarted before it wrote the
-		// result. The container may already run its own command, so the agent
-		// must not restore into it. This reads the record, not the condition.
-		// A restore that is still running does not reach this point, and the
-		// agent holds a finished result in memory (restoreCompletions) until it
-		// is written.
+	} else if coldStarted {
+		// A restart cut off a cold start before the condition was written, and the record says so, not the condition.
 		requeue = w.finishColdStartedPod(ctx, pod)
 		return
 	}

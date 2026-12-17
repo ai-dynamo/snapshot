@@ -23,12 +23,14 @@ import (
 // agentRestartedBeforeColdStart is the cause for a cold start that a restart cut off.
 const agentRestartedBeforeColdStart = "the agent restarted before the cold start was requested"
 
-// mayRunOwnCommand reports a Pod that has a destination which was held for a
-// cold start and did not end the old way: the container may run its own command,
-// or soon will. It reads the cold start status of the Pod, not the text of the
-// condition. A status it cannot read gives true, because the safe answer is to
-// not restore into a container that may run.
-func mayRunOwnCommand(pod *corev1.Pod) bool {
+// podColdStarted reports a Pod with a cold start record in which at least one
+// destination is not ended: it is held, or it started. It is also true for a
+// destination that is only held, whose trigger may not be written yet, and for a
+// record it cannot read. That container may run its own command, or soon will, so
+// no restore goes into it. It reads the record, not the text of the condition. An
+// unreadable record gives true, because the safe answer is to not restore into a
+// container that may run.
+func podColdStarted(pod *corev1.Pod) bool {
 	status, err := coldstartstatus.Parse(pod)
 	if err != nil {
 		return true

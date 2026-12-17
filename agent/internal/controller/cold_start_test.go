@@ -1229,7 +1229,7 @@ func TestARestartKeepsCheckingWhenItCannotTellWhatHappened(t *testing.T) {
 	}
 }
 
-func TestMayRunOwnCommandReadsTheStatusOfThePod(t *testing.T) {
+func TestPodColdStartedReadsTheStatusOfThePod(t *testing.T) {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod-uid", Annotations: map[string]string{}}}
 	set := func(value string) *corev1.Pod {
 		copied := pod.DeepCopy()
@@ -1255,7 +1255,7 @@ func TestMayRunOwnCommandReadsTheStatusOfThePod(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, mayRunOwnCommand(set(tt.value)))
+			assert.Equal(t, tt.want, podColdStarted(set(tt.value)))
 		})
 	}
 }
@@ -1326,4 +1326,104 @@ func TestARestartBeforeTheResultSaysWhenItCannotReadTheRecord(t *testing.T) {
 
 	assert.Contains(t, h.condition(t).Message, "cannot read the cold start record")
 	assert.Empty(t, h.kills, "the agent does not touch a container that it cannot tell about")
+}
+
+// skipRequestHarness is a refused Pod that asks to skip the compatibility check.
+// A restore that runs counts in restoreCalls, so a test sees whether the request
+// reopened the Pod.
+func skipRequestHarness(t *testing.T, reason string, skip bool, coldStart *types.ColdStartState) (*holdHarness, *int) {
+	t.Helper()
+	h := newHoldHarness(t, string(podcontract.RestoreFailurePolicyColdStart), nil)
+	h.pod.Finalizers = []string{restorePodFinalizer}
+	if skip {
+		h.pod.Annotations[podcontract.SkipCompatCheckAnnotation] = "true"
+	}
+	if coldStart != nil {
+		entry := h.heldEntry()
+		entry.State = *coldStart
+		h.recorded(t, entry)
+	}
+	h.pod.Status.Conditions = []corev1.PodCondition{{
+		Type:    corev1.PodConditionType(podcontract.RestoredCondition),
+		Status:  corev1.ConditionFalse,
+		Reason:  reason,
+		Message: "Refused restore; this node cannot run the checkpoint: memory-limit: source 2Gi, target 1Gi",
+	}}
+	restoreCalls := 0
+	h.controller.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+		restoreCalls++
+		return executor.RestoreResult{}, errors.New("test restore stopped")
+	}
+	h.seedPod(t)
+	return h, &restoreCalls
+}
+
+func TestSkipRequestReopensOnlyAPodThatDidNotColdStart(t *testing.T) {
+	state := func(s types.ColdStartState) *types.ColdStartState { return &s }
+	cases := []struct {
+		name      string
+		reason    string
+		skip      bool
+		coldStart *types.ColdStartState
+		want      int
+	}{
+		{name: "refused and asked to skip", reason: podcontract.RestoreReasonIncompatible, skip: true, want: 1},
+		{name: "refused and did not ask", reason: podcontract.RestoreReasonIncompatible},
+		{name: "refused and cold start held", reason: podcontract.RestoreReasonIncompatible, skip: true, coldStart: state(types.ColdStartHeld)},
+		{name: "refused and cold start started", reason: podcontract.RestoreReasonIncompatible, skip: true, coldStart: state(types.ColdStartStarted)},
+		{name: "refused and cold start ended", reason: podcontract.RestoreReasonIncompatible, skip: true, coldStart: state(types.ColdStartEnded), want: 1},
+		{name: "failed and asked to skip", reason: podcontract.RestoreReasonFailed, skip: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, restoreCalls := skipRequestHarness(t, tc.reason, tc.skip, tc.coldStart)
+
+			h.reconcile(t)
+
+			assert.Equal(t, tc.want, *restoreCalls)
+		})
+	}
+}
+
+func TestSkipRequestOnAPodWhoseColdStatusCannotBeReadDoesNotRestore(t *testing.T) {
+	h, restoreCalls := skipRequestHarness(t, podcontract.RestoreReasonIncompatible, true, nil)
+	h.pod.Annotations[coldstartstatus.Annotation] = "not json"
+	h.seedPod(t)
+
+	h.reconcile(t)
+
+	assert.Zero(t, *restoreCalls, "the agent does not restore into a container that it cannot tell about")
+}
+
+func TestAnIgnoredSkipRequestIsReportedOnce(t *testing.T) {
+	held := types.ColdStartHeld
+	cases := []struct {
+		name       string
+		reason     string
+		skip       bool
+		coldStart  *types.ColdStartState
+		wantEvents int
+	}{
+		{name: "cold started and asked to skip", reason: podcontract.RestoreReasonIncompatible, skip: true, coldStart: &held, wantEvents: 1},
+		{name: "cold started and did not ask", reason: podcontract.RestoreReasonIncompatible, coldStart: &held},
+		// No commas in these names: t.TempDir() copies the name into a path that the artifact resolver rejects.
+		{name: "refused and did not cold start and asked to skip", reason: podcontract.RestoreReasonIncompatible, skip: true},
+		{name: "failed and cold started and asked to skip", reason: podcontract.RestoreReasonFailed, skip: true, coldStart: &held},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _ := skipRequestHarness(t, tc.reason, tc.skip, tc.coldStart)
+
+			// A resync reaches the queue item again, and it must not repeat the event.
+			h.reconcile(t)
+			h.reconcile(t)
+
+			events := h.events(t, restoreSkipRequestIgnoredReason)
+			require.Len(t, events, tc.wantEvents)
+			if tc.wantEvents > 0 {
+				assert.Equal(t, corev1.EventTypeWarning, events[0].Type)
+				assert.Contains(t, events[0].Message, "cold started")
+			}
+		})
+	}
 }
