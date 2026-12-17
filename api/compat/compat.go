@@ -5,10 +5,12 @@
 // restore target offers, so an incompatible restore is refused up front instead
 // of failing deep inside CRIU with an unattributable error.
 //
-// The node agent is the only consumer today. It sits in the api module because
-// the check names are protocol, published verbatim on pod conditions and events,
-// and so the operator can surface the same recorded environment on the content
-// status without a second vocabulary growing up beside this one.
+// The node agent runs the checks. They sit in the api module because the check
+// names are protocol, published verbatim on pod conditions and events, and so
+// the operator can surface the same recorded environment on the content status
+// without a second vocabulary growing up beside this one. An integrator calls
+// RestoreKey to group pod templates by the snapshot they can restore from,
+// without a second copy of these rules.
 package compat
 
 import "fmt"
