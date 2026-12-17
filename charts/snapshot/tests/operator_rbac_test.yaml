@@ -67,6 +67,16 @@ tests:
       - notExists:
           path: metadata.annotations
 
+  - it: renders the operator service account when operator.serviceAccount is null
+    documentSelector:
+      path: kind
+      value: ServiceAccount
+    set:
+      operator.serviceAccount: null
+    asserts:
+      - notExists:
+          path: metadata.annotations
+
   - it: lets the operator block SnapshotJob deletion on its source Job where owner references are enforced
     documentSelector:
       path: kind
