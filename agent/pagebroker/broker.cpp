@@ -172,19 +172,23 @@ NodeCacheFailureCode(const std::exception& error)
 }
 
 // Checks the request alone, before a transaction exists.
-void
+StorageBackend::KindCase
 ValidateNodeCacheFill(const v1::FillNodeCacheRequest& fill)
 {
   if (fill.sources().empty())
     throw std::invalid_argument("node cache fill requires at least one source");
+  const auto store_kind = fill.sources(0).artifact().storage().kind_case();
+  if (store_kind != StorageBackend::kFilesystem && store_kind != StorageBackend::kS3)
+    throw std::invalid_argument("node cache fill requires a filesystem or S3 store");
   std::set<std::string> containers;
   for (const auto& source : fill.sources()) {
     filesystem_storage::ValidateArtifactIdentity(fill.content_uid(), source.container_name());
     if (!containers.insert(source.container_name()).second)
       throw std::invalid_argument("node cache fill has duplicate container names");
-    if (!source.artifact().storage().has_filesystem())
-      throw std::invalid_argument("node cache fill requires a filesystem store");
+    if (source.artifact().storage().kind_case() != store_kind)
+      throw std::invalid_argument("node cache fill requires sources of the same store kind");
   }
+  return store_kind;
 }
 
 // Prepares every source and returns their total size. Fails with the size
@@ -198,9 +202,11 @@ PrepareNodeCacheSources(const v1::FillNodeCacheRequest& fill, const TransferEngi
   for (const auto& source : fill.sources()) {
     cancellation.ThrowIfCancelled();
     const auto& artifact = source.artifact();
-    engine.ValidateArtifact(artifact);
-    auto prepared = engine.PrepareRestore(filesystem_storage::ArtifactDirectory(artifact), cancellation,
-        &artifact, false, TransferMode::FullCopy);
+    engine.ValidateArtifact(artifact, artifact.storage());
+    // An S3 engine reads the store of the artifact; a filesystem engine reads its directory.
+    const auto& storage = artifact.storage();
+    auto prepared = engine.PrepareRestore(storage.has_s3() ? storage : filesystem_storage::ArtifactDirectory(artifact),
+        cancellation, &artifact, false, TransferMode::FullCopy);
     cancellation.ThrowIfCancelled();
     const auto publication_bytes = prepared.inventory.size_bytes();
     if (publication_bytes > fill.free_bytes() - size_bytes)
@@ -743,7 +749,7 @@ Broker::FillNodeCache(const Request& request)
   const auto& fill = request.fill_node_cache();
   if (node_cache_root_.empty())
     throw std::invalid_argument("node cache root is required");
-  ValidateNodeCacheFill(fill);
+  const auto store_kind = ValidateNodeCacheFill(fill);
 
   const Path fill_directory = node_cache_root_ / kNodeCacheFillDirectory /
       (fill.content_uid() + "." + request.transaction_id());
@@ -760,9 +766,12 @@ Broker::FillNodeCache(const Request& request)
       return RejectBeforeOwnership(request, transaction, Failure::TRANSACTION_CONFLICT, "node cache copy already exists");
 
     const auto lifetime = fill.lifetime_seconds() == 0 ? lifetime_ : std::chrono::seconds(fill.lifetime_seconds());
-    transaction->PrepareTransfer(nullptr, 0, nullptr, lifetime);
+    transaction->PrepareTransfer(
+        store_kind == StorageBackend::kS3 ? ResourcesFor(fill.sources(0).artifact().storage(), false) : nullptr,
+        0, nullptr, lifetime, {}, Transaction::Admission::SlotOnly);
     transaction->set_state(Transaction::State::PREPARING);
-    const auto size_bytes = StageNodeCacheFillLocked(fill, FilesystemArtifactEngine(), *transaction, fill_directory);
+    const auto& engine = store_kind == StorageBackend::kS3 ? ArtifactEngine() : FilesystemArtifactEngine();
+    const auto size_bytes = StageNodeCacheFillLocked(fill, engine, *transaction, fill_directory);
 
     auto response = Reply(request);
     response.mutable_fill_node_cache_complete()->set_size_bytes(size_bytes);
