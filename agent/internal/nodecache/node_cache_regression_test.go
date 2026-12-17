@@ -83,7 +83,7 @@ func TestCacheInspectionFailureDoesNotStarveGrantedUID(t *testing.T) {
 			h.start()
 			select {
 			case request := <-staged:
-				assert.Equal(t, "content-uid", request.ContentUID)
+				assert.Equal(t, "content-uid", request.ArtifactUID)
 			case <-runaway:
 				t.Fatal("inspection loop starved the granted copy with frozen time")
 			case <-time.After(10 * time.Second):
@@ -383,6 +383,7 @@ func TestCacheSafeCausesAndEventFailure(t *testing.T) {
 			})
 			row := cacheRow(failed, "content-uid")
 			assert.Equal(t, tc.safe, row.Message)
+			assert.Empty(t, row.ArtifactUID)
 			assert.Equal(t, int32(1), row.Attempts)
 			select {
 			case event := <-h.events:
@@ -607,7 +608,7 @@ func TestCacheSlowInspectionsDoNotStarveGrantedUID(t *testing.T) {
 	release.Do(func() { close(grantSet) })
 	select {
 	case r := <-staged:
-		assert.Equal(t, "content-uid", r.ContentUID)
+		assert.Equal(t, "content-uid", r.ArtifactUID)
 	case <-runaway:
 		t.Fatal("slow inspection retries starved the grant")
 	case <-time.After(10 * time.Second):

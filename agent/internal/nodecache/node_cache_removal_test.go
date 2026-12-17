@@ -1149,3 +1149,111 @@ func TestCacheRemovalPublishesWithdrawalSeenByStatusWrite(t *testing.T) {
 	require.Len(t, events.Items, 1)
 	assert.Equal(t, "CopyRemoved", events.Items[0].Reason)
 }
+
+func TestCacheRemovalUsesRecordedDirectoryWithoutContent(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		for _, directoryUID := range []string{"directory-uid", ""} {
+			t.Run(fmt.Sprintf("restart=%t/uid=%s", restart, directoryUID), func(t *testing.T) {
+				obj, _ := cacheReadyFixture()
+				obj.Status.Snapshots[0].ArtifactUID = directoryUID
+				if restart {
+					first := newCacheHarness(t, obj, nil, interceptor.Funcs{})
+					first.start()
+					obj = first.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return o.Status.UpdatedAt != nil })
+					first.stop()
+				}
+				obj.Spec.Snapshots = nil
+				h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
+				h.broker.delete = func(context.Context, string, string) error { return nil }
+				h.start()
+				call := h.call("delete")
+				want := directoryUID
+				if want == "" {
+					want = "content-uid"
+				}
+				assert.Equal(t, want, call.uid)
+				h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return len(o.Status.Snapshots) == 0 })
+			})
+		}
+	}
+}
+
+func TestCacheRemovalKeepsASelectedSharedDirectory(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprint(restart), func(t *testing.T) {
+			obj, _ := cacheReadyFixture()
+			obj.Status.Snapshots[0].ArtifactUID = "directory-uid"
+			other := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: "other-uid", ContentName: "other", Namespace: "work", Name: "other", Policies: []string{"policy"}}
+			obj.Spec.Snapshots = append(obj.Spec.Snapshots, other)
+			obj.Status.Snapshots = append(obj.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: other.ContentUID, ArtifactUID: "directory-uid", State: snapshotv1alpha1.NodeCacheCopyReady, Size: resource.NewQuantity(10, resource.BinarySI)})
+			if restart {
+				first := newCacheHarness(t, obj, nil, interceptor.Funcs{})
+				first.start()
+				obj = first.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+					return o.Status.Used != nil && o.Status.Used.Value() == 20
+				})
+				first.stop()
+			}
+			obj.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{other}
+			h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
+			h.start()
+			live := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
+			assert.Equal(t, int64(10), live.Status.Used.Value())
+			row := cacheRow(live, other.ContentUID)
+			require.NotNil(t, row)
+			assert.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, row.State)
+			assert.Equal(t, "directory-uid", row.ArtifactUID)
+			h.event(eventCopyRemoved)
+			h.stop()
+			for _, call := range h.broker.recorded() {
+				assert.NotEqual(t, "delete", call.operation)
+			}
+			decision := h.controller.RestoreAccess().Lookup(other.ContentUID)
+			assert.False(t, decision.Removing)
+			assert.True(t, decision.Ready)
+		})
+	}
+}
+
+func TestCacheRemovalUsesSelectedContentUIDFallback(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		for _, missingRow := range []bool{false, true} {
+			for _, shared := range []bool{false, true} {
+				t.Run(fmt.Sprintf("restart=%t/missing-row=%t/shared=%t", restart, missingRow, shared), func(t *testing.T) {
+					obj, _ := cacheReadyFixture()
+					other := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: "other-uid", ContentName: "other", Namespace: "work", Name: "other", Policies: []string{"policy"}}
+					obj.Spec.Snapshots = append(obj.Spec.Snapshots, other)
+					directoryUID := "directory-uid"
+					if shared {
+						directoryUID = other.ContentUID
+					}
+					obj.Status.Snapshots[0].ArtifactUID = directoryUID
+					if !missingRow {
+						obj.Status.Snapshots = append(obj.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: other.ContentUID, State: snapshotv1alpha1.NodeCacheCopyPending})
+					}
+					if restart {
+						first := newCacheHarness(t, obj, nil, interceptor.Funcs{})
+						first.start()
+						obj = first.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return o.Status.UpdatedAt != nil })
+						first.stop()
+					}
+					obj.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{other}
+					h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
+					h.broker.delete = func(context.Context, string, string) error { return nil }
+					h.start()
+					if !shared {
+						assert.Equal(t, directoryUID, h.call("delete").uid)
+					}
+					h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
+					h.event(eventCopyRemoved)
+					h.stop()
+					if shared {
+						for _, call := range h.broker.recorded() {
+							assert.NotEqual(t, "delete", call.operation)
+						}
+					}
+				})
+			}
+		}
+	}
+}

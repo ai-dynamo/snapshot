@@ -163,6 +163,12 @@ func TestSnapshotNodeCacheStatusAdmission(t *testing.T) {
 		valid  bool
 	}{
 		{"ready", snapshotv1.NodeCacheSnapshotStatus{State: snapshotv1.NodeCacheCopyReady}, true},
+		{"ready-artifact-uid", snapshotv1.NodeCacheSnapshotStatus{
+			State: snapshotv1.NodeCacheCopyReady, ArtifactUID: "a95eaf76-79b4-43d3-9edb-461de0f13407",
+		}, true},
+		{"artifact-uid-too-long", snapshotv1.NodeCacheSnapshotStatus{
+			State: snapshotv1.NodeCacheCopyReady, ArtifactUID: strings.Repeat("a", 37),
+		}, false},
 		{"pending-after-a-failure", snapshotv1.NodeCacheSnapshotStatus{
 			State: snapshotv1.NodeCacheCopyPending, Attempts: 1, Message: "download failed",
 		}, true},
