@@ -220,22 +220,31 @@ func listProcfsGPUs(hostProcPath string, pid int, spec *specs.Spec) (VisibleGPUs
 	return visible, true
 }
 
-// sortByHostBusID puts cards in PCI bus order using the bus IDs in the host's
-// driver procfs. It reports false, leaving the cards as they were, when that
-// listing cannot be read or lacks one of them.
-func sortByHostBusID(hostProcPath string, devices []compat.GPUDevice) bool {
+// HostBusIDs maps GPU UUIDs to their host PCI addresses.
+func HostBusIDs(hostProcPath string) (map[string]string, error) {
 	gpusDir := filepath.Join(hostProcPath, "driver", "nvidia", "gpus")
 	entries, err := os.ReadDir(gpusDir)
 	if err != nil {
-		return false
+		return nil, err
 	}
 	busIDs := make(map[string]string, len(entries))
 	for _, entry := range entries {
 		information, err := os.ReadFile(filepath.Join(gpusDir, entry.Name(), "information"))
 		if err != nil {
-			return false
+			return nil, err
 		}
 		busIDs[parseProcfsGPUInformation(string(information))["GPU UUID"]] = strings.ToLower(entry.Name())
+	}
+	return busIDs, nil
+}
+
+// sortByHostBusID puts cards in PCI bus order using the bus IDs in the host's
+// driver procfs. It reports false, leaving the cards as they were, when that
+// listing cannot be read or lacks one of them.
+func sortByHostBusID(hostProcPath string, devices []compat.GPUDevice) bool {
+	busIDs, err := HostBusIDs(hostProcPath)
+	if err != nil {
+		return false
 	}
 	for _, device := range devices {
 		if _, ok := busIDs[device.UUID]; !ok {

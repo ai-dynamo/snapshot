@@ -34,6 +34,10 @@ commit-level history for each release is on its
 
 ### Added
 
+- Set `config.checkpoint.cpuAffinity` to preserve CPU pinning for CUDA
+  processes or to keep unpinned CUDA processes together on one NUMA node.
+  See [CPU placement](docs/overview/limitations.md#cpu-placement).
+
 - vLLM with ModelExpress recipes, for one GPU and for eight GPUs: checkpoint
   vLLM without its model weights. A restored replica reloads them through
   ModelExpress, from a running replica over RDMA or from the model cache. See

@@ -23,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/affinity"
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
@@ -798,11 +799,31 @@ func inspectRestore(
 		return nil, 0, fmt.Errorf("source and target GPU counts differ")
 	}
 
+	var topology *types.CPUTopology
+	if saved := manifest.CUDA.CPUAffinity; saved != nil {
+		if cgroupRoot == "" {
+			return nil, 0, fmt.Errorf("CPU placement requires the destination cgroup")
+		}
+		// The empty CUDA map means identity even if discovery order changed.
+		paired := targetGPUUUIDs
+		if cudaDeviceMap == "" {
+			paired = manifest.CUDA.SourceGPUUUIDs
+		}
+		target, err := affinity.Topology(hostProcPath, "/sys", filepath.Join(snapshotruntime.HostCgroupPath, cgroupRoot), paired)
+		if err != nil {
+			return nil, 0, fmt.Errorf("read destination CPU topology: %w", err)
+		}
+		if _, err := affinity.Resolve(saved, target); err != nil {
+			return nil, 0, fmt.Errorf("cannot restore CUDA thread affinity: %w", err)
+		}
+		topology = &target
+	}
 	var process *specs.Process
 	if ociSpec != nil {
 		process = ociSpec.Process
 	}
 	return &types.RestoreContainerSnapshot{
+		CPUTopology:     topology,
 		TargetGPUUUIDs:  targetGPUUUIDs,
 		PlaceholderPID:  placeholderPID,
 		TargetRoot:      targetRoot,
@@ -869,6 +890,13 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 	defer closeFiles()
 	args := []string{"--checkpoint-path", checkpointPath, "--bundle-dir", nsmount.SnapshotBinDst}
 
+	if snap.CPUTopology != nil {
+		topology, err := json.Marshal(snap.CPUTopology)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--cpu-topology", string(topology))
+	}
 	if snap.CUDADeviceMap != "" {
 		args = append(args, "--cuda-device-map", snap.CUDADeviceMap)
 	}

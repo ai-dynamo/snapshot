@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/affinity"
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
@@ -60,10 +61,25 @@ func stubCRIURestore(t *testing.T, selinux *fakeSELinux, runCRIU func(preRestore
 	t.Cleanup(func() { exposeLSMForRestoreFunc, executeCRIURestoreFunc = originalExpose, originalRestore })
 	exposeLSMForRestoreFunc = selinux.expose
 	executeCRIURestoreFunc = func(_ *criurpc.CriuOpts, _ *types.CheckpointManifest, _, _ string, _ criu.KeepPlan,
-		preRestore, _ func() error, _ logr.Logger) (int32, func() error, time.Duration, time.Duration, error) {
+		preRestore func() error, _ func(int32) error, _ logr.Logger) (int32, func() error, time.Duration, time.Duration, error) {
 		pid, err := runCRIU(preRestore)
 		return pid, func() error { return nil }, 0, 0, err
 	}
+}
+
+func TestAffinityFailureBeforePeerRelease(t *testing.T) {
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	defer r.Close()
+	defer w.Close()
+	opts := RestoreOptions{PeerSync: w, cpuPlan: affinity.Plan{}}
+	// A missing root must abort without sending even the first ready byte.
+	require.ErrorContains(t, opts.postRestore([]int{1})(-1), "restore CUDA thread affinity")
+	require.NoError(t, w.Close())
+	data, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Empty(t, data)
+	require.Nil(t, RestoreOptions{}.postRestore(nil))
 }
 
 func runSELinuxRestore(t *testing.T) (int32, error) {

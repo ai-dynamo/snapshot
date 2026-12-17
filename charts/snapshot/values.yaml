@@ -418,6 +418,9 @@ config:
       - "*.pyc"
 
   checkpoint:
+    # For CUDA processes, save thread CPU masks (preserve) or keep all
+    # unrestricted threads together on one NUMA node (coLocate).
+    cpuAffinity: none
     # Maximum seconds before the agent marks a checkpoint failed. A pod group
     # member is bounded by its group's deadlineSeconds instead.
     timeoutSeconds: 3600

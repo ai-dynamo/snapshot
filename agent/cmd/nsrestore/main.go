@@ -43,6 +43,7 @@ func run(restore func(context.Context, executor.RestoreOptions, logr.Logger) (*e
 	flag.StringVar(&customStorage.pageBrokerSocketName, "pagebroker-socket-name", "", "PageBroker control socket name")
 	flag.StringVar(&customStorage.gpuContext, "gpu-context", "", "GPU context JSON")
 	flag.StringVar(&customStorage.pageBrokerTransactionID, "pagebroker-transaction", "", "PageBroker storage transaction")
+	cpuTopology := flag.String("cpu-topology", "", "Destination CPU topology in source GPU order")
 	cudaDeviceMap := flag.String("cuda-device-map", "", "CUDA device map for cuda-checkpoint-helper restore")
 	gpuMountAliases := flag.String("gpu-mount-aliases", "{}", "Checkpoint path to destination GPU path JSON")
 	cgroupRoot := flag.String("cgroup-root", "", "CRIU cgroup root remap path")
@@ -83,6 +84,11 @@ func run(restore func(context.Context, executor.RestoreOptions, logr.Logger) (*e
 		BundleDir:       *bundleDir,
 	}
 
+	if *cpuTopology != "" {
+		if err := json.Unmarshal([]byte(*cpuTopology), &opts.CPUTopology); err != nil {
+			fatal(log, err, "invalid CPU topology")
+		}
+	}
 	if *peerSyncFD >= 0 {
 		if err := validateInheritedDescriptors([]inheritedDescriptor{{"peer sync socket", *peerSyncFD, unix.S_IFSOCK}}); err != nil {
 			fatal(log, err, "invalid peer sync socket")
