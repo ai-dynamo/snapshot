@@ -114,10 +114,15 @@ Applied CRD  {"name": "podgroupsnapshotcontents.nvidia.com", "action": "unchange
 Applied CRD  {"name": "podgroupsnapshots.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podsnapshotcontents.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podsnapshots.nvidia.com", "action": "unchanged"}
+Applied CRD  {"name": "snapshotcachepolicies.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "snapshotjobs.nvidia.com", "action": "unchanged"}
+Applied CRD  {"name": "snapshotnodecaches.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "snapshotstores.nvidia.com", "action": "unchanged"}
-CRDs already up to date, no changes applied  {"count": 7}
+CRDs already up to date, no changes applied  {"count": 9}
 ```
+
+A CRD that the upgrade adds shows `"action": "created"`, and the last line is
+then `CRDs installed`.
 
 The installer runs whenever the operator pod is recreated. A `helm upgrade`
 recreates it when the operator image tag changes, and every release changes the
