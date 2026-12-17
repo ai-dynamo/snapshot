@@ -602,3 +602,177 @@ func TestCacheUnreadablePublicationCompletesRemoval(t *testing.T) {
 		}
 	}
 }
+
+// Unlike an unverifiable published tree, the private rename is evidence of an
+// authorized removal, even after cleanup has already removed its manifest.
+func TestCacheRemovalSecondRestartResumesDetachedCopy(t *testing.T) {
+	for _, ready := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ready-%t", ready), func(t *testing.T) {
+			obj, content := cacheReadyFixture()
+			if !ready {
+				obj.Status.Snapshots[0] = *cachePending(obj.Spec.Snapshots[0], nil)
+			}
+			obj.Spec.Snapshots = nil
+			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+			published := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+			root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
+			require.NoError(t, err)
+			detached := filepath.Join(h.controller.basePath, ".delete", "content-uid")
+			failed := make(chan struct{})
+			h.broker.delete = func(context.Context, string, string) error {
+				if err := os.MkdirAll(filepath.Dir(detached), 0o700); err != nil {
+					return err
+				}
+				if err := os.Rename(root, detached); err != nil {
+					return err
+				}
+				if err := os.Remove(filepath.Join(detached, "containers", "main", "manifest.yaml")); err != nil {
+					return err
+				}
+				close(failed)
+				return errors.New("cleanup interrupted after rename")
+			}
+			h.start()
+			select {
+			case <-failed:
+			case <-time.After(10 * time.Second):
+				t.Fatal("rename did not run")
+			}
+			restarted := restartCacheHarness(t, h)
+			stored := &snapshotv1alpha1.SnapshotNodeCache{}
+			require.NoError(t, restarted.client.Get(restarted.queryContext, client.ObjectKey{Name: "node-a"}, stored))
+			require.NotNil(t, cacheRow(stored, "content-uid"))
+			if ready {
+				assert.Equal(t, int64(10), stored.Status.Used.Value())
+			}
+			require.NoDirExists(t, published)
+			var deleted atomic.Int32
+			restarted.broker.delete = func(context.Context, string, string) error {
+				deleted.Add(1)
+				return os.RemoveAll(detached)
+			}
+			restarted.start()
+			restarted.call("clean")
+			restarted.call("delete")
+			cleared := restarted.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
+			assert.Zero(t, cleared.Status.Used.Value())
+			restarted.event("CopyRemoved")
+			assert.Equal(t, int32(1), deleted.Load())
+			require.NoDirExists(t, detached)
+		})
+	}
+}
+
+func TestCacheWithdrawnPendingRejectsUnsafeDetachedPaths(t *testing.T) {
+	for _, kind := range []string{"parent symlink", "uid symlink", "both trees", "uid regular file"} {
+		t.Run(kind, func(t *testing.T) {
+			obj, _ := cacheFixture(false)
+			row := cachePending(obj.Spec.Snapshots[0], nil)
+			obj.Spec.Snapshots = nil
+			obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
+			reads := make(chan string, 8)
+			h := newCacheHarness(t, obj, nil, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+				if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && strings.HasPrefix(key.Name, "barrier-") {
+					reads <- key.Name
+				}
+				return cl.Get(ctx, key, result, opts...)
+			}})
+			outside := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(outside, "keep"), []byte("safe"), 0o600))
+			path := filepath.Join(h.controller.basePath, ".delete")
+			if kind != "parent symlink" {
+				require.NoError(t, os.Mkdir(path, 0o700))
+				path = filepath.Join(path, "content-uid")
+			}
+			switch kind {
+			case "both trees":
+				require.NoError(t, os.Mkdir(path, 0o700))
+				testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+			case "uid regular file":
+				require.NoError(t, os.WriteFile(path, nil, 0o600))
+			default:
+				require.NoError(t, os.Symlink(outside, path))
+			}
+			// The controller's public loop must retain the row and avoid Delete.
+			h.start()
+			h.call("clean")
+			addMissingCheckBarrier(t, h, "barrier-unsafe-delete")
+			waitMissingCheckBarrier(t, reads, "barrier-unsafe-delete")
+			h.stop()
+			stored := &snapshotv1alpha1.SnapshotNodeCache{}
+			require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, stored))
+			require.NotNil(t, cacheRow(stored, "content-uid"))
+			assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+			require.FileExists(t, filepath.Join(outside, "keep"))
+		})
+	}
+}
+
+func TestCacheDetachedRemovalObjectReplacementPreservesNewCopy(t *testing.T) {
+	obj, content := cacheReadyFixture()
+	selected := obj.Spec.Snapshots[0]
+	obj.Spec.Snapshots = nil
+	reads := make(chan string, 8)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+		if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && strings.HasPrefix(key.Name, "barrier-") {
+			reads <- key.Name
+		}
+		return cl.Get(ctx, key, result, opts...)
+	}})
+	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
+	require.NoError(t, err)
+	detached := filepath.Join(h.controller.basePath, ".delete", "content-uid")
+	var deletes atomic.Int32
+	h.broker.delete = func(context.Context, string, string) error {
+		if deletes.Add(1) == 1 {
+			if err := os.MkdirAll(filepath.Dir(detached), 0o700); err != nil {
+				return err
+			}
+			if err := os.Rename(root, detached); err != nil {
+				return err
+			}
+		}
+		return errors.New("detached cleanup still pending")
+	}
+	h.start()
+	h.call("delete")
+	addMissingCheckBarrier(t, h, "barrier-detached-result")
+	waitMissingCheckBarrier(t, reads, "barrier-detached-result")
+	current := &snapshotv1alpha1.SnapshotNodeCache{}
+	require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, current))
+	require.NoError(t, h.client.Delete(h.queryContext, current))
+	current.ResourceVersion = ""
+	current.UID = "replacement"
+	current.Status = snapshotv1alpha1.SnapshotNodeCacheStatus{}
+	current.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{selected}
+	require.NoError(t, h.client.Create(h.queryContext, current))
+	newCopy := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	manual := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "manual", "manual", "main")
+	h.controller.notify()
+	waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.CacheUID == "replacement" && d.Removing })
+	addMissingCheckBarrier(t, h, "barrier-replacement-held")
+	waitMissingCheckBarrier(t, reads, "barrier-replacement-held")
+	before := deletes.Load()
+	h.tick(cacheProbeRetryInterval)
+	addMissingCheckBarrier(t, h, "barrier-detached-held")
+	waitMissingCheckBarrier(t, reads, "barrier-detached-held")
+	assert.True(t, h.controller.RestoreAccess().Lookup("content-uid").Removing)
+	assert.Equal(t, before, deletes.Load(), "old work cannot send Delete under new object authority")
+	// Model the broker's detached-only recovery, with a published replacement
+	// present. The agent must permit that replacement after cleanup is known.
+	require.NoError(t, os.RemoveAll(detached))
+	h.tick(cacheProbeRetryInterval)
+	waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.CacheUID == "replacement" && !d.Removing })
+	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+		r := cacheRow(o, "content-uid")
+		return r != nil && r.State == snapshotv1alpha1.NodeCacheCopyReady
+	})
+	h.stop()
+	require.DirExists(t, newCopy)
+	require.DirExists(t, manual)
+	assert.Equal(t, before, deletes.Load())
+	for len(h.events) > 0 {
+		assert.NotEqual(t, "CopyRemoved", (<-h.events).Reason)
+	}
+}
