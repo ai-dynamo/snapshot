@@ -186,7 +186,7 @@ func TestPageBrokerAdapterSafeFailures(t *testing.T) {
 	for _, tc := range []struct {
 		code pb.Failure_Code
 		want error
-	}{{pb.Failure_NODE_CACHE_SIZE_LIMIT, errCacheSizeLimit}, {pb.Failure_INSUFFICIENT_STORAGE, errCacheDiskFull}, {pb.Failure_NODE_CACHE_COPY_IN_USE, errCacheCopyInUse}, {pb.Failure_TRANSACTION_CONFLICT, errCacheConflict}, {pb.Failure_ACCESS_DENIED, errCacheStorageRead}, {pb.Failure_OUTCOME_UNKNOWN, errCacheUnavailable}} {
+	}{{pb.Failure_UNAVAILABLE, errCacheUnavailable}, {pb.Failure_NODE_CACHE_SIZE_LIMIT, errCacheSizeLimit}, {pb.Failure_INSUFFICIENT_STORAGE, errCacheDiskFull}, {pb.Failure_NODE_CACHE_COPY_IN_USE, errCacheCopyInUse}, {pb.Failure_TRANSACTION_CONFLICT, errCacheConflict}, {pb.Failure_ACCESS_DENIED, errCacheStorageRead}, {pb.Failure_OUTCOME_UNKNOWN, errCacheUnavailable}} {
 		t.Run(tc.code.String(), func(t *testing.T) {
 			client := cacheBrokerSocket(t, func(*pb.Request) (*pb.Response, error) {
 				return &pb.Response{Result: &pb.Response_Failure{Failure: &pb.Failure{Code: tc.code.Enum(), Message: proto.String("fake-sensitive-credentials")}}}, nil
@@ -348,4 +348,72 @@ func TestCachePassesUnboundContentToLegacyAdapter(t *testing.T) {
 	assert.Equal(t, []string{"main"}, call.request.Containers)
 	h.call("commit")
 	h.status(cacheHasState(api.NodeCacheCopyReady))
+}
+
+func TestPageBrokerFailureAttemptsThroughController(t *testing.T) {
+	for _, tc := range []struct {
+		code     pb.Failure_Code
+		attempts int32
+		state    api.NodeCacheCopyState
+	}{
+		{pb.Failure_UNAVAILABLE, 1, api.NodeCacheCopyPending},
+		{pb.Failure_INSUFFICIENT_STORAGE, 1, api.NodeCacheCopyPending},
+		{pb.Failure_NODE_CACHE_SIZE_LIMIT, 0, api.NodeCacheCopyFailed},
+	} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			client := cacheBrokerSocket(t, func(*pb.Request) (*pb.Response, error) {
+				return &pb.Response{Result: &pb.Response_Failure{Failure: &pb.Failure{Code: tc.code.Enum(), Message: proto.String("fake-sensitive-backend-message")}}}, nil
+			})
+			adapter := &PageBroker{Client: client, Resolver: adapterResolver(t, true)}
+			obj, content := cacheFixture(true)
+			content.Spec.Storage.SnapshotStoreName = "source"
+			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+			h.broker.stage = adapter.Stage
+			h.start()
+			h.call("stage")
+			h.call("abort")
+			stored := h.status(func(o *api.SnapshotNodeCache) bool {
+				row := cacheRow(o, "content-uid")
+				return row != nil && row.State == tc.state && (row.LastFailureTime != nil || row.Reason == api.NodeCacheCopySizeLimit)
+			})
+			row := cacheRow(stored, "content-uid")
+			assert.Equal(t, tc.attempts, row.Attempts)
+			assert.NotContains(t, row.Message, "fake-sensitive")
+			h.stop()
+			for len(h.events) > 0 {
+				assert.NotContains(t, (<-h.events).Message, "fake-sensitive")
+			}
+		})
+	}
+}
+
+func TestPageBrokerResolutionCancellationThroughController(t *testing.T) {
+	resolver := adapterResolver(t, true)
+	entered := make(chan struct{})
+	cancelled := make(chan struct{})
+	resolver.S3 = adapterS3Reader(func(ctx context.Context, _ *api.S3StoreSpec) (snapshotstore.S3Access, error) {
+		close(entered)
+		<-ctx.Done()
+		close(cancelled)
+		return snapshotstore.S3Access{}, ctx.Err()
+	})
+	adapter := &PageBroker{Resolver: resolver}
+	obj, content := cacheFixture(true)
+	content.Spec.Storage.SnapshotStoreName = "source"
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	h.broker.stage = adapter.Stage
+	h.start()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("adapter did not start resolving")
+	}
+	h.edit(func(o *api.SnapshotNodeCache) { o.Spec.Snapshots[0].Source = nil })
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("withdrawal did not cancel resolution")
+	}
+	h.call("abort")
+	h.status(func(o *api.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
 }

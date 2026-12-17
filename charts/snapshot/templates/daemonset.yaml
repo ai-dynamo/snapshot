@@ -289,6 +289,10 @@ spec:
             {{- if (.Values.storage.nodeCache | default dict).enabled }}
             - --node-cache-root
             - {{ include "snapshot.nodeCacheMountPath" . }}
+            {{- if include "snapshot.nodeCacheManaged" . }}
+            - --manage-node-cache
+            - "on"
+            {{- end }}
             {{- end }}
             {{- if and (eq .Values.storage.type "s3") .Values.storage.pvc.claimNames }}
             # The directory of the listed claims, for a store on one of them.

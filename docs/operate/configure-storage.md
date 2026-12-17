@@ -345,6 +345,10 @@ The examples use `/mnt/nvme/snapshot-cache` as the directory.
 
 Set `storage.nodeCache.enabled: true` and a positive `maxSize`, such as `100Gi`,
 to enable managed copies. `maxSize` limits the total Ready bytes on each node.
+Managed mode reserves `.fill/` and `.delete/` under the cache root for
+PageBroker. Do not place manual copies in these directories. Restores read only
+published copies under `artifacts/`. Managed startup recovers reserved work;
+manual mode never sweeps the cache.
 A fill has a `fillTimeout` of `2h`. `maxStoreFills` defaults to `2` and limits
 fills across all nodes of the installation. A size must be whole bytes; a
 timeout must be positive and fit within 4,294,967,295 seconds.
@@ -380,9 +384,13 @@ be retried. If a Ready copy is confirmed absent during restore, the agent writes
 selected copies by hand. Disabling the cache preserves the files. After an
 uncertain deletion across replacement of the cache object, the affected copy
 stays excluded until the deletion outcome can be established. A restart during
-partial deletion can leave an interrupted Pending copy without its manifest.
-The agent refuses further deletion of that directory; an administrator must
-verify its identity before any cleanup.
+removal resumes cleanup under `.delete/<uid>`, even without its manifest.
+PageBroker first renames the whole copy out of `artifacts/` on the same
+filesystem. It reports success only when the renamed tree is gone. Ready bytes
+stay charged until cleanup completes, then reselection can grant a fresh fill.
+These recovery rules cover process restarts, not sudden loss of node power.
+An unverifiable pre-existing Pending tree still under `artifacts/` needs an
+administrator to verify its identity before cleanup.
 
 Bound PVC and S3 content uses its published descriptor. Existing unbound content
 can fill from the configured default PVC if it is mounted; an unbound S3 source

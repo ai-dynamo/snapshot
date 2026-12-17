@@ -348,3 +348,86 @@ tests:
     asserts:
     - failedTemplate:
         errorPattern: storage.nodeCache.fillTimeout
+
+  - it: disables managed recovery on PVC when the cache is disabled
+    template: templates/daemonset.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[1].args
+          content: --manage-node-cache
+
+  - it: disables managed recovery on PVC for manual copies
+    template: templates/daemonset.yaml
+    set:
+      storage.nodeCache.enabled: true
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[1].args
+          content: --manage-node-cache
+
+  - it: enables managed recovery on PVC
+    template: templates/daemonset.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 10Gi
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].args
+          content: --manage-node-cache
+      - contains:
+          path: spec.template.spec.containers[1].args
+          content: 'on'
+
+  - it: disables managed recovery on S3 when the cache is disabled
+    template: templates/daemonset.yaml
+    set:
+      storage.type: s3
+      operator.bindNewContents: true
+      storage.s3.bucket: snapshots
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: us-east-1
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[1].args
+          content: --manage-node-cache
+
+  - it: disables managed recovery on S3 for manual copies
+    template: templates/daemonset.yaml
+    set:
+      storage.type: s3
+      operator.bindNewContents: true
+      storage.s3.bucket: snapshots
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: us-east-1
+      storage.nodeCache.enabled: true
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[1].args
+          content: --manage-node-cache
+      - contains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content: {name: node-cache, mountPath: /node-cache, readOnly: true}
+
+  - it: enables managed recovery on S3 and only PageBroker writes
+    template: templates/daemonset.yaml
+    set:
+      storage.type: s3
+      operator.bindNewContents: true
+      storage.s3.bucket: snapshots
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: us-east-1
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 10Gi
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].args
+          content: --manage-node-cache
+      - contains:
+          path: spec.template.spec.containers[1].args
+          content: 'on'
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: node-cache, mountPath: /node-cache, readOnly: true}
+      - contains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content: {name: node-cache, mountPath: /node-cache, readOnly: false}
