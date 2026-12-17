@@ -972,6 +972,38 @@ func TestCacheCommitAllowanceIncludesConcurrentAdoption(t *testing.T) {
 	assert.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
 }
 
+func TestCacheAbsentCopyDoesNotReadContent(t *testing.T) {
+	for _, contentGone := range []bool{false, true} {
+		t.Run(map[bool]string{false: "content-present", true: "content-gone"}[contentGone], func(t *testing.T) {
+			obj, content := cacheFixture(true)
+			row := cachePending(obj.Spec.Snapshots[0], nil)
+			row.Attempts = 2
+			obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
+			if contentGone {
+				content = nil
+			}
+			var contentReads atomic.Int32
+			h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+				if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok {
+					contentReads.Add(1)
+				}
+				return cl.Get(ctx, key, result, opts...)
+			}})
+			// The parent exists, but the copy being inspected does not.
+			testutil.WriteNodeCacheCopy(t, h.controller.basePath, "other-uid", "other-uid", "main")
+			h.start()
+			h.call("clean")
+			// A conclusively absent interrupted copy spends its final attempt.
+			// An API error instead leaves the probe waiting to retry.
+			status := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyFailed))
+			h.stop()
+			assert.Zero(t, contentReads.Load())
+			assert.Equal(t, snapshotv1alpha1.NodeCacheCopyRetriesExhausted, cacheRow(status, "content-uid").Reason)
+			assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+		})
+	}
+}
+
 func TestCacheInspectionDistinguishesVanishedRootFromMissingChild(t *testing.T) {
 	obj, content := cacheFixture(true)
 	var removed atomic.Bool
