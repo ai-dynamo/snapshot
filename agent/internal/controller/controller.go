@@ -13,11 +13,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/ai-dynamo/snapshot/agent/internal/events"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -29,15 +30,12 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	ktypes "k8s.io/apimachinery/pkg/types"
-	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	corev1apply "k8s.io/client-go/applyconfigurations/core/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	corev1listers "k8s.io/client-go/listers/core/v1"
-	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/ptr"
@@ -150,8 +148,6 @@ type NodeController struct {
 	retryStatusQueue workqueue.TypedRateLimitingInterface[retrystatus.PodRef]
 	retryStatusStore retryStatusStore
 
-	// stores reads the SnapshotStore informer initialized in Run.
-	stores  snapshotstore.Source
 	storage storeAccess
 
 	// contentIndexer is the PodSnapshotContent informer's indexer, indexed by source pod
@@ -270,7 +266,7 @@ const (
 	controlVolumeOnDiskReason          = "ControlVolumeOnDisk"
 	restorePodFinalizer                = "snapshot/restore-protection"
 	restoreStatusFieldManager          = targetstatus.RestoreFieldManager
-	snapshotEventComponent             = "snapshot"
+	snapshotEventComponent             = events.Component
 	restoreSafetyRequeueInterval       = 30 * time.Second
 	// restoreStoreWaitTimeout is how long a restore in progress is retried
 	// while its store cannot be used.
@@ -279,8 +275,6 @@ const (
 	// snapshotContentResyncInterval re-drives every PodSnapshotContent work order so a
 	// not-yet-Ready source pod is re-checked for quiesce without a busy loop.
 	snapshotContentResyncInterval = 10 * time.Second
-	// storeSyncTimeout is how long the start waits for the SnapshotStore objects.
-	storeSyncTimeout = 10 * time.Second
 
 	// waitingForCheckpointReadinessReason is the Event on the source Pod when
 	// the agent starts waiting for its checkpoint readiness probe.
@@ -294,38 +288,20 @@ var podSnapshotContentGVR = snapshotv1alpha1.GroupVersion.WithResource("podsnaps
 // act on its existence only.
 var restoreFailedSentinelContents = []byte("failed\n")
 
-// NewNodeController creates the node-local controller that runs inside snapshot-agent.
-func NewNodeController(
-	cfg *types.AgentConfig,
-	rt snapshotruntime.Runtime,
-	log logr.Logger,
-) (*NodeController, error) {
-	restConfig, err := rest.InClusterConfig()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get in-cluster config: %w", err)
+// Clients are constructed once by the agent and shared by its controllers.
+type Clients struct {
+	Kubernetes kubernetes.Interface
+	API        client.Client
+	Dynamic    dynamic.Interface
+}
+
+// NewNodeController constructs the capture and restore controller with shared agent resources.
+func NewNodeController(cfg *types.AgentConfig, rt snapshotruntime.Runtime, clients Clients, stores snapshotstore.Source, resolver *snapshotstore.Resolver, log logr.Logger) *NodeController {
+	w := newDefaultController(cfg, clients.Kubernetes, clients.API, clients.Dynamic, rt, nsmount.New(log), log)
+	if resolver != nil {
+		w.storage.resolveStorage = resolver.ResolveStorage
 	}
-
-	clientset, err := kubernetes.NewForConfig(restConfig)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create kubernetes client: %w", err)
-	}
-
-	scheme := runtime.NewScheme()
-	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
-	utilruntime.Must(snapshotv1alpha1.AddToScheme(scheme))
-
-	typedClient, err := client.New(restConfig, client.Options{Scheme: scheme})
-	if err != nil {
-		return nil, fmt.Errorf("failed to create typed client: %w", err)
-	}
-
-	dynClient, err := dynamic.NewForConfig(restConfig)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create dynamic client: %w", err)
-	}
-
-	nsm := nsmount.New(log)
-	return newDefaultController(cfg, clientset, typedClient, dynClient, rt, nsm, log), nil
+	return w
 }
 
 func newDefaultController(
@@ -380,20 +356,7 @@ func newDefaultController(
 	w.captureLimiter = captureLimiter
 	w.requeueCaptureFn = w.captureQueue.AddAfter
 	w.snapshotBoundFn = w.snapshotBoundToContent
-	w.storage.resolveStoreFn = func(binding *snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
-		return snapshotstore.Resolve(w.stores, binding)
-	}
 	w.storage.clusterIDFn = (&snapshotstore.ClusterIDReader{Clientset: clientset}).Get
-	w.storage.readS3Fn = snapshotstore.S3Reader{Clientset: clientset, Namespace: os.Getenv("POD_NAMESPACE")}.Read
-	w.storage.claims = snapshotstore.Claims{
-		BasePath:        cfg.Storage.BasePath,
-		ListedDirectory: types.ListedClaimsDirectory,
-		DefaultClaim:    cfg.Storage.ClaimName,
-		Listed:          cfg.Storage.ClaimNames,
-		MountPoints: func() (map[string]bool, error) {
-			return snapshotstore.ReadMountPoints("/proc/self/mountinfo")
-		},
-	}
 	runner := checkpointRunner{config: cfg, runtime: rt, clientset: clientset}
 	w.checkpointFn = w.executorCheckpoint
 	w.checkpointMemberFn = runner.CheckpointMember
@@ -476,11 +439,6 @@ func (w *NodeController) Run(ctx context.Context) error {
 	w.memberCapture = w.newMemberCapture()
 	syncFuncs = append(syncFuncs, contentInformer.HasSynced)
 
-	// The stores are not in syncFuncs: during an upgrade the agent can start
-	// before the SnapshotStore CRD exists. The wait for them is bounded.
-	storeFactory := dynamicinformer.NewDynamicSharedInformerFactory(w.dynClient, snapshotContentResyncInterval)
-	w.stores = snapshotstore.InformerSource{Informer: storeFactory.ForResource(snapshotstore.GVR).Informer()}
-
 	// Source-pod informer: keyed on CaptureEligibleLabel, the promotion label reconcileCapture adds
 	// only after a source pod passes validation, so only validated pods feed the queue.
 	// A pod status change (a checkpoint container crashing, or the target becoming ready) does
@@ -529,7 +487,6 @@ func (w *NodeController) Run(ctx context.Context) error {
 	// Pod groups share cancellation but never block standalone cache sync.
 	restoreFactory.Start(ctx.Done())
 	dynFactory.Start(ctx.Done())
-	storeFactory.Start(ctx.Done())
 	sourceFactory.Start(ctx.Done())
 	if groupFactory != nil {
 		groupFactory.Start(ctx.Done())
@@ -538,10 +495,6 @@ func (w *NodeController) Run(ctx context.Context) error {
 
 	if !cache.WaitForCacheSync(ctx.Done(), syncFuncs...) {
 		return fmt.Errorf("failed to sync informer caches")
-	}
-	if !snapshotstore.WaitSynced(ctx, w.stores, storeSyncTimeout) {
-		w.log.Info("SnapshotStore objects are not read; bound content fails with StoreUnavailable until they are",
-			"waited", storeSyncTimeout)
 	}
 
 	go w.runRestoreQueue(ctx)

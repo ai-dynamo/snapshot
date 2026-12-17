@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy/testutil"
+
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/testr"
 	"github.com/stretchr/testify/assert"
@@ -31,21 +33,6 @@ func nodeCacheTarget() *restoreTarget {
 	return &restoreTarget{SnapshotName: "snap", ContentUID: "content-uid", SourceContainerName: nodeCacheTestContainer}
 }
 
-// writeNodeCacheCopy places a checkpoint copy where an administrator would,
-// recording manifestUID as the checkpoint it was taken for.
-func writeNodeCacheCopy(t *testing.T, basePath, contentUID, manifestUID string) string {
-	t.Helper()
-	path, err := nsmount.ResolveArtifactPath(basePath, contentUID, nodeCacheTestContainer)
-	require.NoError(t, err)
-	require.NoError(t, os.MkdirAll(path, 0o700))
-	if manifestUID != "" {
-		require.NoError(t, types.WriteManifest(path, &types.CheckpointManifest{
-			Artifact: types.ArtifactManifest{ContentUID: manifestUID, ContainerName: nodeCacheTestContainer},
-		}))
-	}
-	return path
-}
-
 // nodeCacheController returns a controller with the node cache on, and content
 // whose checkpoint is published in the snapshot store.
 func nodeCacheController(t *testing.T) (*NodeController, *snapshotv1alpha1.PodSnapshotContent) {
@@ -61,7 +48,7 @@ func nodeCacheController(t *testing.T) (*NodeController, *snapshotv1alpha1.PodSn
 
 func TestResolveRestoreArtifactPrefersNodeCacheCopy(t *testing.T) {
 	w, content := nodeCacheController(t)
-	path := writeNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, "content-uid", "content-uid")
+	path := testutil.WriteNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, "content-uid", "content-uid", "main")
 
 	artifact, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
 	require.NoError(t, err)
@@ -77,7 +64,7 @@ func TestResolveRestoreArtifactPrefersNodeCacheCopy(t *testing.T) {
 
 func TestPreflightReusesTheNodeCacheManifest(t *testing.T) {
 	w, content := nodeCacheController(t)
-	path := writeNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, "content-uid", "content-uid")
+	path := testutil.WriteNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, "content-uid", "content-uid", "main")
 	artifact, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
 	require.NoError(t, err)
 	require.NotNil(t, artifact.Manifest)
@@ -106,15 +93,15 @@ func TestResolveRestoreArtifactFallsBackToTheStore(t *testing.T) {
 		{
 			name: "copy without a manifest",
 			arrange: func(t *testing.T, basePath string) {
-				writeNodeCacheCopy(t, basePath, "content-uid", "")
+				testutil.WriteNodeCacheCopy(t, basePath, "content-uid", "", "main")
 			},
 			miss: "the copy on this node has no readable manifest",
 		},
 		{
 			name: "manifest behind a symlink",
 			arrange: func(t *testing.T, basePath string) {
-				path := writeNodeCacheCopy(t, basePath, "content-uid", "")
-				elsewhere := writeNodeCacheCopy(t, t.TempDir(), "content-uid", "content-uid")
+				path := testutil.WriteNodeCacheCopy(t, basePath, "content-uid", "", "main")
+				elsewhere := testutil.WriteNodeCacheCopy(t, t.TempDir(), "content-uid", "content-uid", "main")
 				require.NoError(t, os.Symlink(filepath.Join(elsewhere, "manifest.yaml"), filepath.Join(path, "manifest.yaml")))
 			},
 			miss: "the copy on this node has no readable manifest",
@@ -122,14 +109,14 @@ func TestResolveRestoreArtifactFallsBackToTheStore(t *testing.T) {
 		{
 			name: "copy of another checkpoint",
 			arrange: func(t *testing.T, basePath string) {
-				writeNodeCacheCopy(t, basePath, "content-uid", "other-uid")
+				testutil.WriteNodeCacheCopy(t, basePath, "content-uid", "other-uid", "main")
 			},
 			miss: "the copy on this node belongs to another checkpoint",
 		},
 		{
 			name: "copy behind a symlink",
 			arrange: func(t *testing.T, basePath string) {
-				elsewhere := writeNodeCacheCopy(t, t.TempDir(), "content-uid", "content-uid")
+				elsewhere := testutil.WriteNodeCacheCopy(t, t.TempDir(), "content-uid", "content-uid", "main")
 				path, err := nsmount.ResolveArtifactPath(basePath, "content-uid", nodeCacheTestContainer)
 				require.NoError(t, err)
 				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
@@ -168,7 +155,7 @@ func TestResolveRestoreArtifactFallsBackToTheStore(t *testing.T) {
 func TestNodeCacheCopyRestoresWithoutTheStoreLink(t *testing.T) {
 	w, content := nodeCacheController(t)
 	content.Spec.Storage.StoreID = "another-store"
-	writeNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, "content-uid", "content-uid")
+	testutil.WriteNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, "content-uid", "content-uid", "main")
 
 	artifact, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
 	require.NoError(t, err)
@@ -190,7 +177,7 @@ func TestNodeCacheCopyRestoresWithoutTheStoreLink(t *testing.T) {
 // With the node cache off nothing changes: no lookup, and no source event.
 func TestResolveRestoreArtifactIgnoresNodeCacheWhenOff(t *testing.T) {
 	w, content := nodeCacheController(t)
-	writeNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, "content-uid", "content-uid")
+	testutil.WriteNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, "content-uid", "content-uid", "main")
 	w.artifacts.nodeCacheBasePath = ""
 
 	artifact, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
