@@ -130,9 +130,18 @@ It runs as UID/GID `0` when `storage.type` is `pvc` or
 `storage.pvc.claimNames` lists one or more claims.
 It needs root in those cases to remove root-owned CRIU files.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8b2ca156cb9ad218827d214ac5799b72649389c5d447a4f8f8c5b9319df46a7c -->
+
 The chart creates these SCC permissions only while `rbac.create` is `true`, the
 default. If you set it to `false`, grant the agent and the operator permission
 to use their SCCs yourself.
+
+For SELinux process labels and snapshot requirements, see the
+[Restore Pod Contract](../reference/restore-pod-contract.md).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Create the snapshot volume through a `ReadWriteMany` storage class, such as an
 EFS storage class:
