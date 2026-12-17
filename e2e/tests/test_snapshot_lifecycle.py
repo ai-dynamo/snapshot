@@ -2837,3 +2837,68 @@ def waiting_restore_pod(
             config, run.restore_pod, destination
         )
     return node, destinations
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_failure
+@pytest.mark.serial  # restarts the agent of the node, which other restores use
+def test_agent_restart_leaves_a_cold_start_that_already_started(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    """A new agent finds the command running and changes nothing.
+
+    The trigger was taken, or PID 1 is the command, so the agent never kills it.
+    It marks the record entry started, and it does not write the condition again.
+    """
+    if not snap.restore_proxy():
+        pytest.skip("a cold start needs the restore proxy")
+    try:
+        source_node = damaged_checkpoint(config, run)
+        k8s.create_pod(
+            asking_for_cold_start(
+                snap.restore_pod(
+                    config=config, run=run, gpu=False, source_node=source_node
+                )
+            )
+        )
+        pod = snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "False", "RestoreFailed"
+        )
+        message = restored_message(pod)
+        assert message.endswith(f"{FALLBACK_SENTENCE}."), message
+        wait_for_cold_start(config, run.restore_pod)
+        before = k8s.read_pod(
+            config.namespace, run.restore_pod
+        ).status.container_statuses[0]
+
+        restart_agent(config, source_node)
+        # The new agent finds the terminal Pod at start-up and checks the record.
+        wait_for_cold_start_states(config, run.restore_pod, [snap.CONTAINER], "started")
+        # A resync is the longest it can take to look at the Pod again.
+        time.sleep(RESTORE_RESYNC_SECONDS)
+
+        after_pod = k8s.read_pod(config.namespace, run.restore_pod)
+        after = after_pod.status.container_statuses[0]
+        assert restored_message(after_pod) == message, (
+            "the restarted agent rewrote the message"
+        )
+        assert_cold_start_recorded(
+            config,
+            run.restore_pod,
+            [snap.CONTAINER],
+            refused=False,
+            states=("started",),
+        )
+        assert COLD_STARTED_COMMAND in pid_1_command(config, run.restore_pod)
+        assert after.restart_count == 0, "the restarted agent restarted the container"
+        assert after.container_id == before.container_id
+        assert not snap.file_present(
+            config.namespace, run.restore_pod, RESTORE_FAILED_FILE
+        )
+        assert "ColdStartNotPossible" not in restore_event_reasons(
+            config.namespace, run.restore_pod
+        )
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
