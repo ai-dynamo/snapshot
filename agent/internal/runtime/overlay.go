@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/go-logr/logr"
 
@@ -508,8 +509,29 @@ func ApplyDeletedFiles(checkpointPath, targetRoot string, log logr.Logger) error
 // Kernel overlayfs records a deletion in the upperdir as a 0/0 character
 // device under the deleted name, never as a ".wh."-prefixed file, so a ".wh."
 // name there is an ordinary file the workload created and must not turn into
-// a deletion on restore. Detecting the device is tracked in #676; until then
-// no deletions are reported.
+// a deletion on restore.
 func findWhiteoutFiles(upperDir string) ([]string, error) {
-	return nil, nil
+	var paths []string
+	err := filepath.WalkDir(upperDir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.Type()&os.ModeCharDevice == 0 {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeCharDevice == 0 || info.Sys().(*syscall.Stat_t).Rdev != 0 {
+			return nil
+		}
+		rel, err := filepath.Rel(upperDir, path)
+		if err != nil {
+			return err
+		}
+		paths = append(paths, rel)
+		return nil
+	})
+	return paths, err
 }

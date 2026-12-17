@@ -749,6 +749,42 @@ def test_pod_deletion_stops_the_restored_workload_gracefully(
 
 @pytest.mark.cpu
 @pytest.mark.snapshot_success
+def test_restore_keeps_a_deleted_image_file_absent(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    # Deleting a file created by the workload would leave no overlay whiteout.
+    path = "/usr/bin/true"
+    try:
+        source, node = create_ready_source(config, run, gpu=False)
+        assert "removed" in k8s.exec_command(
+            config.namespace, run.source_pod, f"rm {path} && echo removed", container=snap.CONTAINER
+        )
+        snap.create_podsnapshot(
+            config.namespace, run.snapshot_name, run.source_pod, source.metadata.uid
+        )
+        snap.wait_for_snapshot_ready(config.namespace, run.snapshot_name)
+        k8s.delete_pod(config.namespace, run.source_pod)
+        snap.wait_for_pod_deleted(config.namespace, run.source_pod)
+
+        k8s.create_pod(snap.restore_pod(config=config, run=run, gpu=False, source_node=node))
+        snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "True", "RestoreSucceeded"
+        )
+        snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=300)
+        assert "absent" in k8s.exec_command(
+            config.namespace,
+            run.restore_pod,
+            f"[[ ! -e {path} ]] && echo absent",
+            container=snap.CONTAINER,
+        )
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_success
 def test_restored_workload_keeps_its_own_mount_at_the_securityfs_path(
     config: k8s.E2EConfig,
     run: snap.TestRun,
