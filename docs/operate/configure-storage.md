@@ -371,12 +371,17 @@ spec:
 Label the intended nodes with `snapshot-cache=true`. Without a policy, Snapshot
 fills no copies. Check `kubectl get snapshotnodecaches` and inspect the object
 with the node's name. Its status lists Ready copies, bytes used and failures.
+Each Ready row records its directory UID in `status.snapshots[].artifactUID`.
+For current contents, this equals `contentUID`.
 `CopyReady`, `CopyFailed`, `CopyRemoved` and `CopyMissing` Events name the result.
 A transient fill failure retries after 1 minute, then 5 minutes, up to three
 attempts. `SizeLimit` spends no attempt and clears when space becomes available.
 `Missing` and exhausted retries need deselection and reselection to try again.
 
 Removing the last selection removes its tracked copy after readers release it.
+If another selected copy uses the same directory, Snapshot removes only the
+withdrawn status row and keeps the directory. Removal waits while another
+selected copy has no recorded directory UID.
 Snapshot does not evict copies to admit another. During removal, new restores
 fall back to the store. A restore that already chose the copy can fail and must
 be retried. If a Ready copy is confirmed absent during restore, the agent writes
