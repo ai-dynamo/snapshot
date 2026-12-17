@@ -20,13 +20,6 @@ kind: DaemonSet
 metadata:
   name: {{ include "snapshot.fullname" . }}-agent
   namespace: {{ .Release.Namespace }}
-  {{- with include "snapshot.stagingSizeLimitLowered" . }}
-  annotations:
-    # A staging volume smaller than the configured cap explains itself here and
-    # in the release notes. The rendered byte count alone loses the value the
-    # user set, and the API drops template comments.
-    nvidia.com/snapshot-staging-size-limit-lowered: {{ . | trim | quote }}
-  {{- end }}
   labels:
     {{- include "snapshot.labels" . | nindent 4 }}
     app.kubernetes.io/component: snapshot-agent

@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The configured value is gone from the rendered byte count, so a lowered cap
+# names both numbers in the release notes. Nothing is rejected; see SNEP-394.
+suite: PageBroker staging warning
+templates:
+  - templates/NOTES.txt
+tests:
+  - it: warns when the cap is lowered to fit the agent memory limit
+    set:
+      pageBroker.staging.sizeLimit: 200Gi
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: "WARNING: pageBroker\\.staging\\.sizeLimit 200Gi was lowered to 60129542144 bytes\\."
+
+  # An increase lowers nothing, so the note must not claim it did.
+  - it: says nothing when the configured cap fits the raised limit
+    set:
+      pageBroker.staging.sizeLimit: 200Gi
+      daemonset.resources.limits.memory: 224Gi
+    asserts:
+      - notMatchRegex:
+          path: raw
+          pattern: "WARNING"
+
+  - it: says nothing at the defaults
+    asserts:
+      - notMatchRegex:
+          path: raw
+          pattern: "WARNING"
+
+  - it: says nothing for a cap the chart cannot parse
+    set:
+      pageBroker.staging.sizeLimit: "64Q"
+    asserts:
+      - notMatchRegex:
+          path: raw
+          pattern: "WARNING"
