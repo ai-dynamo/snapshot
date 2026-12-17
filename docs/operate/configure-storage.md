@@ -320,8 +320,10 @@ checkpoints. With `storage.nodeCache.enabled: true`, a restore reads a copy
 found on its node, and reads the snapshot store when the node holds none. With
 the setting off, which is the default, nothing changes.
 
-Snapshot never writes to the node cache. An administrator places and removes
-the copies with their own tools.
+Without `storage.nodeCache.maxSize`, the cache stays in manual mode. An
+administrator places and removes the copies with their own tools. With a
+positive size limit, policies control which copies Snapshot fills and removes.
+Only PageBroker writes to the cache; the agent reads it.
 
 A restore from a copy does not read the snapshot store. It therefore also
 works after the installation is pointed at another store. Remove the copies
@@ -338,6 +340,67 @@ restore that starts while the copy is still being written then reads the
 snapshot store, and never a partial copy.
 
 The examples use `/mnt/nvme/snapshot-cache` as the directory.
+
+### Manage Copies with Policies
+
+Set `storage.nodeCache.enabled: true` and a positive `maxSize`, such as `100Gi`,
+to enable managed copies. `maxSize` limits the total Ready bytes on each node.
+Managed mode reserves `.fill/` and `.delete/` under the cache root for
+PageBroker. Do not place manual copies in these directories. Restores read only
+published copies under `artifacts/`. Managed startup recovers reserved work;
+manual mode never sweeps the cache.
+A fill has a `fillTimeout` of `2h`. `maxStoreFills` defaults to `2` and limits
+fills across all nodes of the installation. A size must be whole bytes; a
+timeout must be positive and fit within 4,294,967,295 seconds.
+
+Create a policy after you install the cache CRDs and upgrade all components:
+
+```yaml
+apiVersion: nvidia.com/v1alpha1
+kind: SnapshotCachePolicy
+metadata:
+  name: model-cache
+spec:
+  nodeSelector:
+    snapshot-cache: "true"
+  snapshots:
+    - namespace: inference
+      name: model-ready
+```
+
+Label the intended nodes with `snapshot-cache=true`. Without a policy, Snapshot
+fills no copies. Check `kubectl get snapshotnodecaches` and inspect the object
+with the node's name. Its status lists Ready copies, bytes used and failures.
+Each Ready row records its directory UID in `status.snapshots[].artifactUID`.
+For current contents, this equals `contentUID`.
+`CopyReady`, `CopyFailed`, `CopyRemoved` and `CopyMissing` Events name the result.
+A transient fill failure retries after 1 minute, then 5 minutes, up to three
+attempts. `SizeLimit` spends no attempt and clears when space becomes available.
+`Missing` and exhausted retries need deselection and reselection to try again.
+
+Removing the last selection removes its tracked copy after readers release it.
+If another selected copy uses the same directory, Snapshot removes only the
+withdrawn status row and keeps the directory.
+Snapshot does not evict copies to admit another. During removal, new restores
+fall back to the store. A restore that already chose the copy can fail and must
+be retried. If a Ready copy is confirmed absent during restore, the agent writes
+`Failed/Missing`, releases its accounted bytes and uses the store. Do not delete
+selected copies by hand. Disabling the cache preserves the files. After an
+uncertain deletion across replacement of the cache object, the affected copy
+stays excluded until the deletion outcome can be established. A restart during
+removal resumes cleanup under `.delete/<uid>`, even without its manifest.
+PageBroker first renames the whole copy out of `artifacts/` on the same
+filesystem. It reports success only when the renamed tree is gone. Ready bytes
+stay charged until cleanup completes, then reselection can grant a fresh fill.
+These recovery rules cover process restarts, not sudden loss of node power.
+An unverifiable pre-existing Pending tree still under `artifacts/` needs an
+administrator to verify its identity before cleanup.
+
+Bound PVC and S3 content uses its published descriptor. Existing unbound content
+can fill from the configured default PVC if it is mounted; an unbound S3 source
+is not supported. A verified local copy can be adopted without the store.
+Manual copies remain readable with managed mode off. The following sections
+describe manual copy placement.
 
 ### Prepare the Nodes
 

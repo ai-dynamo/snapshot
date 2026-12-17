@@ -495,6 +495,67 @@ TEST_F(BrokerNodeCacheFillTest, ZeroS3SlotsRefuseFillsBeforeEngineIOInBothStartu
   }
 }
 
+TEST_F(BrokerNodeCacheFillTest, LegacyCheckpointDescriptorSurvivesMetadataCleanupAndFillsTheCache)
+{
+  const Path store = storage_ / "legacy-claim";
+  const Path destination = store / "artifacts/content-uid/containers/main";
+  auto checkpoint = RequestFor("legacy-checkpoint");
+  auto* prepare = checkpoint.mutable_prepare_staged_checkpoint();
+  test::Configure(prepare->mutable_destination(), prepare->mutable_io_engine(), destination);
+  const auto prepared = broker_.HandleRequest(checkpoint);
+  ASSERT_TRUE(prepared.has_staged_checkpoint_directory()) << prepared.DebugString();
+  const Path output(prepared.staged_checkpoint_directory().image_directory());
+  const std::string manifest = "artifact:\n  contentUID: content-uid\n  containerName: main\n";
+  std::ofstream(output / "manifest.yaml") << manifest;
+  std::ofstream(output / "pages.img") << "legacy pages";
+  checkpoint.mutable_commit();
+  ASSERT_TRUE(broker_.HandleRequest(checkpoint).has_commit_complete());
+
+  auto metadata = RequestFor("legacy-metadata");
+  auto* target = metadata.mutable_get_artifact_metadata()->mutable_target();
+  target->set_store_id("legacy-store");
+  target->mutable_artifact()->set_artifact_uid("content-uid");
+  target->mutable_artifact()->set_container_name("main");
+  target->mutable_storage()->mutable_filesystem()->set_directory(store.string());
+  const auto looked_up = broker_.HandleRequest(metadata);
+  ASSERT_TRUE(looked_up.has_get_artifact_metadata_complete()) << looked_up.DebugString();
+  const auto& complete = looked_up.get_artifact_metadata_complete();
+  const auto artifact = complete.artifact();
+  const Path metadata_directory(complete.manifest_directory());
+  EXPECT_EQ(artifact.store_id(), "legacy-store");
+  EXPECT_EQ(Contents(metadata_directory / "manifest.yaml"), manifest);
+  metadata.mutable_abort();
+  ASSERT_TRUE(broker_.HandleRequest(metadata).has_abort_complete());
+  EXPECT_FALSE(fs::exists(metadata_directory));
+  EXPECT_TRUE(fs::is_regular_file(destination / "pages.img"));
+
+  auto fill = Fill({{"main", artifact}});
+  const auto staged = broker_.HandleRequest(fill);
+  ASSERT_TRUE(staged.has_fill_node_cache_complete()) << staged.DebugString();
+  fill.mutable_commit();
+  ASSERT_TRUE(broker_.HandleRequest(fill).has_commit_complete());
+  EXPECT_EQ(Contents(published_ / "containers/main/manifest.yaml"), manifest);
+  EXPECT_EQ(Contents(published_ / "containers/main/pages.img"), "legacy pages");
+}
+
+TEST_F(BrokerNodeCacheFillTest, BoundHandleCanNameADifferentUIDFromTheLocalCopy)
+{
+  auto artifact = Publish("main");
+  const Path store(artifact.storage().filesystem().directory());
+  const Path relocated = store / "artifacts/source-uid/containers/main";
+  fs::create_directories(relocated.parent_path());
+  fs::rename(store / artifact.artifact_handle(), relocated);
+  artifact.set_artifact_handle("artifacts/source-uid/containers/main");
+  auto fill = Fill({{"main", artifact}});
+  const auto staged = broker_.HandleRequest(fill);
+  ASSERT_TRUE(staged.has_fill_node_cache_complete()) << staged.DebugString();
+  fill.mutable_commit();
+  ASSERT_TRUE(broker_.HandleRequest(fill).has_commit_complete());
+  EXPECT_TRUE(fs::is_regular_file(published_ / "containers/main/manifest.yaml"));
+  EXPECT_EQ(Contents(published_ / "containers/main/pages.img"), "main");
+  EXPECT_TRUE(fs::is_regular_file(relocated / "pages.img"));
+}
+
 TEST_F(BrokerNodeCacheFillTest, S3FillAndRestoreShareSlotsInBothStartupModes)
 {
   for (bool startup : {false, true}) {
