@@ -502,6 +502,8 @@ func (c *Controller) inspectUnresolvedDeletes(ctx context.Context, now time.Time
 
 // The row owns the path after its content disappears. Older rows used the
 // content UID implicitly and remain removable during the transition.
+// For a Failed/Missing row this fallback is correct only while the UIDs are equal;
+// Stage 2 must retain the directory UID of a partly present copy.
 func cacheRowArtifactUID(row *snapshotv1alpha1.NodeCacheSnapshotStatus) string {
 	if row.ArtifactUID != "" {
 		return row.ArtifactUID
