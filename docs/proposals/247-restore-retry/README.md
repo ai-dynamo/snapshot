@@ -314,7 +314,7 @@ restoreCtx, cancel := context.WithDeadline(ctx, record.Deadline)
 
 **Cluster-wide default.** `restore.defaultRetryLimit` in the agent configuration, rendered by the Helm chart. It pairs with `checkpoint.defaultRetryLimit`, the capture setting that [#684](https://github.com/ai-dynamo/snapshot/pull/684) added and [#838](https://github.com/ai-dynamo/snapshot/pull/838) renamed when it let a checkpoint set its own limit.
 
-**Per-restore value.** An optional `nvidia.com/restore-retry-limit` annotation on the restore Pod, next to `nvidia.com/restore-from`, will override the default. Callers of `podcontract.Build` will set it through a new `podcontract.Options` field, and `podcontract.Validate` will reject a negative or non-numeric value.
+**Per-restore value.** An optional `nvidia.com/restore-retry-limit` annotation on the restore Pod, next to `nvidia.com/restore-from`, will override the default. Callers of `podcontract.Build` will set it through a new `podcontract.Options` field, and `podcontract.Validate` will reject a negative or non-numeric value. Unlike the checkpoint retry limit, which stops at 10, the restore retry limit has no maximum, on purpose. A checkpoint retry suspends the running workload again, and a restore retry does not. The shared deadline bounds the total time of a restore's attempts ([Deadline](#deadline)).
 
 **Retry status on the Pod.** The `nvidia.com/restore-retry-status` annotation, described under [Attempt record](#attempt-record). Its Go type is internal to the agent.
 
