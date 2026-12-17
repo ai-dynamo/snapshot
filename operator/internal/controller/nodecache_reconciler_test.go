@@ -7,11 +7,13 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -31,6 +33,13 @@ func nodeCacheClient(t *testing.T, objects ...client.Object) *ctrlfake.ClientBui
 		WithStatusSubresource(&snapshotv1alpha1.SnapshotNodeCache{})
 }
 
+// nodeCacheNow is the time of every pass in these tests.
+var nodeCacheNow = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+func nodeCacheReconciler(cl client.Client, maxStoreFills int) *SnapshotNodeCacheReconciler {
+	return &SnapshotNodeCacheReconciler{Client: cl, NonCacheReadClient: cl, MaxStoreFills: maxStoreFills, Now: func() time.Time { return nodeCacheNow }}
+}
+
 func getNodeCache(t *testing.T, cl client.Client, name string) (*snapshotv1alpha1.SnapshotNodeCache, error) {
 	t.Helper()
 	cache := &snapshotv1alpha1.SnapshotNodeCache{}
@@ -44,7 +53,7 @@ func TestSnapshotNodeCacheReconcilerCreatesAndUpdatesTheList(t *testing.T) {
 	first := boundSnapshot("team-a", "first", "c1", nil)
 	c1, c2 := readyContent("c1"), readyContent("c2")
 	cl := nodeCacheClient(t, &node, &policy, &first, &c1, &c2).Build()
-	reconciler := &SnapshotNodeCacheReconciler{Client: cl}
+	reconciler := nodeCacheReconciler(cl, 2)
 
 	_, err := reconciler.Reconcile(t.Context(), nodeCachePass)
 	require.NoError(t, err)
@@ -55,6 +64,8 @@ func TestSnapshotNodeCacheReconcilerCreatesAndUpdatesTheList(t *testing.T) {
 	// A source that an entry already has stays when the list grows.
 	cache.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
 	require.NoError(t, cl.Update(t.Context(), cache))
+	cache.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow}
+	require.NoError(t, cl.Status().Update(t.Context(), cache))
 	second := boundSnapshot("team-a", "second", "c2", nil)
 	require.NoError(t, cl.Create(t.Context(), &second))
 	_, err = reconciler.Reconcile(t.Context(), nodeCachePass)
@@ -77,7 +88,7 @@ func TestSnapshotNodeCacheReconcilerKeepsTheObjectUntilTheNodeRemovedItsCopies(t
 		}},
 	}
 	cl := nodeCacheClient(t, &node, cache).Build()
-	reconciler := &SnapshotNodeCacheReconciler{Client: cl}
+	reconciler := nodeCacheReconciler(cl, 2)
 
 	// No policy selects the node: the list empties, and the object stays
 	// while the status still reports a copy.
@@ -104,7 +115,7 @@ func TestSnapshotNodeCacheReconcilerDeletesTheObjectOfADeletedNode(t *testing.T)
 	}
 	cl := nodeCacheClient(t, cache).Build()
 
-	_, err := (&SnapshotNodeCacheReconciler{Client: cl}).Reconcile(t.Context(), nodeCachePass)
+	_, err := nodeCacheReconciler(cl, 2).Reconcile(t.Context(), nodeCachePass)
 	require.NoError(t, err)
 	_, err = getNodeCache(t, cl, "gone")
 	assert.True(t, apierrors.IsNotFound(err), "got %v", err)
@@ -123,22 +134,25 @@ func TestSnapshotNodeCacheReconcilerChangesNothingWhenAListFails(t *testing.T) {
 		},
 	}).Build()
 
-	_, err := (&SnapshotNodeCacheReconciler{Client: cl}).Reconcile(t.Context(), nodeCachePass)
+	_, err := nodeCacheReconciler(cl, 2).Reconcile(t.Context(), nodeCachePass)
 	require.ErrorIs(t, err, listFailed)
 	_, err = getNodeCache(t, cl, "n1")
 	assert.NoError(t, err)
 }
 
-func TestNodeSelectionChangedPassesOnlyLabelChanges(t *testing.T) {
+func TestNodeSelectionChangedPassesLabelAndReadyChanges(t *testing.T) {
 	before := cacheNode("n1", map[string]string{"pool": "a"})
 	statusOnly := before.DeepCopy()
-	statusOnly.Status.Conditions[0].Status = corev1.ConditionFalse
+	statusOnly.Status.Conditions[0].LastHeartbeatTime = metav1.Time{Time: nodeCacheNow}
+	notReady := before.DeepCopy()
+	notReady.Status.Conditions[0].Status = corev1.ConditionFalse
 	relabeled := before.DeepCopy()
 	relabeled.Labels = map[string]string{"pool": "b"}
 
 	changed := nodeSelectionChanged()
 	assert.False(t, changed.Update(event.UpdateEvent{ObjectOld: &before, ObjectNew: statusOnly}))
 	assert.True(t, changed.Update(event.UpdateEvent{ObjectOld: &before, ObjectNew: relabeled}))
+	assert.True(t, changed.Update(event.UpdateEvent{ObjectOld: &before, ObjectNew: notReady}))
 	assert.True(t, changed.Create(event.CreateEvent{Object: &before}))
 	assert.True(t, changed.Delete(event.DeleteEvent{Object: &before}))
 }
@@ -181,7 +195,7 @@ func TestSnapshotNodeCacheDeleteConflictsWithNewStatus(t *testing.T) {
 			return cl.Delete(ctx, obj, opts...)
 		},
 	}).Build()
-	reconciler := &SnapshotNodeCacheReconciler{Client: cl}
+	reconciler := nodeCacheReconciler(cl, 2)
 	_, err := reconciler.Reconcile(t.Context(), nodeCachePass)
 	require.True(t, apierrors.IsConflict(err), "got %v", err)
 	stored, err := getNodeCache(t, cl, "n1")
@@ -206,13 +220,14 @@ func TestSnapshotNodeCacheAliasesPreserveSourceAndStatus(t *testing.T) {
 	second := boundSnapshot("team-a", "second", "c1", nil)
 	content := readyContent("c1")
 	cl := nodeCacheClient(t, &node, &policy, &first, &second, &content).Build()
-	reconciler := &SnapshotNodeCacheReconciler{Client: cl}
+	reconciler := nodeCacheReconciler(cl, 2)
 	_, err := reconciler.Reconcile(t.Context(), nodeCachePass)
 	require.NoError(t, err)
 	stored, err := getNodeCache(t, cl, "n1")
 	require.NoError(t, err)
 	stored.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
 	require.NoError(t, cl.Update(t.Context(), stored))
+	stored.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow}
 	stored.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyPending}}
 	require.NoError(t, cl.Status().Update(t.Context(), stored))
 	require.NoError(t, cl.Delete(t.Context(), &first))
@@ -238,7 +253,7 @@ func TestSnapshotNodeCacheContentReplacementLosesOldSource(t *testing.T) {
 	snapshot := boundSnapshot("team-a", "first", "c1", nil)
 	content := readyContent("c1")
 	cl := nodeCacheClient(t, &node, &policy, &snapshot, &content).Build()
-	reconciler := &SnapshotNodeCacheReconciler{Client: cl}
+	reconciler := nodeCacheReconciler(cl, 2)
 	_, err := reconciler.Reconcile(t.Context(), nodeCachePass)
 	require.NoError(t, err)
 	stored, err := getNodeCache(t, cl, "n1")
@@ -257,4 +272,63 @@ func TestSnapshotNodeCacheContentReplacementLosesOldSource(t *testing.T) {
 	assert.Equal(t, "first", stored.Spec.Snapshots[0].Name)
 	assert.Equal(t, "uid-replacement", stored.Spec.Snapshots[0].ContentUID)
 	assert.Nil(t, stored.Spec.Snapshots[0].Source)
+}
+
+func TestNodeCacheChangedDropsHeartbeats(t *testing.T) {
+	fresh := &snapshotv1alpha1.SnapshotNodeCache{
+		ObjectMeta: metav1.ObjectMeta{Name: "n1"},
+		Spec:       snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "first", "c1", "p")}},
+		Status: snapshotv1alpha1.SnapshotNodeCacheStatus{
+			UpdatedAt: &metav1.Time{Time: nodeCacheNow.Add(-time.Minute)},
+			Snapshots: []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyPending}},
+		},
+	}
+	for _, tc := range []struct {
+		name   string
+		before func(*snapshotv1alpha1.SnapshotNodeCache)
+		after  func(*snapshotv1alpha1.SnapshotNodeCache)
+		want   bool
+	}{
+		{name: "fresh heartbeat"},
+		{name: "first heartbeat", before: func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Status.UpdatedAt = nil }, want: true},
+		{name: "stale status becomes fresh", before: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow.Add(-nodeCacheStatusMaxAge - time.Second)}
+		}, want: true},
+		{name: "status at freshness boundary", before: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow.Add(-nodeCacheStatusMaxAge)}
+		}},
+		{name: "copy state changes", after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.Snapshots[0].State = snapshotv1alpha1.NodeCacheCopyReady
+		}, want: true},
+		{name: "used size changes", after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.Used = resource.NewQuantity(10, resource.BinarySI)
+		}, want: true},
+		{name: "source granted", after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+		}, want: true},
+		{name: "deletion begins", after: func(o *snapshotv1alpha1.SnapshotNodeCache) { o.DeletionTimestamp = &metav1.Time{Time: nodeCacheNow} }, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before, after := fresh.DeepCopy(), fresh.DeepCopy()
+			after.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow}
+			if tc.before != nil {
+				tc.before(before)
+			}
+			if tc.after != nil {
+				tc.after(after)
+			}
+			savedBefore, savedAfter := before.DeepCopy(), after.DeepCopy()
+			changed := nodeCacheChanged(func() time.Time { return nodeCacheNow })
+			assert.Equal(t, tc.want, changed.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after}))
+			assert.Equal(t, savedBefore, before, "predicate must not modify the old cached object")
+			assert.Equal(t, savedAfter, after, "predicate must not modify the new cached object")
+		})
+	}
+	changed := nodeCacheChanged(func() time.Time { return nodeCacheNow })
+	saved := fresh.DeepCopy()
+	assert.True(t, changed.Create(event.CreateEvent{Object: fresh}))
+	assert.True(t, changed.Delete(event.DeleteEvent{Object: fresh}))
+	assert.True(t, changed.Update(event.UpdateEvent{ObjectOld: &corev1.Node{}, ObjectNew: fresh}))
+	assert.True(t, changed.Update(event.UpdateEvent{ObjectOld: fresh, ObjectNew: &corev1.Node{}}))
+	assert.Equal(t, saved, fresh)
 }

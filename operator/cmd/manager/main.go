@@ -47,6 +47,7 @@ func main() {
 	bindNewContents := flag.Bool("bind-new-contents", false,
 		"Bind new content to the configured store after all agents support artifact addressing")
 	podGroups := bindPodGroupFlags(flag.CommandLine)
+	nodeCache := bindNodeCacheFlags(flag.CommandLine)
 	defaultSnapshotStore := flag.String("default-snapshot-store", "default",
 		"Name of the SnapshotStore that is reconciled while new contents are not bound to a store")
 	agentStoreAccessRole := flag.String("agent-store-access-role", "",
@@ -186,6 +187,7 @@ func main() {
 		os.Exit(1)
 	}
 
+	mustSetupNodeCacheController(mgr, nodeCache)
 	mustAddDefaultSnapshotStoreCreator(mgr, *defaultSnapshotStore, storageCfg)
 	clusterID := mustSetupSnapshotStoreController(mgr, &controller.SnapshotStoreReconciler{
 		Prober:           storageprobe.Default{},
@@ -247,10 +249,11 @@ func main() {
 	}
 }
 
-// operatorCacheOptions keeps only the Pod fields the controllers read.
+// operatorCacheOptions keeps only the Pod and Node fields the controllers read.
 func operatorCacheOptions() cache.Options {
 	return cache.Options{ByObject: map[client.Object]cache.ByObject{
-		&corev1.Pod{}: {Transform: controller.TrimPodForCache},
+		&corev1.Pod{}:  {Transform: controller.TrimPodForCache},
+		&corev1.Node{}: {Transform: controller.TrimNodeForCache},
 	}}
 }
 

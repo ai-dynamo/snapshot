@@ -16,7 +16,7 @@ import (
 )
 
 func reselectionReconciler(cl client.Client) *SnapshotNodeCacheReconciler {
-	return &SnapshotNodeCacheReconciler{Client: cl}
+	return nodeCacheReconciler(cl, 2)
 }
 
 func TestSnapshotNodeCacheReselectionWaitsForPersistedReadyRemoval(t *testing.T) {
