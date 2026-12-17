@@ -700,11 +700,11 @@ today, so the cap is made safe instead.
 The defaults already fit, so a release on chart defaults renders `56Gi`
 unchanged, as does any configuration that leaves its own headroom. A lowered
 cap appears in the rendered manifest as a byte count, which is where to look if
-a checkpoint fails with less staging than expected. The chart also names it,
-because the byte count no longer shows the value that was set: the agent
-DaemonSet carries an `nvidia.com/snapshot-staging-size-limit-lowered` annotation
-with both values, and `helm install` and `helm upgrade` print the same warning in
-the release notes.
+a checkpoint fails with less staging than expected. The chart also says so,
+because the byte count no longer shows the value that was set: `helm install`
+and `helm upgrade` print a warning in the release notes that names the value
+configured and the one rendered. Raising the cap to fit the limits instead warns
+about nothing.
 
 Configurations the chart lowers, all of which could otherwise OOM-kill a
 container:
