@@ -19,11 +19,11 @@ import (
 
 type FillRequest struct {
 	TransactionID, ArtifactUID string
-	Binding                   *snapshotv1alpha1.CheckpointStorageBinding
-	Publications              []snapshotv1alpha1.PublishedContainerArtifact
-	Containers                []string
-	FreeBytes                 uint64
-	Lifetime                  time.Duration
+	Binding                    *snapshotv1alpha1.CheckpointStorageBinding
+	Publications               []snapshotv1alpha1.PublishedContainerArtifact
+	Containers                 []string
+	FreeBytes                  uint64
+	Lifetime                   time.Duration
 }
 
 // The integration adapter maps PageBroker's typed wire failures to these agent-owned
@@ -221,6 +221,8 @@ func (c *Controller) fillRequest(ctx context.Context, f *cacheFill) (FillRequest
 	if string(content.UID) != f.snapshot.ContentUID || !content.DeletionTimestamp.IsZero() || !snapshotv1alpha1.IsPodSnapshotContentSucceeded(content) {
 		return request, errCacheUnavailable
 	}
+	f.artifactUID = cacheArtifactUID(content)
+	request.ArtifactUID = f.artifactUID
 	if len(content.Spec.Source.PodRef.Containers) == 0 {
 		return request, errCacheUnavailable
 	}
@@ -267,8 +269,6 @@ func (c *Controller) fillRequest(ctx context.Context, f *cacheFill) (FillRequest
 		return request, errCacheUnavailable
 	}
 	f.expectedContainers = append([]string(nil), content.Spec.Source.PodRef.Containers...)
-	f.artifactUID = cacheArtifactUID(content)
-	request.ArtifactUID = f.artifactUID
 	request.Binding = content.Spec.Storage.DeepCopy()
 	return request, nil
 }

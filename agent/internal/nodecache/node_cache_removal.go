@@ -176,7 +176,7 @@ func (c *Controller) publishRestoreView() {
 }
 
 func (c *Controller) removalExcluded(uid string) bool {
-	return c.removals[uid] != nil || c.activeRemoval != nil && c.activeRemoval.uid == uid || c.unresolvedDeletes[uid]
+	return c.removals[uid] != nil || c.activeRemoval != nil && c.activeRemoval.uid == uid || c.unresolvedDeletes[uid] != ""
 }
 
 type cacheRemoval struct {
@@ -236,7 +236,10 @@ func (c *Controller) reconcileRemovals(ctx context.Context) {
 		if err == nil && live.UID == removal.cacheUID && live.DeletionTimestamp.IsZero() && cacheRowsEqual(cacheRow(live, removal.uid), removal.before) && (accepted || cacheSelection(live, removal.uid) == nil) {
 			result.removalAccepted = true
 			deleteCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
-			err = c.broker.Delete(deleteCtx, uuid.NewString(), removal.uid)
+			shared := cacheDirectoryShared(live, removal.uid, cacheRowArtifactUID(removal.before))
+			if accepted || !shared {
+				err = c.broker.Delete(deleteCtx, uuid.NewString(), cacheRowArtifactUID(removal.before))
+			}
 			cancel()
 		} else if err == nil {
 			err = errCacheWithdrawn
@@ -298,9 +301,9 @@ func (c *Controller) acceptRemoval(ctx context.Context, r cacheWorkResult) {
 			delete(c.detachedChecks, removal.uid)
 		} else if removal.uncertain {
 			if c.unresolvedDeletes == nil {
-				c.unresolvedDeletes = make(map[string]bool)
+				c.unresolvedDeletes = make(map[string]string)
 			}
-			c.unresolvedDeletes[r.removal.uid] = true
+			c.unresolvedDeletes[r.removal.uid] = cacheRowArtifactUID(removal.before)
 		}
 		delete(c.probes, r.removal.uid)
 		c.nextRead = c.clock.Now()
@@ -309,9 +312,9 @@ func (c *Controller) acceptRemoval(ctx context.Context, r cacheWorkResult) {
 	if !r.removalAccepted && errors.Is(r.err, errCacheWithdrawn) {
 		if removal.uncertain {
 			if c.unresolvedDeletes == nil {
-				c.unresolvedDeletes = make(map[string]bool)
+				c.unresolvedDeletes = make(map[string]string)
 			}
-			c.unresolvedDeletes[removal.uid] = true
+			c.unresolvedDeletes[removal.uid] = cacheRowArtifactUID(removal.before)
 		}
 		delete(c.removals, removal.uid)
 		return
@@ -400,14 +403,14 @@ func (c *Controller) inspectWithdrawnCopy(ctx context.Context, uid string) cache
 		}
 		names = append(names, entry.Name())
 	}
-	result = c.inspectCopy(ctx, snapshotv1alpha1.NodeCacheSnapshot{ContentUID: uid}, names)
+	result = c.inspectCopy(ctx, snapshotv1alpha1.NodeCacheSnapshot{}, names, uid)
 	if result.absent && result.err == nil {
 		result.absent, result.err = c.detachedCopyAbsent(uid)
 	}
 	return result
 }
 func (c *Controller) startUnselectedProbe(ctx context.Context, row *snapshotv1alpha1.NodeCacheSnapshotStatus) {
-	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, before: row.DeepCopy(), snapshot: snapshotv1alpha1.NodeCacheSnapshot{ContentUID: row.ContentUID}, unselected: true})
+	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, before: row.DeepCopy(), artifactUID: cacheRowArtifactUID(row), snapshot: snapshotv1alpha1.NodeCacheSnapshot{ContentUID: row.ContentUID}, unselected: true})
 }
 func (c *Controller) reconcileMisses(ctx context.Context) {
 	if c.probe != nil {
@@ -428,7 +431,7 @@ func (c *Controller) inspectMissing(ctx context.Context, p *cacheProbe) cachePro
 		if live.UID != miss.decision.CacheUID || !live.DeletionTimestamp.IsZero() || selected == nil || !cacheRowsEqual(cacheRow(live, miss.decision.ContentUID), p.before) {
 			err = errCacheWithdrawn
 		} else {
-			absent, err = localcopy.ArtifactAbsent(c.basePath, miss.decision.ContentUID, miss.container)
+			absent, err = localcopy.ArtifactAbsent(c.basePath, cacheRowArtifactUID(p.before), miss.container)
 		}
 	}
 	return cacheProbeResult{absent: absent, err: err}
@@ -453,6 +456,7 @@ func (c *Controller) acceptMissing(ctx context.Context, p *cacheProbe, result ca
 	}
 	log.FromContext(ctx).Info("Missing node cache copy confirmed", "contentUID", miss.decision.ContentUID)
 	row := p.before.DeepCopy()
+	row.ArtifactUID = ""
 	row.State = snapshotv1alpha1.NodeCacheCopyFailed
 	row.Reason = snapshotv1alpha1.NodeCacheCopyMissing
 	row.Size = nil
@@ -473,14 +477,41 @@ func (c *Controller) inspectUnresolvedDeletes(ctx context.Context, now time.Time
 	if c.probe != nil {
 		return
 	}
-	for uid := range c.unresolvedDeletes {
+	for uid, artifactUID := range c.unresolvedDeletes {
 		if c.activeRemoval != nil && c.activeRemoval.uid == uid {
 			continue
 		}
 		if checked := c.detachedChecks[uid]; now.Before(checked.retryAt) {
 			continue
 		}
-		c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: snapshotv1alpha1.NodeCacheSnapshot{ContentUID: uid}, detachedOnly: true})
+		c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: snapshotv1alpha1.NodeCacheSnapshot{ContentUID: uid}, artifactUID: artifactUID, detachedOnly: true})
 		return
 	}
+}
+
+// The row owns the path after its content disappears. Older rows used the
+// content UID implicitly and remain removable during the transition.
+func cacheRowArtifactUID(row *snapshotv1alpha1.NodeCacheSnapshotStatus) string {
+	if row.ArtifactUID != "" {
+		return row.ArtifactUID
+	}
+	return row.ContentUID
+}
+
+// Stage 1 uses the selected content UID when no directory was recorded. Stage 2
+// replaces that fallback with the artifact UID helper applied to its content.
+func cacheDirectoryShared(obj *snapshotv1alpha1.SnapshotNodeCache, contentUID, artifactUID string) bool {
+	for _, selected := range obj.Spec.Snapshots {
+		if selected.ContentUID == contentUID {
+			continue
+		}
+		directoryUID := selected.ContentUID
+		if row := cacheRow(obj, selected.ContentUID); row != nil {
+			directoryUID = cacheRowArtifactUID(row)
+		}
+		if directoryUID == artifactUID {
+			return true
+		}
+	}
+	return false
 }

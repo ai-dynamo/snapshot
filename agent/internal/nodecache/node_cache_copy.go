@@ -31,7 +31,7 @@ type cacheProbeResult struct {
 	retryAt          time.Time
 }
 type cacheProbe struct {
-	artifactUID string
+	artifactUID  string
 	attempt      bool
 	missing      *cacheMiss
 	unselected   bool
@@ -197,11 +197,11 @@ func (c *Controller) launchProbe(ctx context.Context, p *cacheProbe) {
 		var result cacheProbeResult
 		switch {
 		case p.detachedOnly:
-			result.absent, result.err = c.detachedCopyAbsent(p.snapshot.ContentUID)
+			result.absent, result.err = c.detachedCopyAbsent(p.artifactUID)
 		case p.missing != nil:
 			result = c.inspectMissing(probeCtx, p)
 		case p.unselected:
-			result = c.inspectWithdrawnCopy(probeCtx, p.snapshot.ContentUID)
+			result = c.inspectWithdrawnCopy(probeCtx, p.artifactUID)
 		default:
 			result = c.inspectCopy(probeCtx, p.snapshot, p.expected, p.artifactUID)
 		}
