@@ -237,6 +237,22 @@ commit-level history for each release is on its
   in the same container. See
   [Restore Retry](docs/design/restore-retry/README.md).
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:ea9eae7776230054b83dc771bf1bf98e447a4830a72134d4a49c2f717e86c793 -->
+
+- CRD change: adds the alpha `nvidia.com/v1alpha1` kinds `PodGroupSnapshot`,
+  `PodGroupSnapshotContent`, and `PodGroupRestore` for coordinated checkpoint
+  and restore. `PodSnapshot` and `PodSnapshotContent` gain an optional,
+  immutable `spec.podGroup` field. The chart installs the CRDs even with
+  `podGroups.enabled` set to its default, `false`. Group checkpoint and restore
+  are not available yet. If you manage CRDs yourself, apply the updated CRDs
+  on upgrade. See the
+  [API Reference](docs/reference/api.md#pod-group-membership)
+  and [Upgrade Guide](docs/operate/upgrade.md#manage-the-crds-yourself).
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ### Changed
 
 - A node agent that stops during a restore attempt, as in a DaemonSet roll, no
@@ -327,6 +343,18 @@ commit-level history for each release is on its
   such as UCX shared-memory endpoints (#802), work after a restore. Only
   checkpoints taken after the upgrade get it; take older ones again.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:70101b9cb9d782fea6058cab576b0222707b5d3fc403b9bc84cebf11d4845276 -->
+
+- `podcontract.ClassifyRestoreOutcome` now returns `Pending` for
+  `SnapshotPending`, `ContentPending`, and `GroupPending`. Code that handled
+  these reasons as `Unknown` should handle them as `Pending`. Unrecognized
+  reasons still return `Unknown`. See the
+  [Restore Pod Contract](docs/reference/restore-pod-contract.md).
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ### Fixed
 
 - Checkpoint errors now identify whether the agent failed to read security
@@ -390,6 +418,17 @@ commit-level history for each release is on its
   namespace share them, unless an SCC or `seLinuxOptions.level` sets others
   (#1221). The fix is in the restore, so it also applies to snapshots taken
   before the upgrade.
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a8a8049a5b92e959ee750d6551c7e0cc267abe797423bbd2725db86a3a28e119 -->
+
+- A `SnapshotJob` now fails with `InvalidSpec` if the operator refuses its
+  `spec.podSnapshotTemplate` before creating a `PodSnapshot`. Previously, the
+  operator retried. Correct the template and create a new `SnapshotJob`.
+  A `SnapshotJob` also refuses to adopt a `PodSnapshot` with group membership.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Deprecated
 
