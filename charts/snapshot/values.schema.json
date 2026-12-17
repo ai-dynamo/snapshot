@@ -36,6 +36,10 @@
         "checkpoint": {
           "type": "object",
           "properties": {
+            "cpuAffinity": {
+              "type": "string",
+              "enum": ["none", "preserve", "coLocate"]
+            },
             "defaultRetryLimit": {
               "type": "integer",
               "minimum": 0,

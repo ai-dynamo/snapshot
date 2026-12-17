@@ -21,6 +21,7 @@ import (
 	"golang.org/x/sys/unix"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/affinity"
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
@@ -673,6 +674,13 @@ func configureCheckpoint(
 	)
 	if len(state.CUDANSPIDs) > 0 {
 		m.CUDA = types.NewCUDAManifest(state.CUDANSPIDs, state.GPUs)
+		if mode := cfg.Checkpoint.CPUAffinity; mode == "preserve" || mode == "coLocate" {
+			source, err := affinity.Topology(hostProcPath, "/sys", state.HostCgroupPath, m.CUDA.SourceGPUUUIDs)
+			if err != nil {
+				return nil, nil, fmt.Errorf("read source CPU topology: %w", err)
+			}
+			m.CUDA.CPUAffinity = &types.CPUAffinity{Source: source, CoLocate: mode == "coLocate"}
+		}
 		m.CUDA.CustomStorage = customStorage
 		m.CUDA.DevicePaths = state.GPUDevicePaths
 		if state.OCISpec != nil && state.OCISpec.Process != nil {
@@ -939,12 +947,25 @@ func dumpCheckpoint(
 	// successful dump keeps and a failed one removes, or by the agent's hold
 	// in its place. Past the deadline, the capture
 	// then fails at its commit, the first step after the dump that takes ctx.
-	criuDumpDuration, err := criu.ExecuteDump(criuOpts, checkpointDir, criuSettings, log)
+	var postDump func() error
+	if saved := data.CUDA.CPUAffinity; saved != nil {
+		saved.Masks = nil // Discard a previous dump attempt.
+		postDump = func() error {
+			if err := affinity.Capture(hostProcPath, state.CUDAHostPIDs, saved); err != nil {
+				return fmt.Errorf("capture CUDA thread affinity: %w", err)
+			}
+			return nil
+		}
+	}
+	criuDumpDuration, err := criu.ExecuteDump(criuOpts, checkpointDir, criuSettings, postDump, log)
 	if err != nil {
 		return failStep(StepDumpCRIU, err)
 	}
 	timings.CRIUDumpDuration = criuDumpDuration
 	timings.SourceEnded = true
+	if saved := data.CUDA.CPUAffinity; saved != nil && len(saved.Masks) == 0 {
+		return failStep(StepUpdateManifest, errors.New("CRIU did not report thread affinity at post-dump"))
+	}
 
 	// Recorded from the images CRIU wrote, so the manifest states what the
 	// dump did rather than what the node was expected to allow.

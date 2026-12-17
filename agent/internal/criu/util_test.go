@@ -16,6 +16,19 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
 
+func TestPostRestoreReportsPlacementFailure(t *testing.T) {
+	want := errors.New("CPU mask narrowed")
+	n := restoreNotify{postRestore: func(pid int32) error {
+		if pid != 42 {
+			t.Fatalf("unexpected root %d", pid)
+		}
+		return want
+	}}
+	if err := n.PostRestore(42); !errors.Is(err, want) || !errors.Is(n.postRestoreErr, want) {
+		t.Fatalf("lost failure: %v", err)
+	}
+}
+
 func TestGPUMountAliases(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

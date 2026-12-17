@@ -119,6 +119,15 @@ func TestCheckpointSpecDefaultsWhenAbsent(t *testing.T) {
 	assert.Equal(t, time.Duration(DefaultCheckpointTimeoutSeconds)*time.Second, spec.CheckpointTimeout())
 }
 
+func TestCheckpointCPUAffinity(t *testing.T) {
+	for _, mode := range []string{"", "none", "preserve", "coLocate"} {
+		spec := CheckpointSpec{CPUAffinity: mode}
+		require.NoError(t, spec.Validate())
+	}
+	spec := CheckpointSpec{CPUAffinity: "typo"}
+	require.Error(t, spec.Validate())
+}
+
 func TestCheckpointSpecRejectsAnExplicitNonPositiveTimeout(t *testing.T) {
 	for _, raw := range []string{"timeoutSeconds: 0\n", "timeoutSeconds: -1\n"} {
 		var spec CheckpointSpec

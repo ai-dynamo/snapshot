@@ -232,11 +232,19 @@ func SkipNetworkLock(criuOpts *criurpc.CriuOpts) {
 	criuOpts.NetworkLock = criurpc.CriuNetworkLockMethod_SKIP.Enum()
 }
 
+type dumpNotify struct {
+	criulib.NoNotify
+	capture func() error
+}
+
+func (n dumpNotify) PostDump() error { return n.capture() }
+
 // ExecuteDump opens the image directory FD, runs the CRIU dump, and cleans up.
 func ExecuteDump(
 	criuOpts *criurpc.CriuOpts,
 	checkpointDir string,
 	settings *types.CRIUSettings,
+	postDump func() error,
 	log logr.Logger,
 ) (time.Duration, error) {
 	imageDir, imageDirFD, err := openPathForCRIU(checkpointDir)
@@ -253,7 +261,11 @@ func ExecuteDump(
 		return 0, err
 	}
 	criuClient.SetCriuPath(binary)
-	if err := criuClient.Dump(criuOpts, nil); err != nil {
+	var notify criulib.Notify
+	if postDump != nil {
+		notify = dumpNotify{capture: postDump}
+	}
+	if err := criuClient.Dump(criuOpts, notify); err != nil {
 		dumpDuration := time.Since(criuDumpStart)
 		dumpLogPath := filepath.Join(checkpointDir, dumpLogFilename)
 		log.Error(err, "CRIU dump failed",
