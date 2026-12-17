@@ -110,6 +110,7 @@ impl Arena {
         if size != self.size {
             return Err(Error::from(CUDA_ERROR_INVALID_VALUE));
         }
+        self.exempt_from_numa_balancing();
         for allocation in &mut fresh {
             let mut driver = 0;
             // CUDA reports NONE on an imported handle. Reconstruction still needs
@@ -128,6 +129,26 @@ impl Arena {
             allocation.driver = fresh.driver;
         }
         Ok(())
+    }
+
+    /// Automatic NUMA balancing treats the restored carrier's pages as misplaced on the
+    /// node of whichever CPU pins them, and migrates them one page at a time, which can
+    /// take longer than the copy itself. It leaves ranges with an explicit memory policy
+    /// alone. Without MPOL_MF_MOVE the pages stay where CRIU placed them.
+    /// This is a performance hint. Keep loading if the kernel or seccomp
+    /// refuses mbind.
+    fn exempt_from_numa_balancing(&self) {
+        unsafe {
+            libc::syscall(
+                libc::SYS_mbind,
+                self.base,
+                self.size,
+                libc::MPOL_LOCAL,
+                std::ptr::null::<libc::c_ulong>(),
+                0usize,
+                0u32,
+            )
+        };
     }
 
     fn copy(&self, allocations: &[AllocationContent], load: bool) -> Result<()> {
@@ -364,6 +385,53 @@ mod tests {
     use crate::memory::{ProcessState, checkpoint};
     use crate::runtime;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn local_policy_covers_the_restored_carrier() {
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        let arena = Arena {
+            base: base as usize,
+            size,
+            offsets: BTreeMap::new(),
+        };
+        unsafe { base.cast::<u8>().write(42) };
+        arena.exempt_from_numa_balancing();
+        assert_eq!(unsafe { base.cast::<u8>().read() }, 42);
+        const MPOL_F_ADDR: i32 = 1 << 1; // linux/mempolicy.h
+        let mut mode = 0i32;
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_get_mempolicy,
+                &mut mode,
+                std::ptr::null_mut::<libc::c_ulong>(),
+                0usize,
+                base,
+                MPOL_F_ADDR,
+            )
+        };
+        let error = std::io::Error::last_os_error();
+        arena.release().unwrap();
+        // Some CI containers block the NUMA syscalls.
+        if result == 0 {
+            assert_eq!(mode, libc::MPOL_LOCAL);
+        } else {
+            assert!(matches!(
+                error.raw_os_error(),
+                Some(libc::ENOSYS | libc::EPERM)
+            ));
+        }
+    }
 
     #[test]
     fn load_acknowledged_releases_arena_after_runtime_failure() {
