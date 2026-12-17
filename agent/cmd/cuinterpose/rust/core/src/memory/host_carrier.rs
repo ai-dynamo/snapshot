@@ -120,7 +120,8 @@ impl Arena {
                 properties.requestedHandleTypes =
                     cudarc::driver::sys::CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
             }
-            unsafe { crate::driver::cuMemCreate(&mut driver, allocation.size, &properties, 0) }?;
+            unsafe { crate::driver::cuMemCreate(&mut driver, allocation.size, &properties, 0) }
+                .map_err(|error| error.allocating_at(properties.location))?;
             allocation.driver = Some(driver);
         }
         self.copy(&fresh, true)?;
