@@ -2956,3 +2956,78 @@ def test_agent_restart_before_the_trigger_ends_the_cold_start_as_before(
     except Exception:
         snap.debug_dump(config, run)
         raise
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_failure
+@pytest.mark.serial  # stops the agent, which other restores use
+@pytest.mark.parametrize(
+    ("refused", "reason"),
+    [(False, "RestoreFailed"), (True, "RestoreIncompatible")],
+    ids=["failed", "refused"],
+)
+def test_agent_restart_between_the_record_and_the_condition_finishes_the_pod_from_the_record(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+    refused: bool,
+    reason: str,
+) -> None:
+    """The agent stopped after it recorded the cold start, before it wrote the condition.
+
+    The test plants the record (held) and no condition. The new agent must not
+    restore the Pod again, because a container may run its own command. It checks
+    each destination, and it writes the condition from the record. A failed
+    destination with no trigger ends the old way. A refused destination keeps its
+    proxy, as a refusal does without a cold start.
+    """
+    if not snap.restore_proxy():
+        pytest.skip("a cold start needs the restore proxy")
+    require_pause_agent()
+    try:
+        node, destinations = waiting_restore_pod(config, run)
+        with agent_paused(config):
+            plant_cold_start_record(
+                config, run.restore_pod, destinations, refused=refused
+            )
+        wait_for_agent_ready(config, node)
+
+        pod = snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "False", reason
+        )
+        assert restored_message(pod) == RESULT_LOST, restored_message(pod)
+        wait_for_cold_start_states(config, run.restore_pod, destinations, "ended")
+        assert "ColdStartRequested" not in restore_event_reasons(
+            config.namespace, run.restore_pod
+        )
+
+        if refused:
+            # A refused destination is not killed. Its proxy keeps running, and
+            # no restore went into it.
+            time.sleep(RESTORE_RESYNC_SECONDS)
+            for destination in destinations:
+                assert COLD_STARTED_COMMAND not in pid_1_command(
+                    config, run.restore_pod, destination
+                )
+                assert not snap.file_present(
+                    config.namespace,
+                    run.restore_pod,
+                    RESTORE_COMPLETE_FILE,
+                    container=destination,
+                )
+                assert not snap.file_present(
+                    config.namespace,
+                    run.restore_pod,
+                    RESTORE_FAILED_FILE,
+                    container=destination,
+                )
+            assert (
+                k8s.read_pod(config.namespace, run.restore_pod).status.phase
+                == "Running"
+            )
+        else:
+            # No trigger exists, so the destinations end as they do for a restore
+            # that did not ask.
+            wait_for_pod_phase(config, run.restore_pod, "Failed")
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
