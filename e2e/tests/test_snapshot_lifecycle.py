@@ -3,10 +3,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import datetime
 import json
+import os
 import re
 import time
 import uuid
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -2642,3 +2646,194 @@ def test_cold_started_pod_keeps_its_command_through_a_skip_request_and_an_agent_
     except Exception:
         snap.debug_dump(config, run)
         raise
+
+
+# The cases below stop the agent, or restart it, around a cold start. The record
+# of the cold start, not the text of the condition, tells a new agent what the
+# old one chose.
+AGENT_COMPONENT = "snapshot-agent"
+PAUSE_AGENT_KEY = "snapshot-e2e.nvidia.com/pause-agent"
+AGENT_RESTARTED = "the agent restarted before the cold start was requested"
+RESULT_LOST = "The agent restarted before it wrote the restore result."
+RESTORE_COMPLETE_FILE = f"{snap.CONTROL_DIR}/restore-complete"
+
+
+def agent_pods(config: k8s.E2EConfig) -> list[Any]:
+    return k8s.list_snapshot_pods(config.namespace, config.release, AGENT_COMPONENT)
+
+
+def wait_for_agent_ready(config: k8s.E2EConfig, node: str) -> None:
+    def ready() -> bool | None:
+        for pod in agent_pods(config):
+            if (
+                pod.spec.node_name == node
+                and pod.metadata.deletion_timestamp is None
+                and k8s.pod_containers_ready(pod)
+            ):
+                return True
+        return None
+
+    snap.wait_for(f"a ready agent Pod on {node}", ready, timeout=300, poll_interval=2)
+
+
+@contextlib.contextmanager
+def agent_paused(config: k8s.E2EConfig) -> Iterator[None]:
+    """No agent Pod runs inside this block. They all come back afterwards.
+
+    The DaemonSet gets a node selector that no node has, and loses it again in
+    the finally block.
+    """
+    daemonsets = k8s.list_snapshot_daemonsets(
+        config.namespace, config.release, AGENT_COMPONENT
+    )
+    assert len(daemonsets) == 1, [daemonset.metadata.name for daemonset in daemonsets]
+    name = daemonsets[0].metadata.name
+
+    def select(value: str | None) -> None:
+        client.AppsV1Api().patch_namespaced_daemon_set(
+            name,
+            config.namespace,
+            {
+                "spec": {
+                    "template": {"spec": {"nodeSelector": {PAUSE_AGENT_KEY: value}}}
+                }
+            },
+        )
+
+    select("true")
+    try:
+        snap.wait_for(
+            "the agent Pods to stop",
+            lambda: True if not agent_pods(config) else None,
+            timeout=180,
+            poll_interval=2,
+        )
+        yield
+    finally:
+        select(None)
+
+        def back() -> bool | None:
+            current = k8s.list_snapshot_daemonsets(
+                config.namespace, config.release, AGENT_COMPONENT
+            )[0]
+            return (
+                True
+                if k8s.daemonset_observed(current) and k8s.daemonset_ready(current)
+                else None
+            )
+
+        snap.wait_for(
+            "the agent DaemonSet to be ready again", back, timeout=300, poll_interval=3
+        )
+
+
+def require_pause_agent() -> None:
+    if os.environ.get("CS_PAUSE_AGENT") != "true":
+        pytest.skip("pauses the agent DaemonSet; set CS_PAUSE_AGENT=true to run it")
+
+
+def write_restored_condition(config: k8s.E2EConfig, pod: str, message: str) -> None:
+    """Write the condition by hand, as an agent did before it stopped."""
+    now = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    client.CoreV1Api().patch_namespaced_pod_status(
+        pod,
+        config.namespace,
+        {
+            "status": {
+                "conditions": [
+                    {
+                        "type": snap.RESTORED_CONDITION,
+                        "status": "False",
+                        "reason": "RestoreFailed",
+                        "message": message,
+                        "lastTransitionTime": now,
+                    }
+                ]
+            }
+        },
+    )
+
+
+def plant_cold_start_record(
+    config: k8s.E2EConfig, pod: str, destinations: list[str], *, refused: bool = False
+) -> None:
+    """Write the record of a cold start that is held and has no trigger yet."""
+    uid = k8s.read_pod(config.namespace, pod).metadata.uid
+    record = {
+        destination: {
+            "state": "held",
+            "containerID": running_container_id(config, pod, destination),
+            "podUID": uid,
+            **({"refused": True} if refused else {}),
+        }
+        for destination in destinations
+    }
+    annotate_pod(config, pod, {COLD_START_STATUS_ANNOTATION: json.dumps(record)})
+
+
+def wait_for_containers_running(
+    config: k8s.E2EConfig, pod: str, names: list[str]
+) -> None:
+    def running() -> bool | None:
+        statuses = {
+            status.name: status
+            for status in k8s.read_pod(config.namespace, pod).status.container_statuses
+            or []
+        }
+        return (
+            True
+            if all(n in statuses and statuses[n].state.running for n in names)
+            else None
+        )
+
+    snap.wait_for(f"{names} to run in {pod}", running, timeout=180, poll_interval=2)
+
+
+def wait_for_cold_start_states(
+    config: k8s.E2EConfig, pod: str, destinations: list[str], state: str
+) -> None:
+    snap.wait_for(
+        f"the cold start record of {pod} to say {state} for {destinations}",
+        lambda: (
+            True
+            if all(
+                cold_start_status(config, pod).get(d, {}).get("state") == state
+                for d in destinations
+            )
+            else None
+        ),
+        timeout=180,
+        poll_interval=3,
+    )
+
+
+def event_messages(config: k8s.E2EConfig, pod: str, reason: str) -> list[str]:
+    return [
+        event.message
+        for event in k8s.list_events(config.namespace)
+        if event.involved_object
+        and event.involved_object.name == pod
+        and event.reason == reason
+    ]
+
+
+def waiting_restore_pod(
+    config: k8s.E2EConfig, run: snap.TestRun
+) -> tuple[str, list[str]]:
+    """A restore Pod that waits for a snapshot that does not exist yet.
+
+    The agent keeps it pending and restores nothing, so the restore proxy is
+    PID 1 of both containers. It returns the node and the container names.
+    """
+    agents = agent_pods(config)
+    assert len(agents) == 1, "this test needs one agent, on the only workload node"
+    node = agents[0].spec.node_name
+    destinations = ["engine-0", "engine-1"]
+    restore_pod, _ = snap.multi_restore_pod(config=config, run=run, source_node=node)
+    k8s.create_pod(asking_for_cold_start(restore_pod))
+    wait_for_containers_running(config, run.restore_pod, destinations)
+    for destination in destinations:
+        assert COLD_STARTED_COMMAND not in pid_1_command(
+            config, run.restore_pod, destination
+        )
+    return node, destinations
