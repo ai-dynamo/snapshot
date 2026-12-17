@@ -165,7 +165,7 @@ Every other failure before the restore starts changing the container spends an a
 
 ### In-place retry
 
-An in-place retry runs the next attempt in the same container after an exponential backoff. It applies only when the failed attempt left the container untouched. Nothing undoes a change, and the agent will not restart the container, so a failed attempt that changed the container ends the restore.
+An in-place retry runs the next attempt in the same container after an exponential backoff. The backoff starts at 30 seconds, the interval at which the agent requeues a pending restore, and doubles after each failed attempt up to 5 minutes: 30 seconds, 1, 2 and 4 minutes, then 5 minutes for every later retry. Five retries, as in [Story 2](#story-2-teams-need-different-limits), wait 12.5 minutes in all. It applies only when the failed attempt left the container untouched. Nothing undoes a change, and the agent will not restart the container, so a failed attempt that changed the container ends the restore.
 
 An attempt will count as having changed the container when:
 
@@ -304,7 +304,7 @@ An agent that is shutting down will leave its attempt as it is, without recordin
 
 ### Deadline
 
-`restore.timeoutSeconds` will be one deadline for all attempts of a destination container, counted from the first attempt's start. Waits between attempts count toward it. A restore whose next attempt cannot start before the deadline will end as one that ran out of retries. Today each restore run gets its own timeout, and an agent restart starts it again ([controller.go](https://github.com/ai-dynamo/snapshot/blob/b6343d0641aac414c9b51876ee579723f63e1801/agent/internal/controller/controller.go#L1074-L1079)).
+`restore.timeoutSeconds` will be one deadline for all attempts of a destination container, counted from the first attempt's start. Waits between attempts count toward it. Before it allows the next attempt, the agent will subtract that attempt's backoff from the time left, so a restore whose next attempt cannot start before the deadline will end as one that ran out of retries. Today each restore run gets its own timeout, and an agent restart starts it again ([controller.go](https://github.com/ai-dynamo/snapshot/blob/b6343d0641aac414c9b51876ee579723f63e1801/agent/internal/controller/controller.go#L1074-L1079)).
 
 ```go
 restoreCtx, cancel := context.WithDeadline(ctx, record.Deadline)
