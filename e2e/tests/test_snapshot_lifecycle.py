@@ -2902,3 +2902,57 @@ def test_agent_restart_leaves_a_cold_start_that_already_started(
     except Exception:
         snap.debug_dump(config, run)
         raise
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_failure
+@pytest.mark.serial  # stops the agent, which other restores use
+def test_agent_restart_before_the_trigger_ends_the_cold_start_as_before(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    """The agent stopped after it recorded the cold start, before it wrote a trigger.
+
+    The test builds that state. The restore Pod waits, and the proxy is PID 1 of
+    both containers. With the agent stopped, the test writes the record (held)
+    and the condition, as the old agent did. The new agent reads the record. It
+    finds no trigger and the proxy as PID 1, so it ends both containers as it
+    does for a restore that did not ask, and says why. It does not write the
+    condition again.
+    """
+    if not snap.restore_proxy():
+        pytest.skip("a cold start needs the restore proxy")
+    require_pause_agent()
+    try:
+        node, destinations = waiting_restore_pod(config, run)
+        chosen = (
+            "Restore failed for all 2 destination container(s) from PodSnapshot "
+            f"{run.snapshot_name}: engine-0: planted; engine-1: planted. "
+            f"{FALLBACK_SENTENCE} for engine-0, engine-1."
+        )
+        with agent_paused(config):
+            plant_cold_start_record(config, run.restore_pod, destinations)
+            write_restored_condition(config, run.restore_pod, chosen)
+        wait_for_agent_ready(config, node)
+
+        wait_for_cold_start_states(config, run.restore_pod, destinations, "ended")
+        assert (
+            restored_message(k8s.read_pod(config.namespace, run.restore_pod)) == chosen
+        ), "the restarted agent rewrote the message"
+        assert_restore_events(
+            config.namespace, run.restore_pod, {"ColdStartNotPossible"}
+        )
+        messages = event_messages(config, run.restore_pod, "ColdStartNotPossible")
+        for destination in destinations:
+            assert any(
+                f"container {destination} " in message and AGENT_RESTARTED in message
+                for message in messages
+            ), messages
+        # The same ending as a restore that did not ask: the containers stop.
+        wait_for_pod_phase(config, run.restore_pod, "Failed")
+        assert "ColdStartRequested" not in restore_event_reasons(
+            config.namespace, run.restore_pod
+        )
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
