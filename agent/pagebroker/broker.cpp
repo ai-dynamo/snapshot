@@ -690,7 +690,9 @@ Broker::FillNodeCache(const Request& request)
       return RejectBeforeOwnership(request, transaction, Failure::TRANSACTION_CONFLICT, "node cache copy already exists");
 
     const auto lifetime = fill.lifetime_seconds() == 0 ? lifetime_ : std::chrono::seconds(fill.lifetime_seconds());
-    transaction->PrepareTransfer(nullptr, 0, nullptr, lifetime);
+    transaction->PrepareTransfer(
+        store_kind == StorageBackend::kS3 ? ResourcesFor(fill.sources(0).artifact().storage(), false) : nullptr,
+        0, nullptr, lifetime, {}, Transaction::Admission::SlotOnly);
     transaction->set_state(Transaction::State::PREPARING);
     const auto& engine = store_kind == StorageBackend::kS3 ? ArtifactEngine() : FilesystemArtifactEngine();
     const auto size_bytes = node_cache_.StageFill(fill, engine, *transaction, fill_directory);

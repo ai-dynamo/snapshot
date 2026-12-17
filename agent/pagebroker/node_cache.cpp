@@ -181,6 +181,12 @@ NodeCache::PublishFill(Transaction& transaction, const NodeCacheFillDescriptor& 
     throw TransferError(Failure::UNAVAILABLE, "node cache removal needs cleanup");
   transaction.cancellation().ThrowIfCancelled();
   transaction.RenameStaging(fill.fill_directory(), fill.final_directory());
+  // RenameStaging relinquishes the old path. Cleanup now releases only the
+  // transaction slot; the published tree is never transaction-owned.
+  std::error_code error;
+  transaction.CleanupTransfer(error);
+  if (error)
+    throw std::system_error(error, "release node cache fill reservation");
 }
 
 Path

@@ -35,7 +35,8 @@ const (
 	Failure_TRANSACTION_NOT_FOUND Failure_Code = 2
 	// The transaction ID or checkpoint destination conflicts with an existing transaction or output.
 	Failure_TRANSACTION_CONFLICT Failure_Code = 3
-	// Tmpfs staging lacks space. PageBroker did not create staging for this request.
+	// Staging admission was refused, or staging/cache disk space ran out, possibly after work started.
+	// Policy cache size refusal uses NODE_CACHE_SIZE_LIMIT.
 	Failure_INSUFFICIENT_STORAGE Failure_Code = 4
 	// Storage I/O failed. The caller may Abort the transaction before retrying with a new transaction ID.
 	Failure_STORAGE_ERROR Failure_Code = 5
@@ -1437,6 +1438,8 @@ func (x *NodeCacheSource) GetArtifact() *PublishedArtifact {
 // the copy and Abort removes it. The request names no destination path.
 // PageBroker does not add up fills that run together: the caller runs one fill
 // at a time. A copy that already exists fails with TRANSACTION_CONFLICT.
+// S3 fills share local S3 transaction slots, without reserving staging bytes.
+// A full slot pool returns UNAVAILABLE before any store I/O.
 type FillNodeCacheRequest struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	ContentUid      string                 `protobuf:"bytes,1,opt,name=content_uid,json=contentUid,proto3" json:"content_uid,omitempty"` // UID of the PodSnapshotContent in this cluster.
