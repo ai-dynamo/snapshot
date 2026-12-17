@@ -380,8 +380,7 @@ attempts. `SizeLimit` spends no attempt and clears when space becomes available.
 
 Removing the last selection removes its tracked copy after readers release it.
 If another selected copy uses the same directory, Snapshot removes only the
-withdrawn status row and keeps the directory. Removal waits while another
-selected copy has no recorded directory UID.
+withdrawn status row and keeps the directory.
 Snapshot does not evict copies to admit another. During removal, new restores
 fall back to the store. A restore that already chose the copy can fail and must
 be retried. If a Ready copy is confirmed absent during restore, the agent writes
