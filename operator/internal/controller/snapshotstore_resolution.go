@@ -69,6 +69,23 @@ func resolveSnapshotStore(ctx context.Context, reader client.Reader, namespace, 
 // storeUsability says whether new content of a request in namespace can be
 // bound through the store.
 func storeUsability(store *snapshotv1alpha1.SnapshotStore, namespace string) snapshotStoreResolution {
+	if resolution := storeReadiness(store); !resolution.Usable() {
+		return resolution
+	}
+	if !store.Spec.AllowedNamespaces.Admits(namespace) {
+		return snapshotStoreResolution{
+			Store:   store,
+			Reason:  ReasonNamespaceNotAllowed,
+			Message: fmt.Sprintf("store %q does not allow namespace %q in allowedNamespaces", store.Name, namespace),
+		}
+	}
+	return snapshotStoreResolution{Store: store}
+}
+
+// storeReadiness says whether new content can be bound through the store. It
+// does not read allowedNamespaces, so it also serves a request that has no
+// namespace, such as an import.
+func storeReadiness(store *snapshotv1alpha1.SnapshotStore) snapshotStoreResolution {
 	if !store.DeletionTimestamp.IsZero() {
 		return snapshotStoreResolution{
 			Store:   store,
@@ -83,13 +100,6 @@ func storeUsability(store *snapshotv1alpha1.SnapshotStore, namespace string) sna
 			message = fmt.Sprintf("store %q is not ready: %s: %s", store.Name, cond.Reason, cond.Message)
 		}
 		return snapshotStoreResolution{Store: store, Reason: ReasonStoreNotReady, Message: message}
-	}
-	if !store.Spec.AllowedNamespaces.Admits(namespace) {
-		return snapshotStoreResolution{
-			Store:   store,
-			Reason:  ReasonNamespaceNotAllowed,
-			Message: fmt.Sprintf("store %q does not allow namespace %q in allowedNamespaces", store.Name, namespace),
-		}
 	}
 	return snapshotStoreResolution{Store: store}
 }
