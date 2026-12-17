@@ -766,12 +766,16 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		}
 		return
 	}
-	skip := w.skipRequestedAfterRefusal(pod)
-	if skip && hasUnendedColdStart(pod) {
-		// No restore goes into a container that may run its own command, so tell the user.
+	skipRequested := w.skipRequestedAfterRefusal(pod)
+	coldStarted := podColdStarted(pod) // a cold start that is held or started, or a record we cannot read
+	reopen := skipRequested && !coldStarted
+
+	// The skip request asks to restore again, but the container may run its own command, so tell the user.
+	if skipRequested && coldStarted {
 		w.reportIgnoredSkipRequest(ctx, pod)
 	}
-	if skip && !hasUnendedColdStart(pod) {
+
+	if reopen {
 		// A refused Pod that did not cold start can still be restored, and the skip request is its way back.
 		w.handledRestores.Delete(string(pod.UID))
 		forgetPodContainers(&w.finishedRestoreDestinations, pod.UID)
@@ -783,7 +787,7 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		// The Pod has its final condition, a cold-started Pod too, so report it and replay nothing.
 		requeue = w.handleTerminalRestorePod(ctx, pod)
 		return
-	} else if hasUnendedColdStart(pod) {
+	} else if coldStarted {
 		// A restart cut off a cold start before the condition was written, and the record says so, not the condition.
 		requeue = w.finishColdStartedPod(ctx, pod)
 		return
