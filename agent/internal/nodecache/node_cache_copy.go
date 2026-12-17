@@ -43,19 +43,21 @@ type cacheProbe struct {
 
 func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, expected []string, artifactUID string) cacheProbeResult {
 	result := cacheProbeResult{}
-	if expected == nil && artifactUID == "" {
-		// With no published directory, there is no copy to identify. Preserve
-		// the cheap absence check before reading content for a fill attempt.
-		publishedRoot, err := artifact.ResolveRoot(c.basePath)
-		if err != nil {
-			result.err = errCacheInvalidCopy
-			return result
-		}
-		result.absent, result.err = localcopy.DirectoryAbsent(publishedRoot)
-		result.permissionDenied = errors.Is(result.err, os.ErrPermission)
-		if result.absent || result.err != nil {
-			return result
-		}
+	if artifactUID == "" {
+		// Stage 2 must find the directory of an imported content before this check.
+		artifactUID = s.ContentUID
+	}
+	root, err := artifact.ResolveContentRoot(c.basePath, artifactUID)
+	if err != nil {
+		result.err = errCacheInvalidCopy
+		return result
+	}
+	// Check lexical ancestors before interpreting absence. A dangling root or
+	// ancestor symlink is an invalid target, not an empty destination.
+	result.absent, result.err = localcopy.DirectoryAbsent(root)
+	result.permissionDenied = errors.Is(result.err, os.ErrPermission)
+	if result.absent || result.err != nil {
+		return result
 	}
 	if expected == nil {
 		content := &snapshotv1alpha1.PodSnapshotContent{}
@@ -74,18 +76,6 @@ func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCac
 		expected = content.Spec.Source.PodRef.Containers
 	}
 	result.artifactUID = artifactUID
-	root, err := artifact.ResolveContentRoot(c.basePath, artifactUID)
-	if err != nil {
-		result.err = errCacheInvalidCopy
-		return result
-	}
-	// Check lexical ancestors before interpreting absence. A dangling root or
-	// ancestor symlink is an invalid target, not an empty destination.
-	result.absent, result.err = localcopy.DirectoryAbsent(root)
-	result.permissionDenied = errors.Is(result.err, os.ErrPermission)
-	if result.absent || result.err != nil {
-		return result
-	}
 	seen := make(map[string]bool)
 	for _, container := range expected {
 		if err := ctx.Err(); err != nil {
