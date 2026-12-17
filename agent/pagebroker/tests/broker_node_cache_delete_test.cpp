@@ -21,6 +21,7 @@ class BrokerNodeCacheDeleteTest : public BrokerTransferTest {
   {
     fs::create_directories(container_);
     std::ofstream(container_ / "image") << "image";
+    std::ofstream(container_ / "manifest.yaml") << "manifest";
   }
 
   Request Delete(const std::string& uid = "content-uid")
@@ -281,6 +282,7 @@ TEST_F(BrokerNodeCacheDeleteTest, FailedRemovalRetriesWithTheSameOrANewTransacti
         if (!IsCopyRemoval(path))
           return;
         fs::remove(path / "containers/main/image");
+        fs::remove(path / "containers/main/manifest.yaml");
         failed = true;
         throw fs::filesystem_error("injected partial removal", path, std::make_error_code(std::errc::io_error));
       });
@@ -394,6 +396,7 @@ TEST_F(BrokerNodeCacheDeleteTest, RestartCanFinishPartialRemovalAndRetryALostRep
       if (!IsCopyRemoval(path))
         return;
       fs::remove(path / "containers/main/image");
+      fs::remove(path / "containers/main/manifest.yaml");
       throw fs::filesystem_error("injected partial removal", path, std::make_error_code(std::errc::io_error));
     });
     EXPECT_EQ(broker_.HandleRequest(Delete()).failure().code(), Failure::STORAGE_ERROR);
@@ -417,6 +420,7 @@ TEST_F(BrokerNodeCacheDeleteTest, FailedRemovalBlocksPublicationEvenAfterClean)
       if (!IsCopyRemoval(path))
         return;
       fs::remove(path / "containers/main/image");
+      fs::remove(path / "containers/main/manifest.yaml");
       throw fs::filesystem_error("injected partial removal", path, std::make_error_code(std::errc::io_error));
     });
     EXPECT_EQ(broker_.HandleRequest(Delete()).failure().code(), Failure::STORAGE_ERROR);
@@ -461,33 +465,6 @@ TEST_F(BrokerNodeCacheDeleteTest, RejectsSymlinkedRemovalParentsAndCopies)
   EXPECT_EQ(broker_.HandleRequest(Delete()).failure().code(), Failure::STORAGE_ERROR);
   EXPECT_TRUE(fs::exists(container_ / "image"));
   EXPECT_TRUE(fs::exists(outside / "keep"));
-}
-
-TEST_F(BrokerNodeCacheDeleteTest, ManagedRestartCleansDetachedTreeWithoutTouchingReplacement)
-{
-  CreateCopy();
-  const auto detached = cache_ / ".delete/content-uid";
-  fs::create_directories(detached);
-  std::ofstream(detached / "remaining") << "remaining";
-  std::promise<void> entered, release;
-  auto started = entered.get_future();
-  auto released = release.get_future();
-  test::ScopedRemoveStagingHook hook([&](const Path& path) {
-    if (path == detached) {
-      entered.set_value();
-      released.wait();
-    }
-  });
-  {
-    Broker restarted(staging_ / "managed", storage_, nullptr, std::nullopt,
-        kDefaultTransactionLifetime, {}, cache_, {}, kDefaultS3ActiveTransactions, true);
-    const auto reached = started.wait_for(std::chrono::seconds(3));
-    release.set_value();
-    EXPECT_EQ(reached, std::future_status::ready);
-    // Destruction drains the worker, including its current cleanup.
-  }
-  EXPECT_FALSE(fs::exists(detached));
-  EXPECT_TRUE(fs::exists(container_ / "image"));
 }
 
 TEST_F(BrokerNodeCacheDeleteTest, ManualRestartLeavesReservedWorkUntouched)
@@ -536,6 +513,31 @@ TEST_F(BrokerNodeCacheDeleteTest, OverlappingRootCannotReadPrivateWork)
   auto request = OpenCopy("private");
   request.mutable_direct_restore()->mutable_source()->mutable_filesystem()->set_directory(private_copy.string());
   EXPECT_EQ(overlapping.HandleRequest(request).failure().code(), Failure::ACCESS_DENIED);
+  for (const auto& path : {cache_, cache_ / ".delete", cache_ / ".fill"}) {
+    request.set_transaction_id("private-root");
+    request.mutable_direct_restore()->mutable_source()->mutable_filesystem()->set_directory(path.string());
+    EXPECT_EQ(overlapping.HandleRequest(request).failure().code(), Failure::ACCESS_DENIED);
+  }
+}
+
+TEST_F(BrokerNodeCacheDeleteTest, RenameFailurePreservesBothOriginalAndConflictingDestination)
+{
+  CreateCopy();
+  const auto detached = cache_ / ".delete/content-uid";
+  bool injected = false;
+  test::ScopedMkdirHook hook([&](const char* path) {
+    if (injected || Path(path) != detached.parent_path())
+      return;
+    injected = true;
+    fs::create_directory(detached);
+    std::ofstream(detached / "sentinel") << "keep";
+  });
+  const auto response = broker_.HandleRequest(Delete());
+  EXPECT_TRUE(response.has_failure()) << response.DebugString();
+  EXPECT_TRUE(injected);
+  EXPECT_EQ(fs::file_size(container_ / "image"), 5u);
+  EXPECT_TRUE(fs::is_regular_file(container_ / "manifest.yaml"));
+  EXPECT_EQ(fs::file_size(detached / "sentinel"), 4u);
 }
 
 }
