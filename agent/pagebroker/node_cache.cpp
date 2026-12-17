@@ -24,6 +24,8 @@ namespace {
 // Holds fills in progress and temporary entries awaiting cleanup.
 constexpr char kNodeCacheFillDirectory[] = ".fill";
 constexpr char kNodeCacheDeleteDirectory[] = ".delete";
+// Retry failed authorized cleanup without rescanning published copies.
+constexpr auto kRecoveryRetryInterval = std::chrono::seconds(1);
 
 bool
 NodeCacheDirectoryExists(const Path& directory)
@@ -290,13 +292,13 @@ NodeCache::StartRecovery()
 void
 NodeCache::Recover(std::stop_token stop)
 {
-  // Retry only paths recorded at startup. Never scan published copies or
+  // Retry startup paths and failed explicit deletions. Never scan published copies or
   // interpret a new selection decision. Shutdown interrupts retry delays.
   std::mutex retry_mutex;
   std::condition_variable_any retry;
   auto wait = [&] {
     std::unique_lock lock(retry_mutex);
-    retry.wait_for(lock, stop, std::chrono::seconds(1), [] { return false; });
+    retry.wait_for(lock, stop, kRecoveryRetryInterval, [] { return false; });
   };
   while (!stop.stop_requested() && recovering_fills_) {
     try {
@@ -357,6 +359,8 @@ NodeCache::RemoveFillDirectories() const
   const Path fill_root = root_ / kNodeCacheFillDirectory;
   if (NodeCacheDirectoryExists(fill_root)) {
     for (const auto& entry : fs::directory_iterator(fill_root)) {
+      if (!IsSafePathComponent(entry.path().filename().string()))
+        throw TransferError(Failure::STORAGE_ERROR, "unsafe node cache fill entry");
       if (NodeCacheDirectoryExists(entry.path()))
         filesystem_storage::RemoveStaging(entry.path());
     }
@@ -372,7 +376,8 @@ NodeCache::HoldReader(const StorageBackend& source) const
   if (source.has_filesystem()) {
     const Path source_path = Path(source.filesystem().directory()).lexically_normal();
     const auto cache_relative = root_.lexically_relative(source_path);
-    if (source_path == artifacts_root || (!cache_relative.empty() && *cache_relative.begin() != ".."))
+    if (source_path == artifacts_root || source_path == root_ / kNodeCacheFillDirectory ||
+        source_path == root_ / kNodeCacheDeleteDirectory || (!cache_relative.empty() && *cache_relative.begin() != ".."))
       throw TransferError(Failure::ACCESS_DENIED, "restore source spans node cache work or multiple copies");
   }
   if (filesystem_storage::IsWithinRoot(source, root_ / kNodeCacheFillDirectory) ||

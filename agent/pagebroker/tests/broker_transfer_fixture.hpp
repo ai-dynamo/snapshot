@@ -101,6 +101,14 @@ class ScopedRemoveStagingHook {
   ~ScopedRemoveStagingHook();
 };
 
+// Intercepts cleanup across daemon and recovery threads. Join those workers
+// before destroying the hook or the objects captured by its callback.
+class ScopedProcessRemoveStagingHook {
+ public:
+  explicit ScopedProcessRemoveStagingHook(std::function<void(const Path&)> hook);
+  ~ScopedProcessRemoveStagingHook();
+};
+
 // Installs the current thread's directory-creation callback for this scope.
 class ScopedMkdirHook {
  public:
