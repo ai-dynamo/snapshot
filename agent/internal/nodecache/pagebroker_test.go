@@ -150,13 +150,13 @@ func TestPageBrokerAdapterBoundRequests(t *testing.T) {
 			resolver := adapterResolver(t, s3)
 			adapter := &PageBroker{Client: client, Resolver: resolver}
 			binding := &api.CheckpointStorageBinding{SnapshotStoreName: "source", StoreID: resolver.Source.List()[0].Status.StoreID}
-			request := FillRequest{TransactionID: "fill-id", ContentUID: "local-uid", Binding: binding, Containers: []string{"main"}, Publications: []api.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "opaque-source-uid/elsewhere"}}, FreeBytes: 71, Lifetime: time.Minute}
+			request := FillRequest{TransactionID: "fill-id", ArtifactUID: "directory-uid", Binding: binding, Containers: []string{"main"}, Publications: []api.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "opaque-source-uid/elsewhere"}}, FreeBytes: 71, Lifetime: time.Minute}
 			size, err := adapter.Stage(t.Context(), request)
 			require.NoError(t, err)
 			assert.EqualValues(t, 27, size)
 			sent := <-requests
 			assert.Equal(t, "fill-id", sent.GetTransactionId())
-			assert.Equal(t, "local-uid", sent.GetFillNodeCache().ContentUid)
+			assert.Equal(t, "directory-uid", sent.GetFillNodeCache().ContentUid)
 			assert.EqualValues(t, 71, sent.GetFillNodeCache().FreeBytes)
 			assert.Positive(t, sent.GetFillNodeCache().LifetimeSeconds)
 			assert.LessOrEqual(t, sent.GetFillNodeCache().LifetimeSeconds, uint32(60))
@@ -174,10 +174,10 @@ func TestPageBrokerAdapterBoundRequests(t *testing.T) {
 			assert.Equal(t, "not-staged", (<-requests).GetTransactionId())
 			require.NoError(t, adapter.Clean(t.Context(), "clean-id"))
 			assert.Equal(t, "clean-id", (<-requests).GetTransactionId())
-			require.NoError(t, adapter.Delete(t.Context(), "delete-id", "local-uid"))
+			require.NoError(t, adapter.Delete(t.Context(), "delete-id", "directory-uid"))
 			sent = <-requests
 			assert.Equal(t, "delete-id", sent.GetTransactionId())
-			assert.Equal(t, "local-uid", sent.GetDeleteNodeCacheCopy().ContentUid)
+			assert.Equal(t, "directory-uid", sent.GetDeleteNodeCacheCopy().ContentUid)
 		})
 	}
 }
@@ -273,7 +273,7 @@ func TestPageBrokerAdapterLegacyMetadataCleanup(t *testing.T) {
 				return &pb.Response{Result: &pb.Response_FillNodeCacheComplete{FillNodeCacheComplete: &pb.FillNodeCacheComplete{SizeBytes: 12}}}, nil
 			})
 			adapter := &PageBroker{Client: client, Resolver: resolver, Namespace: "system"}
-			_, err = adapter.Stage(t.Context(), FillRequest{TransactionID: "fill-id", ContentUID: "local-uid", Containers: []string{"main"}, FreeBytes: 55, Lifetime: time.Minute})
+			_, err = adapter.Stage(t.Context(), FillRequest{TransactionID: "fill-id", ArtifactUID: "local-uid", Containers: []string{"main"}, FreeBytes: 55, Lifetime: time.Minute})
 			if outcome == "valid" {
 				require.NoError(t, err)
 			} else {
@@ -302,7 +302,7 @@ func TestPageBrokerAdapterRefusesMissingLegacyMount(t *testing.T) {
 	resolver := adapterResolver(t, false)
 	resolver.Claims.MountPoints = func() (map[string]bool, error) { return map[string]bool{}, nil }
 	adapter := &PageBroker{Resolver: resolver, Namespace: "system"}
-	_, err := adapter.Stage(t.Context(), FillRequest{ContentUID: "uid", Containers: []string{"main"}, Lifetime: time.Minute})
+	_, err := adapter.Stage(t.Context(), FillRequest{ArtifactUID: "uid", Containers: []string{"main"}, Lifetime: time.Minute})
 	assert.ErrorIs(t, err, errCacheLegacy)
 }
 

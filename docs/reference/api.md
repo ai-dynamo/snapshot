@@ -58,6 +58,7 @@ The operator owns `spec`; the node agent owns `status`. Each list holds up to
 | `status.snapshots` | list | Tracked copies, keyed by `contentUID`. |
 | `status.snapshots[].namespace`, `.name` | string | Display alias of the copy. |
 | `status.snapshots[].contentUID` | string | Content UID of the copy. |
+| `status.snapshots[].artifactUID` | string | Optional UID of the directory of a Ready copy; currently the content UID. |
 | `status.snapshots[].state` | string | `Pending`, `Ready` or `Failed`. |
 | `status.snapshots[].reason` | string | For Failed: `SizeLimit`, `RetriesExhausted` or `Missing`. |
 | `status.snapshots[].message` | string | Last failure; limited to 256 characters. |

@@ -39,8 +39,8 @@ func (b *PageBroker) Commit(ctx context.Context, id string) error {
 func (b *PageBroker) Abort(ctx context.Context, id string) error {
 	return brokerFailure(b.Client.Abort(ctx, id))
 }
-func (b *PageBroker) Delete(ctx context.Context, id, uid string) error {
-	return brokerFailure(b.Client.DeleteNodeCacheCopy(ctx, id, uid))
+func (b *PageBroker) Delete(ctx context.Context, id, artifactUID string) error {
+	return brokerFailure(b.Client.DeleteNodeCacheCopy(ctx, id, artifactUID))
 }
 
 func (b *PageBroker) Stage(ctx context.Context, request FillRequest) (uint64, error) {
@@ -64,7 +64,7 @@ func (b *PageBroker) Stage(ctx context.Context, request FillRequest) (uint64, er
 	if remaining <= 0 {
 		return 0, context.DeadlineExceeded
 	}
-	size, err := b.Client.FillNodeCache(ctx, request.TransactionID, request.ContentUID, sources, request.FreeBytes, remaining)
+	size, err := b.Client.FillNodeCache(ctx, request.TransactionID, request.ArtifactUID, sources, request.FreeBytes, remaining)
 	return size, brokerFailure(err)
 }
 
@@ -85,7 +85,7 @@ func (b *PageBroker) sources(ctx context.Context, request FillRequest) ([]*pageb
 	sources := make([]*pagebroker.NodeCacheSource, 0, len(request.Containers))
 	for i, container := range request.Containers {
 		published := request.Publications[i]
-		if coordination.ValidateBinding(request.Binding.StoreID, request.ContentUID, container) != nil || published.ContainerName != container || published.ArtifactHandle == "" {
+		if coordination.ValidateBinding(request.Binding.StoreID, request.ArtifactUID, container) != nil || published.ContainerName != container || published.ArtifactHandle == "" {
 			return nil, errCacheUnavailable
 		}
 		sources = append(sources, &pagebroker.NodeCacheSource{ContainerName: container, Artifact: snapshotstore.PublishedArtifact(request.Binding.StoreID, published.ArtifactHandle, backend)})
@@ -109,10 +109,10 @@ func (b *PageBroker) legacySources(ctx context.Context, request FillRequest) ([]
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if coordination.ValidateBinding(storeID, request.ContentUID, container) != nil {
+		if coordination.ValidateBinding(storeID, request.ArtifactUID, container) != nil {
 			return nil, errCacheUnavailable
 		}
-		artifact, err := b.legacyPublication(ctx, &pagebroker.ArtifactTarget{StoreId: storeID, Artifact: &pagebroker.ArtifactIdentity{ArtifactUid: request.ContentUID, ContainerName: container}, Storage: backend})
+		artifact, err := b.legacyPublication(ctx, &pagebroker.ArtifactTarget{StoreId: storeID, Artifact: &pagebroker.ArtifactIdentity{ArtifactUid: request.ArtifactUID, ContainerName: container}, Storage: backend})
 		if err != nil {
 			return nil, err
 		}
