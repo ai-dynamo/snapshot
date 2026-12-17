@@ -47,6 +47,12 @@ const (
 	// The claim names the only attempt that may act or report on the Pod.
 	RestoreGroupUIDAnnotation = "nvidia.com/restore-group-uid"
 
+	// RestoreBindingAnnotation binds a standalone restore Pod to one snapshot content.
+	// Only the agent writes it as <Pod UID>/<PodSnapshotContent UID>, in the fenced
+	// patch that adds restore protection. The agent ignores a binding for another
+	// Pod UID and fails the restore if the value is malformed.
+	RestoreBindingAnnotation = "nvidia.com/restore-binding"
+
 	// SkipCompatCheckAnnotation disables compatibility checks for one restore.
 	SkipCompatCheckAnnotation = "nvidia.com/snapshot-skip-compat-check"
 
@@ -147,6 +153,10 @@ const (
 	// destination container's PID namespace, in RestoreCompleteFile.
 	RestoreCompletePIDKey = "pid"
 
+	// RestoreCompleteContentUIDKey names the PodSnapshotContent of a standalone
+	// restore in RestoreCompleteFile.
+	RestoreCompleteContentUIDKey = "contentUID"
+
 	// RestoreCompleteAttemptKey names, in RestoreCompleteFile, the UID of the
 	// PodGroupRestore that released a group target. A standalone restore omits it.
 	RestoreCompleteAttemptKey = "attempt"
@@ -211,6 +221,10 @@ type RestoreComplete struct {
 	// PID namespace.
 	PID int
 
+	// ContentUID identifies the PodSnapshotContent of a standalone restore.
+	// Group restores and older agents omit it.
+	ContentUID types.UID
+
 	// Attempt is the UID of the PodGroupRestore that released a group target, and
 	// empty for a standalone restore.
 	Attempt types.UID
@@ -220,11 +234,13 @@ type RestoreComplete struct {
 	ContainerID string
 }
 
-// FormatRestoreComplete renders the content of RestoreCompleteFile. The
-// attempt key is written only for a group target, so a standalone restore's
-// file is unchanged.
+// FormatRestoreComplete renders the content of RestoreCompleteFile. Standalone
+// restores set ContentUID, and group restores set Attempt and ContainerID.
 func FormatRestoreComplete(rc RestoreComplete) []byte {
 	content := RestoreCompletePIDKey + "=" + strconv.Itoa(rc.PID) + "\n"
+	if rc.ContentUID != "" {
+		content += RestoreCompleteContentUIDKey + "=" + string(rc.ContentUID) + "\n"
+	}
 	if rc.Attempt != "" {
 		content += RestoreCompleteAttemptKey + "=" + string(rc.Attempt) + "\n"
 		if rc.ContainerID != "" {
@@ -257,6 +273,14 @@ func ParseRestoreComplete(data []byte) (RestoreComplete, error) {
 				return RestoreComplete{}, fmt.Errorf("invalid %s %s %q", RestoreCompleteFile, key, value)
 			}
 			rc.PID = pid
+		case RestoreCompleteContentUIDKey:
+			if rc.ContentUID != "" {
+				return RestoreComplete{}, fmt.Errorf("duplicate %s key %q", RestoreCompleteFile, key)
+			}
+			if value == "" {
+				return RestoreComplete{}, fmt.Errorf("invalid %s %s %q", RestoreCompleteFile, key, value)
+			}
+			rc.ContentUID = types.UID(value)
 		case RestoreCompleteAttemptKey:
 			if rc.Attempt != "" {
 				return RestoreComplete{}, fmt.Errorf("duplicate %s key %q", RestoreCompleteFile, key)

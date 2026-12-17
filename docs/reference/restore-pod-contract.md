@@ -209,6 +209,24 @@ and its proxy exits with code 112. With `restartPolicy: Always` or `OnFailure`,
 as in a Deployment, the container then ends in `CrashLoopBackOff` once the
 restored workload exits. Delete the Pod to restore again.
 
+A standalone restore Pod restores one PodSnapshotContent. Before the restore
+starts, the agent sets `nvidia.com/restore-binding` to
+`<Pod UID>/<PodSnapshotContent UID>`. Don't set, change or remove it. The agent
+ignores a value written for another Pod and fails the restore if the value is
+malformed.
+
+During preflight, the agent compares the ready snapshot's content UID with the
+Pod's binding before checking compatibility. A mismatch reports `RestoreFailed`
+and leaves the running workload alone. After the restore finishes, editing
+`nvidia.com/restore-from` leaves the recorded `nvidia.com/Restored` condition
+in place. Create a new Pod to restore a different snapshot.
+
+The agent also writes the content UID as `contentUID` in each destination's
+`restore-complete` and checks it during recovery. A restore in progress without
+a binding gets only this per-destination check. That happens when an earlier
+agent had already started the restore, or when the binding was removed. The
+agent accepts a legacy PID-only marker without a content UID check.
+
 ## Cold start
 
 The agent can ask the proxy to give up on the restore and run the container's

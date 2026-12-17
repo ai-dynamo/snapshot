@@ -143,7 +143,12 @@ func TestRunRestoreDoesNotRepeatACompletedRestore(t *testing.T) {
 		Status: corev1.ConditionFalse,
 		Reason: podcontract.RestoreReasonInProgress,
 	})
-	h.w.controlSentinelExistsFn = func(_ int, name string) (bool, error) { return name == podcontract.RestoreCompleteFile, nil }
+	h.w.readControlSentinelFn = func(_ int, name string) ([]byte, error) {
+		if name == podcontract.RestoreCompleteFile {
+			return podcontract.FormatRestoreComplete(podcontract.RestoreComplete{PID: 1, ContentUID: "content-uid"}), nil
+		}
+		return nil, nil
+	}
 	h.leaveAttempts(t, h.interrupted("ctr-abc"))
 
 	require.NoError(t, run())

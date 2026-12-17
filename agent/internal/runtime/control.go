@@ -327,35 +327,19 @@ func readSentinelInDir(dir *os.File, name string) ([]byte, error) {
 	return data, nil
 }
 
-// ControlSentinelExists reports whether a sentinel exists in the workload
-// container's snapshot-control volume. It returns an error when the container's
-// control mount cannot be inspected, so callers do not mistake an inaccessible
-// volume for a missing sentinel. Only a regular file counts; anything else
-// under the name is an error.
-func ControlSentinelExists(hostPID int, name string) (bool, error) {
-	return controlSentinelExists(HostProcPath, hostPID, name)
+// ReadControlSentinel reads the marker through the container's control mount.
+// A missing marker returns nil, while an inaccessible mount returns an error.
+func ReadControlSentinel(hostPID int, name string) ([]byte, error) {
+	return readControlSentinel(HostProcPath, hostPID, name)
 }
 
-func controlSentinelExists(procRoot string, hostPID int, name string) (bool, error) {
-	if name == "" || name != filepath.Base(name) || name == ".." {
-		return false, fmt.Errorf("invalid control sentinel name %q", name)
-	}
+func readControlSentinel(procRoot string, hostPID int, name string) ([]byte, error) {
 	dir, err := openContainerControlDir(procRoot, hostPID)
 	if err != nil {
-		return false, fmt.Errorf("control sentinel %q: %w", name, err)
+		return nil, fmt.Errorf("control sentinel %q: %w", name, err)
 	}
 	defer dir.Close()
-	var st unix.Stat_t
-	if err := unix.Fstatat(int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return false, nil
-		}
-		return false, fmt.Errorf("stat control sentinel %s in %s: %w", name, dir.Name(), err)
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return false, fmt.Errorf("control sentinel %s in %s is not a regular file", name, dir.Name())
-	}
-	return true, nil
+	return readSentinelInDir(dir, name)
 }
 
 // RemoveControlSentinel removes a sentinel from the snapshot-control mount at

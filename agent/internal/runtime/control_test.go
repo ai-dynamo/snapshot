@@ -241,26 +241,26 @@ func TestWriteRefreshEnvironmentWithoutProcess(t *testing.T) {
 	}
 }
 
-func TestControlSentinelExists(t *testing.T) {
+func TestReadControlSentinel(t *testing.T) {
 	procRoot, pid, controlDir := fakeContainer(t)
-	check := func(wantExists, wantErr bool) {
+	check := func(want string, wantPresent, wantErr bool) {
 		t.Helper()
-		exists, err := controlSentinelExists(procRoot, pid, "restore-complete")
+		data, err := readControlSentinel(procRoot, pid, "restore-complete")
 		if (err != nil) != wantErr {
 			t.Fatalf("err = %v, want error %v", err, wantErr)
 		}
-		if exists != wantExists {
-			t.Fatalf("exists = %v, want %v", exists, wantExists)
+		if (data != nil) != wantPresent || string(data) != want {
+			t.Fatalf("marker = %q, present %t, want %q, present %t", data, data != nil, want, wantPresent)
 		}
 	}
 
-	check(false, false) // nothing there
+	check("", false, false) // nothing there
 
 	path := filepath.Join(controlDir, "restore-complete")
 	if err := os.Symlink(filepath.Join(t.TempDir(), "anything"), path); err != nil {
 		t.Fatal(err)
 	}
-	check(false, true) // not a regular file
+	check("", false, true) // not a regular file
 
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
@@ -268,15 +268,21 @@ func TestControlSentinelExists(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	check(true, false)
+	check("", true, false)
+
+	const contents = "pid=1\n"
+	if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	check(contents, true, false)
 }
 
-func TestControlSentinelExistsWithoutControlDir(t *testing.T) {
+func TestReadControlSentinelWithoutControlDir(t *testing.T) {
 	procRoot, pid, controlDir := fakeContainer(t)
 	if err := os.Remove(controlDir); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := controlSentinelExists(procRoot, pid, "restore-complete"); err == nil {
+	if _, err := readControlSentinel(procRoot, pid, "restore-complete"); err == nil {
 		t.Fatal("expected an error for a missing control mount")
 	}
 }

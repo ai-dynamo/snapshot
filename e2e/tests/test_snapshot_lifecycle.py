@@ -284,7 +284,9 @@ def test_successful_restore_recovers_cpu_gpu_and_fs_from_snapshot(
     run: snap.TestRun,
 ) -> None:
     try:
-        _, source_node, checkpoint_observations = create_valid_checkpoint(config, run, gpu=True)
+        content_uid, source_node, checkpoint_observations = create_valid_checkpoint(
+            config, run, gpu=True
+        )
 
         k8s.delete_pod(config.namespace, run.source_pod)
         snap.wait_for_pod_deleted(config.namespace, run.source_pod)
@@ -301,7 +303,8 @@ def test_successful_restore_recovers_cpu_gpu_and_fs_from_snapshot(
             config.namespace, run.restore_pod, "True", "RestoreSucceeded"
         )
         assert snapshot_annotations(restored_pod) == {
-            "nvidia.com/restore-from": run.snapshot_name
+            "nvidia.com/restore-from": run.snapshot_name,
+            "nvidia.com/restore-binding": f"{restored_pod.metadata.uid}/{content_uid}",
         }
         snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=300)
 
@@ -582,7 +585,8 @@ def test_one_cpu_snapshot_restores_into_two_containers(
             run.source_pod,
             source.metadata.uid,
         )
-        snap.wait_for_snapshot_ready(config.namespace, run.snapshot_name)
+        _, content = snap.wait_for_snapshot_ready(config.namespace, run.snapshot_name)
+        content_uid = content["metadata"]["uid"]
 
         k8s.delete_pod(config.namespace, run.source_pod)
         snap.wait_for_pod_deleted(config.namespace, run.source_pod)
@@ -598,6 +602,7 @@ def test_one_cpu_snapshot_restores_into_two_containers(
         )
         assert snapshot_annotations(restored_pod) == {
             "nvidia.com/restore-from": run.snapshot_name,
+            "nvidia.com/restore-binding": f"{restored_pod.metadata.uid}/{content_uid}",
             "nvidia.com/restore-container-map": "main=engine-0,main=engine-1",
         }
         snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=300)
@@ -1773,7 +1778,7 @@ def create_valid_checkpoint(
     gpu: bool,
     memory_limit: str | None = None,
     handle_sigterm: bool = False,
-) -> tuple[object, str, int]:
+) -> tuple[str, str, int]:
     source, source_node = create_ready_source(
         config, run, gpu=gpu, memory_limit=memory_limit, handle_sigterm=handle_sigterm
     )
@@ -1789,7 +1794,7 @@ def create_valid_checkpoint(
     )
     pod_snapshot, content = snap.wait_for_snapshot_ready(config.namespace, run.snapshot_name)
     assert_podsnapshot_ready(pod_snapshot, content, source, source_node)
-    return source, source_node, checkpoint_observations
+    return content["metadata"]["uid"], source_node, checkpoint_observations
 
 
 def create_ready_source(

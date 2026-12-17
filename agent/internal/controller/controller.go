@@ -73,7 +73,7 @@ type NodeController struct {
 	restoreFn                 func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error)
 	writeControlSentinelFn    func(int, string, []byte) error
 	writePodControlSentinelFn func(string, string, string, []byte) error
-	controlSentinelExistsFn   func(int, string) (bool, error)
+	readControlSentinelFn     func(int, string) ([]byte, error)
 	sendSignalFn              func(logr.Logger, int, syscall.Signal, string) error
 	// hostProcPath is where the agent reads the node's processes; tests point it elsewhere.
 	hostProcPath string
@@ -129,9 +129,9 @@ type NodeController struct {
 	// begins before kubelet publishes the container in the Pod status.
 	startedRestoreContainers sync.Map
 
-	// finishedRestoreDestinations holds, per restoreContainerKey, the result of
-	// a destination whose restore ended in an earlier pass, so a pass that
-	// waits on a sibling neither restores nor notifies it again.
+	// finishedRestoreDestinations holds, per restoreContainerKey, the result
+	// and content UID of a destination whose restore ended in an earlier pass,
+	// so a pass for the same content neither restores nor notifies it again.
 	finishedRestoreDestinations sync.Map
 
 	// runningAttempts holds, per container ID, the context.CancelCauseFunc of
@@ -207,6 +207,8 @@ type restoreTarget struct {
 type restorePlan struct {
 	artifact *restoreArtifact
 	mappings []podcontract.ContainerMapping
+	// expectedBinding is empty for an unbound restore already in progress.
+	expectedBinding string
 	// Read once in preflight, so both gates reach the same answer.
 	skipCompatCheck bool
 	// postRestore runs the checkpoint's lifecycle.postRestore action, every
@@ -230,6 +232,11 @@ type restoreResult struct {
 	state       restoreResultState
 	// reason explains a failed or incompatible outcome.
 	reason string
+}
+
+type finishedRestoreDestination struct {
+	contentUID string
+	result     restoreResult
 }
 
 type restorePendingError struct {
@@ -360,7 +367,7 @@ func newDefaultController(
 		restoreFn:                 executor.Restore,
 		writeControlSentinelFn:    snapshotruntime.WriteControlSentinel,
 		writePodControlSentinelFn: snapshotruntime.WritePodControlSentinel,
-		controlSentinelExistsFn:   snapshotruntime.ControlSentinelExists,
+		readControlSentinelFn:     snapshotruntime.ReadControlSentinel,
 		sendSignalFn:              snapshotruntime.SendSignalToPID,
 		hostProcPath:              snapshotruntime.HostProcPath,
 		reviveGPUProcessesFn:      cuda.ReviveProcessTree,
@@ -809,8 +816,8 @@ func (w *NodeController) reconcileRestorePod(ctx context.Context, pod *corev1.Po
 	}
 	w.restoresWithoutStore.Delete(string(pod.UID))
 
-	// Protect the Pod version used for preflight before publishing progress.
-	protected, err := w.addRestoreFinalizer(ctx, pod)
+	// Protect and bind the Pod version used for preflight before publishing progress.
+	protected, err := w.addRestoreFinalizer(ctx, pod, plan.expectedBinding)
 	switch {
 	case apierrors.IsNotFound(err):
 		return false
@@ -824,10 +831,27 @@ func (w *NodeController) reconcileRestorePod(ctx context.Context, pod *corev1.Po
 
 	// Admission can change the request or remove protection in the write itself.
 	if !restoreRequestOf(pod).matches(protected) ||
-		!checkRestoreProtection(ctx, protected, "finalizer patch") {
+		!checkRestoreProtection(ctx, protected, "finalizer patch", plan.expectedBinding) {
 		return true
 	}
 	return w.restorePodContainers(ctx, protected, plan, podKey)
+}
+
+// restoreBindingOf reads the binding for this Pod, ignoring a well-formed
+// value copied from a different Pod.
+func restoreBindingOf(pod *corev1.Pod) (contentUID string, bound bool, err error) {
+	value, found := pod.Annotations[podcontract.RestoreBindingAnnotation]
+	if !found {
+		return "", false, nil
+	}
+	podUID, contentUID, ok := strings.Cut(value, "/")
+	if !ok || podUID == "" || contentUID == "" {
+		return "", false, fmt.Errorf("invalid %s %q: want <Pod UID>/<PodSnapshotContent UID>", podcontract.RestoreBindingAnnotation, value)
+	}
+	if podUID != string(pod.UID) {
+		return "", false, nil
+	}
+	return contentUID, true, nil
 }
 
 // preflightRestore validates the restore Pod, its referenced PodSnapshot and
@@ -854,6 +878,22 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 	if err := validatePodSnapshotContentForRestore(content); err != nil {
 		return nil, err
 	}
+
+	// Reject a changed request before compatibility can record a refusal that
+	// the skip annotation can reopen on a Pod that already ran a restore.
+	boundUID, bound, err := restoreBindingOf(pod)
+	if err != nil {
+		return nil, fmt.Errorf("%w. Create a new Pod to restore PodSnapshot %s", err, snapshot.Name)
+	}
+	contentUID := string(content.UID)
+	if bound && boundUID != contentUID {
+		return nil, fmt.Errorf("the Pod is bound to PodSnapshotContent UID %s. Create a new Pod to restore PodSnapshot %s", boundUID, snapshot.Name)
+	}
+	expectedBinding := ""
+	if bound || !restoreInProgress(pod) {
+		expectedBinding = string(pod.UID) + "/" + contentUID
+	}
+
 	target, mappings, err := validateRestoreTarget(pod, snapshot, content)
 	if err != nil {
 		return nil, err
@@ -881,6 +921,7 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 	return &restorePlan{
 		artifact:          artifact,
 		mappings:          mappings,
+		expectedBinding:   expectedBinding,
 		skipCompatCheck:   skipCompatCheck,
 		postRestore:       postRestore,
 		postRestorePeriod: postRestorePeriod,
@@ -1066,7 +1107,7 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 
 	// Dispatch only while the original request still has restore protection.
 	if !restoreRequestOf(pod).matches(written) ||
-		!checkRestoreProtection(ctx, written, "progress write") {
+		!checkRestoreProtection(ctx, written, "progress write", plan.expectedBinding) {
 		return true
 	}
 	pod = written
@@ -1251,7 +1292,7 @@ func (t restoreTally) progressMessage(snapshotName string) string {
 
 // restoreDestination resolves and restores one destination independently of
 // its siblings, returning only its worker-local outcome to the coordinator.
-// A destination that ended in an earlier pass reports the same outcome.
+// A destination that ended in an earlier pass for this content reports the same outcome.
 func (w *NodeController) restoreDestination(
 	ctx context.Context,
 	pod *corev1.Pod,
@@ -1260,12 +1301,16 @@ func (w *NodeController) restoreDestination(
 	restoreStarted bool,
 ) restoreResult {
 	key := restoreContainerKey(pod.UID, destination)
-	if finished, ok := w.finishedRestoreDestinations.Load(key); ok {
-		return finished.(restoreResult)
+	contentUID := plan.artifact.ContentUID
+	if cached, ok := w.finishedRestoreDestinations.Load(key); ok {
+		finished := cached.(finishedRestoreDestination)
+		if finished.contentUID == contentUID {
+			return finished.result
+		}
 	}
 	result := w.restoreDestinationOnce(ctx, pod, plan, destination, podKey, restoreStarted)
 	if result.state != restoreResultPending {
-		w.finishedRestoreDestinations.Store(key, result)
+		w.finishedRestoreDestinations.Store(key, finishedRestoreDestination{contentUID: contentUID, result: result})
 	}
 	return result
 }
@@ -1477,12 +1522,24 @@ func (op *restoreOperation) recoverCompletedRestore(ctx context.Context) (bool, 
 	if err != nil {
 		return false, fmt.Errorf("resolve restore container before checking completion sentinel: %w", err)
 	}
-	exists, err := op.controller.controlSentinelExistsFn(hostPID, podcontract.RestoreCompleteFile)
+	data, err := op.controller.readControlSentinelFn(hostPID, podcontract.RestoreCompleteFile)
 	if err != nil {
-		return false, fmt.Errorf("check restore completion sentinel: %w", err)
+		return false, fmt.Errorf("read restore completion sentinel: %w", err)
 	}
-	if !exists {
+	if data == nil {
 		return false, nil
+	}
+	completion, err := podcontract.ParseRestoreComplete(data)
+	if err != nil {
+		return false, fmt.Errorf("parse restore completion sentinel: %w", err)
+	}
+	if completion.Attempt != "" {
+		return false, fmt.Errorf("the Pod already completed PodGroupRestore UID %s. Create a new Pod to restore PodSnapshot %s", completion.Attempt, op.artifact.SnapshotName)
+	}
+	// Before contentUID was recorded, a PID-only marker could not prove which
+	// content was restored. Keep accepting it until legacy markers are gone.
+	if completion.ContentUID != "" && string(completion.ContentUID) != op.artifact.ContentUID {
+		return false, fmt.Errorf("the Pod already restored PodSnapshotContent UID %s. Create a new Pod to restore PodSnapshot %s", completion.ContentUID, op.artifact.SnapshotName)
 	}
 	return true, nil
 }
@@ -1556,7 +1613,9 @@ func (op *restoreOperation) completeRestore(ctx context.Context, restored execut
 	placeholderHostPID := restored.PlaceholderHostPID
 	// Any PID inside the container mount namespace reaches the control
 	// volume through /host/proc/<pid>/root.
-	contents := podcontract.FormatRestoreComplete(podcontract.RestoreComplete{PID: restored.RestoredPID})
+	contents := podcontract.FormatRestoreComplete(podcontract.RestoreComplete{
+		PID: restored.RestoredPID, ContentUID: ktypes.UID(op.artifact.ContentUID),
+	})
 	if err := w.writeControlSentinelFn(placeholderHostPID, podcontract.RestoreCompleteFile, contents); err != nil {
 		op.log.Error(err, "Failed to write restore-complete sentinel")
 		op.markRestoreFailed(ctx, placeholderHostPID)
@@ -1665,25 +1724,40 @@ func isLostRestoreFence(err error) bool {
 	return false
 }
 
-// checkRestoreProtection verifies that the API kept the finalizer before the restore starts.
-func checkRestoreProtection(ctx context.Context, pod *corev1.Pod, write string) bool {
-	if hasFinalizer(pod, restorePodFinalizer) {
+// checkRestoreProtection verifies the finalizer and binding in the API response.
+// Admission can change either, even when writing the progress condition.
+func checkRestoreProtection(ctx context.Context, pod *corev1.Pod, write, expectedBinding string) bool {
+	var problem, hint string
+	switch {
+	case !hasFinalizer(pod, restorePodFinalizer):
+		problem = "restore protection finalizer missing from write response"
+		hint = "an admission policy may have removed the finalizer"
+	case expectedBinding != "" && pod.Annotations[podcontract.RestoreBindingAnnotation] != expectedBinding:
+		problem = "restore binding missing or changed in write response"
+		hint = "an admission policy may have changed the binding"
+	default:
 		return true
 	}
-
-	logr.FromContextOrDiscard(ctx).Error(errors.New("restore protection finalizer missing from write response"),
+	logr.FromContextOrDiscard(ctx).Error(errors.New(problem),
 		"Cannot start restore on an unprotected Pod", "pod", client.ObjectKeyFromObject(pod).String(),
-		"write", write, "finalizer", restorePodFinalizer, "hint", "an admission policy may have removed the finalizer")
+		"write", write, "hint", hint)
 	return false
 }
 
 // addRestoreFinalizer returns the protected Pod without mutating the observed one.
-func (w *NodeController) addRestoreFinalizer(ctx context.Context, pod *corev1.Pod) (*corev1.Pod, error) {
-	if hasFinalizer(pod, restorePodFinalizer) {
+// A binding that needs to be recorded goes in the same fenced patch.
+func (w *NodeController) addRestoreFinalizer(ctx context.Context, pod *corev1.Pod, expectedBinding string) (*corev1.Pod, error) {
+	binding := expectedBinding
+	if pod.Annotations[podcontract.RestoreBindingAnnotation] == expectedBinding {
+		binding = ""
+	}
+	finalizers := pod.Finalizers
+	if !hasFinalizer(pod, restorePodFinalizer) {
+		finalizers = append(append([]string{}, finalizers...), restorePodFinalizer)
+	} else if binding == "" {
 		return pod, nil
 	}
-	finalizers := append(append([]string{}, pod.Finalizers...), restorePodFinalizer)
-	written, err := w.patchRestoreFinalizers(ctx, pod, finalizers)
+	written, err := w.patchRestoreFinalizers(ctx, pod, finalizers, binding)
 	if err != nil {
 		return nil, fmt.Errorf("add restore protection finalizer: %w", err)
 	}
@@ -1700,7 +1774,7 @@ func (w *NodeController) removeRestoreFinalizer(ctx context.Context, pod *corev1
 			finalizers = append(finalizers, finalizer)
 		}
 	}
-	if _, err := w.patchRestoreFinalizers(ctx, pod, finalizers); err != nil {
+	if _, err := w.patchRestoreFinalizers(ctx, pod, finalizers, ""); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
@@ -1710,11 +1784,13 @@ func (w *NodeController) removeRestoreFinalizer(ctx context.Context, pod *corev1
 	return nil
 }
 
-// patchRestoreFinalizers fences the full list on the observed Pod version.
-func (w *NodeController) patchRestoreFinalizers(ctx context.Context, pod *corev1.Pod, finalizers []string) (*corev1.Pod, error) {
-	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
-		"uid": pod.UID, "resourceVersion": pod.ResourceVersion, "finalizers": finalizers,
-	}})
+// patchRestoreFinalizers fences the full list and any new binding on the observed Pod version.
+func (w *NodeController) patchRestoreFinalizers(ctx context.Context, pod *corev1.Pod, finalizers []string, binding string) (*corev1.Pod, error) {
+	metadata := map[string]any{"uid": pod.UID, "resourceVersion": pod.ResourceVersion, "finalizers": finalizers}
+	if binding != "" {
+		metadata["annotations"] = map[string]string{podcontract.RestoreBindingAnnotation: binding}
+	}
+	patch, err := json.Marshal(map[string]any{"metadata": metadata})
 	if err != nil {
 		return nil, err
 	}

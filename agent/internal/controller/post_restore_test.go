@@ -215,7 +215,7 @@ func recoveringPod(h *postRestoreHarness) {
 		Status: corev1.ConditionFalse,
 		Reason: podcontract.RestoreReasonInProgress,
 	})
-	h.w.controlSentinelExistsFn = func(int, string) (bool, error) { return true, nil }
+	h.w.readControlSentinelFn = func(int, string) ([]byte, error) { return []byte("pid=77\ncontentUID=content-uid\n"), nil }
 }
 
 func TestPostRestoreAction(t *testing.T) {
