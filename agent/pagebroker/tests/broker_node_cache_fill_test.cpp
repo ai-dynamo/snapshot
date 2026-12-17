@@ -365,9 +365,6 @@ TEST_F(BrokerNodeCacheFillTest, RequiresANodeCacheRoot)
 
   EXPECT_EQ(without_cache.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
 }
-}  // namespace snapshot::pagebroker
-
-namespace snapshot::pagebroker {
 TEST_F(BrokerNodeCacheFillTest, RejectsSourceGrowthAfterInventory)
 {
   ExpectChangedSourceFails(std::string(8192, 'x'));
@@ -411,9 +408,6 @@ TEST_F(BrokerNodeCacheFillTest, DiskSpaceQueryFailureIsAStorageError)
   EXPECT_FALSE(fs::exists(published_));
   EXPECT_FALSE(fs::exists(fills_));
 }
-}
-
-namespace snapshot::pagebroker {
 TEST_F(BrokerNodeCacheFillTest, RefusesAnExistingFillDirectoryWithoutRemovingIt)
 {
   auto request = Fill({{"main", Publish("main")}});
