@@ -108,7 +108,7 @@ func destinationsOf(mappings []ContainerMapping) []string {
 }
 
 // validateRestoreDestinations checks the minimum protocol on the Pod's side:
-// the control volume, and the control mount and environment of each
+// the control volume, and the control mount, environment and probes of each
 // destination container.
 func validateRestoreDestinations(spec *corev1.PodSpec, destinations []string) error {
 	if err := validateControlVolume(spec); err != nil {
@@ -123,6 +123,9 @@ func validateRestoreDestinations(spec *corev1.PodSpec, destinations []string) er
 			return err
 		}
 		if err := validateControlEnvironment(container); err != nil {
+			return err
+		}
+		if err := validateNoLegacyRestoreProbe(container); err != nil {
 			return err
 		}
 	}
