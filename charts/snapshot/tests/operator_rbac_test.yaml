@@ -132,3 +132,27 @@ tests:
             resources: ["namespaces"]
             resourceNames: ["kube-system"]
             verbs: ["get"]
+
+  - it: lets the operator resolve shared snapshots
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["sharedsnapshots"]
+            verbs: ["get", "list", "watch", "update", "patch"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["sharedsnapshots/status"]
+            verbs: ["get", "update", "patch"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["sharedsnapshots/finalizers"]
+            verbs: ["update"]

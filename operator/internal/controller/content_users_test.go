@@ -196,18 +196,70 @@ func TestSnapshotReconciler_KeepsContentThatAPodSnapshotNamesWithoutAnEntry(t *t
 	assertReleased(t, r, user)
 }
 
-func TestSnapshotReconciler_KeepsContentThatASharedSnapshotUses(t *testing.T) {
-	owner, content := boundOwner()
-	content.Status.BoundPodSnapshots = []snapshotv1alpha1.BoundPodSnapshot{boundEntry(owner)}
-	content.Status.SharedSnapshots = []snapshotv1alpha1.BoundSharedSnapshot{{Name: "shared", UID: "shared-uid"}}
-	r := makeSnapshotReconciler(snapshotReconcilerScheme(), deleting(owner), content)
+// A SharedSnapshot keeps its content while it is not being deleted. It counts
+// when the content lists it, and when its status names the content before the
+// content lists it. An entry of an object that is gone does not count.
+func TestSnapshotReconciler_ASharedSnapshotKeepsContentWhileItIsLive(t *testing.T) {
+	sharedSnapshot := func(uid string, mutate func(*snapshotv1alpha1.SharedSnapshot)) *snapshotv1alpha1.SharedSnapshot {
+		shared := &snapshotv1alpha1.SharedSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "shared", UID: types.UID(uid), Finalizers: []string{sharedSnapshotFinalizer}},
+		}
+		if mutate != nil {
+			mutate(shared)
+		}
+		return shared
+	}
+	cases := map[string]struct {
+		shared *snapshotv1alpha1.SharedSnapshot
+		listed bool
+		kept   bool
+	}{
+		"the content lists it": {shared: sharedSnapshot("shared-uid", nil), listed: true, kept: true},
+		"its status names the content, which does not list it yet": {
+			shared: sharedSnapshot("shared-uid", func(shared *snapshotv1alpha1.SharedSnapshot) {
+				shared.Status.ContentName = sharedContentName
+			}),
+			kept: true,
+		},
+		"its status names other content": {
+			shared: sharedSnapshot("shared-uid", func(shared *snapshotv1alpha1.SharedSnapshot) {
+				shared.Status.ContentName = "podsnapshotcontent-other"
+			}),
+		},
+		"the content lists it and the object is gone":      {listed: true},
+		"the content lists an object that has another UID": {shared: sharedSnapshot("new-uid", nil), listed: true},
+		"the content lists it and the object is being deleted": {
+			shared: sharedSnapshot("shared-uid", func(shared *snapshotv1alpha1.SharedSnapshot) {
+				shared.DeletionTimestamp = ptr.To(metav1.Now())
+			}),
+			listed: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			owner, content := boundOwner()
+			content.Status.BoundPodSnapshots = []snapshotv1alpha1.BoundPodSnapshot{boundEntry(owner)}
+			if tc.listed {
+				content.Status.SharedSnapshots = []snapshotv1alpha1.BoundSharedSnapshot{{Name: "shared", UID: "shared-uid"}}
+			}
+			objects := []client.Object{deleting(owner), content}
+			if tc.shared != nil {
+				objects = append(objects, tc.shared)
+			}
+			r := makeSnapshotReconciler(snapshotReconcilerScheme(), objects...)
 
-	reconcileDelete(t, r, owner)
+			reconcileDelete(t, r, owner)
 
-	assertReleased(t, r, owner)
-	kept := storedContent(t, r)
-	require.NotNil(t, kept)
-	assert.Empty(t, kept.Status.BoundPodSnapshots)
+			assertReleased(t, r, owner)
+			kept := storedContent(t, r)
+			if !tc.kept {
+				assert.Nil(t, kept, "the content goes with its last user")
+				return
+			}
+			require.NotNil(t, kept)
+			assert.Empty(t, kept.Status.BoundPodSnapshots)
+		})
+	}
 }
 
 // A user that is added between the check and the delete changes the content,
