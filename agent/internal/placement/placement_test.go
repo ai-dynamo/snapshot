@@ -310,6 +310,22 @@ func TestDistinctSourceGPUAssignmentsMustRemainInjective(t *testing.T) {
 	}
 }
 
+func TestSharedGPUHasOneSourceNode(t *testing.T) {
+	r := exampleRequest()
+	worker, target := r.Sources[0], r.Targets[0]
+	worker.ID, target.ID = "worker-a", "worker-a"
+	// Both workers look local in isolation, but the same physical GPU
+	// cannot have two different host nodes at checkpoint.
+	worker.GPUHostNode = observedNode(1)
+	worker.AffinityNode = observedNode(1)
+	worker.MemoryPolicyNode = observedNode(1)
+	r.Sources = append(r.Sources, worker)
+	r.Targets = append(r.Targets, target)
+	if got := Resolve(r); got.Status != Unsupported || got.Candidates != nil {
+		t.Fatalf("conflicting source nodes accepted: %+v", got)
+	}
+}
+
 // A worker's claimed GPU assignment must agree with the independently
 // supplied CUDA device-map relation. A consistent one-to-one worker map alone
 // is insufficient, as the red/green regression demonstrates.

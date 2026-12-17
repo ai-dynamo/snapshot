@@ -238,6 +238,7 @@ func Resolve(req Request) Result {
 	sources := slices.Clone(req.Sources)
 	sort.Slice(sources, func(i, j int) bool { return sources[i].ID < sources[j].ID })
 	plan := make([]Candidate, 0, len(sources))
+	sourceNodes := make(map[string]int)
 	for i, src := range sources {
 		if src.ID == "" || src.GPU == "" || (i > 0 && sources[i-1].ID == src.ID) {
 			return refuse(Unsupported, "missing or duplicate source worker identity %q", src.ID)
@@ -259,6 +260,11 @@ func Resolve(req Request) Result {
 		if src.MemoryPolicy != "bind" || *src.AffinityNode != *src.GPUHostNode || *src.MemoryPolicyNode != *src.GPUHostNode {
 			return refuse(Unsupported, "worker %q source placement is outside strict GPU-local bind scope", src.ID)
 		}
+
+		if node, seen := sourceNodes[src.GPU]; seen && node != *src.GPUHostNode {
+			return refuse(Unsupported, "source GPU %q has conflicting host nodes %d and %d", src.GPU, node, *src.GPUHostNode)
+		}
+		sourceNodes[src.GPU] = *src.GPUHostNode
 
 		dst, ok := targets[src.ID]
 		if !ok || dst.GPU == "" || dst.SourceGPU == "" {
