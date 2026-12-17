@@ -212,6 +212,24 @@ func memoryOf(container string) *corev1.EnvVarSource {
 	}}
 }
 
+func requestOf(container string) *corev1.EnvVarSource {
+	return &corev1.EnvVarSource{ResourceFieldRef: &corev1.ResourceFieldSelector{
+		ContainerName: container, Resource: "requests.memory", Divisor: resource.MustParse("1Mi"),
+	}}
+}
+
+// setPodLimit makes the third variable read a sidecar limit that the sidecar
+// leaves to the pod-level limit.
+func setPodLimit(limit string) func(*corev1.PodSpec, *Target) {
+	return func(spec *corev1.PodSpec, target *Target) {
+		setSelected(memoryOf("sidecar"))(spec, target)
+		delete(spec.Containers[1].Resources.Limits, corev1.ResourceMemory)
+		spec.Resources = &corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse(limit)},
+		}
+	}
+}
+
 func env(name, value string) corev1.EnvVar { return corev1.EnvVar{Name: name, Value: value} }
 
 var (
@@ -364,6 +382,11 @@ func TestRestoreKeyChangesWithWhatARestoreDependsOn(t *testing.T) {
 			mutate: func(spec *corev1.PodSpec, _ *Target) {
 				spec.InitContainers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("2Gi")
 			}},
+		{name: "the limit behind a request a variable reads", from: setSelected(requestOf("sidecar")),
+			mutate: func(spec *corev1.PodSpec, _ *Target) {
+				spec.Containers[1].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("2Gi")
+			}},
+		{name: "the pod limit a variable reads", from: setPodLimit("1Gi"), mutate: setPodLimit("2Gi")},
 		{name: "GPU resources", mutate: func(spec *corev1.PodSpec, _ *Target) {
 			mainOf(spec).Resources.Limits[gpuResource] = resource.MustParse("2")
 		}},
@@ -449,6 +472,11 @@ func TestRestoreKeyRejectsWhatCannotRestore(t *testing.T) {
 			spec.Containers[0].Env[2].ValueFrom = &corev1.EnvVarSource{ResourceFieldRef: &corev1.ResourceFieldSelector{
 				ContainerName: "absent", Resource: "limits.memory",
 			}}
+			return spec
+		}},
+		{name: "a resourceFieldRef to a limit no one sets", spec: func() *corev1.PodSpec {
+			spec := restoreKeySpec()
+			spec.Containers[0].Env[2].ValueFrom = memoryOf("sidecar")
 			return spec
 		}},
 		{name: "a control reference in args", spec: func() *corev1.PodSpec {

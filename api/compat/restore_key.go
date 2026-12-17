@@ -280,8 +280,9 @@ func keyedEnvVarSource(
 }
 
 // selectedResource is the canonical quantity a resourceFieldRef selects, such
-// as limits.memory of the named container, or empty when that container does
-// not set it.
+// as limits.memory of the named container, resolved as Kubernetes resolves it.
+// An unset request selects empty. A limit that resolves to the node's
+// allocatable resources is an error, because the key doesn't read them.
 func selectedResource(
 	spec *corev1.PodSpec, container *corev1.Container, ref *corev1.ResourceFieldSelector,
 ) (string, error) {
@@ -296,16 +297,30 @@ func selectedResource(
 			return "", fmt.Errorf("resourceFieldRef names no container %q", ref.ContainerName)
 		}
 	}
-	list, name, _ := strings.Cut(ref.Resource, ".")
-	resources := selected.Resources.Limits
+	list, resourceName, _ := strings.Cut(ref.Resource, ".")
+	name := corev1.ResourceName(resourceName)
 	if list == "requests" {
-		resources = selected.Resources.Requests
-	}
-	quantity, ok := resources[corev1.ResourceName(name)]
-	if !ok {
+		if quantity, ok := selected.Resources.Requests[name]; ok {
+			return canonicalQuantity(quantity), nil
+		}
+		// Kubernetes defaults an absent request to the container's limit.
+		if quantity, ok := selected.Resources.Limits[name]; ok {
+			return canonicalQuantity(quantity), nil
+		}
 		return "", nil
 	}
-	return canonicalQuantity(quantity), nil
+	if quantity, ok := selected.Resources.Limits[name]; ok && !quantity.IsZero() {
+		return canonicalQuantity(quantity), nil
+	}
+	// The kubelet resolves an absent container limit from the pod's limit,
+	// and failing that from the node's allocatable resources.
+	if spec.Resources != nil {
+		if quantity, ok := spec.Resources.Limits[name]; ok && !quantity.IsZero() {
+			return canonicalQuantity(quantity), nil
+		}
+	}
+	return "", fmt.Errorf("resourceFieldRef %s of container %q resolves to the node's allocatable resources",
+		ref.Resource, selected.Name)
 }
 
 func keyedEnvFrom(sources []corev1.EnvFromSource) ([][]string, error) {
