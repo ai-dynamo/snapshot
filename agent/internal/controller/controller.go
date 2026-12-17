@@ -868,6 +868,11 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 	// captured on is readable, and still before any of the restore is attempted.
 	skipCompatCheck := w.compatibility.skipCompatCheckRequested(pod)
 	if err := w.compatibility.preflightCompatibility(ctx, pod, artifact, mappings, skipCompatCheck); err != nil {
+		var incompatible *compat.IncompatibleError
+		if errors.As(err, &incompatible) {
+			// The refusal keeps the plan, for a cold start.
+			return nil, &preflightRefusalError{incompatible: incompatible, plan: &restorePlan{artifact: artifact, mappings: mappings}}
+		}
 		return nil, err
 	}
 	if w.config.CRIU.TcpEstablished && pod.Status.PodIP == "" {
@@ -1330,6 +1335,7 @@ func (w *NodeController) restoreDestinationOnce(
 			// Not an outcome: a later pass, or the next agent, carries it on.
 			return result
 		}
+		result.coldStart = coldStartTaskOf(err)
 		var incompatible *compat.IncompatibleError
 		if errors.As(err, &incompatible) {
 			result.state = restoreResultIncompatible
@@ -1436,7 +1442,7 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 		return err
 	}
 	if err != nil {
-		return op.failRestore(ctx, err)
+		return op.failOrHold(ctx, err)
 	}
 	op.announceAttempt(ctx, record)
 
@@ -1464,6 +1470,10 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 			// straight back into the same refusal.
 			if record.RetryLimit > 0 {
 				op.forgetAttempts()
+			}
+			// A refused destination keeps its placeholder: nothing to release.
+			if held := op.holdForColdStart(ctx, incompatible, false); held != nil {
+				return held
 			}
 			return incompatible
 		}
@@ -1852,6 +1862,17 @@ func (w *NodeController) applyFencedRestoredCondition(ctx context.Context, pod *
 	})
 }
 
+// applyUIDFencedRestoredCondition applies the condition only to the Pod that has
+// this UID. A Pod that was replaced under the same name is a different Pod, and
+// the write fails. Unlike applyFencedRestoredCondition, it does not fence the
+// resource version, which the kubelet changes all the time.
+func (w *NodeController) applyUIDFencedRestoredCondition(ctx context.Context, pod *corev1.Pod, status corev1.ConditionStatus, reason, message string) (*corev1.Pod, error) {
+	config := restoredConditionApply(pod, status, reason, message).WithUID(pod.UID)
+	return w.clientset.CoreV1().Pods(pod.Namespace).ApplyStatus(ctx, config, metav1.ApplyOptions{
+		FieldManager: restoreStatusFieldManager, Force: true,
+	})
+}
+
 // writeRestoreCompletion retries only the status write for a completed restore.
 func (w *NodeController) writeRestoreCompletion(ctx context.Context, current *corev1.Pod, completion restoreCompletion) error {
 	verdict := completion.verdict
@@ -1986,9 +2007,13 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 		}
 		return w.finishRestoreReport(ctx, written, corev1.ConditionFalse, reason, message, nil) != nil
 	}
-	var incompatible *compat.IncompatibleError
-	if errors.As(cause, &incompatible) {
-		return w.refuseRestore(ctx, pod, incompatible)
+	// The compatibility check is the only preflight step that refuses a restore as
+	// incompatible, and it always returns the refusal with the plan.
+	if refusal := preflightRefusalOf(cause); refusal != nil {
+		if requeue, handled := w.coldStartAfterRefusal(ctx, pod, refusal); handled {
+			return requeue
+		}
+		return w.refuseRestore(ctx, pod, refusal.incompatible)
 	}
 
 	var unavailable *snapshotstore.UnavailableError
