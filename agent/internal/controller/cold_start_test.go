@@ -1406,8 +1406,9 @@ func TestAnIgnoredSkipRequestIsReportedOnce(t *testing.T) {
 	}{
 		{name: "cold started and asked to skip", reason: podcontract.RestoreReasonIncompatible, skip: true, coldStart: &held, wantEvents: 1},
 		{name: "cold started and did not ask", reason: podcontract.RestoreReasonIncompatible, coldStart: &held},
-		{name: "refused, did not cold start, and asked to skip", reason: podcontract.RestoreReasonIncompatible, skip: true},
-		{name: "failed, cold started, and asked to skip", reason: podcontract.RestoreReasonFailed, skip: true, coldStart: &held},
+		// No commas in these names: t.TempDir() copies the name into a path that the artifact resolver rejects.
+		{name: "refused and did not cold start and asked to skip", reason: podcontract.RestoreReasonIncompatible, skip: true},
+		{name: "failed and cold started and asked to skip", reason: podcontract.RestoreReasonFailed, skip: true, coldStart: &held},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
