@@ -7,6 +7,8 @@
 
 #include <cerrno>
 #include <filesystem>
+#include <iostream>
+#include <condition_variable>
 #include <set>
 #include <stdexcept>
 #include <system_error>
@@ -21,6 +23,7 @@ namespace {
 
 // Holds fills in progress and temporary entries awaiting cleanup.
 constexpr char kNodeCacheFillDirectory[] = ".fill";
+constexpr char kNodeCacheDeleteDirectory[] = ".delete";
 
 bool
 NodeCacheDirectoryExists(const Path& directory)
@@ -128,6 +131,8 @@ NodeCache::TryAdmitFill(Transaction& transaction)
   std::shared_lock maintenance_lock(maintenance_mutex_, std::try_to_lock);
   if (!maintenance_lock.owns_lock())
     return false;
+  if (recovering_fills_)
+    return false;
   transaction.MarkNodeCacheFill();
   return true;
 }
@@ -172,29 +177,166 @@ NodeCache::PublishFill(Transaction& transaction, const NodeCacheFillDescriptor& 
   EnsureNodeCacheDirectory(fill.final_directory().parent_path());
   transaction.cancellation().ThrowIfCancelled();
   auto publication_lock = readers_->LockForPublication(fill.final_directory().filename().string());
+  if (DeletionPending(fill.final_directory().filename().string()))
+    throw TransferError(Failure::UNAVAILABLE, "node cache removal needs cleanup");
   transaction.cancellation().ThrowIfCancelled();
   transaction.RenameStaging(fill.fill_directory(), fill.final_directory());
+}
+
+Path
+NodeCache::DeleteDirectory(const std::string& uid) const
+{
+  return root_ / kNodeCacheDeleteDirectory / uid;
+}
+
+bool
+NodeCache::DeletionPending(const std::string& uid) const
+{
+  return NodeCacheDirectoryExists(root_ / kNodeCacheDeleteDirectory) && NodeCacheDirectoryExists(DeleteDirectory(uid));
+}
+
+void
+NodeCache::CheckFillAvailable(const std::string& uid) const
+{
+  auto lock = readers_->LockForPublication(uid);
+  if (DeletionPending(uid))
+    throw TransferError(Failure::UNAVAILABLE, "node cache removal needs cleanup");
 }
 
 void
 NodeCache::DeleteCopy(const std::string& content_uid)
 {
-  const Path artifacts_root = root_ / kArtifactsDirectory;
-  const Path copy = artifacts_root / content_uid;
+  if (!IsSafePathComponent(content_uid))
+    throw std::invalid_argument("invalid node cache content UID");
   std::shared_lock maintenance_lock(maintenance_mutex_);
-  // Validate the parent without following links, even when the copy is absent.
-  (void)NodeCacheDirectoryExists(artifacts_root);
   readers_->BeginRemoval(content_uid);
+  bool cleanup_started = false;
   try {
-    // Keep the UID claimed while doing recursive I/O, without holding the
-    // reader mutex. A retry can finish a partially removed tree at this path.
-    filesystem_storage::RemoveStaging(copy);
-  }
-  catch (...) {
-    readers_->RemovalFailed(content_uid);
+    const auto copy = CopyDirectory(content_uid);
+    const auto detached = DeleteDirectory(content_uid);
+    const bool published = NodeCacheDirectoryExists(copy.parent_path()) && NodeCacheDirectoryExists(copy);
+    const bool pending = DeletionPending(content_uid);
+    if (published && pending)
+      throw TransferError(Failure::STORAGE_ERROR, "published and detached node cache copies conflict");
+    if (published) {
+      EnsureNodeCacheDirectory(detached.parent_path());
+      filesystem_storage::RenameNoReplace(copy, detached);
+    }
+    cleanup_started = published || pending;
+    if (cleanup_started)
+      filesystem_storage::RemoveStaging(detached);
+  } catch (...) {
+    if (cleanup_started) {
+      try { QueueDetached(content_uid); } catch (...) {}
+    }
+    readers_->RemovalComplete(content_uid);
     throw;
   }
   readers_->RemovalComplete(content_uid);
+}
+
+// Recovery never renames a published copy. The detached path is the durable
+// evidence of authorization across process restarts, not node power loss.
+void
+NodeCache::RemoveDetached(const std::string& uid)
+{
+  if (!IsSafePathComponent(uid))
+    throw TransferError(Failure::STORAGE_ERROR, "unsafe node cache cleanup entry");
+  std::shared_lock maintenance_lock(maintenance_mutex_);
+  readers_->BeginRemoval(uid);
+  try {
+    if (DeletionPending(uid))
+      filesystem_storage::RemoveStaging(DeleteDirectory(uid));
+  } catch (...) {
+    readers_->RemovalComplete(uid);
+    throw;
+  }
+  readers_->RemovalComplete(uid);
+}
+
+void
+NodeCache::QueueDetached(const std::string& uid)
+{
+  if (!managed_)
+    return;
+  std::lock_guard lock(recovery_mutex_);
+  pending_deletions_.insert(uid);
+  recovery_ready_.notify_one();
+}
+
+NodeCache::~NodeCache()
+{
+  recovery_worker_.request_stop();
+  if (recovery_worker_.joinable())
+    recovery_worker_.join();
+}
+
+void
+NodeCache::StartRecovery()
+{
+  if (!enabled())
+    throw std::invalid_argument("managed node cache requires a cache root");
+  managed_ = true;
+  recovering_fills_ = true;
+  recovery_worker_ = std::jthread([this](std::stop_token stop) { Recover(stop); });
+}
+
+void
+NodeCache::Recover(std::stop_token stop)
+{
+  // Retry only paths recorded at startup. Never scan published copies or
+  // interpret a new selection decision. Shutdown interrupts retry delays.
+  std::mutex retry_mutex;
+  std::condition_variable_any retry;
+  auto wait = [&] {
+    std::unique_lock lock(retry_mutex);
+    retry.wait_for(lock, stop, std::chrono::seconds(1), [] { return false; });
+  };
+  while (!stop.stop_requested() && recovering_fills_) {
+    try {
+      const auto lock = BlockFillsAndDeletes();
+      RemoveFillDirectories();
+      recovering_fills_ = false;
+    } catch (const std::exception& error) {
+      std::cerr << "PageBroker: node cache fill recovery: " << error.what() << '\n';
+      wait();
+    }
+  }
+  bool listed = false;
+  while (!stop.stop_requested() && !listed) {
+    try {
+      const auto parent = root_ / kNodeCacheDeleteDirectory;
+      if (NodeCacheDirectoryExists(parent))
+        for (const auto& entry : fs::directory_iterator(parent))
+          QueueDetached(entry.path().filename().string());
+      listed = true;
+    } catch (const std::exception& error) {
+      std::cerr << "PageBroker: node cache recovery: " << error.what() << '\n';
+      wait();
+    }
+  }
+  while (!stop.stop_requested()) {
+    std::set<std::string> pending;
+    {
+      std::unique_lock lock(recovery_mutex_);
+      recovery_ready_.wait(lock, stop, [this] { return !pending_deletions_.empty(); });
+      pending.swap(pending_deletions_);
+    }
+    bool failed = false;
+    for (const auto& uid : pending) {
+      if (stop.stop_requested())
+        return;
+      try {
+        RemoveDetached(uid);
+      } catch (const std::exception& error) {
+        std::cerr << "PageBroker: node cache recovery: " << error.what() << '\n';
+        QueueDetached(uid);
+        failed = true;
+      }
+    }
+    if (failed)
+      wait();
+  }
 }
 
 std::unique_lock<std::shared_mutex>
@@ -208,8 +350,10 @@ NodeCache::RemoveFillDirectories() const
 {
   const Path fill_root = root_ / kNodeCacheFillDirectory;
   if (NodeCacheDirectoryExists(fill_root)) {
-    for (const auto& entry : fs::directory_iterator(fill_root))
-      filesystem_storage::RemoveStaging(entry.path());
+    for (const auto& entry : fs::directory_iterator(fill_root)) {
+      if (NodeCacheDirectoryExists(entry.path()))
+        filesystem_storage::RemoveStaging(entry.path());
+    }
   }
 }
 
@@ -219,11 +363,24 @@ NodeCache::HoldReader(const StorageBackend& source) const
   if (root_.empty())
     return {};
   const Path artifacts_root = root_ / kArtifactsDirectory;
+  if (source.has_filesystem()) {
+    const Path source_path = Path(source.filesystem().directory()).lexically_normal();
+    const auto cache_relative = root_.lexically_relative(source_path);
+    if (source_path == artifacts_root || (!cache_relative.empty() && *cache_relative.begin() != ".."))
+      throw TransferError(Failure::ACCESS_DENIED, "restore source spans node cache work or multiple copies");
+  }
+  if (filesystem_storage::IsWithinRoot(source, root_ / kNodeCacheFillDirectory) ||
+      filesystem_storage::IsWithinRoot(source, root_ / kNodeCacheDeleteDirectory))
+    throw TransferError(Failure::ACCESS_DENIED, "private node cache work directory");
   if (!filesystem_storage::IsWithinRoot(source, artifacts_root))
     return {};
   // The first component under the artifacts directory is the content UID.
   const auto relative = Path(source.filesystem().directory()).lexically_relative(artifacts_root);
-  return std::make_unique<NodeCacheReader>(readers_, relative.begin()->string());
+  const auto uid = relative.begin()->string();
+  auto reader = std::make_unique<NodeCacheReader>(readers_, uid);
+  if (DeletionPending(uid))
+    throw TransferError(Failure::UNAVAILABLE, "node cache removal needs cleanup");
+  return reader;
 }
 
 }  // namespace snapshot::pagebroker

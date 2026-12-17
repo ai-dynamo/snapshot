@@ -340,7 +340,7 @@ func TestStorageFailuresRemainTypedAndAreNotRetried(t *testing.T) {
 func TestOversizedFailureMessageKeepsCode(t *testing.T) {
 	for _, code := range []Failure_Code{Failure_STORE_MISMATCH, Failure_ACCESS_DENIED, Failure_STORAGE_UNAVAILABLE,
 		Failure_ARTIFACT_NOT_FOUND, Failure_ARTIFACT_CORRUPT, Failure_UNSUPPORTED_ARTIFACT,
-		Failure_OUTCOME_UNKNOWN, Failure_TRANSACTION_EXPIRED} {
+		Failure_OUTCOME_UNKNOWN, Failure_TRANSACTION_EXPIRED, Failure_NODE_CACHE_COPY_IN_USE} {
 		message := strings.Repeat("x", maxFailureMessageSize+1)
 		calls := 0
 		client := artifactTestServer(t, func(connection net.Conn, request *Request) error {

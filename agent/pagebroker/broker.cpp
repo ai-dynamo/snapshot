@@ -301,7 +301,7 @@ class GpuCompletion {
 
 Broker::Broker(Path staging_root, Path storage_root, gpu::GpuEnginePtr gpu_engine,
     std::optional<S3Config> config, std::chrono::seconds lifetime, model_streamer::settings::Options model_streamer,
-    Path node_cache_root, Path filesystem_store_root, unsigned request_store_transactions)
+    Path node_cache_root, Path filesystem_store_root, unsigned request_store_transactions, bool manage_node_cache)
     : staging_root_(fs::weakly_canonical(std::move(staging_root))),
       node_cache_(node_cache_root.empty() ? Path{} : fs::weakly_canonical(node_cache_root)),
       gpu_engine_(std::move(gpu_engine))
@@ -330,6 +330,8 @@ Broker::Broker(Path staging_root, Path storage_root, gpu::GpuEnginePtr gpu_engin
   filesystem_storage::RemoveStaging(staging_root_ / kCheckpointStagingDirectory);
   fs::create_directories(staging_root_ / kRestoreStagingDirectory);
   fs::create_directories(staging_root_ / kCheckpointStagingDirectory);
+  if (manage_node_cache)
+    node_cache_.StartRecovery();
 }
 
 Broker::~Broker()
@@ -630,7 +632,7 @@ Broker::DirectRestore(const Request& request)
   }
   const auto& source = RequireFilesystemSource(input.source());
   const auto& engine = Engine(input.io_engine());
-  return StageRestore(request, source, engine, nullptr, node_cache_.HoldReader(source));
+  return StageRestore(request, source, engine);
 }
 
 std::shared_ptr<TransactionResources>
@@ -659,7 +661,7 @@ Broker::Restore(const Request& request)
   }
   const auto& source = RequireFilesystemSource(operation.source());
   const auto& engine = Engine(operation.io_engine());
-  return StageRestore(request, source, engine, nullptr, node_cache_.HoldReader(source));
+  return StageRestore(request, source, engine);
 }
 
 Response
@@ -683,6 +685,7 @@ Broker::FillNodeCache(const Request& request)
     if (!node_cache_.TryAdmitFill(*transaction))
       return RejectBeforeOwnership(request, transaction, Failure::UNAVAILABLE, "node cache cleanup is in progress");
 
+    node_cache_.CheckFillAvailable(fill.content_uid());
     if (node_cache_.CopyExists(fill.content_uid()))
       return RejectBeforeOwnership(request, transaction, Failure::TRANSACTION_CONFLICT, "node cache copy already exists");
 
@@ -760,8 +763,9 @@ Broker::CleanNodeCacheFills(const Request& request)
 
 Response
 Broker::StageRestore(const Request& request, const StorageBackend& source, const TransferEngine& engine,
-      const PublishedArtifact* artifact, std::unique_ptr<NodeCacheReader> node_cache_reader)
+      const PublishedArtifact* artifact)
 {
+  auto node_cache_reader = node_cache_.HoldReader(source);
   const Path restore_root = staging_root_ / kRestoreStagingDirectory;
   const bool direct = request.has_direct_restore();
   const auto mode = direct ? TransferMode::Direct : TransferMode::Staged;

@@ -39,9 +39,10 @@ const (
 	Failure_INSUFFICIENT_STORAGE Failure_Code = 4
 	// Storage I/O failed. The caller may Abort the transaction before retrying with a new transaction ID.
 	Failure_STORAGE_ERROR Failure_Code = 5
-	// The operation failed or was cancelled. Abort the transaction before retrying.
+	// The operation failed. Abort the transaction before retrying; cleanup may require another attempt.
 	Failure_INTERNAL_ERROR Failure_Code = 6
-	// PageBroker is stopping or its GPU handler budget is full. No operation started.
+	// PageBroker is stopping, busy, or performing cache maintenance. Explicit fill cancellation
+	// and maintenance can return this after work starts. Expiry uses TRANSACTION_EXPIRED.
 	Failure_UNAVAILABLE Failure_Code = 7
 	// Storage extensions use 20+ to avoid the CUDA workstream's failure codes.
 	Failure_STORE_MISMATCH       Failure_Code = 20 // Descriptor/target names another configured store; no storage I/O.
@@ -1548,8 +1549,8 @@ func (x *FillNodeCacheComplete) GetSizeBytes() uint64 {
 	return 0
 }
 
-// Removes a published copy in place. An absent copy is already deleted. Retry
-// Delete after a partial removal before reading or publishing the same UID.
+// Rename artifacts/<uid> to .delete/<uid> before recursive cleanup. Retries finish
+// the same detached tree. Success means cleanup finished; failed cleanup needs another attempt.
 // Request and transaction IDs are required, but PageBroker keeps no transaction.
 type DeleteNodeCacheCopyRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`

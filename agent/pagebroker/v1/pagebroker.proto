@@ -172,8 +172,8 @@ message FillNodeCacheRequest
 }
 message FillNodeCacheComplete { uint64 size_bytes = 1; }
 
-// Removes a published copy in place. An absent copy is already deleted. Retry
-// Delete after a partial removal before reading or publishing the same UID.
+// Rename artifacts/<uid> to .delete/<uid> before recursive cleanup. Retries finish
+// the same detached tree. Success means cleanup finished; failed cleanup needs another attempt.
 // Request and transaction IDs are required, but PageBroker keeps no transaction.
 message DeleteNodeCacheCopyRequest { string content_uid = 1; }
 message DeleteNodeCacheCopyComplete {}
@@ -297,9 +297,10 @@ message Failure
     INSUFFICIENT_STORAGE = 4;
     // Storage I/O failed. The caller may Abort the transaction before retrying with a new transaction ID.
     STORAGE_ERROR = 5;
-    // The operation failed or was cancelled. Abort the transaction before retrying.
+    // The operation failed. Abort the transaction before retrying; cleanup may require another attempt.
     INTERNAL_ERROR = 6;
-    // PageBroker is stopping or its GPU handler budget is full. No operation started.
+    // PageBroker is stopping, busy, or performing cache maintenance. Explicit fill cancellation
+    // and maintenance can return this after work starts. Expiry uses TRANSACTION_EXPIRED.
     UNAVAILABLE = 7;
     // Storage extensions use 20+ to avoid the CUDA workstream's failure codes.
     STORE_MISMATCH = 20;       // Descriptor/target names another configured store; no storage I/O.
