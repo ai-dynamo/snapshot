@@ -128,6 +128,9 @@ func cacheNormalize(obj *snapshotv1alpha1.SnapshotNodeCache, limit resource.Quan
 	obj.Status.MaxSize = &maxSize
 	for i := range obj.Status.Snapshots {
 		row := &obj.Status.Snapshots[i]
+		if row.State != snapshotv1alpha1.NodeCacheCopyReady {
+			row.ArtifactUID = ""
+		}
 		if selected := cacheSelection(obj, row.ContentUID); selected != nil {
 			row.Namespace = selected.Namespace
 			row.Name = selected.Name

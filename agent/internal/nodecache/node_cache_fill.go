@@ -18,11 +18,11 @@ import (
 )
 
 type FillRequest struct {
-	TransactionID, ContentUID string
-	Binding                   *snapshotv1alpha1.CheckpointStorageBinding
-	Publications              []snapshotv1alpha1.PublishedContainerArtifact
-	FreeBytes                 uint64
-	Lifetime                  time.Duration
+	TransactionID, ArtifactUID string
+	Binding                    *snapshotv1alpha1.CheckpointStorageBinding
+	Publications               []snapshotv1alpha1.PublishedContainerArtifact
+	FreeBytes                  uint64
+	Lifetime                   time.Duration
 }
 
 // The integration adapter maps PageBroker's typed wire failures to these agent-owned
@@ -36,6 +36,7 @@ type Broker interface {
 }
 
 type cacheFill struct {
+	artifactUID        string
 	invalid            bool
 	expectedContainers []string
 	stop               context.Context
@@ -184,7 +185,7 @@ func (c *Controller) runFill(ctx context.Context, f *cacheFill) cacheWorkResult 
 	}
 	if result.uncertain || errors.Is(err, errCacheConflict) {
 		result.uncertain = true
-		result.inspection = c.inspectCopy(context.WithoutCancel(ctx), f.snapshot, f.expectedContainers)
+		result.inspection = c.inspectCopy(context.WithoutCancel(ctx), f.snapshot, f.expectedContainers, f.artifactUID)
 		if result.inspection.err == nil && !result.inspection.absent {
 			result.published = true
 			result.size = result.inspection.size
@@ -197,7 +198,7 @@ func (c *Controller) runFill(ctx context.Context, f *cacheFill) cacheWorkResult 
 }
 
 func (c *Controller) fillRequest(ctx context.Context, f *cacheFill) (FillRequest, error) {
-	request := FillRequest{TransactionID: f.transactionID, ContentUID: f.snapshot.ContentUID, FreeBytes: f.freeBytes}
+	request := FillRequest{TransactionID: f.transactionID, FreeBytes: f.freeBytes}
 	content := &snapshotv1alpha1.PodSnapshotContent{}
 	readCtx, cancel := context.WithTimeout(ctx, min(cacheReadTimeout, max(time.Nanosecond, f.deadline.Sub(c.clock.Now()))))
 	defer cancel()
@@ -242,8 +243,16 @@ func (c *Controller) fillRequest(ctx context.Context, f *cacheFill) (FillRequest
 		return request, errCacheUnavailable
 	}
 	f.expectedContainers = append([]string(nil), content.Spec.Source.PodRef.Containers...)
+	f.artifactUID = cacheArtifactUID(content)
+	request.ArtifactUID = f.artifactUID
 	request.Binding = content.Spec.Storage.DeepCopy()
 	return request, nil
+}
+
+// cacheArtifactUID returns the UID that names this content's cache directory.
+// An imported content will use the UID from its artifact handle.
+func cacheArtifactUID(content *snapshotv1alpha1.PodSnapshotContent) string {
+	return string(content.UID)
 }
 
 func cacheSafeFailure(err error) error {
@@ -291,7 +300,7 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 			}
 			c.unresolved = nil
 			if r.inspection.err == nil && !r.inspection.absent {
-				c.queueReady(recovery.fill.snapshot, recovery.fill.started, r.inspection.size, !errors.Is(recovery.err, errCacheConflict))
+				c.queueReady(recovery.fill.snapshot, recovery.fill.started, r.inspection.artifactUID, r.inspection.size, !errors.Is(recovery.err, errCacheConflict))
 			} else if errors.Is(recovery.cause, errCacheWithdrawn) || !cacheGrantMatches(c.object, recovery.fill.snapshot) {
 				c.changes[recovery.fill.snapshot.ContentUID] = &cacheStatusChange{cacheUID: c.identity, before: recovery.fill.started, after: recovery.fill.previous}
 			} else {
@@ -312,7 +321,7 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 		}
 		c.probes[selected.ContentUID] = r.inspection
 		if r.inspection.err == nil && !r.inspection.absent {
-			c.queueReady(*selected, r.probe.before, r.inspection.size, false)
+			c.queueReady(*selected, r.probe.before, r.inspection.artifactUID, r.inspection.size, false)
 		} else if !cacheProbeInconclusive(r.inspection) && r.probe.before != nil && r.probe.before.State == snapshotv1alpha1.NodeCacheCopyPending && r.probe.before.LastFailureTime == nil {
 			c.queueFailure(*selected, r.probe.before, errCacheInterrupted, false)
 		}
@@ -346,7 +355,7 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 		}
 		before := r.fill.started
 		if r.published {
-			c.queueReady(r.fill.snapshot, before, r.size, !errors.Is(r.err, errCacheConflict))
+			c.queueReady(r.fill.snapshot, before, r.fill.artifactUID, r.size, !errors.Is(r.err, errCacheConflict))
 			return
 		}
 		if errors.Is(r.cause, errCacheShutdown) {

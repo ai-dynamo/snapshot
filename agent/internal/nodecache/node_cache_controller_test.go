@@ -83,7 +83,7 @@ func (b *fakeCacheBroker) Clean(ctx context.Context, id string) error {
 	return nil
 }
 func (b *fakeCacheBroker) Stage(ctx context.Context, r FillRequest) (uint64, error) {
-	b.record(fakeCacheCall{operation: "stage", id: r.TransactionID, uid: r.ContentUID, request: r})
+	b.record(fakeCacheCall{operation: "stage", id: r.TransactionID, uid: r.ArtifactUID, request: r})
 	if b.stage != nil {
 		return b.stage(ctx, r)
 	}
@@ -308,6 +308,7 @@ func TestNodeCacheFillDurableStartAndPublication(t *testing.T) {
 	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 	assert.Equal(t, "10", ready.Status.Used.String())
 	assert.Zero(t, cacheRow(ready, "content-uid").Attempts)
+	assert.Equal(t, "content-uid", cacheRow(ready, "content-uid").ArtifactUID)
 	var event *corev1.Event
 	select {
 	case event = <-h.events:
@@ -363,6 +364,7 @@ func TestNodeCacheAdoptionOverLimitAndUnsafeTrees(t *testing.T) {
 			if kind == "complete" {
 				ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 				assert.Greater(t, ready.Status.Used.Value(), int64(1))
+				assert.Equal(t, "content-uid", cacheRow(ready, "content-uid").ArtifactUID)
 			} else {
 				h.tick(time.Minute)
 				status := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return o.Status.UpdatedAt != nil })
@@ -379,6 +381,7 @@ func TestNodeCacheRetryDeadlinesAndRestart(t *testing.T) {
 	row := cachePending(obj.Spec.Snapshots[0], nil)
 	row.Attempts = 2
 	row.LastFailureTime = &failureTime
+	row.ArtifactUID = "stale-directory"
 	obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 	h.broker.stage = func(context.Context, FillRequest) (uint64, error) {
@@ -386,6 +389,10 @@ func TestNodeCacheRetryDeadlinesAndRestart(t *testing.T) {
 	}
 	h.start()
 	h.call("clean")
+	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+		row := cacheRow(o, "content-uid")
+		return row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending && row.ArtifactUID == ""
+	})
 	h.tick(5*time.Minute - time.Second)
 	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return o.Status.UpdatedAt != nil })
 	h.tick(time.Second)
@@ -395,6 +402,7 @@ func TestNodeCacheRetryDeadlinesAndRestart(t *testing.T) {
 	final := cacheRow(failed, "content-uid")
 	assert.Equal(t, int32(3), final.Attempts)
 	assert.Equal(t, snapshotv1alpha1.NodeCacheCopyRetriesExhausted, final.Reason)
+	assert.Empty(t, final.ArtifactUID)
 	assert.NotContains(t, final.Message, "credential")
 }
 
@@ -537,8 +545,10 @@ func TestNodeCacheRestartInterruptedAttempt(t *testing.T) {
 			status := h.status(cacheHasState(state))
 			r := cacheRow(status, "content-uid")
 			if complete {
+				assert.Equal(t, "content-uid", r.ArtifactUID)
 				assert.Zero(t, r.Attempts)
 			} else {
+				assert.Empty(t, r.ArtifactUID)
 				assert.Equal(t, int32(3), r.Attempts)
 				assert.Equal(t, snapshotv1alpha1.NodeCacheCopyRetriesExhausted, r.Reason)
 			}
@@ -597,6 +607,7 @@ func TestNodeCacheLostCommitReplyVerifiesPublishedTree(t *testing.T) {
 	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 	assert.Positive(t, ready.Status.Used.Value())
 	assert.Zero(t, cacheRow(ready, "content-uid").Attempts)
+	assert.Equal(t, "content-uid", cacheRow(ready, "content-uid").ArtifactUID)
 }
 
 func TestNodeCacheDeadlineCountsButWithdrawalDoesNot(t *testing.T) {

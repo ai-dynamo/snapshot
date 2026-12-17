@@ -21,6 +21,7 @@ import (
 )
 
 type cacheProbeResult struct {
+	artifactUID      string
 	permissionDenied bool
 	attemptChecked   bool
 	size             uint64
@@ -30,18 +31,50 @@ type cacheProbeResult struct {
 	retryAt          time.Time
 }
 type cacheProbe struct {
-	attempt  bool
-	recovery *cacheWorkResult
-	expected []string
-	cacheUID ktypes.UID
-	snapshot snapshotv1alpha1.NodeCacheSnapshot
-	before   *snapshotv1alpha1.NodeCacheSnapshotStatus
-	cancel   context.CancelFunc
+	artifactUID string
+	attempt     bool
+	recovery    *cacheWorkResult
+	expected    []string
+	cacheUID    ktypes.UID
+	snapshot    snapshotv1alpha1.NodeCacheSnapshot
+	before      *snapshotv1alpha1.NodeCacheSnapshotStatus
+	cancel      context.CancelFunc
 }
 
-func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, expected []string) cacheProbeResult {
+func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, expected []string, artifactUID string) cacheProbeResult {
 	result := cacheProbeResult{}
-	root, err := artifact.ResolveContentRoot(c.basePath, s.ContentUID)
+	if expected == nil && artifactUID == "" {
+		// With no published directory, there is no copy to identify. Preserve
+		// the cheap absence check before reading content for a fill attempt.
+		publishedRoot, err := artifact.ResolveRoot(c.basePath)
+		if err != nil {
+			result.err = errCacheInvalidCopy
+			return result
+		}
+		result.absent, result.err = localcopy.DirectoryAbsent(publishedRoot)
+		result.permissionDenied = errors.Is(result.err, os.ErrPermission)
+		if result.absent || result.err != nil {
+			return result
+		}
+	}
+	if expected == nil {
+		content := &snapshotv1alpha1.PodSnapshotContent{}
+		readCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
+		err := c.client.Get(readCtx, client.ObjectKey{Name: s.ContentName}, content)
+		cancel()
+		if err != nil {
+			result.err = err
+			return result
+		}
+		if string(content.UID) != s.ContentUID || len(content.Spec.Source.PodRef.Containers) == 0 {
+			result.err = errCacheInvalidCopy
+			return result
+		}
+		artifactUID = cacheArtifactUID(content)
+		expected = content.Spec.Source.PodRef.Containers
+	}
+	result.artifactUID = artifactUID
+	root, err := artifact.ResolveContentRoot(c.basePath, artifactUID)
 	if err != nil {
 		result.err = errCacheInvalidCopy
 		return result
@@ -52,21 +85,6 @@ func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCac
 	result.permissionDenied = errors.Is(result.err, os.ErrPermission)
 	if result.absent || result.err != nil {
 		return result
-	}
-	if expected == nil {
-		content := &snapshotv1alpha1.PodSnapshotContent{}
-		readCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
-		err = c.client.Get(readCtx, client.ObjectKey{Name: s.ContentName}, content)
-		cancel()
-		if err != nil {
-			result.err = err
-			return result
-		}
-		if string(content.UID) != s.ContentUID || len(content.Spec.Source.PodRef.Containers) == 0 {
-			result.err = errCacheInvalidCopy
-			return result
-		}
-		expected = content.Spec.Source.PodRef.Containers
 	}
 	seen := make(map[string]bool)
 	for _, container := range expected {
@@ -79,7 +97,7 @@ func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCac
 			return result
 		}
 		seen[container] = true
-		if _, err := localcopy.Read(c.basePath, s.ContentUID, container); err != nil {
+		if _, err := localcopy.Read(c.basePath, artifactUID, container); err != nil {
 			return cacheInspectionFailure(root, result, err)
 		}
 	}
@@ -166,23 +184,24 @@ func (c *Controller) startProbe(ctx context.Context, s snapshotv1alpha1.NodeCach
 	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *s.DeepCopy(), before: row.DeepCopy(), attempt: attempt})
 }
 func (c *Controller) startRecoveryProbe(ctx context.Context, recovery *cacheWorkResult) {
-	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *recovery.fill.snapshot.DeepCopy(), recovery: recovery, expected: append([]string(nil), recovery.fill.expectedContainers...)})
+	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *recovery.fill.snapshot.DeepCopy(), recovery: recovery, expected: append([]string(nil), recovery.fill.expectedContainers...), artifactUID: recovery.fill.artifactUID})
 }
 func (c *Controller) launchProbe(ctx context.Context, p *cacheProbe) {
 	probeCtx, cancel := context.WithCancel(ctx)
 	p.cancel = cancel
 	c.probe = p
 	go func() {
-		result := c.inspectCopy(probeCtx, p.snapshot, p.expected)
+		result := c.inspectCopy(probeCtx, p.snapshot, p.expected, p.artifactUID)
 		select {
 		case c.results <- cacheWorkResult{kind: cacheWorkProbe, probe: p, inspection: result}:
 		case <-ctx.Done():
 		}
 	}()
 }
-func (c *Controller) queueReady(s snapshotv1alpha1.NodeCacheSnapshot, before *snapshotv1alpha1.NodeCacheSnapshotStatus, size uint64, filled bool) {
+func (c *Controller) queueReady(s snapshotv1alpha1.NodeCacheSnapshot, before *snapshotv1alpha1.NodeCacheSnapshotStatus, artifactUID string, size uint64, filled bool) {
 	row := cachePending(s, nil)
 	row.State = snapshotv1alpha1.NodeCacheCopyReady
+	row.ArtifactUID = artifactUID
 	row.Size = resource.NewQuantity(int64(size), resource.BinarySI)
 	event := ""
 	if filled {
