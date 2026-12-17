@@ -427,7 +427,7 @@ func TestSnapshotReconciler_StoreCheckKeepsContentThatChangedAfterItWasCreated(t
 	})
 	require.NoError(t, r.Status().Update(context.Background(), stored))
 
-	require.NoError(t, r.confirmStoreStillUsable(context.Background(), "default", created))
+	require.NoError(t, confirmStoreStillUsable(context.Background(), r.NonCacheReadClient, r.Client, "default", created))
 	require.NoError(t, r.Get(context.Background(), client.ObjectKey{Name: created.Name}, &snapshotv1alpha1.PodSnapshotContent{}),
 		"content with a result is kept")
 }
@@ -444,7 +444,7 @@ func TestSnapshotReconciler_StoreCheckDeletesContentThatIsUnchanged(t *testing.T
 	created, _, err := r.ensurePodSnapshotContent(context.Background(), snap, podSnapshotContentName(snap), scheduledPod(), readyStore("default"))
 	require.NoError(t, err)
 
-	err = r.confirmStoreStillUsable(context.Background(), "default", created)
+	err = confirmStoreStillUsable(context.Background(), r.NonCacheReadClient, r.Client, "default", created)
 	require.ErrorIs(t, err, errStoreTerminating)
 	stored := &snapshotv1alpha1.PodSnapshotContent{}
 	err = r.Get(context.Background(), client.ObjectKey{Name: created.Name}, stored)

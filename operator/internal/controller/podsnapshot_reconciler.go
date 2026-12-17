@@ -82,6 +82,7 @@ type PodSnapshotReconciler struct {
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshotcontents,verbs=create;get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshotcontents/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=nvidia.com,resources=snapshotstores,verbs=create;get;list;watch
+// +kubebuilder:rbac:groups=nvidia.com,resources=sharedsnapshots,verbs=list
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 
@@ -405,7 +406,7 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 	// The agent may have started the checkpoint of content that an earlier
 	// reconcile created, so only content created here is checked and deleted.
 	if created && resolution.Store != nil {
-		if err := sr.confirmStoreStillUsable(ctx, resolution.Store.Name, content); err != nil {
+		if err := confirmStoreStillUsable(ctx, sr.NonCacheReadClient, sr.Client, resolution.Store.Name, content); err != nil {
 			return sr.waitForStore(ctx, snap, err)
 		}
 	}
@@ -566,9 +567,11 @@ var errStoreReplaced = errors.New("snapshot store was replaced by a store with a
 // created. It is called only for content created in the same reconcile.
 // The store finalizer lists content live, so a store that is still there cannot
 // be released before the content goes.
-func (sr *PodSnapshotReconciler) confirmStoreStillUsable(ctx context.Context, storeName string, content *snapshotv1alpha1.PodSnapshotContent) error {
+func confirmStoreStillUsable(
+	ctx context.Context, apiReader client.Reader, writer client.Writer, storeName string, content *snapshotv1alpha1.PodSnapshotContent,
+) error {
 	store := &snapshotv1alpha1.SnapshotStore{}
-	err := sr.NonCacheReadClient.Get(ctx, client.ObjectKey{Name: storeName}, store)
+	err := apiReader.Get(ctx, client.ObjectKey{Name: storeName}, store)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("re-read SnapshotStore %q: %w", storeName, err)
 	}
@@ -585,7 +588,7 @@ func (sr *PodSnapshotReconciler) confirmStoreStillUsable(ctx context.Context, st
 	}
 	// A content that changed after it was created may hold a capture that the
 	// agent started or finished, so it is kept and bound.
-	err = sr.Delete(ctx, content, client.Preconditions{UID: &content.UID, ResourceVersion: &content.ResourceVersion})
+	err = writer.Delete(ctx, content, client.Preconditions{UID: &content.UID, ResourceVersion: &content.ResourceVersion})
 	switch {
 	case apierrors.IsConflict(err):
 		return nil
@@ -774,7 +777,7 @@ func (sr *PodSnapshotReconciler) handleDelete(ctx context.Context, snap *snapsho
 	if err := sr.removeBoundPodSnapshot(ctx, snap, content); err != nil {
 		return ctrl.Result{}, err
 	}
-	inUse, err := sr.contentHasUser(ctx, content, snap)
+	inUse, err := contentHasUser(ctx, sr.Client, sr.NonCacheReadClient, content, snap.UID)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
