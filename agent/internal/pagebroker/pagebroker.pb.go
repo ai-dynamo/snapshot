@@ -1435,11 +1435,12 @@ func (x *NodeCacheSource) GetArtifact() *PublishedArtifact {
 // PageBroker does not add up fills that run together: the caller runs one fill
 // at a time. A copy that already exists fails with TRANSACTION_CONFLICT.
 type FillNodeCacheRequest struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	ContentUid      string                 `protobuf:"bytes,1,opt,name=content_uid,json=contentUid,proto3" json:"content_uid,omitempty"` // UID of the PodSnapshotContent in this cluster.
-	Sources         []*NodeCacheSource     `protobuf:"bytes,2,rep,name=sources,proto3" json:"sources,omitempty"`
-	FreeBytes       uint64                 `protobuf:"varint,3,opt,name=free_bytes,json=freeBytes,proto3" json:"free_bytes,omitempty"`                   // Room left under the node cache size limit.
-	LifetimeSeconds uint32                 `protobuf:"varint,4,opt,name=lifetime_seconds,json=lifetimeSeconds,proto3" json:"lifetime_seconds,omitempty"` // 0 selects the default transaction lifetime.
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// UID naming the copy directory; for imported content, the UID in its artifact handle.
+	ContentUid      string             `protobuf:"bytes,1,opt,name=content_uid,json=contentUid,proto3" json:"content_uid,omitempty"`
+	Sources         []*NodeCacheSource `protobuf:"bytes,2,rep,name=sources,proto3" json:"sources,omitempty"`
+	FreeBytes       uint64             `protobuf:"varint,3,opt,name=free_bytes,json=freeBytes,proto3" json:"free_bytes,omitempty"`                   // Room left under the node cache size limit.
+	LifetimeSeconds uint32             `protobuf:"varint,4,opt,name=lifetime_seconds,json=lifetimeSeconds,proto3" json:"lifetime_seconds,omitempty"` // 0 selects the default transaction lifetime.
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
