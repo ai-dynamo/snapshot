@@ -80,6 +80,7 @@ DRIVER_API(cuStreamDestroy, (CUstream stream), (stream))
 DRIVER_API(cuStreamSynchronize, (CUstream stream), (stream))
 DRIVER_API(cuMemcpyDtoHAsync, (void* host, CUdeviceptr device, size_t size, CUstream stream), (host, device, size, stream))
 DRIVER_API(cuMemcpyHtoDAsync, (CUdeviceptr device, const void* host, size_t size, CUstream stream), (device, host, size, stream))
+DRIVER_API(cuMemsetD8Async, (CUdeviceptr device, unsigned char value, size_t size, CUstream stream), (device, value, size, stream))
 
 #undef DRIVER_API
 #undef STRINGIFY_SYMBOL

@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <system_error>
 #include <string>
@@ -185,6 +186,45 @@ class TransferBuffer {
   CudaAllocation allocation_;
   CudaMapping mapping_;
 };
+
+// Whether a staged chunk holds only zeros. Nonzero data usually shows within its
+// first block, so the scan costs little for chunks that are written anyway.
+bool IsZero(const void* data, size_t size)
+{
+  const auto* bytes = static_cast<const unsigned char*>(data);
+  constexpr size_t kBlock = 256;
+  size_t offset = 0;
+  for (; offset + kBlock <= size; offset += kBlock) {
+    uint64_t any = 0;
+    for (size_t word = 0; word < kBlock; word += sizeof(uint64_t)) {
+      uint64_t value;
+      std::memcpy(&value, bytes + offset + word, sizeof(value));
+      any |= value;
+    }
+    if (any) {
+      return false;
+    }
+  }
+  for (; offset < size; ++offset) {
+    if (bytes[offset]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Whether [offset, offset + size) of the file is a hole: no data starts before its end.
+bool IsHole(int fd, size_t offset, size_t size)
+{
+  const off_t data = lseek(fd, static_cast<off_t>(offset), SEEK_DATA);
+  if (data < 0) {
+    if (errno == ENXIO) {
+      return true;
+    }
+    throw std::system_error(errno, std::generic_category(), "find GPU extent data");
+  }
+  return static_cast<size_t>(data) >= offset + size;
+}
 
 void RecordCopy(CUresult status, CUevent event, CUstream stream)
 {
@@ -488,6 +528,23 @@ struct TransferPool::Impl {
     }
   }
 
+  // A hole holds zeros: clear the device range instead of reading and copying it.
+  void Clear(Lane& lane, const Work& work)
+  {
+    const auto& job = *work.job;
+    gpu::CheckCuda(cuCtxSetCurrent(job.context), "select pooled copy context");
+    const auto& device = *contexts.at(job.context);
+    const auto event = device.events[lane.index]->handle;
+    const auto stream = device.streams[lane.index]->handle;
+    try {
+      RecordCopy(cuMemsetD8Async(job.device + work.offset, 0, work.size, stream), event, stream);
+      WaitForCopy(event);
+    } catch (...) {
+      CheckCleanup(cuStreamSynchronize(stream), "drain pooled CUDA stream");
+      throw;
+    }
+  }
+
   void Run(Lane& lane)
   {
     std::deque<Work> pending;
@@ -506,6 +563,18 @@ struct TransferPool::Impl {
           const auto& job = *work->job;
           if (job.operation == io::Operation::Write) {
             Copy(lane, *work);
+            // Checkpoint files are created empty and sized with ftruncate, so a
+            // chunk left unwritten stays a hole that reads back as zeros. Empty
+            // KV and state pools then cost neither the checkpoint's writes nor
+            // the restore's reads.
+            if (IsZero(slots[work->slot].buffer->data(), work->size)) {
+              Complete(*work);
+              continue;
+            }
+          } else if (IsHole(job.file.get(), work->offset, work->size)) {
+            Clear(lane, *work);
+            Complete(*work);
+            continue;
           }
           lane.storage->Submit(work->slot, job.file.get(), job.size, job.operation, work->offset, work->size);
           pending.push_back(*work);
