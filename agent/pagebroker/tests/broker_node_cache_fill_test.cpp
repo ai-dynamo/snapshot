@@ -4,6 +4,8 @@
 #include "tests/broker_transfer_fixture.hpp"
 #include "transfer/filesystem/filesystem_storage.hpp"
 
+#include <condition_variable>
+#include <future>
 #include <initializer_list>
 #include <iterator>
 #include <system_error>
@@ -36,6 +38,7 @@ class NodeCacheS3Engine : public TransferEngine {
   {
     EXPECT_EQ(artifact.artifact_handle(), "artifacts/source-uid/containers/main");
     EXPECT_EQ(storage.s3().bucket(), "test-bucket");
+    ++validations;
     validated_ = true;
   }
 
@@ -46,7 +49,7 @@ class NodeCacheS3Engine : public TransferEngine {
     EXPECT_EQ(source.s3().bucket(), "test-bucket");
     EXPECT_NE(artifact, nullptr);
     EXPECT_FALSE(metadata_only);
-    EXPECT_EQ(mode, TransferMode::FullCopy);
+    EXPECT_TRUE(mode == TransferMode::FullCopy || mode == TransferMode::Staged);
     cancellation.ThrowIfCancelled();
     PreparedRestore prepared;
     prepared.mode = mode;
@@ -58,7 +61,9 @@ class NodeCacheS3Engine : public TransferEngine {
 
   RestoreAccess StageRestore(PreparedRestore prepared, const Path& destination, Cancellation cancellation) const override
   {
-    EXPECT_EQ(prepared.mode, TransferMode::FullCopy);
+    EXPECT_TRUE(prepared.mode == TransferMode::FullCopy || prepared.mode == TransferMode::Staged);
+    if (before_copy)
+      before_copy(cancellation);
     cancellation.ThrowIfCancelled();
     fs::create_directories(destination / "gpu");
     std::ofstream(destination / "manifest.yaml") << "manifest";
@@ -67,6 +72,9 @@ class NodeCacheS3Engine : public TransferEngine {
     std::ofstream(destination / "gpu/memory") << "gpu bytes";
     return {destination, destination, FileDescriptor(-1)};
   }
+
+  mutable unsigned validations = 0;
+  std::function<void(Cancellation)> before_copy;
 
  private:
   const bool fail_download_;
@@ -433,4 +441,133 @@ TEST_F(BrokerNodeCacheFillTest, DiskQueryFailureRefusesStagedRestoreAdmission)
   EXPECT_FALSE(fs::exists(staging_ / "restore/restore"));
   EXPECT_TRUE(fs::is_regular_file(source_ / "image"));
 }
+
+TEST_F(BrokerNodeCacheFillTest, ZeroS3SlotsRefuseFillsBeforeEngineIOInBothStartupModes)
+{
+  for (bool startup : {false, true}) {
+    SCOPED_TRACE(startup);
+    S3Config config;
+    config.active_transactions = 0;
+    if (startup) {
+      config.store_id = "s3-store";
+      config.bucket = "test-bucket";
+    }
+    Broker broker(staging_, storage_, nullptr, config, kDefaultTransactionLifetime, {}, cache_, storage_, 0);
+    auto engine = std::make_unique<NodeCacheS3Engine>();
+    const auto* observed = engine.get();
+    UseEngine(broker, std::move(engine));
+    EXPECT_EQ(broker.HandleRequest(Fill({{"main", S3Publication()}})).failure().code(), Failure::UNAVAILABLE);
+    EXPECT_EQ(observed->validations, 0u);
+    EXPECT_FALSE(fs::exists(fills_));
+  }
 }
+
+TEST_F(BrokerNodeCacheFillTest, S3FillAndRestoreShareSlotsInBothStartupModes)
+{
+  for (bool startup : {false, true}) {
+    SCOPED_TRACE(startup);
+    S3Config config;
+    config.active_transactions = 1;
+    if (startup) {
+      config.store_id = "s3-store";
+      config.bucket = "test-bucket";
+    }
+    Broker broker(staging_, storage_, nullptr, config, kDefaultTransactionLifetime, {}, cache_, storage_, 1);
+    UseEngine(broker, std::make_unique<NodeCacheS3Engine>());
+    auto restore = RequestFor("restore-slot");
+    *restore.mutable_staged_restore()->mutable_artifact() = S3Publication();
+    ASSERT_TRUE(broker.HandleRequest(restore).has_staged_restore_directory());
+    auto fill = Fill({{"main", S3Publication()}, {"sidecar", S3Publication()}});
+    EXPECT_EQ(broker.HandleRequest(fill).failure().code(), Failure::UNAVAILABLE);
+    restore.mutable_abort();
+    ASSERT_TRUE(broker.HandleRequest(restore).has_abort_complete());
+    ASSERT_TRUE(broker.HandleRequest(fill).has_fill_node_cache_complete());
+    restore.set_transaction_id("blocked-restore");
+    *restore.mutable_staged_restore()->mutable_artifact() = S3Publication();
+    EXPECT_EQ(broker.HandleRequest(restore).failure().code(), Failure::INSUFFICIENT_STORAGE);
+    fill.mutable_commit();
+    ASSERT_TRUE(broker.HandleRequest(fill).has_commit_complete());
+    restore.set_transaction_id("after-commit");
+    ASSERT_TRUE(broker.HandleRequest(restore).has_staged_restore_directory());
+    restore.mutable_abort();
+    ASSERT_TRUE(broker.HandleRequest(restore).has_abort_complete());
+    fs::remove_all(published_);
+  }
+}
+
+TEST_F(BrokerNodeCacheFillTest, S3FillDoesNotChargeFilesAgainstAFullStagingBudget)
+{
+  S3Config config;
+  config.staging_bytes = 17;
+  Broker broker(staging_, storage_, nullptr, config, kDefaultTransactionLifetime, {}, cache_, storage_, 2);
+  UseEngine(broker, std::make_unique<NodeCacheS3Engine>());
+  auto restore = RequestFor("full-byte-budget");
+  *restore.mutable_staged_restore()->mutable_artifact() = S3Publication();
+  ASSERT_TRUE(broker.HandleRequest(restore).has_staged_restore_directory());
+  auto fill = Fill({{"main", S3Publication()}, {"sidecar", S3Publication()}});
+  const auto result = broker.HandleRequest(fill);
+  ASSERT_TRUE(result.has_fill_node_cache_complete()) << result.DebugString();
+  EXPECT_EQ(result.fill_node_cache_complete().size_bytes(), 34u);
+  fill.mutable_abort();
+  ASSERT_TRUE(broker.HandleRequest(fill).has_abort_complete());
+}
+
+TEST_F(BrokerNodeCacheFillTest, S3FailureAndPreMkdirRejectionReleaseTheirSlot)
+{
+  Broker broker(staging_, storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, cache_, storage_, 1);
+  UseEngine(broker, std::make_unique<NodeCacheS3Engine>(true));
+  auto fill = Fill({{"main", S3Publication()}});
+  EXPECT_EQ(broker.HandleRequest(fill).failure().code(), Failure::STORAGE_UNAVAILABLE);
+  UseEngine(broker, std::make_unique<NodeCacheS3Engine>());
+  fill.set_transaction_id("after-failure");
+  fs::create_directories(fills_ / "content-uid.after-failure");
+  EXPECT_EQ(broker.HandleRequest(fill).failure().code(), Failure::TRANSACTION_CONFLICT);
+  fs::remove_all(fills_ / "content-uid.after-failure");
+  ASSERT_TRUE(broker.HandleRequest(fill).has_fill_node_cache_complete());
+  fill.mutable_abort();
+  ASSERT_TRUE(broker.HandleRequest(fill).has_abort_complete());
+  fill.set_transaction_id("after-abort");
+  *fill.mutable_fill_node_cache() = Fill({{"main", S3Publication()}}).fill_node_cache();
+  ASSERT_TRUE(broker.HandleRequest(fill).has_fill_node_cache_complete());
+}
+
+TEST_F(BrokerNodeCacheFillTest, FilesystemFillNeedsNoSlotWithAStartupS3Store)
+{
+  const auto artifact = Publish("main");
+  S3Config config;
+  config.store_id = "s3-store";
+  config.bucket = "test-bucket";
+  config.active_transactions = 0;
+  Broker broker(staging_, storage_, nullptr, config, kDefaultTransactionLifetime, {}, cache_, storage_, 0);
+  ASSERT_TRUE(broker.HandleRequest(Fill({{"main", artifact}})).has_fill_node_cache_complete());
+}
+
+TEST_F(BrokerNodeCacheFillTest, AbortUnderS3LoadCancelsTheFillAndReleasesItsSlot)
+{
+  Broker broker(staging_, storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, cache_, storage_, 1);
+  std::promise<void> started;
+  auto engine = std::make_unique<NodeCacheS3Engine>();
+  engine->before_copy = [&](Cancellation cancellation) {
+    std::mutex mutex;
+    std::condition_variable_any stopped;
+    std::unique_lock lock(mutex);
+    started.set_value();
+    stopped.wait_until(lock, cancellation.Token(), Cancellation::Clock::now() + std::chrono::seconds(5), [] { return false; });
+    cancellation.ThrowIfCancelled();
+  };
+  UseEngine(broker, std::move(engine));
+  const auto fill = Fill({{"main", S3Publication()}});
+  auto pending = std::async(std::launch::async, [&] { return broker.HandleRequest(fill); });
+  started.get_future().wait();
+  auto abort = RequestFor(fill.transaction_id());
+  abort.mutable_abort();
+  const auto aborted = broker.HandleRequest(abort);
+  const auto result = pending.get();
+  EXPECT_TRUE(aborted.has_abort_complete()) << aborted.DebugString();
+  EXPECT_EQ(result.failure().code(), Failure::INTERNAL_ERROR);
+  UseEngine(broker, std::make_unique<NodeCacheS3Engine>());
+  auto next = fill;
+  next.set_transaction_id("after-cancellation");
+  EXPECT_TRUE(broker.HandleRequest(next).has_fill_node_cache_complete());
+}
+}  // namespace snapshot::pagebroker

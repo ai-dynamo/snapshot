@@ -1434,6 +1434,8 @@ func (x *NodeCacheSource) GetArtifact() *PublishedArtifact {
 // the copy and Abort removes it. The request names no destination path.
 // PageBroker does not add up fills that run together: the caller runs one fill
 // at a time. A copy that already exists fails with TRANSACTION_CONFLICT.
+// S3 fills share local S3 transaction slots, without reserving staging bytes.
+// A full slot pool returns UNAVAILABLE before any store I/O.
 type FillNodeCacheRequest struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	ContentUid      string                 `protobuf:"bytes,1,opt,name=content_uid,json=contentUid,proto3" json:"content_uid,omitempty"` // UID of the PodSnapshotContent in this cluster.
