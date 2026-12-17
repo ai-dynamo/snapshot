@@ -164,7 +164,10 @@ container is created. That needs NRI v0.10 or newer, enabled in the container
 runtime: containerd 2.2 or newer. The proxy is the container's PID 1. It waits
 for the restore, then follows the restored process: it forwards signals to it,
 and exits with its exit code, so the container ends when the restored workload
-does. If the proxy is not PID 1, the agent fails the restore.
+does. The proxy forwards every signal it can catch, including a stop signal
+other than `SIGTERM` that the image or the Pod sets. It does not forward
+`SIGCHLD`, `SIGURG`, `SIGPIPE`, `SIGPROF`, or signals 32 to 34, which include
+`SIGRTMIN` in glibc. If the proxy is not PID 1, the agent fails the restore.
 
 The plugin passes the container's own command and arguments to the proxy, after
 a `--`, as
