@@ -216,6 +216,9 @@ type restorePlan struct {
 	// preflight already checked it against the destination containers.
 	postRestore       postRestoreHandler
 	postRestorePeriod time.Duration
+	// postRestoreAction is the checkpoint's lifecycle.postRestore action, or
+	// nil.
+	postRestoreAction *snapshotv1alpha1.PostRestoreAction
 }
 
 type restoreResultState int
@@ -270,6 +273,7 @@ const (
 	restoreFinalizerUpdateFailedReason = "RestoreFinalizerUpdateFailed"
 	restoreStatusUpdateFailedReason    = "RestoreStatusUpdateFailed"
 	restoreRequestedReason             = "RestoreRequested"
+	restoreRepeatedReason              = "RestoreRepeated"
 	restoreSourceSelectedReason        = "RestoreSourceSelected"
 	restoreCompatUncheckedReason       = "RestoreCompatibilityUnchecked"
 	controlVolumeOnDiskReason          = "ControlVolumeOnDisk"
@@ -753,16 +757,23 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		}
 		return
 	}
+	// Read before containerRestarted, which can keep the annotation's record in memory.
+	handled := w.restoreHandled(pod)
 	if w.skipRequestedAfterRefusal(pod) {
 		// The skip request is the way back for a pod the gates turned down, so
 		// it has to clear the in-process marker as well as the condition below.
 		w.handledRestores.Delete(string(pod.UID))
 		forgetPodContainers(&w.finishedRestoreDestinations, pod.UID)
-	} else if w.restoreHandled(pod) {
+	} else if w.containerRestarted(pod) {
+		requeue = w.setRestoreInProgress(ctx, pod) != nil
+		return
+	} else if handled {
 		requeue = w.removeRestoreFinalizerWithEvent(ctx, pod)
+		requeue = w.failLegacyRestoredPod(ctx, pod) || requeue
 		return
 	} else if isRestoreTerminal(pod) {
 		requeue = w.handleTerminalRestorePod(ctx, pod)
+		requeue = w.failLegacyRestoredPod(ctx, pod) || requeue
 		return
 	}
 	if pod.DeletionTimestamp != nil {
@@ -879,8 +890,8 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 	}
 	// The post-restore action is checked against the Pod spec here, so an
 	// action that can never run restores nothing.
-	postRestore, postRestorePeriod, err := planPostRestore(pod, mappings,
-		postRestoreAction(content, target.SourceContainerName), w.hookExec, w.hookHTTP)
+	action := postRestoreAction(content, target.SourceContainerName)
+	postRestore, postRestorePeriod, err := planPostRestore(pod, mappings, action, w.hookExec, w.hookHTTP)
 	if err != nil {
 		return nil, err
 	}
@@ -890,6 +901,7 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 		skipCompatCheck:   skipCompatCheck,
 		postRestore:       postRestore,
 		postRestorePeriod: postRestorePeriod,
+		postRestoreAction: action,
 	}, nil
 }
 
@@ -1290,6 +1302,22 @@ func (w *NodeController) restoreDestinationOnce(
 		return result
 	}
 	result.containerID = containerID
+	record, _ := podcontract.RestoreContainerIDsFromAnnotations(pod.Annotations)
+	reason, skip, err := w.notRestoredAgain(ctx, plan.postRestoreAction, record[destination], containerID)
+	if err == nil && !skip {
+		// The agent writes restore-complete here itself before it records the container.
+		reason, skip, err = w.earlierRestoreResult(ctx, record[destination], containerID, podcontract.RestoreFailedFile)
+	}
+	if err != nil {
+		// Restoring a container that may hold the file could resume its process early.
+		reason, skip = "not restored again: "+err.Error(), true
+	}
+	if skip {
+		return w.endDestinationNotRestoredAgain(ctx, pod, destination, record[destination], containerID, reason)
+	}
+	if recorded := record[destination]; recorded != "" && recorded != snapshotruntime.StripCRIScheme(containerID) {
+		w.forgetEarlierAttempts(pod, destination, containerID)
+	}
 
 	startedAt := time.Now()
 	log := w.log.WithValues("pod", podKey, "snapshot", artifact.SnapshotName, "destination", destination)
