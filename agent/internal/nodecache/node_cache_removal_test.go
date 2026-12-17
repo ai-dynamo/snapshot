@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
@@ -1255,5 +1256,50 @@ func TestCacheRemovalUsesSelectedContentUIDFallback(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestCacheRemovalRetryKeepsNewSharedOwner(t *testing.T) {
+	for _, failure := range []error{errCacheCopyInUse, errors.New("transport failed before rename")} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			obj, _ := cacheReadyFixture()
+			obj.Spec.Snapshots = nil
+			obj.Status.Snapshots[0].ArtifactUID = "directory-uid"
+			h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
+			testutil.WriteNodeCacheCopy(t, h.controller.basePath, "directory-uid", "directory-uid", "main")
+			h.broker.delete = func(context.Context, string, string) error { return failure }
+			h.start()
+			h.call("delete")
+			other := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: "other-uid", ContentName: "other", Namespace: "work", Name: "other", Policies: []string{"policy"}}
+			h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
+				o.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{other}
+			})
+			require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				live := &snapshotv1alpha1.SnapshotNodeCache{}
+				if err := h.client.Get(context.Background(), client.ObjectKey{Name: "node-a"}, live); err != nil {
+					return err
+				}
+				live.Status.Snapshots = append(live.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: other.ContentUID, ArtifactUID: "directory-uid", State: snapshotv1alpha1.NodeCacheCopyReady, Size: resource.NewQuantity(10, resource.BinarySI)})
+				return h.client.Status().Update(context.Background(), live)
+			}))
+			live := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+				if cacheRow(o, "content-uid") == nil {
+					return true
+				}
+				h.tick(time.Second)
+				return false
+			})
+			assert.Equal(t, int64(10), live.Status.Used.Value())
+			h.stop()
+			deletes := 0
+			for _, call := range h.broker.recorded() {
+				if call.operation == "delete" {
+					deletes++
+				}
+			}
+			assert.Equal(t, 1, deletes)
+			_, err := localcopy.Read(h.controller.basePath, "directory-uid", "main")
+			require.NoError(t, err)
+		})
 	}
 }

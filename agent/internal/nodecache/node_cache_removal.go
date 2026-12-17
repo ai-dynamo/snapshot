@@ -229,7 +229,7 @@ func (c *Controller) reconcileRemovals(ctx context.Context) {
 	removal := best
 	c.activeRemoval = removal
 	c.publishRestoreView()
-	accepted := removal.accepted
+	accepted, uncertain := removal.accepted, removal.uncertain
 	go func() {
 		result := cacheWorkResult{kind: cacheWorkRemove, removal: removal}
 		live, err := c.liveObject(ctx)
@@ -237,8 +237,19 @@ func (c *Controller) reconcileRemovals(ctx context.Context) {
 			result.removalAccepted = true
 			deleteCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
 			shared := cacheDirectoryShared(live, removal.uid, cacheRowArtifactUID(removal.before))
-			if accepted || !shared {
+			if !shared {
 				err = c.broker.Delete(deleteCtx, uuid.NewString(), cacheRowArtifactUID(removal.before))
+			} else if uncertain {
+				// A lost reply may have left detached bytes. Let managed recovery
+				// finish those without authorizing deletion of a shared publication.
+				var absent bool
+				absent, err = c.detachedCopyAbsent(cacheRowArtifactUID(removal.before))
+				if err == nil && !absent {
+					err = errCacheUnavailable
+				}
+				if err == nil {
+					err = deleteCtx.Err()
+				}
 			}
 			cancel()
 		} else if err == nil {
