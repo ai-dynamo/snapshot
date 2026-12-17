@@ -1303,3 +1303,69 @@ func TestCacheRemovalRetryKeepsNewSharedOwner(t *testing.T) {
 		})
 	}
 }
+
+func TestCacheRemovalSharedRetryWaitsForDetachedCleanup(t *testing.T) {
+	obj, _ := cacheReadyFixture()
+	obj.Spec.Snapshots = nil
+	obj.Status.Snapshots[0].ArtifactUID = "directory-uid"
+	h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
+	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "directory-uid", "directory-uid", "main")
+	detached := filepath.Join(h.controller.basePath, cacheDeleteDirectory, "directory-uid")
+	created := make(chan struct{})
+	var once sync.Once
+	h.broker.delete = func(context.Context, string, string) error {
+		if err := os.MkdirAll(detached, 0o700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(detached, "remaining"), []byte("bytes"), 0o600); err != nil {
+			return err
+		}
+		once.Do(func() { close(created) })
+		return errors.New("cleanup reply lost")
+	}
+	h.start()
+	h.call("delete")
+	select {
+	case <-created:
+	case <-time.After(10 * time.Second):
+		t.Fatal("detached tree was not created")
+	}
+	other := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: "other-uid", ContentName: "other", Namespace: "work", Name: "other", Policies: []string{"policy"}}
+	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
+		o.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{other}
+	})
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		live := &snapshotv1alpha1.SnapshotNodeCache{}
+		if err := h.client.Get(context.Background(), client.ObjectKey{Name: "node-a"}, live); err != nil {
+			return err
+		}
+		live.Status.Snapshots = append(live.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: other.ContentUID, ArtifactUID: "directory-uid", State: snapshotv1alpha1.NodeCacheCopyReady, Size: resource.NewQuantity(10, resource.BinarySI)})
+		return h.client.Status().Update(context.Background(), live)
+	}))
+	h.tick(cacheHeartbeat)
+	charged := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+		return o.Status.Used != nil && o.Status.Used.Value() == 20
+	})
+	require.NotNil(t, cacheRow(charged, "content-uid"))
+	// Only managed recovery removes the already detached tree. A retry must not
+	// authorize another Delete against the still-shared published directory.
+	require.NoError(t, os.RemoveAll(detached))
+	live := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+		if cacheRow(o, "content-uid") == nil {
+			return true
+		}
+		h.tick(time.Second)
+		return false
+	})
+	assert.Equal(t, int64(10), live.Status.Used.Value())
+	h.stop()
+	deletes := 0
+	for _, call := range h.broker.recorded() {
+		if call.operation == "delete" {
+			deletes++
+		}
+	}
+	assert.Equal(t, 1, deletes)
+	_, err := localcopy.Read(h.controller.basePath, "directory-uid", "main")
+	require.NoError(t, err)
+}
