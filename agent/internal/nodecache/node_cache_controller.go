@@ -55,7 +55,7 @@ type Controller struct {
 	restore            *cacheRestoreState
 	removals           map[string]*cacheRemoval
 	activeRemoval      *cacheRemoval
-	unresolvedDeletes  map[string]bool
+	unresolvedDeletes  map[string]string
 	detachedChecks     map[string]cacheProbeResult
 	unselectedChecks   map[string]cacheProbeResult
 	lastLogged         map[string]string
@@ -273,9 +273,9 @@ func (c *Controller) resetObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
 	for uid, removal := range c.removals {
 		if removal.uncertain && !removal.done {
 			if c.unresolvedDeletes == nil {
-				c.unresolvedDeletes = make(map[string]bool)
+				c.unresolvedDeletes = make(map[string]string)
 			}
-			c.unresolvedDeletes[uid] = true
+			c.unresolvedDeletes[uid] = cacheRowArtifactUID(removal.before)
 		}
 	}
 	c.removals = make(map[string]*cacheRemoval)
