@@ -163,6 +163,13 @@ type NodeCacheSnapshotStatus struct {
 	// +kubebuilder:validation:MaxLength=36
 	ContentUID string `json:"contentUID"`
 
+	// ArtifactUID is the UID that names the directory of the copy. It equals
+	// contentUID, except for an imported content. Set when the copy is Ready.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=36
+	// +optional
+	ArtifactUID string `json:"artifactUID,omitempty"`
+
 	// State is the state of the copy.
 	State NodeCacheCopyState `json:"state"`
 
