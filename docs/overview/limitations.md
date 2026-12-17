@@ -18,6 +18,11 @@ Snapshot currently focuses on inference cold-start; further use cases are on the
   including released Pods. Automatic cleanup keeps a finished attempt until
   all its recorded Pods are gone.
 - vGPU is not supported.
+- Bottlerocket nodes are not supported. Bottlerocket runs the privileged node
+  agent with the SELinux type `control_t`. Its policy does not let the node
+  agent and a workload with the type `container_t` write to each other's
+  pipes. CRIU and the CUDA checkpoint need these writes, so a checkpoint of
+  such a workload fails.
 - Runs only on NVIDIA GPUs supported by the required CUDA driver.
 - The checkpointed workload must not have tools that intercept `libcuda.so`
   calls (e.g. Datadog GPU monitoring). CUDA calls may fail or hang after

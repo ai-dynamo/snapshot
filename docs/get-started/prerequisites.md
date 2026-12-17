@@ -17,6 +17,7 @@ Every Snapshot installation needs these.
 | --- | --- | --- |
 | Kubernetes | 1.32 or newer | |
 | Linux kernel | 5.13 or newer | |
+| User namespaces | `user.max_user_namespaces` greater than 0 on nodes that run the node agent | When it is 0, CRIU fails a checkpoint with `Namespace limit reached while checking binfmt_misc sandboxing`. Bottlerocket sets it to 0, and Bottlerocket is not supported. See [Limitations and Known Issues](../overview/limitations.md) |
 | CPU architecture | x86_64 or arm64 | |
 | cgroup | v2 on restore destination nodes | When the agent detects a v1-only destination, it rejects restore before restoring CPU or GPU state. |
 | Container runtime | containerd or CRI-O | The chart defaults to containerd. For CRI-O and OpenShift, see [Installation](installation.md) |
