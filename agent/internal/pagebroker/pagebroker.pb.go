@@ -1557,8 +1557,9 @@ func (x *FillNodeCacheComplete) GetSizeBytes() uint64 {
 // the same detached tree. Success means cleanup finished; failed cleanup needs another attempt.
 // Request and transaction IDs are required, but PageBroker keeps no transaction.
 type DeleteNodeCacheCopyRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ContentUid    string                 `protobuf:"bytes,1,opt,name=content_uid,json=contentUid,proto3" json:"content_uid,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// UID naming the copy directory; for imported content, the UID in its artifact handle.
+	ContentUid    string `protobuf:"bytes,1,opt,name=content_uid,json=contentUid,proto3" json:"content_uid,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }

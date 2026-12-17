@@ -178,7 +178,11 @@ message FillNodeCacheComplete { uint64 size_bytes = 1; }
 // Rename artifacts/<uid> to .delete/<uid> before recursive cleanup. Retries finish
 // the same detached tree. Success means cleanup finished; failed cleanup needs another attempt.
 // Request and transaction IDs are required, but PageBroker keeps no transaction.
-message DeleteNodeCacheCopyRequest { string content_uid = 1; }
+message DeleteNodeCacheCopyRequest
+{
+  // UID naming the copy directory; for imported content, the UID in its artifact handle.
+  string content_uid = 1;
+}
 message DeleteNodeCacheCopyComplete {}
 
 // Cancels active fills and removes temporary node cache directories. PageBroker
