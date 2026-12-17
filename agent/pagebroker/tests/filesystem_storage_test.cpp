@@ -301,9 +301,6 @@ TEST(FilesystemStorageTest, RefusesAnOriginOutsideTheArtifactLayoutOrBehindALink
   EXPECT_THROW(filesystem_storage::WriteOriginIfAbsent(Publication(store), root.path(), "record"), std::invalid_argument);
   EXPECT_TRUE(fs::is_empty(root.path() / "target"));
 }
-}  // namespace snapshot::pagebroker
-
-namespace snapshot::pagebroker {
 TEST(FilesystemStorageTest, CopyRejectsANonRegularSourceAfterInventory)
 {
   test::TemporaryDirectory root;

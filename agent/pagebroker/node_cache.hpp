@@ -3,6 +3,10 @@
 
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
+#include <set>
+#include <thread>
 #include <cstdint>
 #include <exception>
 #include <memory>
@@ -23,6 +27,9 @@ class NodeCache {
  public:
   // An empty root means that the daemon has no node cache.
   explicit NodeCache(Path root);
+  ~NodeCache();
+  void StartRecovery();
+  void CheckFillAvailable(const std::string& content_uid) const;
   bool enabled() const { return !root_.empty(); }
 
   // Where a fill stages its files, and where the copy is published.
@@ -57,7 +64,18 @@ class NodeCache {
   std::unique_ptr<NodeCacheReader> HoldReader(const StorageBackend& source) const;
 
  private:
+  Path DeleteDirectory(const std::string& uid) const;
+  bool DeletionPending(const std::string& uid) const;
+  void Recover(std::stop_token stop);
+  void QueueDetached(const std::string& uid);
+  void RemoveDetached(const std::string& uid);
   Path root_;
+  std::atomic<bool> recovering_fills_{false};
+  bool managed_ = false;
+  std::mutex recovery_mutex_;
+  std::condition_variable_any recovery_ready_;
+  std::set<std::string> pending_deletions_;
+  std::jthread recovery_worker_;
   std::shared_ptr<NodeCacheReaders> readers_ = std::make_shared<NodeCacheReaders>();
   // The cleanup sweep excludes fill admission and deletion until it finishes.
   std::shared_mutex maintenance_mutex_;

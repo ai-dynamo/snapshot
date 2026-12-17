@@ -309,6 +309,18 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 		if c.object == nil || c.identity != r.probe.cacheUID {
 			return
 		}
+		if r.probe.detachedOnly {
+			uid := r.probe.snapshot.ContentUID
+			if r.inspection.err == nil && r.inspection.absent {
+				delete(c.unresolvedDeletes, uid)
+				delete(c.detachedChecks, uid)
+				delete(c.probes, uid)
+			} else {
+				r.inspection.retryAt = r.inspection.at.Add(cacheProbeRetryInterval)
+				c.detachedChecks[uid] = r.inspection
+			}
+			return
+		}
 		if r.probe.missing != nil {
 			c.acceptMissing(ctx, r.probe, r.inspection)
 			return

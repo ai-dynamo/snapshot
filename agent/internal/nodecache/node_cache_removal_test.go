@@ -745,15 +745,7 @@ func TestCacheRemovalDuringObjectReplacement(t *testing.T) {
 					unblock()
 					addMissingCheckBarrier(t, h, "barrier-delete-returned")
 					waitMissingCheckBarrier(t, reads, "barrier-delete-returned")
-					if outcome == "unknown" {
-						h.tick(time.Minute)
-						addMissingCheckBarrier(t, h, "barrier-uncertain")
-						waitMissingCheckBarrier(t, reads, "barrier-uncertain")
-						assert.True(t, h.controller.RestoreAccess().Lookup("content-uid").Removing)
-						for _, call := range h.broker.recorded() {
-							assert.NotEqual(t, "stage", call.operation)
-						}
-					} else if outcome == "busy" {
+					if outcome == "busy" {
 						h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
 							r := cacheRow(o, "content-uid")
 							return r != nil && r.State == snapshotv1alpha1.NodeCacheCopyReady
@@ -998,7 +990,7 @@ func TestCacheDeferredMissDoesNotBlockDueMiss(t *testing.T) {
 	}
 }
 
-func TestCacheUncertainDeleteSurvivesBusyRetryAndReplacement(t *testing.T) {
+func TestCacheUncertainDeleteBeforeRenameAllowsReplacementAdoption(t *testing.T) {
 	obj, content := cacheReadyFixture()
 	selected := obj.Spec.Snapshots[0]
 	obj.Spec.Snapshots = nil
@@ -1036,12 +1028,14 @@ func TestCacheUncertainDeleteSurvivesBusyRetryAndReplacement(t *testing.T) {
 	waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.CacheUID == "replacement" })
 	addMissingCheckBarrier(t, h, "barrier-sticky")
 	waitMissingCheckBarrier(t, witnesses, "barrier-sticky")
+	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+		row := cacheRow(o, "content-uid")
+		return row != nil && row.State == snapshotv1alpha1.NodeCacheCopyReady
+	})
 	copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "main", h.controller.RestoreAccess())
-	assert.Nil(t, copy)
-	assert.Equal(t, "the copy on this node is being removed", miss)
+	assert.NotNil(t, copy)
+	assert.Empty(t, miss)
 
-	require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, current))
-	assert.Nil(t, cacheRow(current, "content-uid"), "an unresolved copy cannot be adopted by the replacement")
 	h.stop()
 	// retryCall advances the fake clock while waiting for delivery. Another
 	// authorized busy retry can be due before it observes the second call.

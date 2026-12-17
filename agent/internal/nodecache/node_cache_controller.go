@@ -56,6 +56,7 @@ type Controller struct {
 	removals           map[string]*cacheRemoval
 	activeRemoval      *cacheRemoval
 	unresolvedDeletes  map[string]bool
+	detachedChecks     map[string]cacheProbeResult
 	unselectedChecks   map[string]cacheProbeResult
 	lastLogged         map[string]string
 	statusSlot         chan struct{}
@@ -279,6 +280,7 @@ func (c *Controller) resetObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
 	}
 	c.removals = make(map[string]*cacheRemoval)
 	c.unselectedChecks = make(map[string]cacheProbeResult)
+	c.detachedChecks = make(map[string]cacheProbeResult)
 }
 
 func (c *Controller) reconcile(ctx context.Context) {
@@ -340,6 +342,7 @@ func (c *Controller) reconcile(ctx context.Context) {
 	if c.prepareCacheFill(ctx, now) {
 		return
 	}
+	c.inspectUnresolvedDeletes(ctx, now)
 	c.reconcileMisses(ctx)
 	c.inspectUnselectedCopy(ctx, now)
 	c.inspectSelectedCopy(ctx, now)
@@ -593,6 +596,9 @@ func (c *Controller) nextReadTime(now time.Time) time.Time {
 		}
 	}
 
+	for _, probe := range c.detachedChecks {
+		earlier(probe.retryAt)
+	}
 	for _, probe := range c.unselectedChecks {
 		if cacheProbeInconclusive(probe) {
 			earlier(probe.retryAt)

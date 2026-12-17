@@ -45,12 +45,6 @@ class NodeCacheReaders {
   }
 
   // The caller owns the active removal claim. Neither transition allocates.
-  void RemovalFailed(const std::string& uid) noexcept
-  {
-    std::lock_guard lock(mutex_);
-    entries_.find(uid)->second.removal = Removal::Retryable;
-  }
-
   void RemovalComplete(const std::string& uid) noexcept
   {
     std::lock_guard lock(mutex_);
@@ -67,7 +61,7 @@ class NodeCacheReaders {
   }
 
  private:
-  enum class Removal { None, Active, Retryable };
+  enum class Removal { None, Active };
   struct Entry {
     unsigned readers = 0;
     Removal removal = Removal::None;
