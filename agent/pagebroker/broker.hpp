@@ -31,7 +31,7 @@ class Broker {
       std::optional<S3Config> config = std::nullopt,
       std::chrono::seconds lifetime = kDefaultTransactionLifetime, model_streamer::settings::Options model_streamer = {},
       Path node_cache_root = {}, Path filesystem_store_root = {},
-      unsigned request_store_transactions = kDefaultS3ActiveTransactions);
+      unsigned request_store_transactions = kDefaultS3ActiveTransactions, bool manage_node_cache = false);
   ~Broker();
   Response HandleGpuRequest(const Request& request, CancellationPtr cancellation,
                             std::vector<FileDescriptor> target_descriptors);
@@ -86,7 +86,7 @@ class Broker {
   Response Restore(const Request& request);
   Response DirectRestore(const Request& request);
   Response StageRestore(const Request& request, const StorageBackend& source, const TransferEngine& engine,
-      const PublishedArtifact* artifact = nullptr, std::unique_ptr<NodeCacheReader> node_cache_reader = {});
+      const PublishedArtifact* artifact = nullptr);
   Response PrepareCheckpoint(const Request& request);
   Response StageCheckpoint(const Request& request, const StorageBackend& destination, const TransferEngine& engine,
       const PublishedArtifact* artifact = nullptr, std::string origin = {});
