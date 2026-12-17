@@ -18,14 +18,24 @@ const (
 // PodSnapshotContent and captured container. All variable components must be
 // single safe path elements.
 func ResolveArtifactPath(basePath, contentUID, containerName string) (string, error) {
-	root, err := artifact.ResolveContentRoot(basePath, contentUID)
+	root, err := ResolveContainersPath(basePath, contentUID)
 	if err != nil {
 		return "", err
 	}
 	if err := artifact.ValidatePathElement("container name", containerName); err != nil {
 		return "", err
 	}
-	return filepath.Join(root, containersDirectory, containerName), nil
+	return filepath.Join(root, containerName), nil
+}
+
+// ResolveContainersPath returns the directory containing the captured
+// containers of one content. It shares the layout with ResolveArtifactPath.
+func ResolveContainersPath(basePath, contentUID string) (string, error) {
+	root, err := artifact.ResolveContentRoot(basePath, contentUID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(root, containersDirectory), nil
 }
 
 // validateArtifactSource accepts a checkpoint artifact from the snapshot store

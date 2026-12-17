@@ -6,13 +6,13 @@ package nodecache
 import (
 	"context"
 	"fmt"
-	"math"
 	"slices"
 	"sort"
 	"sync/atomic"
 	"time"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/events"
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
@@ -25,11 +25,19 @@ import (
 )
 
 const (
-	eventCopyReady  = "CopyReady"
-	eventCopyFailed = "CopyFailed"
+	eventCopyRemoved = "CopyRemoved"
+	eventCopyMissing = "CopyMissing"
+	eventCopyReady   = "CopyReady"
+	eventCopyFailed  = "CopyFailed"
 )
 
 type cacheStatusChange struct {
+	missing             *cacheMiss
+	missingRetry        bool
+	removal             *cacheRemoval
+	releaseCapacity     bool
+	refusedFree         *uint64
+	retryRow            *snapshotv1alpha1.NodeCacheSnapshotStatus
 	selectedContentName string
 	cacheUID            ktypes.UID
 	before, after       *snapshotv1alpha1.NodeCacheSnapshotStatus
@@ -91,14 +99,11 @@ func cacheUsed(obj *snapshotv1alpha1.SnapshotNodeCache) (resource.Quantity, erro
 	return used, nil
 }
 func cacheWholeBytes(q resource.Quantity) (uint64, error) {
-	if q.Sign() < 0 || q.CmpInt64(math.MaxInt64) > 0 {
+	value, err := types.WholeBytes(q)
+	if err != nil {
 		return 0, errCacheAccounting
 	}
-	value := q.Value()
-	if q.CmpInt64(value) != 0 {
-		return 0, errCacheAccounting
-	}
-	return uint64(value), nil
+	return value, nil
 }
 func cacheFreeBytes(obj *snapshotv1alpha1.SnapshotNodeCache, limit resource.Quantity) (uint64, error) {
 	if _, err := cacheWholeBytes(limit); err != nil {
@@ -153,9 +158,22 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 			return false, false
 		}
 		if live.UID != change.cacheUID || !live.DeletionTimestamp.IsZero() {
+			c.installObject(live)
 			return true, false
 		}
+		c.installObject(live)
 		actual := cacheRow(live, uid)
+		if change.missing != nil && change.missingRetry && cacheRowsEqual(actual, change.before) {
+			c.installObject(live)
+			return true, false
+		}
+		if change.refusedFree != nil {
+			if free, err := cacheFreeBytes(live, c.maxSize); err == nil && free > *change.refusedFree {
+				change.after = change.retryRow.DeepCopy()
+				change.event = ""
+				change.refusedFree = nil
+			}
+		}
 		confirmed := cacheRowsEqual(actual, change.after)
 		if change.start != nil && confirmed && !cacheGrantMatches(live, change.start.snapshot) {
 			// A confirmed start without permission to launch is undone through the
@@ -164,30 +182,38 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 			change.after = change.start.previous
 			change.start = nil
 			continue
+
 		}
 		if !confirmed {
 			if !cacheRowsEqual(actual, change.before) {
-				c.object = live
+				c.installObject(live)
 				return true, false
 			}
 			if change.start != nil && !cacheGrantMatches(live, change.start.snapshot) {
-				c.object = live
+				c.installObject(live)
+				return true, false
+			}
+			if change.missing != nil && c.restore.Lookup(uid) != change.missing.decision {
 				return true, false
 			}
 			if change.selectedContentName != "" {
 				selected := cacheSelection(live, uid)
 				if selected == nil || selected.ContentName != change.selectedContentName {
-					c.object = live
+					c.installObject(live)
 					return true, false
 				}
 			}
-			before := live.DeepCopy()
+			before := live
+			live = live.DeepCopy()
 			live.Status.Snapshots = slices.DeleteFunc(live.Status.Snapshots, func(row snapshotv1alpha1.NodeCacheSnapshotStatus) bool { return row.ContentUID == uid })
 			if change.after != nil {
 				if len(live.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
 					return false, false
 				}
 				live.Status.Snapshots = append(live.Status.Snapshots, *change.after.DeepCopy())
+			}
+			if change.releaseCapacity {
+				cacheClearSizeLimits(live)
 			}
 			err = cacheNormalize(live, c.maxSize)
 			c.logFailure(ctx, "normalize", err)
@@ -197,10 +223,13 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 			live, err = c.patchStatus(ctx, live, before)
 			c.logFailure(ctx, "patch/"+uid, err, "contentUID", uid)
 			if err != nil {
+				if change.missing != nil {
+					change.missingRetry = true
+				}
 				continue
 			}
 		}
-		c.object = live
+		c.installObject(live)
 		if change.event != "" {
 			c.emitCacheEvent(ctx, live, change)
 		}
@@ -220,9 +249,12 @@ func (c *Controller) liveObject(ctx context.Context) (*snapshotv1alpha1.Snapshot
 func (c *Controller) refreshStatus(ctx context.Context) error {
 	live := c.object.DeepCopy()
 	if live.UID != c.identity || !live.DeletionTimestamp.IsZero() {
+		c.installObject(live)
 		return fmt.Errorf("node cache identity changed")
 	}
-	before := live.DeepCopy()
+	c.installObject(live)
+	before := live
+	live = live.DeepCopy()
 	if live.Status.MaxSize != nil && live.Status.MaxSize.Cmp(c.maxSize) != 0 {
 		cacheClearSizeLimits(live)
 	}
@@ -253,7 +285,7 @@ func (c *Controller) refreshStatus(ctx context.Context) error {
 		}
 		live = written
 	}
-	c.object = live
+	c.installObject(live)
 	return nil
 }
 
@@ -277,6 +309,14 @@ func (c *Controller) queueFailure(s snapshotv1alpha1.NodeCacheSnapshot, before *
 	c.nextRead = c.clock.Now()
 }
 
+// queueSizeRefusal keeps the allowance and original retry row with the refusal.
+func (c *Controller) queueSizeRefusal(s snapshotv1alpha1.NodeCacheSnapshot, before, previous *snapshotv1alpha1.NodeCacheSnapshotStatus, free uint64) {
+	c.queueFailure(s, before, errCacheSizeLimit, true)
+	change := c.changes[s.ContentUID]
+	change.refusedFree = &free
+	change.retryRow = previous.DeepCopy()
+}
+
 func (c *Controller) emitCacheEvent(ctx context.Context, obj *snapshotv1alpha1.SnapshotNodeCache, change *cacheStatusChange) {
 	if c.events == nil {
 		return
@@ -296,6 +336,13 @@ func (c *Controller) emitCacheEvent(ctx context.Context, obj *snapshotv1alpha1.S
 		if row.Reason == snapshotv1alpha1.NodeCacheCopySizeLimit {
 			message = fmt.Sprintf("Snapshot %s/%s, content %s: size refused after %d failed attempts; no attempt consumed", row.Namespace, row.Name, row.ContentUID, row.Attempts)
 		}
+	}
+	if change.event == eventCopyRemoved {
+		message = fmt.Sprintf("Snapshot %s/%s, content %s: copy removed", row.Namespace, row.Name, row.ContentUID)
+	}
+	if change.event == eventCopyMissing {
+		eventType = corev1.EventTypeWarning
+		message = fmt.Sprintf("Snapshot %s/%s, content %s: a restore found no local copy", row.Namespace, row.Name, row.ContentUID)
 	}
 	event := corev1.Event{ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault},
 		InvolvedObject: corev1.ObjectReference{APIVersion: snapshotv1alpha1.GroupVersion.String(), Kind: "SnapshotNodeCache", Name: obj.Name, UID: obj.UID},

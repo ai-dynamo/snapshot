@@ -44,6 +44,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	"github.com/ai-dynamo/snapshot/agent/internal/retrystatus"
@@ -296,8 +297,9 @@ type Clients struct {
 }
 
 // NewNodeController constructs the capture and restore controller with shared agent resources.
-func NewNodeController(cfg *types.AgentConfig, rt snapshotruntime.Runtime, clients Clients, stores snapshotstore.Source, resolver *snapshotstore.Resolver, log logr.Logger) *NodeController {
+func NewNodeController(cfg *types.AgentConfig, rt snapshotruntime.Runtime, clients Clients, stores snapshotstore.Source, resolver *snapshotstore.Resolver, access localcopy.Access, log logr.Logger) *NodeController {
 	w := newDefaultController(cfg, clients.Kubernetes, clients.API, clients.Dynamic, rt, nsmount.New(log), log)
+	w.artifacts.nodeCacheAccess = access
 	if resolver != nil {
 		w.storage.resolveStorage = resolver.ResolveStorage
 	}
