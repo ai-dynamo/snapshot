@@ -167,7 +167,8 @@ message NodeCacheSource
 // A full slot pool returns UNAVAILABLE before any store I/O.
 message FillNodeCacheRequest
 {
-  string content_uid = 1;       // UID of the PodSnapshotContent in this cluster.
+  // UID naming the copy directory; for imported content, the UID in its artifact handle.
+  string content_uid = 1;
   repeated NodeCacheSource sources = 2;
   uint64 free_bytes = 3;        // Room left under the node cache size limit.
   uint32 lifetime_seconds = 4;  // 0 selects the default transaction lifetime.
