@@ -146,6 +146,13 @@ spec:
                 items:
                   description: NodeCacheSnapshotStatus reports one copy on a node.
                   properties:
+                    artifactUID:
+                      description: |-
+                        ArtifactUID is the UID that names the directory of the copy. It equals
+                        contentUID, except for an imported content. Set when the copy is Ready.
+                      maxLength: 36
+                      minLength: 1
+                      type: string
                     attempts:
                       description: Attempts counts the failed fill attempts.
                       format: int32
