@@ -326,6 +326,13 @@ commit-level history for each release is on its
   namespace rather than the restore container's (#593), so lookups by PID,
   such as UCX shared-memory endpoints (#802), work after a restore. Only
   checkpoints taken after the upgrade get it; take older ones again.
+- **Breaking for Go code that imports the `api` module:** three fields are
+  now pointers: `PodSnapshotSource.PodRef`,
+  `PodSnapshotContentSpec.PodSnapshotRef` and `PodSnapshotContentSpec.Source`.
+  A `PodSnapshot` can now name a `SharedSnapshot` and not a pod, and a
+  `PodSnapshotContent` for an imported snapshot has no source (#740). Check
+  each pointer for `nil` before you read it. The YAML of these objects does
+  not change, so objects in a cluster need no action on upgrade.
 
 ### Fixed
 

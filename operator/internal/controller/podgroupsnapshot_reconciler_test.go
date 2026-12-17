@@ -186,10 +186,10 @@ func reportCheckpointMember(t *testing.T, r *PodGroupSnapshotReconciler, id stri
 		content = &snapshotv1alpha1.PodSnapshotContent{
 			ObjectMeta: metav1.ObjectMeta{Name: "content-" + id},
 			Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-				PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: pgNamespace, Name: snap.Name, UID: snap.UID},
+				PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: pgNamespace, Name: snap.Name, UID: snap.UID},
 				PodGroup:       snap.Spec.PodGroup.DeepCopy(),
-				Source: snapshotv1alpha1.PodSnapshotContentSource{
-					PodRef: snap.Spec.Source.PodRef, NodeName: "node-1",
+				Source: &snapshotv1alpha1.PodSnapshotContentSource{
+					PodRef: *snap.Spec.Source.PodRef, NodeName: "node-1",
 				},
 			},
 		}
@@ -2093,7 +2093,7 @@ func TestPodGroupSnapshotReconciler_MapsContentToGroup(t *testing.T) {
 	r, _ := checkpointReconciler(sharedCheckpointClients(newCheckpointFixture(group, withCheckpointBinding).objects()...))
 	record := getGroupContent(t, r)
 	content := &snapshotv1alpha1.PodSnapshotContent{Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-		PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: pgNamespace, Name: "deleted-member"},
+		PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: pgNamespace, Name: "deleted-member"},
 		PodGroup:       groupContentMembership(record, "a"),
 	}}
 	want := []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(group)}}
