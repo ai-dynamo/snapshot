@@ -1186,7 +1186,7 @@ mod tests {
                     Operation::RestoreMulticastDevices,
                     Operation::RestoreMulticastBindings,
                 ] {
-                    execute(&operation).unwrap();
+                    execute(&operation, |_| {}).unwrap();
                 }
                 assert!(!fake::live(2));
                 assert!(fake::live(4));
