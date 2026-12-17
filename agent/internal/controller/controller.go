@@ -230,6 +230,8 @@ type restoreResult struct {
 	state       restoreResultState
 	// reason explains a failed or incompatible outcome.
 	reason string
+	// coldStart is the destination's cold start. The zero value means none.
+	coldStart coldStartTask
 }
 
 type restorePendingError struct {
@@ -1120,6 +1122,10 @@ type restoreTally struct {
 	incompatibilityReasons []string
 	// failureReasons holds "<destination>: <cause>" for each failed destination.
 	failureReasons []string
+	// coldStarted are the destinations held for a cold start.
+	coldStarted []string
+	// coldStartFailures are those whose cold start could not start.
+	coldStartFailures []coldStartFailure
 }
 
 type restoreVerdict struct {
@@ -1156,6 +1162,7 @@ func tallyRestoreResults(results []restoreResult) restoreTally {
 			tally.succeeded = append(tally.succeeded, result.destination)
 		case restoreResultFailed:
 			tally.failed = append(tally.failed, result.destination)
+			tally.tallyColdStart(result)
 			reason := result.destination
 			if result.reason != "" {
 				reason = fmt.Sprintf("%s: %s", result.destination, result.reason)
@@ -1165,6 +1172,7 @@ func tallyRestoreResults(results []restoreResult) restoreTally {
 			tally.pending = append(tally.pending, result.destination)
 		case restoreResultIncompatible:
 			tally.incompatible = append(tally.incompatible, result.destination)
+			tally.tallyColdStart(result)
 			reason := result.reason
 			if len(results) > 1 {
 				reason = fmt.Sprintf("%s: %s", result.destination, reason)
@@ -1183,9 +1191,38 @@ func logWithStep(log logr.Logger, err error) logr.Logger {
 	return log
 }
 
-// verdict concludes one pass, still in progress or terminal, from the counts
-// alone.
+// tallyColdStart lists a result that is held to cold start, or whose cold start
+// failed. Most results are neither, and are not listed.
+func (t *restoreTally) tallyColdStart(result restoreResult) {
+	if result.coldStart.held() {
+		t.coldStarted = append(t.coldStarted, result.destination)
+	}
+	if result.coldStart.failure != "" {
+		t.coldStartFailures = append(t.coldStartFailures, coldStartFailure{destination: result.destination, cause: result.coldStart.failure})
+	}
+}
+
+// verdict concludes a pass from the counts. A terminal message ends with the
+// cold-start sentences.
 func (t restoreTally) verdict(snapshotName string) restoreVerdict {
+	return t.withColdStart(t.outcomeVerdict(snapshotName))
+}
+
+// withColdStart adds the cold-start sentences to a terminal verdict.
+func (t restoreTally) withColdStart(verdict restoreVerdict) restoreVerdict {
+	if len(t.pending) != 0 {
+		return verdict
+	}
+	if len(t.coldStarted) != 0 {
+		verdict.message = withFallbackSentence(verdict.message, t.coldStarted, t.total)
+	}
+	if len(t.coldStartFailures) != 0 {
+		verdict.message = withFallbackFailedSentence(verdict.message, t.coldStartFailures, t.total)
+	}
+	return verdict
+}
+
+func (t restoreTally) outcomeVerdict(snapshotName string) restoreVerdict {
 	switch {
 	case len(t.pending) != 0:
 		return restoreVerdict{
