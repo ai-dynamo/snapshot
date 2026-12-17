@@ -275,6 +275,38 @@ func (c Client) FillNodeCache(ctx context.Context, transactionID, contentUID str
 	return result.GetSizeBytes(), nil
 }
 
+// DeleteNodeCacheCopy removes a published node cache copy. A copy in use by a
+// restore returns NODE_CACHE_COPY_IN_USE.
+func (c Client) DeleteNodeCacheCopy(ctx context.Context, transactionID, contentUID string) error {
+	if contentUID == "" {
+		return fmt.Errorf("PageBroker node cache delete requires a content UID")
+	}
+	response, err := c.request(ctx, transactionID, &Request_DeleteNodeCacheCopy{
+		DeleteNodeCacheCopy: &DeleteNodeCacheCopyRequest{ContentUid: contentUID},
+	})
+	if err != nil {
+		return err
+	}
+	if response.GetDeleteNodeCacheCopyComplete() == nil {
+		return fmt.Errorf("unexpected PageBroker node cache delete response")
+	}
+	return nil
+}
+
+// CleanNodeCacheFills cancels active fills and removes temporary node cache directories.
+func (c Client) CleanNodeCacheFills(ctx context.Context, transactionID string) error {
+	response, err := c.request(ctx, transactionID, &Request_CleanNodeCacheFills{
+		CleanNodeCacheFills: &CleanNodeCacheFillsRequest{},
+	})
+	if err != nil {
+		return err
+	}
+	if response.GetCleanNodeCacheFillsComplete() == nil {
+		return fmt.Errorf("unexpected PageBroker node cache clean response")
+	}
+	return nil
+}
+
 func validateArtifactTarget(target *ArtifactTarget) error {
 	if target.GetStoreId() == "" || target.GetArtifact().GetArtifactUid() == "" || target.GetArtifact().GetContainerName() == "" {
 		return fmt.Errorf("PageBroker artifact target requires store ID, artifact UID and container name")
