@@ -813,10 +813,10 @@ while [ ! -f "$root/writer-release" ]; do sleep 0.1; done
         source_name = source.metadata.name
         # Keep the terminal API record until the node agent publishes evidence.
         # Add the finalizer before the Job deadline can start Pod deletion.
+        source_finalizer_added = True
         k8s.set_pod_finalizer(
             config.namespace, source_name, source_finalizer, True
         )
-        source_finalizer_added = True
 
         def source_node() -> str | None:
             return k8s.read_pod(config.namespace, source_name).spec.node_name
@@ -1009,7 +1009,6 @@ while [ ! -f "$root/writer-release" ]; do sleep 0.1; done
                 k8s.set_pod_finalizer(
                     config.namespace, source_name, source_finalizer, False
                 )
-                source_finalizer_added = False
             except Exception:
                 pass
         if "delete_source_pod" in locals():
