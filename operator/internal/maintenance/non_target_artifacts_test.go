@@ -328,6 +328,19 @@ func TestNonTargetArtifactSweepAfterDeadlinePodRemoval(t *testing.T) {
 	}
 }
 
+func TestNonTargetArtifactSweepReportsMissingSourcePodRecords(t *testing.T) {
+	sj, job, pod := failedNonTargetAttempt()
+	job.Status.Failed = 2 // One earlier attempt no longer has a Pod record.
+	snap := sourcePodSnapshotForAttempt(sj, pod)
+	q, _ := newTestQueue(t, t.TempDir(), sj, job, pod, snap)
+
+	stopped, reason, err := q.nonTargetArtifactWritersStopped(context.Background(), sj)
+	require.NoError(t, err)
+	assert.False(t, stopped)
+	assert.Equal(t, missingSourcePodRecordsReason, reason)
+	assert.True(t, permanentNonTargetRetention(reason))
+}
+
 func TestNonTargetArtifactSweepAfterPodRemovalRequiresSupportedJobPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

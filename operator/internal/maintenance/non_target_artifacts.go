@@ -145,6 +145,7 @@ const nonTargetScanContinuationDelay = 100 * time.Millisecond
 const nonTargetScanRetryDelay = 5 * time.Second
 const missingPodAgentProofReason = "source node agent did not prove that every declared non-target artifact container stopped"
 const missingPodPolicyProofReason = "source Job policy or controller permits ambiguous Pod attempts"
+const missingSourcePodRecordsReason = "one or more source Pod records are missing"
 const sourcePodIdentityReason = "original source Pod identity or termination is not proven"
 const missingSourceJobUIDReason = "no source Job UID was recorded"
 const absentSourceJobReason = "source Job is absent; disappearance is not writer-exit proof"
@@ -154,7 +155,7 @@ const writerEnvironmentMismatchReason = "declared writer lacks the exact attempt
 
 func permanentNonTargetRetention(reason string) bool {
 	switch reason {
-	case missingPodAgentProofReason, missingPodPolicyProofReason, sourcePodIdentityReason, missingSourceJobUIDReason, absentSourceJobReason, sourceJobIdentityMismatchReason,
+	case missingPodAgentProofReason, missingPodPolicyProofReason, missingSourcePodRecordsReason, sourcePodIdentityReason, missingSourceJobUIDReason, absentSourceJobReason, sourceJobIdentityMismatchReason,
 		writerDeclarationMismatchReason, writerEnvironmentMismatchReason:
 		return true
 	default:
@@ -294,7 +295,7 @@ func (q *Queue) nonTargetArtifactWritersStopped(ctx context.Context, sj *snapsho
 	counted := job.Status.Failed + job.Status.Succeeded
 	if counted > int32(len(pods.Items)) {
 		if len(pods.Items) != 0 {
-			return false, sourcePodIdentityReason, nil
+			return false, missingSourcePodRecordsReason, nil
 		}
 	}
 	if counted < int32(len(pods.Items)) {

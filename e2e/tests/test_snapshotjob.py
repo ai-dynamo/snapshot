@@ -829,25 +829,14 @@ while [ ! -f "$root/writer-release" ]; do sleep 0.1; done
                 container=snap.AGENT_CONTAINER,
             )
 
-        def source_stopped(*, allow_missing: bool = False) -> bool | None:
+        def delete_source_pod() -> None:
             try:
-                pod = k8s.read_pod(config.namespace, source_name)
+                client.CoreV1Api().delete_namespaced_pod(
+                    source_name, config.namespace
+                )
             except ApiException as exc:
-                if exc.status == 404 and allow_missing:
-                    return True
-                if exc.status == 404:
-                    pytest.fail("source Pod disappeared before its stopped state was observed")
-                raise
-            if pod.status.phase not in {"Failed", "Succeeded"}:
-                return None
-            statuses = {s.name: s for s in pod.status.container_statuses or []}
-            if all(
-                statuses.get(container.name)
-                and statuses[container.name].state.terminated
-                for container in pod.spec.containers
-            ):
-                return True
-            return None
+                if exc.status != 404:
+                    raise
 
         def marker_exists() -> bool | None:
             output = k8s.exec_command(
@@ -883,6 +872,17 @@ while [ ! -f "$root/writer-release" ]; do sleep 0.1; done
             return True if output == "entered" else None
 
         snap.wait_for("non-target writer preStop entry", prestop_entered, 120)
+
+        def writer_still_running() -> bool | None:
+            pod = k8s.read_pod(config.namespace, source_name)
+            for status in pod.status.container_statuses or []:
+                if status.name == "helper" and status.state.running:
+                    return True
+            return None
+
+        snap.wait_for(
+            "non-target writer still running in preStop", writer_still_running, 30
+        )
 
         def retention_sweep() -> bool | None:
             for operator in k8s.list_snapshot_pods(
@@ -933,13 +933,12 @@ while [ ! -f "$root/writer-release" ]; do sleep 0.1; done
             release_writer()
             writer_released = True
 
-            snap.wait_for("source Pod container termination", source_stopped, 120)
             snap.wait_for(
                 "node-agent writer termination evidence",
                 node_agent_proved_writer_termination,
                 120,
             )
-            client.CoreV1Api().delete_namespaced_pod(source_name, config.namespace)
+            delete_source_pod()
             snap.wait_for_pod_deleted(config.namespace, source_name)
             assert marker_exists(), (
                 "the non-target artifact must still exist after the Pod record is removed"
@@ -986,25 +985,35 @@ while [ ! -f "$root/writer-release" ]; do sleep 0.1; done
                 f"rm -rf -- {shlex.quote(root)} {shlex.quote(canary_root)}",
                 container=snap.AGENT_CONTAINER,
             )
-    except Exception:
+    except BaseException:
+        source_deleted = False
         if "release_writer" in locals():
             try:
                 release_writer()
-                if "source_stopped" in locals():
-                    snap.wait_for(
-                        "source Pod termination during cleanup",
-                        lambda: source_stopped(allow_missing=True),
-                        30,
-                    )
             except Exception:
                 pass
-        if all(key in locals() for key in ("agent", "root", "canary_root")):
-            k8s.exec_command(
-                config.namespace,
-                agent,
-                f"rm -rf -- {shlex.quote(root)} {shlex.quote(canary_root)}",
-                container=snap.AGENT_CONTAINER,
-            )
+        if "delete_source_pod" in locals():
+            try:
+                # Keep writer-release in place while termination runs. Removing
+                # root first could strand a later preStop hook until grace expiry.
+                delete_source_pod()
+                snap.wait_for_pod_deleted(config.namespace, source_name, timeout=30)
+                source_deleted = True
+            except Exception:
+                pass
+        if all(key in locals() for key in ("agent", "canary_root")):
+            paths = [canary_root]
+            if source_deleted and "root" in locals():
+                paths.append(root)
+            try:
+                k8s.exec_argv(
+                    config.namespace,
+                    agent,
+                    ["rm", "-rf", "--", *paths],
+                    container=snap.AGENT_CONTAINER,
+                )
+            except Exception:
+                pass
         snap.debug_dump_snapshotjob(config, run)
         raise
 
