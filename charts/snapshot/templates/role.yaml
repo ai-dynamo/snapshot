@@ -48,6 +48,10 @@ rules:
   - apiGroups: [""]
     resources: ["pods/status"]
     verbs: ["patch"]
+  # Confirms the agent still runs on the node incarnation pinned by the work order.
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get"]
   - apiGroups: ["batch"]
     resources: ["jobs"]
     verbs: ["get", "patch", "update"]

@@ -24,7 +24,13 @@ ROOT = Path(__file__).parents[2]
 def cpu_required_tests(script: str, variable: str) -> set[str]:
     match = re.search(rf'{variable}="([^"]+)"', script)
     assert match, f"{variable} is missing from the CPU E2E workflow"
-    return set(match.group(1).split(","))
+    return {name.strip() for name in match.group(1).split(",") if name.strip()}
+
+
+def test_cpu_required_tests_match_pytest_name_normalization():
+    script = 'required_tests="test_first, test_second,"'
+
+    assert cpu_required_tests(script, "required_tests") == {"test_first", "test_second"}
 
 
 def direct_pytest_markers(function: ast.FunctionDef) -> set[str]:

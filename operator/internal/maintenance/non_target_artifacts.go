@@ -143,8 +143,8 @@ const nonTargetJobListPageLimit int64 = 500
 const nonTargetJobPagesPerSweep = 4
 const nonTargetScanContinuationDelay = 100 * time.Millisecond
 const nonTargetScanRetryDelay = 5 * time.Second
-const missingPodTerminalProofReason = "source Job terminal conditions do not prove all source Pod attempts stopped"
-const missingPodPolicyProofReason = "source Job policy or controller cannot prove source Pod termination"
+const missingPodAgentProofReason = "source node agent did not prove that every declared non-target artifact container stopped"
+const missingPodPolicyProofReason = "source Job policy or controller permits ambiguous Pod attempts"
 const sourcePodIdentityReason = "original source Pod identity or termination is not proven"
 const missingSourceJobUIDReason = "no source Job UID was recorded"
 const absentSourceJobReason = "source Job is absent; disappearance is not writer-exit proof"
@@ -154,7 +154,7 @@ const writerEnvironmentMismatchReason = "declared writer lacks the exact attempt
 
 func permanentNonTargetRetention(reason string) bool {
 	switch reason {
-	case missingPodTerminalProofReason, missingPodPolicyProofReason, sourcePodIdentityReason, missingSourceJobUIDReason, absentSourceJobReason, sourceJobIdentityMismatchReason,
+	case missingPodAgentProofReason, missingPodPolicyProofReason, sourcePodIdentityReason, missingSourceJobUIDReason, absentSourceJobReason, sourceJobIdentityMismatchReason,
 		writerDeclarationMismatchReason, writerEnvironmentMismatchReason:
 		return true
 	default:
@@ -284,9 +284,6 @@ func (q *Queue) nonTargetArtifactWritersStopped(ctx context.Context, sj *snapsho
 		client.MatchingLabels{snapshotv1alpha1.SnapshotJobOwnerUIDLabel: string(sj.UID)}); err != nil {
 		return false, "", fmt.Errorf("list source Pods for non-target cleanup: %w", err)
 	}
-	if len(pods.Items) == 0 {
-		return missingPodJobProvesWritersStopped(job)
-	}
 	if job.Status.Active != 0 || (job.Status.Terminating != nil && *job.Status.Terminating != 0) ||
 		(job.Status.UncountedTerminatedPods != nil &&
 			(len(job.Status.UncountedTerminatedPods.Failed) != 0 || len(job.Status.UncountedTerminatedPods.Succeeded) != 0)) {
@@ -296,12 +293,14 @@ func (q *Queue) nonTargetArtifactWritersStopped(ctx context.Context, sj *snapsho
 	// clusters. Do not let a surviving replacement stand in for the original.
 	counted := job.Status.Failed + job.Status.Succeeded
 	if counted > int32(len(pods.Items)) {
-		return false, missingPodTerminalProofReason, nil
+		if len(pods.Items) != 0 {
+			return false, sourcePodIdentityReason, nil
+		}
 	}
 	if counted < int32(len(pods.Items)) {
 		return false, "source Job has not counted all Pod attempts", nil
 	}
-	if len(pods.Items) != 1 || counted != 1 || sj.Status.PodSnapshotName == "" || sj.Status.PodSnapshotUID == "" {
+	if len(pods.Items) > 1 || counted != 1 || sj.Status.PodSnapshotName == "" || sj.Status.PodSnapshotUID == "" {
 		return false, sourcePodIdentityReason, nil
 	}
 	snap := &snapshotv1alpha1.PodSnapshot{}
@@ -313,8 +312,13 @@ func (q *Queue) nonTargetArtifactWritersStopped(ctx context.Context, sj *snapsho
 	}
 	if snap.UID != sj.Status.PodSnapshotUID ||
 		snap.Labels[snapshotv1alpha1.SnapshotJobOwnerLabel] != sj.Name ||
-		snap.Labels[snapshotv1alpha1.SnapshotJobOwnerUIDLabel] != string(sj.UID) ||
-		snap.Spec.Source.PodRef.Name != pods.Items[0].Name || snap.Spec.Source.PodRef.UID != pods.Items[0].UID {
+		snap.Labels[snapshotv1alpha1.SnapshotJobOwnerUIDLabel] != string(sj.UID) {
+		return false, sourcePodIdentityReason, nil
+	}
+	if len(pods.Items) == 0 {
+		return q.missingPodAgentProvesWritersStopped(ctx, sj, job, snap, declared)
+	}
+	if snap.Spec.Source.PodRef.Name != pods.Items[0].Name || snap.Spec.Source.PodRef.UID != pods.Items[0].UID {
 		return false, sourcePodIdentityReason, nil
 	}
 	for i := range pods.Items {
@@ -326,25 +330,49 @@ func (q *Queue) nonTargetArtifactWritersStopped(ctx context.Context, sj *snapsho
 	return true, "", nil
 }
 
-// missingPodJobProvesWritersStopped accepts only the terminal-condition path
-// introduced by the built-in Job controller in Kubernetes 1.31. On that path,
-// FailureTarget or SuccessCriteriaMet starts termination, and Failed or Complete
-// is added only after every Pod has terminated. Requiring both conditions makes
-// the proof independent of server-version discovery and fail closed if the
-// feature gates that select the delayed terminal path are disabled.
-func missingPodJobProvesWritersStopped(job *batchv1.Job) (bool, string, error) {
+// missingPodAgentProvesWritersStopped accepts a missing source Pod only when
+// its bound content carries write-once evidence from the original node agent.
+// Job status remains supplementary: it constrains replacement attempts but is
+// never treated as proof that a container stopped.
+func (q *Queue) missingPodAgentProvesWritersStopped(
+	ctx context.Context,
+	sj *snapshotv1alpha1.SnapshotJob,
+	job *batchv1.Job,
+	snap *snapshotv1alpha1.PodSnapshot,
+	declared []string,
+) (bool, string, error) {
 	if !supportedMissingPodJobPolicy(job) {
 		return false, missingPodPolicyProofReason, nil
 	}
-	failureProven := jobConditionTrue(job, batchv1.JobFailureTarget) && jobConditionTrue(job, batchv1.JobFailed)
-	successProven := jobConditionTrue(job, batchv1.JobSuccessCriteriaMet) && jobConditionTrue(job, batchv1.JobComplete)
-	if !failureProven && !successProven {
-		return false, missingPodTerminalProofReason, nil
+	if snap.Status.BoundPodSnapshotContentName == nil || *snap.Status.BoundPodSnapshotContentName == "" {
+		return false, missingPodAgentProofReason, nil
 	}
-	if job.Status.Active != 0 || (job.Status.Terminating != nil && *job.Status.Terminating != 0) ||
-		(job.Status.UncountedTerminatedPods != nil &&
-			(len(job.Status.UncountedTerminatedPods.Failed) != 0 || len(job.Status.UncountedTerminatedPods.Succeeded) != 0)) {
-		return false, "source Job still has active, terminating, or uncounted Pod attempts", nil
+	content := &snapshotv1alpha1.PodSnapshotContent{}
+	if err := q.apiReader.Get(ctx, client.ObjectKey{Name: *snap.Status.BoundPodSnapshotContentName}, content); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, missingPodAgentProofReason, nil
+		}
+		return false, "", fmt.Errorf("read bound PodSnapshotContent for non-target cleanup: %w", err)
+	}
+	ref := content.Spec.PodSnapshotRef
+	proof := content.Status.NonTargetArtifactsStopped
+	if !content.DeletionTimestamp.IsZero() || ref.Namespace != snap.Namespace || ref.Name != snap.Name || ref.UID != snap.UID ||
+		content.Spec.Source.PodRef.Name != snap.Spec.Source.PodRef.Name ||
+		content.Spec.Source.PodRef.UID == "" || content.Spec.Source.PodRef.UID != snap.Spec.Source.PodRef.UID ||
+		content.Spec.Source.NodeUID == "" || proof == nil || proof.ObservedAt.IsZero() ||
+		proof.SourcePodUID != content.Spec.Source.PodRef.UID || proof.SourceNodeUID != content.Spec.Source.NodeUID {
+		return false, missingPodAgentProofReason, nil
+	}
+	proven := make([]string, 0, len(proof.Containers))
+	for _, container := range proof.Containers {
+		if container.Name == "" || container.ContainerID == "" {
+			return false, missingPodAgentProofReason, nil
+		}
+		proven = append(proven, container.Name)
+	}
+	slices.Sort(proven)
+	if !slices.Equal(proven, declared) {
+		return false, missingPodAgentProofReason, nil
 	}
 	return true, "", nil
 }
@@ -359,16 +387,13 @@ func supportedMissingPodJobPolicy(job *batchv1.Job) bool {
 	if job.Spec.CompletionMode != nil && *job.Spec.CompletionMode != batchv1.NonIndexedCompletion {
 		return false
 	}
-	return job.Spec.ManagedBy == nil || *job.Spec.ManagedBy == "kubernetes.io/job-controller"
-}
-
-func jobConditionTrue(job *batchv1.Job, conditionType batchv1.JobConditionType) bool {
-	for _, condition := range job.Status.Conditions {
-		if condition.Type == conditionType && condition.Status == corev1.ConditionTrue {
-			return true
-		}
+	if job.Spec.Parallelism != nil && *job.Spec.Parallelism != 1 {
+		return false
 	}
-	return false
+	if job.Spec.Completions != nil && *job.Spec.Completions != 1 {
+		return false
+	}
+	return job.Spec.ManagedBy == nil || *job.Spec.ManagedBy == "kubernetes.io/job-controller"
 }
 
 func allPodContainersStopped(pod *corev1.Pod) bool {

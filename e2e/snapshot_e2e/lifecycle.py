@@ -2139,6 +2139,12 @@ def event_time(event: client.CoreV1Event) -> datetime:
 
 def bound_content_uid(config: k8s.E2EConfig, snapshot_name: str) -> str | None:
     """UID of the PodSnapshotContent bound to the run's PodSnapshot, if any."""
+    content = bound_content(config, snapshot_name)
+    return content["metadata"]["uid"] if content else None
+
+
+def bound_content(config: k8s.E2EConfig, snapshot_name: str) -> dict | None:
+    """PodSnapshotContent bound to a PodSnapshot, if both objects still exist."""
     api = client.CustomObjectsApi()
     try:
         snap = api.get_namespaced_custom_object(
@@ -2147,8 +2153,9 @@ def bound_content_uid(config: k8s.E2EConfig, snapshot_name: str) -> str | None:
         content_name = snap.get("status", {}).get("boundSnapshotContentName")
         if not content_name:
             return None
-        content = api.get_cluster_custom_object(GROUP, VERSION, PODSNAPSHOTCONTENTS, content_name)
-        return content["metadata"]["uid"]
+        return api.get_cluster_custom_object(
+            GROUP, VERSION, PODSNAPSHOTCONTENTS, content_name
+        )
     except ApiException:
         return None
 

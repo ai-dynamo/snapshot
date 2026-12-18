@@ -55,10 +55,14 @@ func failedNonTargetAttempt() (*snapshotv1alpha1.SnapshotJob, *batchv1.Job, *cor
 		ObjectMeta: metav1.ObjectMeta{Name: "source", Namespace: sj.Namespace, UID: "pod-uid",
 			Labels:          job.Spec.Template.Labels,
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: job.UID, Controller: ptr.To(true)}}},
-		Spec: job.Spec.Template.Spec,
+		Spec: func() corev1.PodSpec {
+			spec := job.Spec.Template.Spec
+			spec.NodeName = "node-a"
+			return spec
+		}(),
 		Status: corev1.PodStatus{Phase: corev1.PodFailed, ContainerStatuses: []corev1.ContainerStatus{
-			{Name: "worker", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137}}},
-			{Name: "saver", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}},
+			{Name: "worker", ContainerID: "containerd://worker-id", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137}}},
+			{Name: "saver", ContainerID: "containerd://saver-id", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}},
 		}},
 	}
 	return sj, job, pod
@@ -74,6 +78,33 @@ func sourcePodSnapshotForAttempt(sj *snapshotv1alpha1.SnapshotJob, pod *corev1.P
 		Spec: snapshotv1alpha1.PodSnapshotSpec{Source: snapshotv1alpha1.PodSnapshotSource{
 			PodRef: snapshotv1alpha1.PodReference{Name: pod.Name, UID: pod.UID, Containers: []string{"worker"}},
 		}},
+		Status: snapshotv1alpha1.PodSnapshotStatus{BoundPodSnapshotContentName: ptr.To("content-uid")},
+	}
+}
+
+func sourceContentForAttempt(sj *snapshotv1alpha1.SnapshotJob, pod *corev1.Pod) *snapshotv1alpha1.PodSnapshotContent {
+	return &snapshotv1alpha1.PodSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{Name: "content-uid", UID: "content-uid"},
+		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
+			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{
+				Namespace: sj.Namespace, Name: sj.Status.PodSnapshotName, UID: sj.Status.PodSnapshotUID,
+			},
+			Source: snapshotv1alpha1.PodSnapshotContentSource{
+				PodRef:   snapshotv1alpha1.PodReference{Name: pod.Name, UID: pod.UID, Containers: []string{"worker"}},
+				NodeName: pod.Spec.NodeName,
+				NodeUID:  "node-uid",
+			},
+		},
+		Status: snapshotv1alpha1.PodSnapshotContentStatus{
+			NonTargetArtifactsStopped: &snapshotv1alpha1.NonTargetArtifactTermination{
+				SourcePodUID:  pod.UID,
+				SourceNodeUID: "node-uid",
+				Containers: []snapshotv1alpha1.NonTargetArtifactContainerTermination{{
+					Name: "saver", ContainerID: "containerd://saver-id",
+				}},
+				ObservedAt: metav1.NewTime(time.Unix(100, 0)),
+			},
+		},
 	}
 }
 
@@ -212,85 +243,68 @@ func TestNonTargetArtifactSweepFailureOrdering(t *testing.T) {
 func TestNonTargetArtifactSweepAfterDeadlinePodRemoval(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
-		mutate      func(*batchv1.Job)
+		mutate      func(*batchv1.Job, *snapshotv1alpha1.PodSnapshot, *snapshotv1alpha1.PodSnapshotContent)
 		wantDeleted bool
 		wantWarning bool
 	}{
-		{name: "failed without failure target", mutate: func(*batchv1.Job) {}, wantWarning: true},
-		{name: "failure target before pod termination", mutate: func(job *batchv1.Job) {
-			job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue}}
-		}},
-		{name: "false failure target", mutate: func(job *batchv1.Job) {
-			job.Status.Conditions = append(job.Status.Conditions,
-				batchv1.JobCondition{Type: batchv1.JobFailureTarget, Status: corev1.ConditionFalse})
-		}, wantWarning: true},
-		{name: "failure condition pair", mutate: func(job *batchv1.Job) {
-			job.Status.Conditions = append(job.Status.Conditions,
-				batchv1.JobCondition{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue})
-		}, wantDeleted: true},
-		{name: "failure pair with explicit built-in controller", mutate: func(job *batchv1.Job) {
-			job.Status.Conditions = append(job.Status.Conditions,
-				batchv1.JobCondition{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue})
+		{name: "node-agent proof without interim Job condition", mutate: func(*batchv1.Job, *snapshotv1alpha1.PodSnapshot, *snapshotv1alpha1.PodSnapshotContent) {}, wantDeleted: true},
+		{name: "node-agent proof with explicit built-in controller", mutate: func(job *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, _ *snapshotv1alpha1.PodSnapshotContent) {
 			job.Spec.ManagedBy = ptr.To("kubernetes.io/job-controller")
 			job.Spec.CompletionMode = ptr.To(batchv1.NonIndexedCompletion)
 		}, wantDeleted: true},
-		{name: "failure pair with API-defaulted pod replacement policy", mutate: func(job *batchv1.Job) {
-			job.Status.Conditions = append(job.Status.Conditions,
-				batchv1.JobCondition{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue})
+		{name: "node-agent proof with API-defaulted pod replacement policy", mutate: func(job *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, _ *snapshotv1alpha1.PodSnapshotContent) {
 			job.Spec.PodReplacementPolicy = ptr.To(batchv1.TerminatingOrFailed)
 		}, wantDeleted: true},
-		{name: "complete without success criteria met", mutate: func(job *batchv1.Job) {
-			job.Status.Failed = 0
-			job.Status.Succeeded = 1
-			job.Status.Conditions = []batchv1.JobCondition{
-				{Type: batchv1.JobComplete, Status: corev1.ConditionTrue},
-			}
+		{name: "missing node-agent proof", mutate: func(_ *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) {
+			content.Status.NonTargetArtifactsStopped = nil
 		}, wantWarning: true},
-		{name: "false success criteria met", mutate: func(job *batchv1.Job) {
-			job.Status.Failed = 0
-			job.Status.Succeeded = 1
-			job.Status.Conditions = []batchv1.JobCondition{
-				{Type: batchv1.JobSuccessCriteriaMet, Status: corev1.ConditionFalse},
-				{Type: batchv1.JobComplete, Status: corev1.ConditionTrue},
-			}
+		{name: "terminal Job conditions without node-agent proof", mutate: func(job *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) {
+			job.Status.Conditions = append(job.Status.Conditions, batchv1.JobCondition{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue})
+			content.Status.NonTargetArtifactsStopped = nil
 		}, wantWarning: true},
-		{name: "success condition pair", mutate: func(job *batchv1.Job) {
-			job.Status.Failed = 0
-			job.Status.Succeeded = 1
-			job.Status.Conditions = []batchv1.JobCondition{
-				{Type: batchv1.JobSuccessCriteriaMet, Status: corev1.ConditionTrue},
-				{Type: batchv1.JobComplete, Status: corev1.ConditionTrue},
-			}
-		}, wantDeleted: true},
-		{name: "active attempt", mutate: func(job *batchv1.Job) {
-			job.Status.Conditions = append(job.Status.Conditions,
-				batchv1.JobCondition{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue})
+		{name: "proof for another Pod", mutate: func(_ *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) {
+			content.Status.NonTargetArtifactsStopped.SourcePodUID = "other-pod"
+		}, wantWarning: true},
+		{name: "proof from another node incarnation", mutate: func(_ *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) {
+			content.Status.NonTargetArtifactsStopped.SourceNodeUID = "other-node"
+		}, wantWarning: true},
+		{name: "proof names another writer", mutate: func(_ *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) {
+			content.Status.NonTargetArtifactsStopped.Containers[0].Name = "exporter"
+		}, wantWarning: true},
+		{name: "proof omits runtime identity", mutate: func(_ *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) {
+			content.Status.NonTargetArtifactsStopped.Containers[0].ContainerID = ""
+		}, wantWarning: true},
+		{name: "proof has no observation time", mutate: func(_ *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) {
+			content.Status.NonTargetArtifactsStopped.ObservedAt = metav1.Time{}
+		}, wantWarning: true},
+		{name: "bound content is missing", mutate: func(_ *batchv1.Job, snap *snapshotv1alpha1.PodSnapshot, _ *snapshotv1alpha1.PodSnapshotContent) {
+			snap.Status.BoundPodSnapshotContentName = nil
+		}, wantWarning: true},
+		{name: "active attempt", mutate: func(job *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, _ *snapshotv1alpha1.PodSnapshotContent) {
 			job.Status.Active = 1
 		}},
-		{name: "terminating attempt", mutate: func(job *batchv1.Job) {
-			job.Status.Conditions = append(job.Status.Conditions,
-				batchv1.JobCondition{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue})
+		{name: "terminating attempt", mutate: func(job *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, _ *snapshotv1alpha1.PodSnapshotContent) {
 			job.Status.Terminating = ptr.To(int32(1))
 		}},
-		{name: "uncounted attempt", mutate: func(job *batchv1.Job) {
-			job.Status.Conditions = append(job.Status.Conditions,
-				batchv1.JobCondition{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue})
+		{name: "uncounted attempt", mutate: func(job *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, _ *snapshotv1alpha1.PodSnapshotContent) {
 			job.Status.UncountedTerminatedPods = &batchv1.UncountedTerminatedPods{Failed: []types.UID{"pod-uid"}}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sj, job, _ := failedNonTargetAttempt()
-			tc.mutate(job)
+			sj, job, pod := failedNonTargetAttempt()
+			snap := sourcePodSnapshotForAttempt(sj, pod)
+			content := sourceContentForAttempt(sj, pod)
+			tc.mutate(job, snap, content)
 			base := t.TempDir()
 			root := writeNonTargetArtifact(t, base, string(sj.UID))
-			q, recorder := newTestQueue(t, base, sj, job) // Job controller removed its Pod.
+			q, recorder := newTestQueue(t, base, sj, job, snap, content) // Job controller removed its Pod.
 			backend, err := q.backend()
 			require.NoError(t, err)
 			require.NoError(t, q.processNonTargetArtifactSweep(context.Background(), backend, log.Log))
 			if tc.wantDeleted {
 				require.NoDirExists(t, root)
 			} else {
-				require.DirExists(t, root, "cleanup requires complete terminal Job evidence")
+				require.DirExists(t, root, "cleanup requires durable node-agent termination evidence")
 			}
 			require.NoError(t, q.processNonTargetArtifactSweep(context.Background(), backend, log.Log))
 			if tc.wantDeleted || tc.wantWarning {
@@ -327,16 +341,18 @@ func TestNonTargetArtifactSweepAfterPodRemovalRequiresSupportedJobPolicy(t *test
 		{"backoff per index", func(job *batchv1.Job) { job.Spec.BackoffLimitPerIndex = ptr.To(int32(1)) }},
 		{"maximum failed indexes", func(job *batchv1.Job) { job.Spec.MaxFailedIndexes = ptr.To(int32(1)) }},
 		{"indexed completion", func(job *batchv1.Job) { job.Spec.CompletionMode = ptr.To(batchv1.IndexedCompletion) }},
+		{"parallel attempts", func(job *batchv1.Job) { job.Spec.Parallelism = ptr.To(int32(2)) }},
+		{"multiple completions", func(job *batchv1.Job) { job.Spec.Completions = ptr.To(int32(2)) }},
 		{"custom controller", func(job *batchv1.Job) { job.Spec.ManagedBy = ptr.To("example.com/job-controller") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sj, job, _ := failedNonTargetAttempt()
-			job.Status.Conditions = append(job.Status.Conditions,
-				batchv1.JobCondition{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue})
+			sj, job, pod := failedNonTargetAttempt()
+			snap := sourcePodSnapshotForAttempt(sj, pod)
+			content := sourceContentForAttempt(sj, pod)
 			tc.mutate(job)
 			base := t.TempDir()
 			root := writeNonTargetArtifact(t, base, string(sj.UID))
-			q, recorder := newTestQueue(t, base, sj, job)
+			q, recorder := newTestQueue(t, base, sj, job, snap, content)
 			backend, err := q.backend()
 			require.NoError(t, err)
 			for range 2 {

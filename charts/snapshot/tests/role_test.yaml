@@ -29,6 +29,18 @@ tests:
             resources: ["snapshotstores"]
             verbs: ["get", "list", "watch"]
 
+  - it: lets the agent confirm its node incarnation
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-snapshot-agent
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["nodes"]
+            verbs: ["get"]
+
   - it: lets the agent read only the kube-system namespace for the cluster ID
     documentSelector:
       path: metadata.name

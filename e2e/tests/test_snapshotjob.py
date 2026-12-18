@@ -757,10 +757,9 @@ def test_snapshotjob_deadline_removed_pod_reclaims_non_target_artifacts(
     config: k8s.E2EConfig,
     run: snap.TestRun,
 ) -> None:
-    # FailureTarget starts Pod termination before Failed is published. Hold the
-    # non-target container in preStop until maintenance is paused, then remove
-    # its stopped Pod record. The paired terminal conditions must let a later
-    # sweep reclaim only this attempt's non-target artifacts.
+    # Hold the non-target container in preStop until maintenance is paused.
+    # After the source node agent records the exact stopped container, remove
+    # the Pod record and verify that a later sweep reclaims only this attempt.
     try:
         name = run.snapshotjob_name
         store_mount = "/snapshot-store"
@@ -823,10 +822,10 @@ while [ ! -f "$root/writer-release" ]; do sleep 0.1; done
         canary_root = f"{snap.AGENT_CHECKPOINT_DIR}/non-target-artifacts/{uid}-canary"
 
         def release_writer() -> None:
-            k8s.exec_command(
+            k8s.exec_argv(
                 config.namespace,
                 agent,
-                f"touch {shlex.quote(writer_release_marker)}",
+                ["touch", writer_release_marker],
                 container=snap.AGENT_CONTAINER,
             )
 
@@ -895,32 +894,29 @@ while [ ! -f "$root/writer-release" ]; do sleep 0.1; done
                     tail_lines=2000,
                     container="manager",
                 )
-                if uid in logs and "writer termination is proven" in logs:
+                if any(
+                    uid in line and "writer termination is proven" in line
+                    for line in logs.splitlines()
+                ):
                     return True
             return None
 
         snap.wait_for("maintenance sweep during source Pod termination", retention_sweep, 120)
         assert marker_exists(), "maintenance must retain bytes while the writer may be running"
 
-        def source_job_proves_termination() -> bool | None:
-            job = k8s.read_job(config.namespace, name)
-            if not job or not job.status:
+        def node_agent_proved_writer_termination() -> bool | None:
+            content = snap.bound_content(
+                config, failed_job["status"]["podSnapshotName"]
+            )
+            proof = (content or {}).get("status", {}).get(
+                "nonTargetArtifactsStopped"
+            )
+            if not proof:
                 return None
-            conditions = {
-                condition.type
-                for condition in job.status.conditions or []
-                if condition.status == "True"
-            }
-            paired = {"FailureTarget", "Failed"}.issubset(conditions) or {
-                "SuccessCriteriaMet",
-                "Complete",
-            }.issubset(conditions)
-            uncounted = job.status.uncounted_terminated_pods
-            if not paired or job.status.active:
+            containers = proof.get("containers", [])
+            if {item.get("name") for item in containers} != {"helper"}:
                 return None
-            if job.status.terminating:
-                return None
-            if uncounted and (uncounted.failed or uncounted.succeeded):
+            if not all(item.get("containerID") for item in containers):
                 return None
             return True
 
@@ -938,7 +934,11 @@ while [ ! -f "$root/writer-release" ]; do sleep 0.1; done
             writer_released = True
 
             snap.wait_for("source Pod container termination", source_stopped, 120)
-            snap.wait_for("terminal source Job evidence", source_job_proves_termination, 120)
+            snap.wait_for(
+                "node-agent writer termination evidence",
+                node_agent_proved_writer_termination,
+                120,
+            )
             client.CoreV1Api().delete_namespaced_pod(source_name, config.namespace)
             snap.wait_for_pod_deleted(config.namespace, source_name)
             assert marker_exists(), (

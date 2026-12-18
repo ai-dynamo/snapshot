@@ -96,6 +96,49 @@ type PodSnapshotContentSource struct {
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	NodeName string `json:"nodeName"`
+
+	// NodeUID identifies the node incarnation that hosted the source Pod. It is
+	// recorded for SnapshotJob non-target artifact cleanup so a same-named
+	// replacement node cannot attest that the original containers stopped.
+	// +optional
+	NodeUID types.UID `json:"nodeUID,omitempty"`
+}
+
+// NonTargetArtifactContainerTermination identifies one declared non-target
+// container that the source node agent observed as stopped.
+type NonTargetArtifactContainerTermination struct {
+	// Name is the container name from the source Pod.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// ContainerID is the exact runtime container identity checked by the node
+	// agent. It includes the runtime scheme reported in Pod status.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=1024
+	ContainerID string `json:"containerID"`
+}
+
+// NonTargetArtifactTermination is durable node-agent evidence that every
+// declared non-target artifact container in one source Pod stopped.
+type NonTargetArtifactTermination struct {
+	// SourcePodUID binds the evidence to the immutable source Pod.
+	SourcePodUID types.UID `json:"sourcePodUID"`
+
+	// SourceNodeUID binds the evidence to the node incarnation whose container
+	// runtime the agent queried.
+	SourceNodeUID types.UID `json:"sourceNodeUID"`
+
+	// Containers records every declared non-target artifact container and the
+	// exact runtime identity that the node agent observed as stopped.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MinItems=1
+	Containers []NonTargetArtifactContainerTermination `json:"containers"`
+
+	// ObservedAt is when the source node agent completed the runtime checks.
+	ObservedAt metav1.Time `json:"observedAt"`
 }
 
 // PodSnapshotContentStatus defines the observed state of PodSnapshotContent.
@@ -114,6 +157,13 @@ type PodSnapshotContentStatus struct {
 	// +kubebuilder:validation:MaxLength=1024
 	StartedContainerID string `json:"startedContainerID,omitempty"`
 
+	// NonTargetArtifactsStopped is write-once evidence from the source node
+	// agent that every declared non-target artifact container stopped. Cleanup
+	// fails closed when this evidence is absent or does not match the immutable
+	// source Pod and node identities.
+	// +optional
+	NonTargetArtifactsStopped *NonTargetArtifactTermination `json:"nonTargetArtifactsStopped,omitempty"`
+
 	// Source publishes where the snapshot was taken, written when the content
 	// goes Ready.
 	// +optional
@@ -129,6 +179,8 @@ type PodSnapshotContentStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster,shortName=podsnapcontent
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.startedContainerID) || (has(self.status) && has(self.status.startedContainerID) && self.status.startedContainerID == oldSelf.status.startedContainerID)",message="status.startedContainerID is write-once"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.nonTargetArtifactsStopped) || (has(self.status) && has(self.status.nonTargetArtifactsStopped) && self.status.nonTargetArtifactsStopped == oldSelf.status.nonTargetArtifactsStopped)",message="status.nonTargetArtifactsStopped is write-once"
+// +kubebuilder:validation:XValidation:rule="!has(self.status) || !has(self.status.nonTargetArtifactsStopped) || (has(self.spec.source.podRef.uid) && has(self.spec.source.nodeUID) && self.spec.source.podRef.uid != '' && self.spec.source.nodeUID != '' && self.status.nonTargetArtifactsStopped.sourcePodUID == self.spec.source.podRef.uid && self.status.nonTargetArtifactsStopped.sourceNodeUID == self.spec.source.nodeUID)",message="non-target artifact termination evidence must match the source Pod and node"
 // +kubebuilder:validation:XValidation:rule="!has(self.status) || !has(self.status.storage) || has(self.spec.storage)",message="publication descriptors require a storage binding"
 // +kubebuilder:validation:XValidation:rule="!has(self.status) || !has(self.status.storage) || self.status.storage.artifacts.all(a, self.spec.source.podRef.containers.exists(c, c == a.containerName))",message="publication descriptors must name checkpointed containers"
 // +kubebuilder:printcolumn:name="PodSnapshot",type="string",JSONPath=".spec.snapshotRef.name",description="Bound PodSnapshot"

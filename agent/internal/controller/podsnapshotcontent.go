@@ -126,7 +126,15 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 		}
 	}
 
-	if content == nil || content.Spec.Source.NodeName != w.config.NodeName || isContentTerminal(content) {
+	if content == nil || content.Spec.Source.NodeName != w.config.NodeName {
+		w.checkpointGates.Delete(name)
+		w.startedCaptures.Delete(name)
+		return nil
+	}
+	if err := w.recordNonTargetArtifactTermination(ctx, content); err != nil {
+		return err
+	}
+	if isContentTerminal(content) {
 		w.checkpointGates.Delete(name)
 		w.startedCaptures.Delete(name)
 		return nil

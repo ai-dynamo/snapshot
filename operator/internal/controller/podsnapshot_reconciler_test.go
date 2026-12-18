@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/operator/internal/maintenance"
 )
@@ -188,6 +189,36 @@ func TestSnapshotReconciler_BuildsWorkOrderAndBinds(t *testing.T) {
 	assert.Nil(t, meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
 }
 
+func TestSnapshotReconcilerPinsSourceNodeForNonTargetArtifactTermination(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	snap.Spec.Source.PodRef.Containers = []string{"main"}
+	pod := scheduledPod()
+	pod.Annotations = map[string]string{podcontract.NonTargetArtifactContainersAnnotation: "saver"}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "node-uid"}}
+	r := makeSnapshotReconciler(s, snap, pod, node)
+
+	reconcileSnapshot(t, r, snap.Name)
+	content := &snapshotv1alpha1.PodSnapshotContent{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKey{Name: "podsnapshotcontent-snap-uid"}, content))
+	assert.Equal(t, types.UID("node-uid"), content.Spec.Source.NodeUID)
+}
+
+func TestSnapshotReconcilerWaitsForSourceNodeIdentity(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	snap.Spec.Source.PodRef.Containers = []string{"main"}
+	pod := scheduledPod()
+	pod.Annotations = map[string]string{podcontract.NonTargetArtifactContainersAnnotation: "saver"}
+	r := makeSnapshotReconciler(s, snap, pod)
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(snap)})
+	require.ErrorContains(t, err, "read source Node")
+	var contents snapshotv1alpha1.PodSnapshotContentList
+	require.NoError(t, r.List(context.Background(), &contents))
+	assert.Empty(t, contents.Items)
+}
+
 func TestSnapshotReconciler_TestFailureWaitsForTargetReady(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	snap := makeSnapshotForReconcile()
@@ -229,7 +260,7 @@ func TestSnapshotReconciler_BuildPodSnapshotContentCopiesContainersVerbatim(t *t
 	snap.Spec.Source.PodRef.Containers = []string{"engine-0"}
 	pod := scheduledPod()
 
-	content := r.buildPodSnapshotContent(snap, "content-x", pod, nil)
+	content := r.buildPodSnapshotContent(snap, "content-x", pod, "", nil)
 	assert.Equal(t, []string{"engine-0"}, content.Spec.Source.PodRef.Containers,
 		"containers are copied verbatim, never defaulted to main")
 }
@@ -259,12 +290,12 @@ func TestSnapshotReconciler_BuildPodSnapshotContentBindsTheStore(t *testing.T) {
 	pod := scheduledPod()
 	r := makeSnapshotReconciler(s)
 
-	legacy := r.buildPodSnapshotContent(snap, "content-x", pod, nil)
+	legacy := r.buildPodSnapshotContent(snap, "content-x", pod, "", nil)
 	assert.Nil(t, legacy.Spec.Storage, "no store keeps producing legacy content")
 	assert.NotContains(t, legacy.Labels, snapshotv1alpha1.SnapshotStoreLabel)
 
 	store := readyStore("gold")
-	content := r.buildPodSnapshotContent(snap, "content-x", pod, store)
+	content := r.buildPodSnapshotContent(snap, "content-x", pod, "", store)
 	require.NotNil(t, content.Spec.Storage)
 	assert.Equal(t, store.Status.StoreID, content.Spec.Storage.StoreID)
 	assert.Equal(t, "gold", content.Spec.Storage.SnapshotStoreName)
@@ -1696,7 +1727,7 @@ func TestSnapshotReconcilerBuildContentCopiesPodGroup(t *testing.T) {
 			snap := makeSnapshotForReconcile()
 			snap.Spec.PodGroup = tc.membership
 			r := makeSnapshotReconciler(snapshotReconcilerScheme())
-			content := r.buildPodSnapshotContent(snap, "content", scheduledPod(), nil)
+			content := r.buildPodSnapshotContent(snap, "content", scheduledPod(), "", nil)
 			assert.Equal(t, tc.membership, content.Spec.PodGroup)
 			if tc.membership != nil {
 				content.Spec.PodGroup.MemberID = "other"

@@ -70,7 +70,7 @@ def test_scale_operator_waits_for_terminating_previous_pod(monkeypatch) -> None:
     patches = []
     apps = SimpleNamespace(
         list_namespaced_deployment=lambda *_, **__: SimpleNamespace(items=[deployment]),
-        patch_namespaced_deployment=lambda *args: patches.append(args),
+        patch_namespaced_deployment=lambda *args, **kwargs: patches.append((args, kwargs)),
         read_namespaced_deployment=lambda *_, **__: deployment,
     )
     core = SimpleNamespace(
@@ -84,7 +84,8 @@ def test_scale_operator_waits_for_terminating_previous_pod(monkeypatch) -> None:
     k8s.scale_snapshot_operator("snapshot-system", "snapshot", 0)
 
     assert len(patches) == 1
-    assert patches[0][2] == {"spec": {"replicas": 0}}
+    assert patches[0][0][2] == {"spec": {"replicas": 0}}
+    assert 0 < patches[0][1]["_request_timeout"] <= 10
     assert not pod_lists
 
 

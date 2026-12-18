@@ -277,7 +277,9 @@ def snapshot_operator_replicas(namespace: str, release: str) -> int:
     """Return the configured replica count of the sole operator Deployment."""
     apps = client.AppsV1Api()
     deployments = apps.list_namespaced_deployment(
-        namespace, label_selector=snapshot_selector(release, "operator")
+        namespace,
+        label_selector=snapshot_selector(release, "operator"),
+        _request_timeout=10,
     ).items
     if len(deployments) != 1:
         names = [deployment.metadata.name for deployment in deployments]
@@ -295,22 +297,42 @@ def scale_snapshot_operator(
     """Scale the sole Snapshot operator Deployment and wait for convergence."""
     apps = client.AppsV1Api()
     selector = snapshot_selector(release, "operator")
+    deadline = time.monotonic() + timeout
+
+    def request_timeout() -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(
+                f"Snapshot operator deployment in {namespace} did not scale to {replicas}"
+            )
+        return min(10.0, remaining)
+
     deployments = apps.list_namespaced_deployment(
-        namespace, label_selector=selector
+        namespace,
+        label_selector=selector,
+        _request_timeout=request_timeout(),
     ).items
     if len(deployments) != 1:
         names = [deployment.metadata.name for deployment in deployments]
         raise AssertionError(f"expected one Snapshot operator deployment, found {names}")
     deployment = deployments[0]
     name = deployment.metadata.name
-    apps.patch_namespaced_deployment(name, namespace, {"spec": {"replicas": replicas}})
+    apps.patch_namespaced_deployment(
+        name,
+        namespace,
+        {"spec": {"replicas": replicas}},
+        _request_timeout=request_timeout(),
+    )
 
-    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        current = apps.read_namespaced_deployment(name, namespace)
+        current = apps.read_namespaced_deployment(
+            name, namespace, _request_timeout=request_timeout()
+        )
         status = current.status
         pods = client.CoreV1Api().list_namespaced_pod(
-            namespace, label_selector=selector
+            namespace,
+            label_selector=selector,
+            _request_timeout=request_timeout(),
         ).items
         if (
             current.spec.replicas == replicas

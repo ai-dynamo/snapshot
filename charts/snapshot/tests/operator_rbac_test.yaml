@@ -79,6 +79,18 @@ tests:
             resources: ["snapshotjobs/finalizers"]
             verbs: ["update"]
 
+  - it: lets the operator pin the source node incarnation
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["nodes"]
+            verbs: ["get"]
+
   - it: lets the CRD installer read and patch every Snapshot CRD
     documentSelector:
       path: kind

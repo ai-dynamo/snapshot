@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/operator/internal/maintenance"
 )
@@ -87,6 +88,7 @@ type PodSnapshotReconciler struct {
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshotcontents/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=nvidia.com,resources=snapshotstores,verbs=create;get;list;watch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups=core,resources=nodes,verbs=get
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 
 // Reconcile drives a PodSnapshot through binding, status mirroring, and cascade deletion. It is a thin
@@ -479,7 +481,11 @@ func validateSourcePod(ref snapshotv1alpha1.PodReference, pod *corev1.Pod) error
 // The second result is true when this call created the content. Adopted content is read from the
 // API server, so content that is being deleted is seen as such.
 func (sr *PodSnapshotReconciler) ensurePodSnapshotContent(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, contentName string, pod *corev1.Pod, store *snapshotv1alpha1.SnapshotStore) (*snapshotv1alpha1.PodSnapshotContent, bool, error) {
-	content := sr.buildPodSnapshotContent(snap, contentName, pod, store)
+	nodeUID, err := sr.nonTargetArtifactSourceNodeUID(ctx, pod)
+	if err != nil {
+		return nil, false, err
+	}
+	content := sr.buildPodSnapshotContent(snap, contentName, pod, nodeUID, store)
 	if err := sr.Create(ctx, content); err != nil {
 		if apierrors.IsAlreadyExists(err) {
 			existing := &snapshotv1alpha1.PodSnapshotContent{}
@@ -498,6 +504,28 @@ func (sr *PodSnapshotReconciler) ensurePodSnapshotContent(ctx context.Context, s
 		return nil, false, fmt.Errorf("create PodSnapshotContent %q: %w", contentName, err)
 	}
 	return content, true, nil
+}
+
+// nonTargetArtifactSourceNodeUID pins the node incarnation only when the
+// source Pod declares non-target artifact containers. The node agent later
+// compares this identity with the live Node before it publishes termination
+// evidence. Other PodSnapshots do not pay for an unrelated Node read.
+func (sr *PodSnapshotReconciler) nonTargetArtifactSourceNodeUID(ctx context.Context, pod *corev1.Pod) (types.UID, error) {
+	containers, err := podcontract.NonTargetArtifactContainers(pod.Annotations)
+	if err != nil {
+		return "", fmt.Errorf("read non-target artifact declaration from source Pod: %w", err)
+	}
+	if len(containers) == 0 {
+		return "", nil
+	}
+	node := &corev1.Node{}
+	if err := sr.NonCacheReadClient.Get(ctx, client.ObjectKey{Name: pod.Spec.NodeName}, node); err != nil {
+		return "", fmt.Errorf("read source Node %q for non-target artifact termination evidence: %w", pod.Spec.NodeName, err)
+	}
+	if node.UID == "" {
+		return "", fmt.Errorf("source Node %q has no UID", node.Name)
+	}
+	return node.UID, nil
 }
 
 // errStoreTerminating means the store is terminating.
@@ -545,7 +573,7 @@ func (sr *PodSnapshotReconciler) confirmStoreStillUsable(ctx context.Context, st
 }
 
 // buildPodSnapshotContent constructs the desired cluster-scoped PodSnapshotContent for a PodSnapshot.
-func (sr *PodSnapshotReconciler) buildPodSnapshotContent(snap *snapshotv1alpha1.PodSnapshot, contentName string, pod *corev1.Pod, store *snapshotv1alpha1.SnapshotStore) *snapshotv1alpha1.PodSnapshotContent {
+func (sr *PodSnapshotReconciler) buildPodSnapshotContent(snap *snapshotv1alpha1.PodSnapshot, contentName string, pod *corev1.Pod, nodeUID types.UID, store *snapshotv1alpha1.SnapshotStore) *snapshotv1alpha1.PodSnapshotContent {
 	var storage *snapshotv1alpha1.CheckpointStorageBinding
 	labels := map[string]string{snapshotv1alpha1.SnapshotNodeLabel: pod.Spec.NodeName}
 	if store != nil {
@@ -575,6 +603,7 @@ func (sr *PodSnapshotReconciler) buildPodSnapshotContent(snap *snapshotv1alpha1.
 			Source: snapshotv1alpha1.PodSnapshotContentSource{
 				PodRef:   snapshotv1alpha1.PodReference{Name: pod.Name, UID: pod.UID, Containers: snap.Spec.Source.PodRef.Containers},
 				NodeName: pod.Spec.NodeName,
+				NodeUID:  nodeUID,
 			},
 			Storage:              storage,
 			CheckpointRetryLimit: snap.Spec.CheckpointRetryLimit,

@@ -61,6 +61,7 @@ when it binds a `PodSnapshot`; callers never create it.
 | `snapshotRef.uid`       | string       | no       | UID recorded at binding time, to detect a delete-and-recreate.                                                                                                                                                   |
 | `source.podRef`         | PodReference | yes      | The pod to dump (`name` / `uid` / `containers`).                                                                                                                                                                 |
 | `source.nodeName`       | string       | yes      | Node the source pod runs on; selects the node agent that performs the dump.                                                                                                                                      |
+| `source.nodeUID`        | string       | no       | Node incarnation that hosted the source pod. Set for `SnapshotJob` non-target artifact cleanup so a replacement node with the same name cannot provide termination evidence.                                    |
 | `storage.storeID`       | string       | no       | Backend-neutral store binding, immutable with the rest of `spec`. When `storage` is present, the ID must be `store-v1-` followed by 64 lowercase hexadecimal characters. Omitted by legacy filesystem producers. |
 | `checkpointRetryLimit`  | int32                     | no       | The retry limit copied from the `PodSnapshot`. For standalone checkpoints, an unset value uses `config.checkpoint.defaultRetryLimit`.                                                          |
 | `containers`            | []ContainerSnapshotConfig | no       | The `PodSnapshot`'s [container settings](#container-settings), with defaults filled in. Every restore of this checkpoint uses them, even after the `PodSnapshot` or `SnapshotJob` changes or is gone.            |
@@ -72,6 +73,11 @@ when it binds a `PodSnapshot`; callers never create it.
 |-------------------------------------------------|------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `conditions`                                    | []Condition                  | `Ready` (snapshot taken and usable for restore), `Failed` (checkpoint failed terminally), and `Started` (the checkpoint is about to change the workload). `Started` is never removed.                                                      |
 | `startedContainerID`                            | string                       | Runtime ID of the container the checkpoint started on. Written once, with `Started`.                                                                                                                                                       |
+| `nonTargetArtifactsStopped`                     | NonTargetArtifactTermination | Write-once evidence that the source node agent observed every declared non-target artifact container stopped. Its Pod and node UIDs must match `spec.source`.                                                     |
+| `nonTargetArtifactsStopped.sourcePodUID`        | string                       | Immutable source Pod identity checked by the node agent.                                                                                                                                                                             |
+| `nonTargetArtifactsStopped.sourceNodeUID`       | string                       | Immutable source Node identity whose container runtime the agent queried.                                                                                                                                                            |
+| `nonTargetArtifactsStopped.containers`          | []NonTargetArtifactContainerTermination | Declared non-target artifact containers, keyed by `name`, with the exact runtime `containerID` observed as stopped.                                                                                                      |
+| `nonTargetArtifactsStopped.observedAt`          | timestamp                    | Time when the node agent completed all runtime checks.                                                                                                                                                                               |
 | `source`                                        | CheckpointSource             | Where the snapshot was taken, written with `Ready`. Informational only: the restore compatibility gates compare the snapshot's manifest, not this block. Every field below is optional and absent when the value could not be read. |
 | `source.node.name`                              | string                       | Node the source pod ran on.                                                                                                                                                                                                                |
 | `source.node.architecture`                      | string                       | Node CPU architecture, as `GOARCH` spells it.                                                                                                                                                                                              |
@@ -485,13 +491,15 @@ Snapshot injects `SNAPSHOT_JOB_UID` and `SNAPSHOT_NON_TARGET_ARTIFACT_SUBDIR` (`
 
 On failure, `Retain` (the default) keeps the output. `Cleanup` deletes it only
 when the `SnapshotJob` is `Failed` and all source Pod containers are confirmed
-stopped. If the source Pod record is gone, Snapshot requires the unchanged
-one-shot source Job and the built-in Job controller's paired termination and
-terminal conditions as proof that every Pod attempt stopped. This proof
-requires the delayed terminal conditions in Kubernetes 1.31 or newer. All
-[supported Snapshot clusters](../get-started/prerequisites.md#baseline-prerequisites)
-meet this requirement. If proof cannot arrive, Snapshot retains the directory
-and emits a `NonTargetArtifactsRetained` warning once per attempt per operator
-process.
-Verify container exit before manual removal. Successful output is
-caller-managed. This applies only to the shared PVC, not S3 or snapshots.
+stopped. Before the source Pod record disappears, its node agent queries the
+container runtime and records write-once evidence on the bound
+`PodSnapshotContent`. The evidence identifies the exact Pod, node incarnation,
+declared containers, and runtime container IDs. If the Pod record is gone,
+Snapshot requires this evidence and an unchanged one-shot source Job. Job
+terminal conditions alone are not proof that the containers stopped.
+
+If the node agent cannot record evidence, Snapshot retains the directory and
+emits a `NonTargetArtifactsRetained` warning once per attempt per operator
+process. This includes a missing, replaced, or unreachable source Node. Verify
+container exit before manual removal. Successful output is caller-managed.
+This applies only to the shared PVC, not S3 or snapshots.
