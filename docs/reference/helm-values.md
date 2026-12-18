@@ -156,6 +156,11 @@ payload checksums.
 | `serviceAccount.create`        | `true`                                  | Create the agent service account.                                                                                                         |
 | `serviceAccount.annotations` | `{}` | Annotations for the service account that the agent and PageBroker share, for example to bind a workload identity. Applied only with `serviceAccount.create: true`, and a change does not restart the agent; see [Use Workload Identity for S3](../operate/configure-storage.md#use-workload-identity-for-s3). |
 
+With `rbac.create`, the agent and operator ClusterRoles have `get` access to
+core `nodes`. They use the Node UID to confirm the source node incarnation for
+non-target artifact termination evidence. If you set `rbac.create=false`, grant
+this access to both ServiceAccounts.
+
 ## Pod Groups
 
 Pod groups are alpha. See

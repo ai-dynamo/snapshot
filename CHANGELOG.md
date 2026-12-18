@@ -250,6 +250,12 @@ commit-level history for each release is on its
 - Restore now fails early with a clear error when the agent detects a
   cgroup v1-only destination. See
   [Prerequisites](docs/get-started/prerequisites.md#baseline-prerequisites).
+- Failed `SnapshotJob` non-target artifact cleanup can reclaim an attempt after
+  its source Pod record is gone when the original node agent recorded that
+  every declared non-target container stopped. Missing evidence, including
+  from a missing or replacement Node, retains the artifacts and emits
+  `NonTargetArtifactsRetained`.
+
 - **Breaking:** the agent timeout values lost their redundant prefixes.
   `config.checkpoint.checkpointTimeoutSeconds` is now
   `config.checkpoint.timeoutSeconds`, and `config.restore.restoreTimeoutSeconds`

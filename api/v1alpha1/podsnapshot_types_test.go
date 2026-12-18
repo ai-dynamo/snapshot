@@ -86,6 +86,7 @@ func TestSnapshotContentDeepCopyIsIndependent(t *testing.T) {
 			Source: PodSnapshotContentSource{
 				PodRef:   PodReference{Name: "worker-0", UID: types.UID("pod-uid-1"), Containers: []string{"main"}},
 				NodeName: "node-a",
+				NodeUID:  "node-uid-1",
 			},
 			Containers: []ContainerSnapshotConfig{{
 				Name: "main",
@@ -99,6 +100,10 @@ func TestSnapshotContentDeepCopyIsIndependent(t *testing.T) {
 		},
 		Status: PodSnapshotContentStatus{
 			Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Bound"}},
+			NonTargetArtifactsStopped: &NonTargetArtifactTermination{
+				SourcePodUID: "pod-uid-1", SourceNodeUID: "node-uid-1",
+				Containers: []NonTargetArtifactContainerTermination{{Name: "saver", ContainerID: "containerd://saver"}},
+			},
 			Source: &CheckpointSource{
 				Node: &CheckpointSourceNode{Name: "node-a", Architecture: "amd64"},
 				Pod:  &CheckpointSourcePod{Image: "example.com/worker:v1", Memory: "64Gi"},
@@ -123,6 +128,7 @@ func TestSnapshotContentDeepCopyIsIndependent(t *testing.T) {
 	clone.Status.Source.Node.Name = "node-b"
 	clone.Status.Source.Pod.Memory = "32Gi"
 	clone.Status.Source.Devices.Nvidia.Instances[0].ProductName = "NVIDIA H100"
+	clone.Status.NonTargetArtifactsStopped.Containers[0].ContainerID = "containerd://mutated"
 	clone.Spec.Containers[0].CheckpointReadinessProbe.File.Path = "/tmp/mutated"
 	clone.Spec.Containers[0].Lifecycle.PostRestore.HTTPPost.Port = intstr.FromInt32(9000)
 	if original.Spec.Source.PodRef.Name != "worker-0" {
@@ -148,5 +154,8 @@ func TestSnapshotContentDeepCopyIsIndependent(t *testing.T) {
 	}
 	if got := original.Spec.Containers[0].Lifecycle.PostRestore.HTTPPost.Port; got != intstr.FromInt32(8000) {
 		t.Errorf("mutating clone post-restore action changed original: got %s", got.String())
+	}
+	if got := original.Status.NonTargetArtifactsStopped.Containers[0].ContainerID; got != "containerd://saver" {
+		t.Errorf("mutating clone termination evidence changed original: got %q", got)
 	}
 }

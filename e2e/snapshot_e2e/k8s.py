@@ -193,6 +193,59 @@ def read_pod(namespace: str, name: str) -> client.V1Pod:
     return client.CoreV1Api().read_namespaced_pod(name=name, namespace=namespace)
 
 
+def set_pod_finalizer(
+    namespace: str,
+    name: str,
+    finalizer: str,
+    present: bool,
+    timeout: int = 30,
+) -> None:
+    """Add or remove one Pod finalizer without dropping unrelated finalizers."""
+    core = client.CoreV1Api()
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            action = "add" if present else "remove"
+            raise AssertionError(
+                f"could not {action} finalizer {finalizer} on Pod {namespace}/{name}"
+            )
+        request_timeout = min(10.0, remaining)
+        try:
+            pod = core.read_namespaced_pod(
+                name,
+                namespace,
+                _request_timeout=request_timeout,
+            )
+        except ApiException as exc:
+            if exc.status == 404 and not present:
+                return
+            raise
+        finalizers = list(pod.metadata.finalizers or [])
+        if (finalizer in finalizers) == present:
+            return
+        if present:
+            finalizers.append(finalizer)
+        else:
+            finalizers.remove(finalizer)
+        try:
+            core.patch_namespaced_pod(
+                name,
+                namespace,
+                {
+                    "metadata": {
+                        "resourceVersion": pod.metadata.resource_version,
+                        "finalizers": finalizers,
+                    }
+                },
+                _request_timeout=request_timeout,
+            )
+            return
+        except ApiException as exc:
+            if exc.status != 409:
+                raise
+
+
 # JOB_NAME_LABEL is the label the batch/v1 Job controller stamps on every pod
 # it creates (batch.kubernetes.io/job-name). A SnapshotJob's source pod name
 # is not predictable (the Job controller appends a random suffix to the Job's
@@ -271,6 +324,83 @@ def restart_snapshot_operator(
             return
         time.sleep(1)
     raise AssertionError(f"Snapshot operator deployment {namespace}/{name} did not roll out")
+
+
+def snapshot_operator_replicas(namespace: str, release: str) -> int:
+    """Return the configured replica count of the sole operator Deployment."""
+    apps = client.AppsV1Api()
+    deployments = apps.list_namespaced_deployment(
+        namespace,
+        label_selector=snapshot_selector(release, "operator"),
+        _request_timeout=10,
+    ).items
+    if len(deployments) != 1:
+        names = [deployment.metadata.name for deployment in deployments]
+        raise AssertionError(f"expected one Snapshot operator deployment, found {names}")
+    replicas = deployments[0].spec.replicas
+    return replicas if replicas is not None else 1
+
+
+def scale_snapshot_operator(
+    namespace: str,
+    release: str,
+    replicas: int,
+    timeout: int = 180,
+) -> None:
+    """Scale the sole Snapshot operator Deployment and wait for convergence."""
+    apps = client.AppsV1Api()
+    selector = snapshot_selector(release, "operator")
+    deadline = time.monotonic() + timeout
+
+    def request_timeout() -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(
+                f"Snapshot operator deployment in {namespace} did not scale to {replicas}"
+            )
+        return min(10.0, remaining)
+
+    deployments = apps.list_namespaced_deployment(
+        namespace,
+        label_selector=selector,
+        _request_timeout=request_timeout(),
+    ).items
+    if len(deployments) != 1:
+        names = [deployment.metadata.name for deployment in deployments]
+        raise AssertionError(f"expected one Snapshot operator deployment, found {names}")
+    deployment = deployments[0]
+    name = deployment.metadata.name
+    apps.patch_namespaced_deployment(
+        name,
+        namespace,
+        {"spec": {"replicas": replicas}},
+        _request_timeout=request_timeout(),
+    )
+
+    while time.monotonic() < deadline:
+        current = apps.read_namespaced_deployment(
+            name, namespace, _request_timeout=request_timeout()
+        )
+        status = current.status
+        pods = client.CoreV1Api().list_namespaced_pod(
+            namespace,
+            label_selector=selector,
+            _request_timeout=request_timeout(),
+        ).items
+        if (
+            current.spec.replicas == replicas
+            and (status.observed_generation or 0) >= (current.metadata.generation or 0)
+            and (status.replicas or 0) == replicas
+            and (status.updated_replicas or 0) == replicas
+            and (status.available_replicas or 0) == replicas
+            and len(pods) == replicas
+            and all(pod.metadata.deletion_timestamp is None for pod in pods)
+        ):
+            return
+        time.sleep(1)
+    raise AssertionError(
+        f"Snapshot operator deployment {namespace}/{name} did not scale to {replicas}"
+    )
 
 
 def snapshot_operator_test_hook_enabled(namespace: str, release: str) -> bool:

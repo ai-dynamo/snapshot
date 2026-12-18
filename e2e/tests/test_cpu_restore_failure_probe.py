@@ -3,6 +3,8 @@
 
 """Run the canonical failure case against observations without a cluster."""
 
+import ast
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +18,44 @@ from snapshot_e2e import lifecycle as snap
 from snapshot_e2e.restore_failure_qualification import PROBE_TEST, verify_junit
 
 PROBE_ENV = "SNAPSHOT_E2E_RESTORE_FAILURE_PROBE"
+ROOT = Path(__file__).parents[2]
+
+
+def cpu_required_tests(script: str, variable: str) -> set[str]:
+    match = re.search(rf'{variable}="([^"]+)"', script)
+    assert match, f"{variable} is missing from the CPU E2E workflow"
+    return {name.strip() for name in match.group(1).split(",") if name.strip()}
+
+
+def test_cpu_required_tests_match_pytest_name_normalization():
+    script = 'required_tests="test_first, test_second,"'
+
+    assert cpu_required_tests(script, "required_tests") == {"test_first", "test_second"}
+
+
+def direct_pytest_markers(function: ast.FunctionDef) -> set[str]:
+    markers = set()
+    for decorator in function.decorator_list:
+        if (
+            isinstance(decorator, ast.Attribute)
+            and isinstance(decorator.value, ast.Attribute)
+            and isinstance(decorator.value.value, ast.Name)
+            and decorator.value.value.id == "pytest"
+            and decorator.value.attr == "mark"
+        ):
+            markers.add(decorator.attr)
+    return markers
+
+
+def e2e_test_markers() -> dict[str, set[str]]:
+    markers = {}
+    for path in (ROOT / "e2e/tests").glob("test_*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
+                assert node.name not in markers, f"duplicate E2E test name: {node.name}"
+                markers[node.name] = direct_pytest_markers(node)
+    return markers
 
 
 def exercise_case(monkeypatch, *, probe="false", cpu_only=True, restore_reason="RestoreFailed"):
@@ -198,7 +238,7 @@ def test_junit_rejects_unrelated_failures_and_missing_evidence(tmp_path):
 
 
 def test_workflow_checks_manual_probe_junit_after_pytest_failure():
-    workflow = yaml.safe_load((Path(__file__).parents[2] / ".github/workflows/e2e-cpu.yaml").read_text())
+    workflow = yaml.safe_load((ROOT / ".github/workflows/e2e-cpu.yaml").read_text())
     steps = workflow["jobs"]["cpu-e2e"]["steps"]
     names = [step["name"] for step in steps]
     cpu_tests = steps[names.index("Run CPU checkpoint/restore tests")]
@@ -219,8 +259,31 @@ def test_workflow_checks_manual_probe_junit_after_pytest_failure():
     assert steps[-1]["if"] == "${{ always() }}"
 
 
+def test_cpu_workflow_required_tests_exist_in_their_selected_phase():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/e2e-cpu.yaml").read_text())
+    steps = workflow["jobs"]["cpu-e2e"]["steps"]
+    script = next(
+        step["run"]
+        for step in steps
+        if step["name"] == "Run CPU checkpoint/restore tests"
+    )
+    phases = {
+        "parallel_required_tests": False,
+        "serial_required_tests": True,
+    }
+    markers = e2e_test_markers()
+
+    for variable, want_serial in phases.items():
+        for name in cpu_required_tests(script, variable):
+            assert name in markers, f"{variable} requires missing test {name}"
+            assert "cpu" in markers[name], f"{variable} requires non-CPU test {name}"
+            assert ("serial" in markers[name]) == want_serial, (
+                f"{variable} requires {name} in the wrong execution phase"
+            )
+
+
 def test_manual_qualification_is_not_cancelled_by_a_pr_update():
-    workflow = yaml.safe_load((Path(__file__).parents[2] / ".github/workflows/e2e-cpu.yaml").read_text())
+    workflow = yaml.safe_load((ROOT / ".github/workflows/e2e-cpu.yaml").read_text())
     concurrency = workflow["concurrency"]
     assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
     assert "github.event_name" in concurrency["group"]

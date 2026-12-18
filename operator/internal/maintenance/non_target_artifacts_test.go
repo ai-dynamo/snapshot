@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -54,10 +55,14 @@ func failedNonTargetAttempt() (*snapshotv1alpha1.SnapshotJob, *batchv1.Job, *cor
 		ObjectMeta: metav1.ObjectMeta{Name: "source", Namespace: sj.Namespace, UID: "pod-uid",
 			Labels:          job.Spec.Template.Labels,
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: job.UID, Controller: ptr.To(true)}}},
-		Spec: job.Spec.Template.Spec,
+		Spec: func() corev1.PodSpec {
+			spec := job.Spec.Template.Spec
+			spec.NodeName = "node-a"
+			return spec
+		}(),
 		Status: corev1.PodStatus{Phase: corev1.PodFailed, ContainerStatuses: []corev1.ContainerStatus{
-			{Name: "worker", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137}}},
-			{Name: "saver", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}},
+			{Name: "worker", ContainerID: "containerd://worker-id", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137}}},
+			{Name: "saver", ContainerID: "containerd://saver-id", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}},
 		}},
 	}
 	return sj, job, pod
@@ -73,6 +78,33 @@ func sourcePodSnapshotForAttempt(sj *snapshotv1alpha1.SnapshotJob, pod *corev1.P
 		Spec: snapshotv1alpha1.PodSnapshotSpec{Source: snapshotv1alpha1.PodSnapshotSource{
 			PodRef: snapshotv1alpha1.PodReference{Name: pod.Name, UID: pod.UID, Containers: []string{"worker"}},
 		}},
+		Status: snapshotv1alpha1.PodSnapshotStatus{BoundPodSnapshotContentName: ptr.To("content-uid")},
+	}
+}
+
+func sourceContentForAttempt(sj *snapshotv1alpha1.SnapshotJob, pod *corev1.Pod) *snapshotv1alpha1.PodSnapshotContent {
+	return &snapshotv1alpha1.PodSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{Name: "content-uid", UID: "content-uid"},
+		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
+			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{
+				Namespace: sj.Namespace, Name: sj.Status.PodSnapshotName, UID: sj.Status.PodSnapshotUID,
+			},
+			Source: snapshotv1alpha1.PodSnapshotContentSource{
+				PodRef:   snapshotv1alpha1.PodReference{Name: pod.Name, UID: pod.UID, Containers: []string{"worker"}},
+				NodeName: pod.Spec.NodeName,
+				NodeUID:  "node-uid",
+			},
+		},
+		Status: snapshotv1alpha1.PodSnapshotContentStatus{
+			NonTargetArtifactsStopped: &snapshotv1alpha1.NonTargetArtifactTermination{
+				SourcePodUID:  pod.UID,
+				SourceNodeUID: "node-uid",
+				Containers: []snapshotv1alpha1.NonTargetArtifactContainerTermination{{
+					Name: "saver", ContainerID: "containerd://saver-id",
+				}},
+				ObservedAt: metav1.NewTime(time.Unix(100, 0)),
+			},
+		},
 	}
 }
 
@@ -210,30 +242,141 @@ func TestNonTargetArtifactSweepFailureOrdering(t *testing.T) {
 
 func TestNonTargetArtifactSweepAfterDeadlinePodRemoval(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		condition batchv1.JobConditionType
+		name        string
+		mutate      func(*batchv1.Job, *snapshotv1alpha1.PodSnapshot, *snapshotv1alpha1.PodSnapshotContent)
+		wantDeleted bool
+		wantWarning bool
 	}{
-		{name: "terminal failure without pod proof", condition: batchv1.JobFailed},
-		{name: "failure target before pod termination", condition: batchv1.JobFailureTarget},
+		{name: "node-agent proof without interim Job condition", mutate: func(*batchv1.Job, *snapshotv1alpha1.PodSnapshot, *snapshotv1alpha1.PodSnapshotContent) {}, wantDeleted: true},
+		{name: "node-agent proof with explicit built-in controller", mutate: func(job *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, _ *snapshotv1alpha1.PodSnapshotContent) {
+			job.Spec.ManagedBy = ptr.To("kubernetes.io/job-controller")
+			job.Spec.CompletionMode = ptr.To(batchv1.NonIndexedCompletion)
+		}, wantDeleted: true},
+		{name: "node-agent proof with API-defaulted pod replacement policy", mutate: func(job *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, _ *snapshotv1alpha1.PodSnapshotContent) {
+			job.Spec.PodReplacementPolicy = ptr.To(batchv1.TerminatingOrFailed)
+		}, wantDeleted: true},
+		{name: "missing node-agent proof", mutate: func(_ *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) {
+			content.Status.NonTargetArtifactsStopped = nil
+		}, wantWarning: true},
+		{name: "terminal Job conditions without node-agent proof", mutate: func(job *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) {
+			job.Status.Conditions = append(job.Status.Conditions, batchv1.JobCondition{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue})
+			content.Status.NonTargetArtifactsStopped = nil
+		}, wantWarning: true},
+		{name: "proof for another Pod", mutate: func(_ *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) {
+			content.Status.NonTargetArtifactsStopped.SourcePodUID = "other-pod"
+		}, wantWarning: true},
+		{name: "proof from another node incarnation", mutate: func(_ *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) {
+			content.Status.NonTargetArtifactsStopped.SourceNodeUID = "other-node"
+		}, wantWarning: true},
+		{name: "proof names another writer", mutate: func(_ *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) {
+			content.Status.NonTargetArtifactsStopped.Containers[0].Name = "exporter"
+		}, wantWarning: true},
+		{name: "proof omits runtime identity", mutate: func(_ *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) {
+			content.Status.NonTargetArtifactsStopped.Containers[0].ContainerID = ""
+		}, wantWarning: true},
+		{name: "proof has no observation time", mutate: func(_ *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) {
+			content.Status.NonTargetArtifactsStopped.ObservedAt = metav1.Time{}
+		}, wantWarning: true},
+		{name: "bound content is missing", mutate: func(_ *batchv1.Job, snap *snapshotv1alpha1.PodSnapshot, _ *snapshotv1alpha1.PodSnapshotContent) {
+			snap.Status.BoundPodSnapshotContentName = nil
+		}, wantWarning: true},
+		{name: "active attempt", mutate: func(job *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, _ *snapshotv1alpha1.PodSnapshotContent) {
+			job.Status.Active = 1
+		}},
+		{name: "terminating attempt", mutate: func(job *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, _ *snapshotv1alpha1.PodSnapshotContent) {
+			job.Status.Terminating = ptr.To(int32(1))
+		}},
+		{name: "uncounted attempt", mutate: func(job *batchv1.Job, _ *snapshotv1alpha1.PodSnapshot, _ *snapshotv1alpha1.PodSnapshotContent) {
+			job.Status.UncountedTerminatedPods = &batchv1.UncountedTerminatedPods{Failed: []types.UID{"pod-uid"}}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sj, job, _ := failedNonTargetAttempt()
-			job.Status.Conditions[0].Type = tc.condition
+			sj, job, pod := failedNonTargetAttempt()
+			snap := sourcePodSnapshotForAttempt(sj, pod)
+			content := sourceContentForAttempt(sj, pod)
+			tc.mutate(job, snap, content)
 			base := t.TempDir()
 			root := writeNonTargetArtifact(t, base, string(sj.UID))
-			q, recorder := newTestQueue(t, base, sj, job) // Job controller removed its Pod.
+			q, recorder := newTestQueue(t, base, sj, job, snap, content) // Job controller removed its Pod.
 			backend, err := q.backend()
 			require.NoError(t, err)
 			require.NoError(t, q.processNonTargetArtifactSweep(context.Background(), backend, log.Log))
-			require.DirExists(t, root, "without an authoritative Pod record the writer may still be stopping")
+			if tc.wantDeleted {
+				require.NoDirExists(t, root)
+			} else {
+				require.DirExists(t, root, "cleanup requires durable node-agent termination evidence")
+			}
 			require.NoError(t, q.processNonTargetArtifactSweep(context.Background(), backend, log.Log))
-			if tc.condition == batchv1.JobFailed {
+			if tc.wantDeleted || tc.wantWarning {
 				select {
 				case event := <-recorder.Events:
-					require.Contains(t, event, "NonTargetArtifactsRetained")
+					if tc.wantDeleted {
+						require.Contains(t, event, "NonTargetArtifactsReclaimed")
+					} else {
+						require.Contains(t, event, "NonTargetArtifactsRetained")
+					}
 				default:
-					t.Fatal("expected retention warning")
+					t.Fatal("expected non-target artifact event")
 				}
+			}
+			select {
+			case event := <-recorder.Events:
+				t.Fatalf("unexpected repeated retention event: %s", event)
+			default:
+			}
+		})
+	}
+}
+
+func TestNonTargetArtifactSweepReportsMissingSourcePodRecords(t *testing.T) {
+	sj, job, pod := failedNonTargetAttempt()
+	job.Status.Failed = 2 // One earlier attempt no longer has a Pod record.
+	snap := sourcePodSnapshotForAttempt(sj, pod)
+	q, _ := newTestQueue(t, t.TempDir(), sj, job, pod, snap)
+
+	stopped, reason, err := q.nonTargetArtifactWritersStopped(context.Background(), sj)
+	require.NoError(t, err)
+	assert.False(t, stopped)
+	assert.Equal(t, missingSourcePodRecordsReason, reason)
+	assert.True(t, permanentNonTargetRetention(reason))
+}
+
+func TestNonTargetArtifactSweepAfterPodRemovalRequiresSupportedJobPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*batchv1.Job)
+	}{
+		{"pod failure policy", func(job *batchv1.Job) { job.Spec.PodFailurePolicy = &batchv1.PodFailurePolicy{} }},
+		{"failed-only pod replacement policy", func(job *batchv1.Job) {
+			job.Spec.PodReplacementPolicy = ptr.To(batchv1.Failed)
+		}},
+		{"success policy", func(job *batchv1.Job) { job.Spec.SuccessPolicy = &batchv1.SuccessPolicy{} }},
+		{"backoff per index", func(job *batchv1.Job) { job.Spec.BackoffLimitPerIndex = ptr.To(int32(1)) }},
+		{"maximum failed indexes", func(job *batchv1.Job) { job.Spec.MaxFailedIndexes = ptr.To(int32(1)) }},
+		{"indexed completion", func(job *batchv1.Job) { job.Spec.CompletionMode = ptr.To(batchv1.IndexedCompletion) }},
+		{"parallel attempts", func(job *batchv1.Job) { job.Spec.Parallelism = ptr.To(int32(2)) }},
+		{"multiple completions", func(job *batchv1.Job) { job.Spec.Completions = ptr.To(int32(2)) }},
+		{"custom controller", func(job *batchv1.Job) { job.Spec.ManagedBy = ptr.To("example.com/job-controller") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sj, job, pod := failedNonTargetAttempt()
+			snap := sourcePodSnapshotForAttempt(sj, pod)
+			content := sourceContentForAttempt(sj, pod)
+			tc.mutate(job)
+			base := t.TempDir()
+			root := writeNonTargetArtifact(t, base, string(sj.UID))
+			q, recorder := newTestQueue(t, base, sj, job, snap, content)
+			backend, err := q.backend()
+			require.NoError(t, err)
+			for range 2 {
+				require.NoError(t, q.processNonTargetArtifactSweep(context.Background(), backend, log.Log))
+			}
+			require.DirExists(t, root)
+			select {
+			case event := <-recorder.Events:
+				require.Contains(t, event, "NonTargetArtifactsRetained")
+			case <-time.After(time.Second):
+				t.Fatal("expected retention warning")
 			}
 			select {
 			case event := <-recorder.Events:
