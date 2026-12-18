@@ -99,6 +99,46 @@ def test_snapshot_operator_replicas_preserves_explicit_zero(monkeypatch) -> None
     assert k8s.snapshot_operator_replicas("snapshot-system", "snapshot") == 0
 
 
+def test_set_pod_finalizer_preserves_other_finalizers(monkeypatch) -> None:
+    pod = SimpleNamespace(
+        metadata=SimpleNamespace(
+            finalizers=["example.com/other"], resource_version="17"
+        )
+    )
+    patches = []
+    core = SimpleNamespace(
+        read_namespaced_pod=lambda *_, **__: pod,
+        patch_namespaced_pod=lambda *args, **kwargs: patches.append((args, kwargs)),
+    )
+    monkeypatch.setattr(k8s.client, "CoreV1Api", lambda: core)
+    monkeypatch.setattr(k8s.time, "monotonic", lambda: 0)
+
+    k8s.set_pod_finalizer(
+        "snapshot-e2e", "source", "snapshot-e2e.nvidia.com/hold", True
+    )
+
+    assert patches[0][0][2] == {
+        "metadata": {
+            "resourceVersion": "17",
+            "finalizers": ["example.com/other", "snapshot-e2e.nvidia.com/hold"],
+        }
+    }
+    assert 0 < patches[0][1]["_request_timeout"] <= 10
+
+
+def test_set_pod_finalizer_accepts_missing_pod_when_removing(monkeypatch) -> None:
+    def missing(*_args, **_kwargs):
+        raise k8s.ApiException(status=404)
+
+    core = SimpleNamespace(read_namespaced_pod=missing)
+    monkeypatch.setattr(k8s.client, "CoreV1Api", lambda: core)
+    monkeypatch.setattr(k8s.time, "monotonic", lambda: 0)
+
+    k8s.set_pod_finalizer(
+        "snapshot-e2e", "source", "snapshot-e2e.nvidia.com/hold", False
+    )
+
+
 def test_wait_for_snapshotjob_reconcile_ack_matches_event_token(monkeypatch) -> None:
     events = [
         SimpleNamespace(message="reconcile acknowledgment old-token"),

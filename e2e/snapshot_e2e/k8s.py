@@ -193,6 +193,59 @@ def read_pod(namespace: str, name: str) -> client.V1Pod:
     return client.CoreV1Api().read_namespaced_pod(name=name, namespace=namespace)
 
 
+def set_pod_finalizer(
+    namespace: str,
+    name: str,
+    finalizer: str,
+    present: bool,
+    timeout: int = 30,
+) -> None:
+    """Add or remove one Pod finalizer without dropping unrelated finalizers."""
+    core = client.CoreV1Api()
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            action = "add" if present else "remove"
+            raise AssertionError(
+                f"could not {action} finalizer {finalizer} on Pod {namespace}/{name}"
+            )
+        request_timeout = min(10.0, remaining)
+        try:
+            pod = core.read_namespaced_pod(
+                name,
+                namespace,
+                _request_timeout=request_timeout,
+            )
+        except ApiException as exc:
+            if exc.status == 404 and not present:
+                return
+            raise
+        finalizers = list(pod.metadata.finalizers or [])
+        if (finalizer in finalizers) == present:
+            return
+        if present:
+            finalizers.append(finalizer)
+        else:
+            finalizers.remove(finalizer)
+        try:
+            core.patch_namespaced_pod(
+                name,
+                namespace,
+                {
+                    "metadata": {
+                        "resourceVersion": pod.metadata.resource_version,
+                        "finalizers": finalizers,
+                    }
+                },
+                _request_timeout=request_timeout,
+            )
+            return
+        except ApiException as exc:
+            if exc.status != 409:
+                raise
+
+
 # JOB_NAME_LABEL is the label the batch/v1 Job controller stamps on every pod
 # it creates (batch.kubernetes.io/job-name). A SnapshotJob's source pod name
 # is not predictable (the Job controller appends a random suffix to the Job's

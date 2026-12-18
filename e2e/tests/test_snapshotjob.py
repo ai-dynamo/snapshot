@@ -760,6 +760,8 @@ def test_snapshotjob_deadline_removed_pod_reclaims_non_target_artifacts(
     # Hold the non-target container in preStop until maintenance is paused.
     # After the source node agent records the exact stopped container, remove
     # the Pod record and verify that a later sweep reclaims only this attempt.
+    source_finalizer = "snapshot-e2e.nvidia.com/hold-source-pod"
+    source_finalizer_added = False
     try:
         name = run.snapshotjob_name
         store_mount = "/snapshot-store"
@@ -809,6 +811,12 @@ while [ ! -f "$root/writer-release" ]; do sleep 0.1; done
         uid = created["metadata"]["uid"]
         source = snap.wait_for_job_source_pod(config.namespace, name)
         source_name = source.metadata.name
+        # Keep the terminal API record until the node agent publishes evidence.
+        # Add the finalizer before the Job deadline can start Pod deletion.
+        k8s.set_pod_finalizer(
+            config.namespace, source_name, source_finalizer, True
+        )
+        source_finalizer_added = True
 
         def source_node() -> str | None:
             return k8s.read_pod(config.namespace, source_name).spec.node_name
@@ -938,6 +946,10 @@ while [ ! -f "$root/writer-release" ]; do sleep 0.1; done
                 node_agent_proved_writer_termination,
                 120,
             )
+            k8s.set_pod_finalizer(
+                config.namespace, source_name, source_finalizer, False
+            )
+            source_finalizer_added = False
             delete_source_pod()
             snap.wait_for_pod_deleted(config.namespace, source_name)
             assert marker_exists(), (
@@ -992,6 +1004,14 @@ while [ ! -f "$root/writer-release" ]; do sleep 0.1; done
                 release_writer()
             except Exception:
                 pass
+        if source_finalizer_added:
+            try:
+                k8s.set_pod_finalizer(
+                    config.namespace, source_name, source_finalizer, False
+                )
+                source_finalizer_added = False
+            except Exception:
+                pass
         if "delete_source_pod" in locals():
             try:
                 # Keep writer-release in place while termination runs. Removing
@@ -1001,7 +1021,7 @@ while [ ! -f "$root/writer-release" ]; do sleep 0.1; done
                 source_deleted = True
             except Exception:
                 pass
-        if all(key in locals() for key in ("agent", "canary_root")):
+        if "agent" in locals() and "canary_root" in locals():
             paths = [canary_root]
             if source_deleted and "root" in locals():
                 paths.append(root)

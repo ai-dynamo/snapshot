@@ -495,11 +495,16 @@ stopped. Before the source Pod record disappears, its node agent queries the
 container runtime and records write-once evidence on the bound
 `PodSnapshotContent`. The evidence identifies the exact Pod, node incarnation,
 declared containers, and runtime container IDs. If the Pod record is gone,
-Snapshot requires this evidence and an unchanged one-shot source Job. Job
-terminal conditions alone are not proof that the containers stopped.
+Snapshot requires this evidence and an unchanged one-shot source Job. The Job
+must use the built-in controller, non-indexed completion, one completion, and
+one parallel attempt. It cannot use a custom failure, replacement, or success
+policy. Job terminal conditions alone are not proof that the containers
+stopped.
 
 If the node agent cannot record evidence, Snapshot retains the directory and
 emits a `NonTargetArtifactsRetained` warning once per attempt per operator
-process. This includes a missing, replaced, or unreachable source Node. Verify
-container exit before manual removal. Successful output is caller-managed.
-This applies only to the shared PVC, not S3 or snapshots.
+process. Snapshot also retains the directory when the source Job uses an
+unsupported policy or controller. Other causes include a missing, replaced, or
+unreachable source Node. Verify container exit before manual removal.
+Successful output is caller-managed. This applies only to the shared PVC, not
+S3 or snapshots.
