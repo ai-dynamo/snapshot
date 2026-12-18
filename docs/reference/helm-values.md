@@ -324,6 +324,19 @@ restarts the agent pod on each node.
 - `config.restore.timeoutSeconds` - Maximum seconds for a restore, across all of its attempts, before the agent marks it failed. Default `7200`. A target of a `PodGroupRestore` is bounded by the group's `deadlineSeconds` instead.
 - `config.restore.defaultRetryLimit` - How many more restore attempts each destination container gets after its first attempt fails. A restore Pod overrides it with `nvidia.com/restore-retry-limit`. Default `0`. The agent refuses to start on a negative value, and the chart's schema rejects one at install.
 
+Helm validates these settings at install and upgrade:
+
+- `pageBroker.restoreMode`, `config.criu.imageIoMode` and
+  `config.criu.manageCgroupsMode` must be one of the listed mode names, in any
+  ASCII letter case.
+- The checkpoint and restore timeouts must be positive whole numbers written in
+  decimal digits (an optional leading `+` is fine), from 1 to 9223372036
+  seconds, with no leading zero, separator or exponent. An empty `config.checkpoint.timeoutSeconds` keeps the default;
+  `config.restore.timeoutSeconds` can't be empty.
+- `config.criu.tcpClose` and `config.criu.tcpEstablished` can't both be `true`,
+  counting the YAML 1.1 spellings `y`, `yes` and `on` in any of their cases. To
+  close TCP sockets, set `tcpClose=true,tcpEstablished=false`.
+
 `config.criu.*` - CRIU options:
 
 | Value               | Default                                | Description                                                                              |

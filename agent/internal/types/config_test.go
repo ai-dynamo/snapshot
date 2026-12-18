@@ -109,14 +109,40 @@ func TestPageBrokerRestoreMode(t *testing.T) {
 	}
 }
 
-// A config written before checkpoint.timeoutSeconds existed must still load, and must come up with
-// the guard on rather than unbounded.
-func TestCheckpointSpecDefaultsWhenAbsent(t *testing.T) {
-	var spec CheckpointSpec
-	require.NoError(t, yaml.Unmarshal([]byte("{}"), &spec))
+func TestAgentConfigValidateManageCgroupsMode(t *testing.T) {
+	for _, tc := range []struct {
+		mode    string
+		wantErr bool
+	}{
+		// The accepted set is checked against the CRIU parser in criu.TestParseManageCgroupsMode.
+		{" Soft ", false}, {"bogus", true},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			cfg := validAgentConfig()
+			cfg.CRIU.ManageCgroupsMode = tc.mode
+			err := cfg.Validate()
+			if !tc.wantErr {
+				require.NoError(t, err)
+				assert.Equal(t, tc.mode, cfg.CRIU.ManageCgroupsMode, "Validate must not rewrite the mode")
+				return
+			}
+			var ce *ConfigError
+			require.ErrorAs(t, err, &ce)
+			assert.Equal(t, "criu.manageCgroupsMode", ce.Field)
+		})
+	}
+}
 
-	require.NoError(t, spec.Validate())
-	assert.Equal(t, time.Duration(DefaultCheckpointTimeoutSeconds)*time.Second, spec.CheckpointTimeout())
+// A config written before checkpoint.timeoutSeconds existed must still load, and must come up with
+// the guard on rather than unbounded. The chart renders an empty or null value as an empty scalar.
+func TestCheckpointSpecDefaultsWhenAbsent(t *testing.T) {
+	for _, raw := range []string{"{}", "timeoutSeconds:\n", "timeoutSeconds: null\n", "timeoutSeconds: ~\n"} {
+		var spec CheckpointSpec
+		require.NoError(t, yaml.Unmarshal([]byte(raw), &spec), raw)
+
+		require.NoError(t, spec.Validate(), raw)
+		assert.Equal(t, time.Duration(DefaultCheckpointTimeoutSeconds)*time.Second, spec.CheckpointTimeout(), raw)
+	}
 }
 
 func TestCheckpointSpecRejectsAnExplicitNonPositiveTimeout(t *testing.T) {

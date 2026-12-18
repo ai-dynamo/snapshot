@@ -87,6 +87,15 @@ func (c *AgentConfig) Validate() error {
 			Message: fmt.Sprintf("unsupported imageIoMode %q; expected %q, %q, or empty", c.CRIU.ImageIoMode, "writeback", "direct"),
 		}
 	}
+	// Mirrors criu.parseManageCgroupsMode, which this package cannot import.
+	switch strings.ToLower(strings.TrimSpace(c.CRIU.ManageCgroupsMode)) {
+	case "", "ignore", "soft", "full", "strict":
+	default:
+		return &ConfigError{
+			Field:   "criu.manageCgroupsMode",
+			Message: fmt.Sprintf("unsupported manageCgroupsMode %q; expected %q, %q, %q, %q, or empty", c.CRIU.ManageCgroupsMode, "ignore", "soft", "full", "strict"),
+		}
+	}
 	if err := c.Checkpoint.Validate(); err != nil {
 		return err
 	}
