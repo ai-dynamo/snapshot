@@ -82,6 +82,7 @@ def test_non_code_only_changes_skip_e2e(paths, tmp_path):
         ["charts/snapshot/README.md"],
         ["e2e/fixtures/note.md"],
         [".github/workflows/ci.yml"],
+        [".github/ISSUE_TEMPLATE/helper.py"],
         ["Makefile"],
         ["go.mod"],
         ["some/unknown.ext"],

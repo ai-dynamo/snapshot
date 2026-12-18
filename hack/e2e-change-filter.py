@@ -45,8 +45,10 @@ NON_EXECUTABLE_METADATA_PATHS = frozenset(
     }
 )
 
-# Prefixes of known non-executable repository metadata directories.
-NON_EXECUTABLE_METADATA_PREFIXES = (".github/ISSUE_TEMPLATE/",)
+# Prefixes of known non-executable repository metadata directories and their
+# recognized template extensions (other files under these prefixes default to E2E).
+ISSUE_TEMPLATE_PREFIX = ".github/ISSUE_TEMPLATE/"
+ISSUE_TEMPLATE_EXTENSIONS = frozenset({".yml", ".yaml", ".md"})
 
 
 def _normalize(path: str) -> str:
@@ -68,10 +70,10 @@ def is_non_code_path(path: str) -> bool:
     if normalized in NON_EXECUTABLE_METADATA_PATHS:
         return True
 
-    if any(normalized.startswith(prefix) for prefix in NON_EXECUTABLE_METADATA_PREFIXES):
+    suffix = PurePosixPath(normalized).suffix.lower()
+    if normalized.startswith(ISSUE_TEMPLATE_PREFIX) and suffix in ISSUE_TEMPLATE_EXTENSIONS:
         return True
 
-    suffix = PurePosixPath(normalized).suffix.lower()
     if suffix in PROSE_EXTENSIONS:
         return True
 
