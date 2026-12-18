@@ -93,6 +93,8 @@ def prepare(
                 "Missing or empty safetensors or PyTorch weight files: " + str(root)
             )
         report["model_directory"] = str(root)
+        report["resolved_model_path"] = str(root.resolve())
+        report["requested_revision"] = revision
         report["files"] = [dict(file=p.name, bytes=p.stat().st_size) for p in weights]
         report["weights_bytes"] = sum(entry["bytes"] for entry in report["files"])
         if not drop_page_cache:
