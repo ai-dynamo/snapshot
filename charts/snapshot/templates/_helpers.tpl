@@ -146,15 +146,13 @@ Convert a Kubernetes quantity to bytes, or empty when it is not a form we parse.
 {{- end }}
 
 {{/*
-The staging sizeLimit, lowered to leave the agent room to survive filling it.
-Sizing is in docs/operate/configure-storage.md. Falls back when pageBroker.staging is
-explicitly null, as helm upgrade --reuse-values leaves it.
+The byte cap snapshot.stagingSizeLimit enforces: the smaller container memory
+limit less headroom, or empty when neither limit parses. Both containers write
+this volume — the agent on checkpoint, PageBroker on staged restore — and the
+pages charge to whichever wrote them, so the smaller limit is the one that has
+to hold.
 */}}
-{{- define "snapshot.stagingSizeLimit" -}}
-{{- $configured := ((.Values.pageBroker).staging | default dict).sizeLimit | default "56Gi" -}}
-{{- /* Both containers write this volume — the agent on checkpoint, PageBroker
-       on staged restore — and the pages charge to whichever wrote them, so the
-       smaller limit is the one that has to hold. */ -}}
+{{- define "snapshot.stagingCapBytes" -}}
 {{- $limitBytes := "" -}}
 {{- range $container := list (((.Values.daemonset).resources).limits).memory (((.Values.pageBroker).resources).limits).memory -}}
 {{- if $container -}}
@@ -164,14 +162,45 @@ explicitly null, as helm upgrade --reuse-values leaves it.
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- $configuredBytes := include "snapshot.quantityBytes" $configured -}}
-{{- if or (not $limitBytes) (not $configuredBytes) -}}
-{{- $configured -}}
-{{- else -}}
+{{- if $limitBytes -}}
 {{- /* Reserve 8Gi for the agent process and CRIU, or an eighth of a smaller limit. */ -}}
 {{- $reserve := min (include "snapshot.quantityBytes" "8Gi" | int64) (div (int64 $limitBytes) 8) -}}
-{{- $maxBytes := sub (int64 $limitBytes) $reserve -}}
-{{- if le (int64 $configuredBytes) $maxBytes }}{{ $configured }}{{ else }}{{ $maxBytes }}{{ end -}}
+{{- sub (int64 $limitBytes) $reserve -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+The staging sizeLimit, lowered to leave the agent room to survive filling it.
+Sizing is in docs/operate/configure-storage.md. Falls back when pageBroker.staging is
+explicitly null, as helm upgrade --reuse-values leaves it.
+*/}}
+{{- define "snapshot.stagingSizeLimit" -}}
+{{- $configured := ((.Values.pageBroker).staging | default dict).sizeLimit | default "56Gi" -}}
+{{- $cap := include "snapshot.stagingCapBytes" . -}}
+{{- $configuredBytes := include "snapshot.quantityBytes" $configured -}}
+{{- if or (not $cap) (not $configuredBytes) -}}
+{{- $configured -}}
+{{- else if le (int64 $configuredBytes) (int64 $cap) -}}
+{{- $configured -}}
+{{- else -}}
+{{- $cap -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+The lowering snapshot.stagingSizeLimit just did, as a sentence, or empty when
+the configured value is the one that renders. Compared as bytes, not as text:
+an increase never lowers anything and must not claim it did. Both numbers are
+named so a staging volume smaller than the configured cap explains itself in
+the release notes after an upgrade. See
+docs/operate/configure-storage.md#how-the-cap-is-chosen.
+*/}}
+{{- define "snapshot.stagingSizeLimitLowered" -}}
+{{- $configured := ((.Values.pageBroker).staging | default dict).sizeLimit | default "56Gi" -}}
+{{- $cap := include "snapshot.stagingCapBytes" . -}}
+{{- $configuredBytes := include "snapshot.quantityBytes" $configured -}}
+{{- if and $cap $configuredBytes (gt (int64 $configuredBytes) (int64 $cap)) -}}
+pageBroker.staging.sizeLimit {{ $configured }} was lowered to {{ $cap }} bytes. The staging volume and the container that writes it share one memory budget, so the chart keeps the cap below the smaller memory limit (daemonset.resources.limits.memory {{ (((.Values.daemonset).resources).limits).memory | default "unset" }}, pageBroker.resources.limits.memory {{ (((.Values.pageBroker).resources).limits).memory | default "unset" }}), less 8Gi of headroom, or an eighth of a smaller limit. Raise both limits to leave at least 8Gi above {{ $configured }} to keep it. See docs/operate/configure-storage.md#how-the-cap-is-chosen.
 {{- end -}}
 {{- end }}
 

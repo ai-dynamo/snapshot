@@ -243,6 +243,13 @@ commit-level history for each release is on its
   longer fails the restore. The next agent on the node runs the attempt again.
   With a retry limit above 0, the attempt keeps its deadline. See
   [Restore Retry](docs/design/restore-retry/README.md#agent-restarts).
+- The chart lowers `pageBroker.staging.sizeLimit` when it does not leave the
+  container that writes the staging volume room to survive filling it, as
+  before. `helm install` and `helm upgrade` now warn in the release notes when
+  that happens, naming the value configured and the one rendered — and no
+  longer warn when the limit was only raised. See
+  [How the Cap Is Chosen](docs/operate/configure-storage.md#how-the-cap-is-chosen).
+
 - `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` now limits
   the S3 restore batches of PageBroker as a whole, not of each restore. Restores
   that run at the same time share the slots, so raise the value if they slow
