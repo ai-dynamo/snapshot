@@ -114,9 +114,18 @@ Both require Docker.
 
 2. **Every pull request must link an approved issue.** The
    `Validate Issue Reference` check fails when a pull request references no
-   issue, or only issues that are closed or not yet labeled `approved`. Open the
-   issue first and wait for a maintainer to apply `approved` before investing
-   significant work. Do not open a pull request that skips this step.
+   issue, or only issues that are closed or not yet labeled `approved`. Wait
+   for a maintainer to apply the label. It covers only the scope of the issue.
+
+   CI does not check who has permission to work on the issue. Follow
+   [Working on an Issue](CODE_OF_CONDUCT.md#working-on-an-issue).
+   Check the assignee and ask in the issue. Wait for explicit maintainer
+   approval before you implement the change or open a pull request. Silence
+   does not mean approval.
+
+   If someone else is assigned, get explicit permission from the maintainer
+   to take over or start a competing implementation. If a pull request exists,
+   comment on it to direct discussion of scope and ownership to the issue.
 
 3. **SPDX license headers are required on new files.** `make add-license-headers`
    adds them from `hack/boilerplate.addlicense.txt`; `verify-license-headers`
