@@ -38,3 +38,25 @@ tests:
       - notMatchRegex:
           path: raw
           pattern: "WARNING"
+
+  # Either container may leave resources.limits unset and the other one still
+  # lowers the cap. The note names the unset side instead of failing the render.
+  - it: warns when the agent has no memory limit and PageBroker lowers the cap
+    set:
+      daemonset.resources.limits: null
+      pageBroker.resources.limits.memory: 60Gi
+      pageBroker.staging.sizeLimit: 56Gi
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: "WARNING: pageBroker\\.staging\\.sizeLimit 56Gi was lowered to 56371445760 bytes\\..*\\(daemonset\\.resources\\.limits\\.memory unset, pageBroker\\.resources\\.limits\\.memory 60Gi\\)"
+
+  - it: warns when PageBroker has no memory limit and the agent lowers the cap
+    set:
+      daemonset.resources.limits.memory: 60Gi
+      pageBroker.resources.limits: null
+      pageBroker.staging.sizeLimit: 56Gi
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: "WARNING: pageBroker\\.staging\\.sizeLimit 56Gi was lowered to 56371445760 bytes\\..*\\(daemonset\\.resources\\.limits\\.memory 60Gi, pageBroker\\.resources\\.limits\\.memory unset\\)"
