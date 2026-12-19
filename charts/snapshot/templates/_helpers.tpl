@@ -200,7 +200,7 @@ docs/operate/configure-storage.md#how-the-cap-is-chosen.
 {{- $cap := include "snapshot.stagingCapBytes" . -}}
 {{- $configuredBytes := include "snapshot.quantityBytes" $configured -}}
 {{- if and $cap $configuredBytes (gt (int64 $configuredBytes) (int64 $cap)) -}}
-pageBroker.staging.sizeLimit {{ $configured }} was lowered to {{ $cap }} bytes. The staging volume and the container that writes it share one memory budget, so the chart keeps the cap below the smaller memory limit (daemonset.resources.limits.memory {{ ((.Values.daemonset).resources).limits.memory | default "unset" }}, pageBroker.resources.limits.memory {{ ((.Values.pageBroker).resources).limits.memory | default "unset" }}), less 8Gi of headroom, or an eighth of a smaller limit. Raise both limits to leave at least 8Gi above {{ $configured }} to keep it. See docs/operate/configure-storage.md#how-the-cap-is-chosen.
+pageBroker.staging.sizeLimit {{ $configured }} was lowered to {{ $cap }} bytes. The staging volume and the container that writes it share one memory budget, so the chart keeps the cap below the smaller memory limit (daemonset.resources.limits.memory {{ (((.Values.daemonset).resources).limits).memory | default "unset" }}, pageBroker.resources.limits.memory {{ (((.Values.pageBroker).resources).limits).memory | default "unset" }}), less 8Gi of headroom, or an eighth of a smaller limit. Raise both limits to leave at least 8Gi above {{ $configured }} to keep it. See docs/operate/configure-storage.md#how-the-cap-is-chosen.
 {{- end -}}
 {{- end }}
 
