@@ -11,7 +11,10 @@ each phase may take, and which model it serves.
 
 from __future__ import annotations
 
+import json
 import os
+import re
+import urllib.request
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -52,6 +55,25 @@ class InferenceAPI(StrEnum):
 
 
 @dataclass(frozen=True)
+class NightlyServer:
+    image: str
+    command: tuple[str, ...]
+    args: tuple[str, ...]
+    cold_start_log: str
+
+
+NIGHTLY_SERVERS = {
+    "vllm": NightlyServer(
+        image="vllm/vllm-openai:nightly",
+        command=("vllm", "serve"),
+        args=("--enable-sleep-mode", "--checkpoint-prepare-on-startup",
+              "--max-model-len", "2048", "--gpu-memory-utilization", "0.30"),
+        cold_start_log="Model loading took",
+    ),
+}
+
+
+@dataclass(frozen=True)
 class FrameworkSpec:
     name: str
     # The model the guide downloads and serves. test_guide_deploys_the_expected_model
@@ -81,6 +103,7 @@ class FrameworkSpec:
     source_ready_timeout_seconds: int = SOURCE_READY_TIMEOUT_SECONDS
     checkpoint_timeout_seconds: int = CHECKPOINT_TIMEOUT_SECONDS
     recipe: str | None = None
+    nightly: NightlyServer | None = None
     capture_manifest: str = "qwen3-0.6b"
     # Logged only when the container's own command starts the workload, which
     # the restore proxy replaces: in a restore Pod's log it means a cold start.
@@ -88,6 +111,8 @@ class FrameworkSpec:
 
     @property
     def case_name(self) -> str:
+        if self.nightly:
+            return f"{self.name}-nightly"
         return f"{self.name}-{self.recipe}" if self.recipe else self.name
 
     @property
@@ -188,6 +213,14 @@ def framework_spec(name: str) -> FrameworkSpec:
     recipe = os.environ.get("SNAPSHOT_E2E_RECIPE", "")
     if not recipe:
         return spec
+    if recipe == "nightly":
+        if name not in NIGHTLY_SERVERS:
+            raise ValueError(f"{name} has no nightly server")
+        server = NIGHTLY_SERVERS[name]
+        return replace(
+            spec, nightly=server, cold_start_log=server.cold_start_log,
+            inference_api=InferenceAPI.OPENAI, restore_ready_file=None, restore_error_file=None,
+        )
     if recipe not in RECIPE_MODELS:
         raise ValueError(f"unknown SNAPSHOT_E2E_RECIPE: {recipe}")
     spec = replace(spec, recipe=recipe)
@@ -266,12 +299,20 @@ def framework_image_overridden() -> bool:
 
 
 def framework_image(spec: FrameworkSpec) -> str:
-    """The workload image: an explicit override, else the guide's own image.
-
-    SNAPSHOT_E2E_FRAMEWORK_IMAGE wins so a different image can be tested.
-    Otherwise the image is read straight from the guide's own
-    capture manifest -- one place to change it.
-    """
+    """Resolve the nightly once for both Pods, or use the guide image and its override."""
+    if spec.nightly:
+        # Docker Hub publishes one digest for the multi-platform index. Pin it
+        # before starting the source so a tag update cannot change the restore.
+        namespace, repository = spec.nightly.image.split("/")
+        repository, tag = repository.split(":")
+        url = f"https://hub.docker.com/v2/namespaces/{namespace}/repositories/{repository}/tags/{tag}"
+        with urllib.request.urlopen(url, timeout=30) as response:
+            digest = json.load(response).get("digest")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest or ""):
+            raise ValueError(f"Invalid digest for {spec.nightly.image}: {digest!r}")
+        image = f"{spec.nightly.image}@{digest}"
+        print(f"[{spec.case_name}] Testing {image}")
+        return image
     override = os.environ.get("SNAPSHOT_E2E_FRAMEWORK_IMAGE")
     if override:
         return override

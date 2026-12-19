@@ -31,6 +31,7 @@ from snapshot_e2e.frameworks import CONTAINER
 from snapshot_e2e.frameworks import MODEL_CACHE_MOUNT
 from snapshot_e2e.frameworks import MODEL_CACHE_VOLUME
 from snapshot_e2e.frameworks import FrameworkSpec
+from snapshot_e2e.frameworks import NightlyServer
 from snapshot_e2e.frameworks import SharedModelCache
 from snapshot_e2e.frameworks import framework_image
 from snapshot_e2e.frameworks import framework_image_overridden
@@ -120,6 +121,24 @@ def load_manifest(path: Path) -> dict[str, Any]:
         return yaml.safe_load(handle)
 
 
+def _use_nightly_server(pod: dict[str, Any], server: NightlyServer, model: str, *, restore: bool) -> None:
+    """Keep the guide's GPU, storage and cache configuration without mounting app.py."""
+    spec = pod["spec"]
+    main = main_container(pod)
+    spec["volumes"] = [v for v in spec["volumes"] if v["name"] != "app"]
+    main["volumeMounts"] = [m for m in main["volumeMounts"] if m["name"] != "app"]
+    main["command"] = list(server.command)
+    main["args"] = [model, *server.args]
+    # /health can succeed while the server is paused. Hold readiness until
+    # the agent has called the postRestore hook.
+    if restore:
+        spec["readinessGates"] = [{"conditionType": "nvidia.com/Restored"}]
+    main["readinessProbe"] = {
+        "httpGet": {"path": "/health" if restore else "/checkpoint/status", "port": "api"},
+        "periodSeconds": 1,
+    }
+
+
 def source_pod(
     *,
     config: k8s.E2EConfig,
@@ -138,6 +157,8 @@ def source_pod(
         model_cache=model_cache,
         cpu_only=config.cpu_only,
     )
+    if spec.nightly:
+        _use_nightly_server(pod, spec.nightly, spec.model, restore=False)
     # The test creates the PodSnapshot itself. Preserve workload activation and
     # other annotations, but do not treat the source as a restore destination.
     for annotation in (RESTORE_FROM_ANNOTATION, "nvidia.com/restore-container-map"):
@@ -169,6 +190,8 @@ def restore_pod(
     # is stored.
     pod["metadata"]["annotations"] = {RESTORE_FROM_ANNOTATION: run.snapshot_name}
     pod["spec"]["affinity"] = same_node_affinity(source_node)
+    if spec.nightly:
+        _use_nightly_server(pod, spec.nightly, spec.model, restore=True)
     if not lifecycle.restore_proxy_on(config, source_node):
         # As the restore guide says for nodes without the proxy.
         main = main_container(pod)
@@ -200,6 +223,17 @@ def app_configmap(
 def podsnapshot_containers(spec: FrameworkSpec) -> list[dict[str, Any]] | None:
     """The per-container settings, such as lifecycle hooks, of the guide's
     PodSnapshot, or None when the guide has no PodSnapshot manifest."""
+    if spec.nightly:
+        return [{
+            "name": CONTAINER,
+            "checkpointReadinessProbe": {"httpGet": {"path": "/checkpoint/status", "port": "api"}},
+            "lifecycle": {
+                "postRestore": {
+                    "httpPost": {"path": "/checkpoint/restore", "port": "api"},
+                    "timeoutSeconds": 60,
+                },
+            },
+        }]
     if not spec.podsnapshot_manifest.is_file():
         return None
     return load_manifest(spec.podsnapshot_manifest)["spec"].get("containers")

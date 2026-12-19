@@ -7,7 +7,8 @@ name: E2E Framework Tests
 # TensorRT-LLM, Triton), one vCluster per framework. The cluster setup mirrors
 # e2e.yaml; the differences are the 64Gi checkpoint PVC (framework artifacts
 # are multi-GB), the framework image resolution, and the diagnostics upload.
-# A fourth job runs vLLM with Snapshot installed against an S3-compatible
+# Scheduled runs also test the latest stock vLLM image with its native hooks.
+# A separate job runs vLLM with Snapshot installed against an S3-compatible
 # store (snapshot_e2e.s3 deploy, a pod inside its vCluster) instead of the PVC.
 #
 # Pull requests run this workflow from e2e-pr.yaml on their copy-pr-bot mirror
@@ -109,6 +110,7 @@ jobs:
           - {framework: tensorrt-llm, storage: pvc, case: tensorrt-llm}
           - {framework: triton, storage: pvc, case: triton}
           - {framework: vllm, storage: s3, case: vllm-s3}
+          - {framework: vllm, storage: pvc, case: vllm-nightly, recipe: nightly}
     concurrency:
       # PR mirror branches get one group per branch, so a new push cancels
       # the stale run. Scheduled/dispatched runs share a fixed 'nightly'
@@ -142,6 +144,7 @@ jobs:
       SNAPSHOT_E2E_IMAGE_DIGESTS: ${{ inputs.image_digests || '' }}
       SNAPSHOT_E2E_FRAMEWORK: ${{ matrix.framework }}
       SNAPSHOT_E2E_STORAGE: ${{ matrix.storage }}
+      SNAPSHOT_E2E_RECIPE: ${{ matrix.recipe }}
       SNAPSHOT_E2E_BENCHMARK_DIR: ${{ github.workspace }}/.e2e-benchmark-results
       # Shared CI model cache (HF cache layout on an NFS export): pods here
       # can't resolve huggingface.co, and per-run downloads cost minutes
@@ -158,13 +161,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Skip frameworks not selected by dispatch
+      - name: Select frameworks for this run
         id: selected
         env:
           SELECTED: ${{ inputs.framework || 'all' }}
         run: |
           set -euo pipefail
-          if [[ "${SELECTED}" == "all" || "${SELECTED}" == "${{ matrix.case }}" ]]; then
+          if [[ "${SNAPSHOT_E2E_RECIPE}" == "nightly" && "${GITHUB_EVENT_NAME}" != "schedule" ]]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          elif [[ "${SELECTED}" == "all" || "${SELECTED}" == "${{ matrix.case }}" ]]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"

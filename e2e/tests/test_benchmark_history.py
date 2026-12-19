@@ -200,6 +200,7 @@ def test_framework_workflow_requires_pass_before_upload_without_hiding_failures(
         "tensorrt-llm",
         "triton",
         "vllm-s3",
+        "vllm-nightly",
     }
     steps = job["steps"]
     index = next(i for i, step in enumerate(steps) if step["name"].startswith("Require passing"))
@@ -212,6 +213,28 @@ def test_framework_workflow_requires_pass_before_upload_without_hiding_failures(
     assert '--artifacts-dir "${SNAPSHOT_E2E_BENCHMARK_DIR}"' in gate["run"]
     assert '--case "${{ matrix.case }}"' in gate["run"]
     assert "always()" in steps[index + 1]["if"]
+
+
+def test_stock_framework_runs_only_on_schedule(tmp_path: Path) -> None:
+    workflows = Path(__file__).resolve().parents[2] / ".github/workflows"
+    workflow = yaml.safe_load((workflows / "e2e-frameworks.yaml").read_text())
+    job = workflow["jobs"]["e2e"]
+    nightly = next(row for row in job["strategy"]["matrix"]["include"] if row["case"] == "vllm-nightly")
+    assert nightly["framework"] == "vllm"
+    assert nightly["recipe"] == "nightly"
+    assert job["env"]["SNAPSHOT_E2E_RECIPE"] == "${{ matrix.recipe }}"
+    selector = next(step for step in job["steps"] if step.get("id") == "selected")
+    output = tmp_path / "output"
+    for event in ("push", "workflow_dispatch", "schedule"):
+        output.write_text("")
+        subprocess.run(
+            ["bash", "-c", selector["run"].replace("${{ matrix.case }}", nightly["case"])],
+            env=dict(os.environ, GITHUB_EVENT_NAME=event, SELECTED="all",
+                     SNAPSHOT_E2E_RECIPE=nightly["recipe"], GITHUB_OUTPUT=str(output)),
+            check=True,
+        )
+        assert output.read_text().strip() == ("run=true" if event == "schedule" else "run=false")
+    assert "--expected-case vllm-nightly" in (workflows / "e2e-frameworks-history.yaml").read_text()
 
 
 def test_framework_workflow_checks_repository_before_using_gpu_cluster() -> None:
