@@ -389,7 +389,9 @@ func (c *Controller) inspectWithdrawnCopy(ctx context.Context, uid string) cache
 		result.err = err
 		return result
 	}
-	if len(entries) != 1 || entries[0].Name() != filepath.Base(containers) || !entries[0].IsDir() {
+	// ReadDir sorts the marker before containers. inspectCopy checks its type and size.
+	if len(entries) != 2 || entries[0].Name() != managedCopyMarker ||
+		entries[1].Name() != filepath.Base(containers) || !entries[1].IsDir() {
 		result.err = errCacheInvalidCopy
 		return result
 	}

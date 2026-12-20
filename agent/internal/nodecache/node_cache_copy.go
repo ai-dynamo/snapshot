@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -19,6 +20,10 @@ import (
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+// PageBroker creates this empty file before publishing a managed copy.
+// A manual copy has the same manifests, but Snapshot must never adopt it.
+const managedCopyMarker = ".snapshot-managed"
 
 type cacheProbeResult struct {
 	artifactUID      string
@@ -77,6 +82,14 @@ func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCac
 		}
 		artifactUID = cacheArtifactUID(content)
 		expected = content.Spec.Source.PodRef.Containers
+	}
+	marker, err := os.Lstat(filepath.Join(root, managedCopyMarker))
+	if err != nil {
+		return cacheInspectionFailure(root, result, err)
+	}
+	if !marker.Mode().IsRegular() || marker.Size() != 0 {
+		result.err = errCacheInvalidCopy
+		return result
 	}
 	result.artifactUID = artifactUID
 	seen := make(map[string]bool)

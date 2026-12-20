@@ -51,6 +51,9 @@ func ForRestore(log logr.Logger, podKey, basePath, uid, container string, access
 		if decision.Removing {
 			return nil, "the copy on this node is being removed"
 		}
+		if !decision.Selected || !decision.Tracked || !decision.Ready {
+			return nil, "this node holds no copy"
+		}
 	}
 	copy, err := Read(basePath, uid, container)
 	if err == nil {
@@ -65,7 +68,7 @@ func ForRestore(log logr.Logger, podKey, basePath, uid, container string, access
 		return nil, "the copy on this node has no readable manifest"
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		if access != nil && decision.Selected && decision.Tracked && decision.Ready {
+		if access != nil {
 			if absent, checkErr := ArtifactAbsent(basePath, uid, container); checkErr == nil && absent {
 				access.ReportMissing(decision, container)
 			}
