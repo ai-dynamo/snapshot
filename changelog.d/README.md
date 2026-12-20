@@ -50,7 +50,8 @@ The fields are:
 
 - `kind`: `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, or `Security`.
 - `body`: the text of one list item, wrapped at 80 columns. Do not start it
-  with a list marker such as `- ` or `1.`, and do not add a heading.
+  with a space or a list marker such as `- ` or `1.`, and do not add a heading
+  or an HTML comment.
   [Writing Documentation](../docs/development/writing-docs.md) says what an
   entry contains.
 - `time`: when you wrote the entry. The release puts the entries of each kind in
