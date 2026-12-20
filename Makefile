@@ -148,20 +148,23 @@ verify-troubleshooting-steps:
 # writes that section for VERSION, inserts it under [Unreleased] in
 # CHANGELOG.md, and deletes the entry files. The rest of CHANGELOG.md is edited
 # by hand.
+changelog: CHANGELOG_VERSION = $(patsubst v%,%,$(VERSION))
 changelog: $(CHANGIE)
 	@test "$(VERSION)" != latest || \
 	  (echo "ERROR: set VERSION to the release version, such as 'make changelog VERSION=0.4.0'"; exit 1)
-	@! grep -q '^## \[$(VERSION)\]' CHANGELOG.md || \
-	  (echo "ERROR: CHANGELOG.md already has a $(VERSION) section"; exit 1)
+	@! grep -qF '## [$(CHANGELOG_VERSION)]' CHANGELOG.md || \
+	  (echo "ERROR: CHANGELOG.md already has a $(CHANGELOG_VERSION) section"; exit 1)
+	@sed -n '/^## \[Unreleased\]/,$$p' CHANGELOG.md | sed 1d | grep -q '^## \[' || \
+	  (echo "ERROR: CHANGELOG.md needs a '## [Unreleased]' heading above the newest release"; exit 1)
 	@! sed -n '/^## \[Unreleased\]/,/^## \[/p' CHANGELOG.md | sed '1d;$$d' | grep -q . || \
 	  (echo "ERROR: move the entries under [Unreleased] in CHANGELOG.md to changelog.d/unreleased/ first"; exit 1)
-	$(CHANGIE) batch "$(VERSION)"
-	awk -v section=changelog.d/$(VERSION).md \
+	$(CHANGIE) batch "$(CHANGELOG_VERSION)"
+	awk -v section=changelog.d/$(CHANGELOG_VERSION).md \
 	  '!done && seen && /^## \[/ { while ((getline line < section) > 0) print line; print ""; done = 1 } \
 	   /^## \[Unreleased\]/ { seen = 1 } { print } END { exit !done }' \
 	  CHANGELOG.md > CHANGELOG.md.tmp
 	mv CHANGELOG.md.tmp CHANGELOG.md
-	rm changelog.d/$(VERSION).md
+	rm changelog.d/$(CHANGELOG_VERSION).md
 
 verify-changelog: $(CHANGIE)
 	@$(CHANGIE) batch 0.0.0-check --dry-run --allow-no-changes > /dev/null
