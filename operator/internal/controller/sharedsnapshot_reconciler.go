@@ -317,12 +317,23 @@ func (r *SharedSnapshotReconciler) contentName(
 		}
 		name = existing.Name
 	}
+	if err := r.recordContentName(ctx, shared, name); err != nil {
+		return "", nil, err
+	}
+	return name, nil, nil
+}
+
+// recordContentName writes the name of the content to status.contentName,
+// which is write-once.
+func (r *SharedSnapshotReconciler) recordContentName(
+	ctx context.Context, shared *snapshotv1alpha1.SharedSnapshot, name string,
+) error {
 	base := shared.DeepCopy()
 	shared.Status.ContentName = name
 	if err := r.Status().Patch(ctx, shared, client.MergeFrom(base)); err != nil {
-		return "", nil, fmt.Errorf("record PodSnapshotContent %q on SharedSnapshot %q: %w", name, shared.Name, err)
+		return fmt.Errorf("record PodSnapshotContent %q on SharedSnapshot %q: %w", name, shared.Name, err)
 	}
-	return name, nil, nil
+	return nil
 }
 
 // getOrCreateContent returns the content with the recorded name. It creates
@@ -413,17 +424,11 @@ func contentUsability(
 			message: fmt.Sprintf("PodSnapshotContent %q %s", content.Name, why),
 		}
 	}
+	if pending := contentCannotBeShared(content); pending != nil {
+		return pending
+	}
 	artifacts := shared.Spec.Source.Storage.Artifacts
 	switch {
-	// Content that is being deleted is reported first. When it is gone, its
-	// other properties do not matter.
-	case !content.DeletionTimestamp.IsZero():
-		return &sharedSnapshotPending{
-			reason:  ReasonContentNotReady,
-			message: fmt.Sprintf("PodSnapshotContent %q is being deleted", content.Name),
-		}
-	case content.Spec.PodGroup != nil:
-		return notUsable("is a member of a pod group, which cannot be shared")
 	case content.Spec.Storage == nil || content.Spec.Storage.StoreID != store.Status.StoreID:
 		return notUsable(fmt.Sprintf("is not in store %q", store.Name))
 	case content.Status.Storage == nil && !content.IsImported():
@@ -437,6 +442,26 @@ func contentUsability(
 			message: fmt.Sprintf("spec.containers differs from the container settings of PodSnapshotContent %q, "+
 				"which already holds this snapshot; spec.containers is immutable, so create this SharedSnapshot "+
 				"again with the same settings", content.Name),
+		}
+	}
+	return nil
+}
+
+// contentCannotBeShared says why no SharedSnapshot can use the content, or nil
+// when one can. The rules are the same for the two sources.
+func contentCannotBeShared(content *snapshotv1alpha1.PodSnapshotContent) *sharedSnapshotPending {
+	switch {
+	// Content that is being deleted is reported first. When it is gone, its
+	// other properties do not matter.
+	case !content.DeletionTimestamp.IsZero():
+		return &sharedSnapshotPending{
+			reason:  ReasonContentNotReady,
+			message: fmt.Sprintf("PodSnapshotContent %q is being deleted", content.Name),
+		}
+	case content.Spec.PodGroup != nil:
+		return &sharedSnapshotPending{
+			reason:  ReasonContentNotUsable,
+			message: fmt.Sprintf("PodSnapshotContent %q is a member of a pod group, which cannot be shared", content.Name),
 		}
 	}
 	return nil

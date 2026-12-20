@@ -93,17 +93,8 @@ func (r *SharedSnapshotReconciler) contentOfPodSnapshotSource(
 	if err != nil {
 		return nil, nil, fmt.Errorf("get PodSnapshotContent %q: %w", name, err)
 	}
-	switch {
-	case !content.DeletionTimestamp.IsZero():
-		return nil, &sharedSnapshotPending{
-			reason:  ReasonContentNotReady,
-			message: fmt.Sprintf("PodSnapshotContent %q is being deleted", name),
-		}, nil
-	case content.Spec.PodGroup != nil:
-		return nil, &sharedSnapshotPending{
-			reason:  ReasonContentNotUsable,
-			message: fmt.Sprintf("PodSnapshotContent %q is a member of a pod group, which cannot be shared", name),
-		}, nil
+	if pending := contentCannotBeShared(content); pending != nil {
+		return nil, pending, nil
 	}
 	return content, nil, nil
 }
@@ -161,10 +152,8 @@ func (r *SharedSnapshotReconciler) resolvePodSnapshot(
 		return wait(ReasonContentNotUsable, "PodSnapshotContent %q does not list PodSnapshot %q", contentName, key)
 	}
 
-	base := shared.DeepCopy()
-	shared.Status.ContentName = contentName
-	if err := r.Status().Patch(ctx, shared, client.MergeFrom(base)); err != nil {
-		return "", nil, fmt.Errorf("record PodSnapshotContent %q on SharedSnapshot %q: %w", contentName, shared.Name, err)
+	if err := r.recordContentName(ctx, shared, contentName); err != nil {
+		return "", nil, err
 	}
 	return contentName, nil, nil
 }
