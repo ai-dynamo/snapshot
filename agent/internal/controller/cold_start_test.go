@@ -1109,7 +1109,7 @@ func (h *holdHarness) coldStartState(t *testing.T) types.ColdStartState {
 func TestARestartKeepsAColdStartThatWasRequested(t *testing.T) {
 	h := restartedAfterTheRecord(t)
 	h.recorded(t, h.heldEntry())
-	h.controller.controlSentinelExistsFn = func(_ int, name string) (bool, error) {
+	h.controller.restoreSentinelExistsFn = func(_ int, name string) (bool, error) {
 		return name == podcontract.ColdStartFile, nil
 	}
 
@@ -1181,7 +1181,7 @@ func TestARestartLeavesAContainerThatIsNotTheOneThatWasHeld(t *testing.T) {
 
 func TestARestartDoesNotLookAtAPodThatHeldNoColdStart(t *testing.T) {
 	h := restartedAfterTheRecord(t)
-	h.controller.controlSentinelExistsFn = func(int, string) (bool, error) {
+	h.controller.restoreSentinelExistsFn = func(int, string) (bool, error) {
 		t.Error("the agent looked at a container of a Pod that held no cold start")
 		return false, nil
 	}
@@ -1196,7 +1196,7 @@ func TestARestartDoesNotLookAtAPodThatHeldNoColdStart(t *testing.T) {
 func TestARestartKeepsCheckingWhenItCannotTellWhatHappened(t *testing.T) {
 	tests := map[string]func(*holdHarness){
 		"the trigger cannot be read": func(h *holdHarness) {
-			h.controller.controlSentinelExistsFn = func(int, string) (bool, error) { return false, errors.New("permission denied") }
+			h.controller.restoreSentinelExistsFn = func(int, string) (bool, error) { return false, errors.New("permission denied") }
 		},
 		"the runtime does not answer": func(h *holdHarness) {
 			h.controller.runtime.(*fakeRuntime).runningErr = errors.New("runtime timeout")
@@ -1272,7 +1272,7 @@ func restartedBeforeTheResult(t *testing.T) *holdHarness {
 func TestARestartBeforeTheResultDoesNotRestoreAgainAndWritesTheVerdict(t *testing.T) {
 	h := restartedBeforeTheResult(t)
 	h.recorded(t, h.heldEntry())
-	h.controller.controlSentinelExistsFn = func(_ int, name string) (bool, error) {
+	h.controller.restoreSentinelExistsFn = func(_ int, name string) (bool, error) {
 		return name == podcontract.ColdStartFile, nil
 	}
 
@@ -1304,7 +1304,7 @@ func TestARestartBeforeTheResultUsesTheReasonOfARefusal(t *testing.T) {
 	entry := h.heldEntry()
 	entry.Refused = true
 	h.recorded(t, entry)
-	h.controller.controlSentinelExistsFn = func(_ int, name string) (bool, error) {
+	h.controller.restoreSentinelExistsFn = func(_ int, name string) (bool, error) {
 		return name == podcontract.ColdStartFile, nil
 	}
 
