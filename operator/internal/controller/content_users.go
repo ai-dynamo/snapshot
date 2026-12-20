@@ -51,19 +51,20 @@ func (sr *PodSnapshotReconciler) addBoundPodSnapshot(
 	if err := verifyCheckpointContent(snap, content); err != nil {
 		return err
 	}
-	return sr.listPodSnapshot(ctx, snap, content)
+	return sr.addPodSnapshotToContent(ctx, snap, content)
 }
 
-// listPodSnapshot adds the PodSnapshot to status.boundPodSnapshots of the
-// content. The caller has decided that the PodSnapshot can use the content:
-// it took the checkpoint, or a SharedSnapshot admitted it. It is a no-op when
-// the content already lists the PodSnapshot. It refuses content that is being
-// deleted, so content that lost its last user does not get a new one.
+// addPodSnapshotToContent adds the PodSnapshot to status.boundPodSnapshots of
+// the content. The caller has decided that the PodSnapshot can use the
+// content: it took the checkpoint, or a SharedSnapshot admitted it. It is a
+// no-op when the content already lists the PodSnapshot. It refuses content
+// that is being deleted, so content that lost its last user does not get a
+// new one.
 //
 // The write carries the resource version of the content. A status write by the
 // agent between the read and this write gives a conflict, and the reconcile
 // runs again.
-func (sr *PodSnapshotReconciler) listPodSnapshot(
+func (sr *PodSnapshotReconciler) addPodSnapshotToContent(
 	ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent,
 ) error {
 	if content.ListsPodSnapshot(snap) {

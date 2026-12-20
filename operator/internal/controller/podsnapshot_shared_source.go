@@ -187,7 +187,7 @@ func (sr *PodSnapshotReconciler) admitThroughSharedSnapshot(
 	case !snapshotv1alpha1.IsPodSnapshotContentSucceeded(content):
 		return wait(ReasonContentNotReady, "PodSnapshotContent %q is not Ready", contentName)
 	}
-	if err := sr.listPodSnapshot(ctx, snap, content); errors.Is(err, errPodSnapshotLimit) {
+	if err := sr.addPodSnapshotToContent(ctx, snap, content); errors.Is(err, errPodSnapshotLimit) {
 		return wait(ReasonPodSnapshotLimitReached, "PodSnapshotContent %q already lists %d PodSnapshots",
 			contentName, maxBoundPodSnapshots)
 	} else if err != nil {
