@@ -15,7 +15,10 @@ pull request, without a cluster:
 - the restore pod keeps the source's command, which the restore proxy
   replaces, or idles on nodes without the proxy, and restores this run's
   PodSnapshot;
-- the model the guide deploys is the one the tests expect;
+- a stock server's readiness gates the capture and the restored traffic, and
+  the hook of the guide's PodSnapshot, if it has one, reaches the restore pod;
+- the e2e creates every Secret the guide pods read;
+- the Hugging Face model the guide deploys is the one the tests expect;
 - the image tag is content-addressed and deterministic.
 """
 
@@ -53,6 +56,39 @@ def _workload_image(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(params=sorted(frameworks.FRAMEWORKS))
 def spec(request: pytest.FixtureRequest) -> frameworks.FrameworkSpec:
     return frameworks.FRAMEWORKS[request.param]
+
+
+def _specs(*, guide_program: bool) -> pytest.MarkDecorator:
+    """Runs a test for the frameworks with, or without, a guide program."""
+    names = sorted(
+        name for name, spec in frameworks.FRAMEWORKS.items()
+        if spec.has_guide_program == guide_program
+    )
+    return pytest.mark.parametrize("spec", [frameworks.FRAMEWORKS[name] for name in names], ids=names)
+
+
+with_guide_program = _specs(guide_program=True)
+stock_server = _specs(guide_program=False)
+with_guide_podsnapshot = pytest.mark.parametrize(
+    "spec",
+    [spec for _, spec in sorted(frameworks.FRAMEWORKS.items()) if spec.podsnapshot_manifest.is_file()],
+    ids=lambda spec: spec.name,
+)
+
+MULTI_GPU_RECIPES = [
+    ("vllm", "glm-5.3"),
+    ("sglang", "glm-5.3"),
+    ("tensorrt-llm", "glm-5.3"),
+    ("vllm", "deepseek-v4.1-flash"),
+    ("sglang", "deepseek-v4.1-flash"),
+]
+EVERY_RECIPE = [(name, "") for name in sorted(frameworks.FRAMEWORKS)] + MULTI_GPU_RECIPES
+# A KServe guide's model-cache init container fetches a model repository, not
+# a Hugging Face model.
+HUGGING_FACE_RECIPES = [
+    (name, recipe) for name, recipe in EVERY_RECIPE
+    if frameworks.FRAMEWORKS[name].inference_api is not frameworks.InferenceAPI.KSERVE
+]
 
 
 def pods(spec: frameworks.FrameworkSpec) -> tuple[dict, dict, workloads.TestRun]:
@@ -122,17 +158,87 @@ def test_guide_pods_satisfy_restore_pod_contract(spec: frameworks.FrameworkSpec)
 
 
 @pytest.mark.workload
-def test_source_pod_is_checkpointable_and_unannotated(spec: frameworks.FrameworkSpec) -> None:
+def test_source_pod_is_unannotated(spec: frameworks.FrameworkSpec) -> None:
     source, _, _ = pods(spec)
     main = fw.main_container(source)
-    # Ready == checkpointable: the test waits for pod readiness before creating
-    # the PodSnapshot, which is only sound if readiness is gated on the file.
-    assert main["readinessProbe"]["exec"]["command"] == ["cat", workloads.SOURCE_READY]
     assert fw.env_value(main, "SNAPSHOT_RESTORE_STANDBY") is None
     assert source["metadata"]["annotations"] == {}
 
 
 @pytest.mark.workload
+@with_guide_program
+def test_source_pod_is_ready_only_once_checkpointable(spec: frameworks.FrameworkSpec) -> None:
+    source, _, _ = pods(spec)
+    main = fw.main_container(source)
+    # Ready == checkpointable: the test waits for pod readiness before creating
+    # the PodSnapshot, which is only sound if readiness is gated on the file.
+    assert main["readinessProbe"]["exec"]["command"] == ["cat", workloads.SOURCE_READY]
+
+
+@pytest.mark.workload
+@stock_server
+def test_stock_server_is_ready_through_its_own_http_route(
+    spec: frameworks.FrameworkSpec,
+) -> None:
+    source, restore, _ = pods(spec)
+    # With no guide program to write ready-for-snapshot, the server's own
+    # readiness route is the checkpointable signal.
+    source_main = fw.main_container(source)
+    port = source_main["readinessProbe"]["httpGet"]["port"]
+    assert port in {declared["name"] for declared in source_main["ports"]}
+    restore_main = fw.main_container(restore)
+    assert restore_main["startupProbe"]["exec"]["command"] == [
+        "cat", workloads.RESTORE_DONE,
+    ]
+    assert restore_main["readinessProbe"]["httpGet"]["port"] == port
+
+
+@pytest.mark.workload
+@with_guide_podsnapshot
+def test_stock_server_resumes_through_the_guide_podsnapshot(
+    spec: frameworks.FrameworkSpec,
+) -> None:
+    _, restore, _ = pods(spec)
+    podsnapshot = fw.load_manifest(spec.podsnapshot_manifest)
+    assert podsnapshot["spec"]["source"]["podRef"]["containers"] == [frameworks.CONTAINER]
+    containers = fw.podsnapshot_containers(spec)
+    assert [container["name"] for container in containers] == [frameworks.CONTAINER]
+    hook = containers[0]["lifecycle"]["postRestore"]["httpPost"]
+    # A port number, because a port name resolves against the restored container.
+    ports = {
+        port["containerPort"]
+        for container in restore["spec"]["containers"] if container["name"] != frameworks.CONTAINER
+        for port in container.get("ports", [])
+    }
+    assert hook["port"] in ports
+
+
+@pytest.mark.workload
+def test_guide_runs_a_program_exactly_when_it_ships_one(spec: frameworks.FrameworkSpec) -> None:
+    assert spec.has_guide_program == spec.app_py.is_file()
+    assert (spec.inference_api is frameworks.InferenceAPI.GENERATE) == spec.has_guide_program
+
+
+@pytest.mark.workload
+@pytest.mark.parametrize("engine,recipe", EVERY_RECIPE)
+def test_e2e_creates_the_secrets_the_guide_pods_read(
+    monkeypatch: pytest.MonkeyPatch, engine: str, recipe: str,
+) -> None:
+    monkeypatch.setenv("SNAPSHOT_E2E_RECIPE", recipe)
+    spec = frameworks.framework_spec(engine)
+    source, restore, _ = pods(spec)
+    read = {
+        (ref["name"], ref["key"])
+        for pod in (source, restore)
+        for container in pod["spec"].get("initContainers", []) + pod["spec"]["containers"]
+        for env in container.get("env", [])
+        if (ref := env.get("valueFrom", {}).get("secretKeyRef"))
+    }
+    assert read <= set(spec.secrets.items())
+
+
+@pytest.mark.workload
+@with_guide_program
 def test_source_pod_mounts_app_py_from_the_named_configmap(
     spec: frameworks.FrameworkSpec,
 ) -> None:
@@ -148,6 +254,7 @@ def test_source_pod_mounts_app_py_from_the_named_configmap(
 
 
 @pytest.mark.workload
+@with_guide_program
 def test_restore_pod_also_mounts_the_app_configmap(
     spec: frameworks.FrameworkSpec,
 ) -> None:
@@ -164,6 +271,7 @@ def test_restore_pod_also_mounts_the_app_configmap(
 
 
 @pytest.mark.workload
+@with_guide_program
 def test_app_configmap_matches_the_guide_program(
     spec: frameworks.FrameworkSpec,
 ) -> None:
@@ -233,12 +341,21 @@ def test_auto_mode_fails_when_the_agent_says_neither(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.workload
-def test_guide_deploys_the_expected_model(spec: frameworks.FrameworkSpec) -> None:
+@pytest.mark.parametrize("engine,recipe", HUGGING_FACE_RECIPES)
+def test_guide_deploys_the_expected_model(
+    monkeypatch: pytest.MonkeyPatch, engine: str, recipe: str,
+) -> None:
+    monkeypatch.setenv("SNAPSHOT_E2E_RECIPE", recipe)
+    spec = frameworks.framework_spec(engine)
     source, restore, _ = pods(spec)
-    assert frameworks.guide_model(fw.main_container(source)["args"])[0] == spec.model
-    for container in source["spec"].get("initContainers", []):
-        if container["name"] == fw.GUIDE_CACHE_INIT_CONTAINER:
-            assert container["args"][1] == spec.model
+    download = next(
+        c for c in source["spec"]["initContainers"] if c["name"] == fw.GUIDE_CACHE_INIT_CONTAINER
+    )
+    assert download["args"][1:] == [spec.model] + ([spec.revision] if spec.revision else [])
+    main = fw.main_container(source)
+    for value in filter(None, (spec.model, spec.revision)):
+        assert any(value in arg for arg in main["args"]), f"the server is not given {value}"
+    assert str(main["resources"]["limits"]["nvidia.com/gpu"]) == str(spec.tensor_parallel_size)
     for pod in (source, restore):
         for container in pod["spec"].get("initContainers", []) + pod["spec"]["containers"]:
             assert fw.env_value(container, "SNAPSHOT_MODEL") is None
@@ -309,6 +426,7 @@ def test_shared_model_cache_replaces_guide_download(spec: frameworks.FrameworkSp
 
 
 @pytest.mark.workload
+@with_guide_program
 def test_control_file_names_match_the_guide_program(spec: frameworks.FrameworkSpec) -> None:
     """The sentinel paths in FrameworkSpec are copies of literals in the guide's
     app.py. A rename on either side would otherwise surface only as a GPU run
@@ -321,17 +439,13 @@ def test_control_file_names_match_the_guide_program(spec: frameworks.FrameworkSp
         sentinels.append(error_file)
     for path in sentinels:
         name = path.rsplit("/", 1)[-1]
-        assert f'"{name}"' in program, f"{spec.name}/app.py does not write {name!r}"
+        assert f'"{path}"' in program or f'"{name}"' in program, (
+            f"{spec.name}/app.py does not write {name!r}"
+        )
 
 
 @pytest.mark.workload
-@pytest.mark.parametrize("engine,recipe", [
-    ("vllm", "glm-5.3"),
-    ("sglang", "glm-5.3"),
-    ("tensorrt-llm", "glm-5.3"),
-    ("vllm", "deepseek-v4.1-flash"),
-    ("sglang", "deepseek-v4.1-flash"),
-])
+@pytest.mark.parametrize("engine,recipe", MULTI_GPU_RECIPES)
 def test_multi_gpu_recipe_preserves_capture_restore_contract(
     monkeypatch: pytest.MonkeyPatch, engine: str, recipe: str,
 ) -> None:
@@ -345,9 +459,6 @@ def test_multi_gpu_recipe_preserves_capture_restore_contract(
     assert source["metadata"]["annotations"][fw.MULTI_GPU_ANNOTATION] == "enabled"
     installer = next(c for c in source["spec"]["initContainers"] if c["name"] == "snapshot-cuda-install")
     assert installer["image"] == AGENT_IMAGE
-    model, revision, parallelism = frameworks.guide_model(fw.main_container(source)["args"])
-    assert (model, parallelism) == (spec.model, 8)
-    assert revision
     for pod in (source, restore):
         main = fw.main_container(pod)
         assert main["image"] == IMAGE

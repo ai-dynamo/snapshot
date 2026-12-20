@@ -56,11 +56,13 @@ Face connections.
 
 ### Pod Requirements
 
-The program writes `ready-for-snapshot` and `vllm-restore-ready` into the
-Snapshot control volume, which the source and restore pods mount at
-`/snapshot-control`. Snapshot and the pod's readiness check read those files to
-know when the process is safe to checkpoint and when the restore is complete. The
-recipe manifests already mount it. If you write your own manifest, see
+The program writes `ready-for-snapshot` in `/tmp/snapshot-status` and
+`vllm-restore-ready` in `/tmp`, both in the container's own filesystem, so a
+container that starts again finds neither. Snapshot and the pod's readiness
+check read those files to know when the process is safe to checkpoint and when
+the restore is complete. The source and restore pods also mount the Snapshot
+control volume at `/snapshot-control`; the recipe manifests already do. If you
+write your own manifest, see
 [Pod Requirements](../../reference/workload-contract.md#pod-requirements).
 
 ## Create the app.py ConfigMap

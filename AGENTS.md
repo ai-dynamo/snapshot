@@ -24,6 +24,21 @@ here too.
 > Note: "agent" in this file means an AI coding assistant. The `agent/` module
 > is a different thing entirely — the node-level Snapshot agent daemon.
 
+## Writing GitHub issues
+
+Before you draft, open, or edit a Snapshot issue, read
+[Writing an Issue](CONTRIBUTING.md#writing-an-issue) and use the fields in the
+matching [issue form](.github/ISSUE_TEMPLATE), even through the CLI or API.
+
+Write one issue about one specific problem. Keep only details that help a
+maintainer reproduce it, decide what to change, or check the result. Cut
+generic background, repeated summaries, and unsupported claims. Do not invent
+reproduction steps, causes, impact, or test results. Say what is unknown when
+it matters. Leave optional fields blank if they add no useful detail.
+
+Use short, active sentences and exact technical terms. Treat 80-100% ASD-STE100
+adherence as a writing target, not a measured score.
+
 ## What this project is
 
 Snapshot is a Kubernetes-native checkpoint and restore system for NVIDIA GPU
@@ -270,8 +285,7 @@ sees describes the capability, not the mechanism behind it.
   between copies of the same cached object. Cached Pods are never sent to
   Update or Apply. Extend the transform and its test if a controller needs
   another field.
-- Do not edit generated files (`zz_generated*.go`, both CRD directories,
-  `CHANGELOG.md`).
+- Do not edit generated files (`zz_generated*.go`, both CRD directories).
 - Do not bump dependencies as a side effect of an unrelated change; Dependabot
   handles routine updates.
 - Never put a security vulnerability in a public issue or pull request — follow

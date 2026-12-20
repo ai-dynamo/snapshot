@@ -297,6 +297,27 @@ func TestGroupCheckpointPassesTheDumpRetryBudget(t *testing.T) {
 	assert.Equal(t, 1, calls)
 }
 
+// See SNEP-999, Starting each restore without an earlier result.
+func TestGroupCheckpointPassesThePostRestoreFile(t *testing.T) {
+	g := newCaptureGroup()
+	g.contents[0].Spec.Containers = []snapshotv1alpha1.ContainerSnapshotConfig{{
+		Name: "main",
+		Lifecycle: &snapshotv1alpha1.SnapshotLifecycle{PostRestore: &snapshotv1alpha1.PostRestoreAction{
+			PostRestoreHandler: snapshotv1alpha1.PostRestoreHandler{File: &snapshotv1alpha1.ControlFileAction{Path: "/run/app/resume"}},
+		}},
+	}}
+	var got string
+	h := newCaptureHarness(t, g, withAttemptSession(captureGroupUID))
+	h.setup().checkpointMember = func(_ context.Context, params CheckpointParams) (executor.CheckpointResult, error) {
+		got = params.PostRestoreFile
+		return executor.CheckpointResult{}, errors.New("dump failed")
+	}
+
+	h.step()
+	h.capture(g.contents[0].Name)
+	assert.Equal(t, "/run/app/resume", got)
+}
+
 // See SNEP-324, Group checkpoint.
 func TestGroupCheckpointThatCannotRecordItsStartFailsTheAttempt(t *testing.T) {
 	g := newCaptureGroup()

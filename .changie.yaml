@@ -1,13 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# changie builds CHANGELOG.md from changelog.d/: the header, one file per
-# released version, and the entry files in changelog.d/unreleased/. See
-# changelog.d/README.md and the changelog targets in the Makefile.
+# changie collects the changelog entry files in changelog.d/unreleased/ into
+# a Keep a Changelog version section.
 changesDir: changelog.d
 unreleasedDir: unreleased
-headerPath: header.tpl.md
-changelogPath: CHANGELOG.md
 versionExt: md
 versionFormat: '## [{{.VersionNoPrefix}}](https://github.com/ai-dynamo/snapshot/releases/tag/v{{.VersionNoPrefix}}) - {{.Time.Format "2006-01-02"}}'
 kindFormat: '### {{.Kind}}'
@@ -27,4 +24,3 @@ newlines:
   beforeKind: 1
   afterKind: 1
   endOfVersion: 1
-  beforeChangelogVersion: 1

@@ -13,7 +13,7 @@ build:
 	go build -o bin/crd-installer ./cmd/crdinstaller
 
 test:
-	go test ./...
+	go test -race ./...
 
 # Runs tests requiring a real apiserver (envtest kube-apiserver/etcd): the
 # admission tests, controller status writes, and coordinator TLS writes.

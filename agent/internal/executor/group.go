@@ -24,14 +24,31 @@ import (
 // cannot satisfy.
 var inspectWithRelayFunc = cuda.InspectCuInterpose
 
-// admitCapture runs a capture's admission: the member publishes its Pod IP, its
-// Pod's UID, its captured container and whether it runs a cuInterpose relay,
-// reads every other member's, inspects with the other relays, whose leader
-// validates the group's topology and records which relays share GPU memory
-// over NVLink, and passes the admitted barrier, after which the attempt
-// commits. It returns the members whose Pods share GPU memory over NVLink with
-// this member's.
-func admitCapture(ctx context.Context, g *group.Member, podIP, podUID, container string, state *types.CheckpointContainerSnapshot, check func() error) (group.FabricPeers, error) {
+// admitCapture runs a capture's admission: the member refuses a hostNetwork
+// Pod when the capture keeps its TCP connections, and a source container whose
+// cgroup cannot hold its traffic. It then publishes its Pod IP, its Pod's UID,
+// its captured container and whether it runs a cuInterpose relay, reads every
+// other member's, inspects with the other relays, whose leader validates the
+// group's topology and records which relays share GPU memory over NVLink, and
+// passes the admitted barrier, after which the attempt commits. It returns the
+// members whose Pods share GPU memory over NVLink with this member's.
+func admitCapture(ctx context.Context, g *group.Member, podIP, podUID, container string,
+	hostNetwork, keepsConnections bool, state *types.CheckpointContainerSnapshot, check func() error,
+) (group.FabricPeers, error) {
+	if err := checkPodNetwork("the source Pod", hostNetwork, keepsConnections); err != nil {
+		return group.FabricPeers{}, err
+	}
+	if keepsConnections {
+		if state.HostCgroupPath == "" {
+			return group.FabricPeers{}, errors.New("the cgroup of the source Pod's container is not known")
+		}
+		if err := checkSourceHoldFunc(state.HostCgroupPath); err != nil {
+			return group.FabricPeers{}, err
+		}
+		if err := checkSourceFreezeFunc(state.HostCgroupPath); err != nil {
+			return group.FabricPeers{}, err
+		}
+	}
 	ip, err := netip.ParseAddr(podIP)
 	if err != nil {
 		return group.FabricPeers{}, fmt.Errorf("the Pod's IP: %w", err)
@@ -40,6 +57,15 @@ func admitCapture(ctx context.Context, g *group.Member, podIP, podUID, container
 	admission := group.Admission{PodIP: ip, PodUID: podUID, Containers: []string{container}, RunsRelay: runsRelay}
 	if err := g.Admit(ctx, admission); err != nil {
 		return group.FabricPeers{}, err
+	}
+	if keepsConnections {
+		seen := make(map[netip.Addr]bool)
+		for _, member := range g.Admissions() {
+			if seen[member.PodIP] {
+				return group.FabricPeers{}, fmt.Errorf("multiple members share Pod IP %s", member.PodIP)
+			}
+			seen[member.PodIP] = true
+		}
 	}
 	var fabricPeers group.FabricPeers
 	if runsRelay {
@@ -103,9 +129,13 @@ func groupManifest(g *group.Member, fabricPeers group.FabricPeers) *types.PodGro
 // restores, whether it runs a cuInterpose relay and, if its Pod shared GPU
 // memory over NVLink at capture, where gpus, its restore container's GPUs, are
 // in their NVLink fabric. It reads every other member's, checks that the
-// members that shared GPU memory can share it again, as checkFabric does, and
-// passes the admitted barrier, after which the attempt commits.
-func admitRestore(ctx context.Context, g *group.Member, targetPodIP string, manifest *types.CheckpointManifest, gpus []string, check func() error) error {
+// members that shared GPU memory can share it again, as checkFabric does, runs
+// check, and passes the admitted barrier, after which the attempt commits.
+// check can read every member's admission, and its failure refuses the
+// attempt.
+func admitRestore(ctx context.Context, g *group.Member, targetPodIP string, manifest *types.CheckpointManifest, gpus []string,
+	check func() error,
+) error {
 	captured := manifest.PodGroup
 	if err := checkGroupArtifact(captured, g.ID(), g.Rank(), len(g.MemberIDs())); err != nil {
 		return err
