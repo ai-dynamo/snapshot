@@ -138,6 +138,57 @@ func TestValidateContainerMappings(t *testing.T) {
 	}
 }
 
+func TestFormatRestoreContainerIDs(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ids  map[string]string
+		want string
+	}{
+		"no destination":  {ids: map[string]string{}, want: ""},
+		"one destination": {ids: map[string]string{"main": "abc"}, want: "main=abc"},
+		"sorted by destination": {
+			ids:  map[string]string{"engine-1": "def", "engine-0": "abc"},
+			want: "engine-0=abc,engine-1=def",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := FormatRestoreContainerIDs(tc.ids)
+			if got != tc.want {
+				t.Fatalf("FormatRestoreContainerIDs() = %q, want %q", got, tc.want)
+			}
+			parsed, ok := RestoreContainerIDsFromAnnotations(map[string]string{RestoreContainerIDsAnnotation: got})
+			if !ok || !reflect.DeepEqual(parsed, tc.ids) {
+				t.Fatalf("RestoreContainerIDsFromAnnotations() = %v, %v; want %v", parsed, ok, tc.ids)
+			}
+		})
+	}
+}
+
+func TestRestoreContainerIDsFromAnnotations(t *testing.T) {
+	if ids, ok := RestoreContainerIDsFromAnnotations(nil); ok || ids != nil {
+		t.Fatalf("RestoreContainerIDsFromAnnotations(nil) = %v, %v; want no record", ids, ok)
+	}
+	for name, tc := range map[string]struct {
+		raw  string
+		want map[string]string
+	}{
+		"empty": {raw: "", want: map[string]string{}},
+		"spaces around pairs": {
+			raw:  " engine-0=abc , engine-1=def ",
+			want: map[string]string{"engine-0": "abc", "engine-1": "def"},
+		},
+		"no separator":   {raw: "main,engine-0=abc", want: map[string]string{"engine-0": "abc"}},
+		"no destination": {raw: "=abc,engine-0=def", want: map[string]string{"engine-0": "def"}},
+		"no container":   {raw: "main=,engine-0=def", want: map[string]string{"engine-0": "def"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, ok := RestoreContainerIDsFromAnnotations(map[string]string{RestoreContainerIDsAnnotation: tc.raw})
+			if !ok || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("RestoreContainerIDsFromAnnotations(%q) = %v, %v; want %v", tc.raw, got, ok, tc.want)
+			}
+		})
+	}
+}
+
 func TestSkipCompatCheckFromAnnotations(t *testing.T) {
 	cases := map[string]bool{
 		"true":  true,

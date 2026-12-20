@@ -55,7 +55,7 @@ spec:
             exec:
               command:
                 - cat
-                - /snapshot-control/sglang-restore-ready
+                - /tmp/sglang-restore-ready
             periodSeconds: 1
             failureThreshold: 3600
           volumeMounts:

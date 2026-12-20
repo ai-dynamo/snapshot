@@ -180,11 +180,11 @@ func withFallbackFailedSentence(message string, failures []coldStartFailure, tot
 	return endSentence(message) + " " + sentence + " " + strings.Join(causes, "; ") + "."
 }
 
-// requestColdStart writes the cold-start file of one destination, once. There is
-// no node-path fallback, because no proxy reads the file there. When the write
+// requestColdStart writes the cold-start file of one destination, once, in the
+// status directory of its container, where the proxy reads it. When the write
 // fails, the caller ends the destination the old way.
 func (w *NodeController) requestColdStart(ctx context.Context, pod *corev1.Pod, destination string, proxyPID int, failure string) error {
-	if err := w.writeControlSentinelFn(proxyPID, podcontract.ColdStartFile, nil); err != nil {
+	if err := w.writeRestoreSentinelFn(proxyPID, podcontract.ColdStartFile, nil); err != nil {
 		err = fmt.Errorf("write the cold-start request: %w", err)
 		w.log.Error(err, "Failed to request the cold start",
 			"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "destination", destination, "proxy_pid", proxyPID)
@@ -394,7 +394,8 @@ func (w *NodeController) coldStartAfterRefusal(ctx context.Context, pod *corev1.
 	}
 	w.startColdStarts(ctx, pod, results)
 	verdict := tallyRestoreResults(results).withColdStart(base)
-	return w.finishRestore(ctx, pod, verdict.status, verdict.reason, verdict.message) != nil, true
+	// A refused restore reached no container, so it records none, as refuseRestore does.
+	return w.finishRestore(ctx, pod, nil, verdict.status, verdict.reason, verdict.message) != nil, true
 }
 
 // heldForColdStartError is the error of a destination held for a cold start. It

@@ -120,7 +120,7 @@ func (w *NodeController) checkColdStart(ctx context.Context, pod *corev1.Pod, de
 		log.Error(err, "Cannot find the PID 1 of the container; will check again")
 		return "", ""
 	}
-	exists, err := w.controlSentinelExistsFn(pid, podcontract.ColdStartFile)
+	exists, err := w.restoreSentinelExistsFn(pid, podcontract.ColdStartFile)
 	if err != nil {
 		log.Error(err, "Cannot tell whether the cold start was requested; will check again")
 		return "", ""
@@ -161,7 +161,9 @@ func (w *NodeController) finishColdStartedPod(ctx context.Context, pod *corev1.P
 		return w.handleTerminalRestorePod(ctx, pod)
 	}
 	verdict := w.verdictFromColdStartRecord(pod)
-	return w.finishRestore(ctx, pod, verdict.status, verdict.reason, verdict.message) != nil
+	// The agent lost the result in the restart, and with it the containers that the
+	// restore reached, so it records none.
+	return w.finishRestore(ctx, pod, nil, verdict.status, verdict.reason, verdict.message) != nil
 }
 
 // verdictFromColdStartRecord is the verdict of a Pod whose result the agent lost
