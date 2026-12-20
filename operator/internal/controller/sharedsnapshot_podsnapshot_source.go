@@ -19,12 +19,13 @@ import (
 )
 
 const (
-	// ReasonSnapshotNotFound is on a SharedSnapshot whose source.podSnapshotRef
-	// names a PodSnapshot that does not exist.
-	ReasonSnapshotNotFound = "SnapshotNotFound"
-	// ReasonSnapshotNotReady is on a SharedSnapshot whose source.podSnapshotRef
-	// names a PodSnapshot that is not Ready and bound, or that is being deleted.
-	ReasonSnapshotNotReady = "SnapshotNotReady"
+	// ReasonPodSnapshotNotFound is on a SharedSnapshot whose
+	// source.podSnapshotRef names a PodSnapshot that does not exist.
+	ReasonPodSnapshotNotFound = "PodSnapshotNotFound"
+	// ReasonPodSnapshotNotReady is on a SharedSnapshot whose
+	// source.podSnapshotRef names a PodSnapshot that is not Ready and bound,
+	// or that is being deleted.
+	ReasonPodSnapshotNotReady = "PodSnapshotNotReady"
 
 	// sharedSnapshotPodSnapshotField indexes SharedSnapshots by the namespace
 	// and name of the PodSnapshot in source.podSnapshotRef.
@@ -121,7 +122,7 @@ func (r *SharedSnapshotReconciler) resolvePodSnapshot(
 
 	snap := &snapshotv1alpha1.PodSnapshot{}
 	if err := r.APIReader.Get(ctx, key, snap); apierrors.IsNotFound(err) {
-		return wait(ReasonSnapshotNotFound, "PodSnapshot %q does not exist", key)
+		return wait(ReasonPodSnapshotNotFound, "PodSnapshot %q does not exist", key)
 	} else if err != nil {
 		return "", nil, fmt.Errorf("get PodSnapshot %q: %w", key, err)
 	}
@@ -131,18 +132,18 @@ func (r *SharedSnapshotReconciler) resolvePodSnapshot(
 	}
 	switch {
 	case !snap.DeletionTimestamp.IsZero():
-		return wait(ReasonSnapshotNotReady, "PodSnapshot %q is being deleted", key)
+		return wait(ReasonPodSnapshotNotReady, "PodSnapshot %q is being deleted", key)
 	case snap.Spec.PodGroup != nil:
 		return wait(ReasonContentNotUsable, "PodSnapshot %q is a member of a pod group, which cannot be shared", key)
 	case isPodSnapshotTerminal(snap):
-		return wait(ReasonSnapshotNotReady, "PodSnapshot %q failed", key)
+		return wait(ReasonPodSnapshotNotReady, "PodSnapshot %q failed", key)
 	case contentName == "" || !meta.IsStatusConditionTrue(snap.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady):
-		return wait(ReasonSnapshotNotReady, "PodSnapshot %q is not Ready", key)
+		return wait(ReasonPodSnapshotNotReady, "PodSnapshot %q is not Ready", key)
 	}
 
 	content := &snapshotv1alpha1.PodSnapshotContent{}
 	if err := r.APIReader.Get(ctx, client.ObjectKey{Name: contentName}, content); apierrors.IsNotFound(err) {
-		return wait(ReasonSnapshotNotReady, "PodSnapshotContent %q of PodSnapshot %q does not exist", contentName, key)
+		return wait(ReasonPodSnapshotNotReady, "PodSnapshotContent %q of PodSnapshot %q does not exist", contentName, key)
 	} else if err != nil {
 		return "", nil, fmt.Errorf("get PodSnapshotContent %q: %w", contentName, err)
 	}

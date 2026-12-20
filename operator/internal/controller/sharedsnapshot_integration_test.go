@@ -261,7 +261,7 @@ func TestSharedSnapshotImportAgainstAnAPIServer(t *testing.T) {
 	assert.Equal(t, contentName, ofUser.Status.ContentName)
 	assert.ElementsMatch(t, []string{"first", "of-user"}, listed())
 	waiting := share("waiting", "team-c")
-	eventuallyReason("waiting", ReasonSnapshotNotFound)
+	eventuallyReason("waiting", ReasonPodSnapshotNotFound)
 
 	// The PodSnapshot that it waits for binds through of-user. That wakes the
 	// SharedSnapshot, which then uses the same content.

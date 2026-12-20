@@ -78,7 +78,7 @@ func TestSharedSnapshotOfAPodSnapshotWaitsUntilItCanUseTheContent(t *testing.T) 
 		{
 			name:    "the PodSnapshot does not exist",
 			objects: []client.Object{checkpointContent(true)},
-			reason:  ReasonSnapshotNotFound,
+			reason:  ReasonPodSnapshotNotFound,
 			message: `PodSnapshot "team-a/owner" does not exist`,
 		},
 		{
@@ -87,13 +87,13 @@ func TestSharedSnapshotOfAPodSnapshotWaitsUntilItCanUseTheContent(t *testing.T) 
 				snap.DeletionTimestamp = ptr.To(metav1.Now())
 				snap.Finalizers = []string{podSnapshotFinalizer}
 			})},
-			reason:  ReasonSnapshotNotReady,
+			reason:  ReasonPodSnapshotNotReady,
 			message: `PodSnapshot "team-a/owner" is being deleted`,
 		},
 		{
 			name:    "the PodSnapshot is not Ready",
 			objects: []client.Object{checkpointContent(false), ownerSnapshot(notReady)},
-			reason:  ReasonSnapshotNotReady,
+			reason:  ReasonPodSnapshotNotReady,
 			message: `PodSnapshot "team-a/owner" is not Ready`,
 		},
 		{
@@ -101,7 +101,7 @@ func TestSharedSnapshotOfAPodSnapshotWaitsUntilItCanUseTheContent(t *testing.T) 
 			objects: []client.Object{checkpointContent(true), ownerSnapshot(func(snap *snapshotv1alpha1.PodSnapshot) {
 				snap.Status.BoundPodSnapshotContentName = nil
 			})},
-			reason:  ReasonSnapshotNotReady,
+			reason:  ReasonPodSnapshotNotReady,
 			message: `PodSnapshot "team-a/owner" is not Ready`,
 		},
 		{
@@ -112,7 +112,7 @@ func TestSharedSnapshotOfAPodSnapshotWaitsUntilItCanUseTheContent(t *testing.T) 
 					Type: snapshotv1alpha1.PodSnapshotConditionFailed, Status: metav1.ConditionTrue, Reason: "CheckpointFailed",
 				}}
 			})},
-			reason:  ReasonSnapshotNotReady,
+			reason:  ReasonPodSnapshotNotReady,
 			message: `PodSnapshot "team-a/owner" failed`,
 		},
 		{
@@ -126,7 +126,7 @@ func TestSharedSnapshotOfAPodSnapshotWaitsUntilItCanUseTheContent(t *testing.T) 
 		{
 			name:    "the bound content does not exist",
 			objects: []client.Object{ownerSnapshot()},
-			reason:  ReasonSnapshotNotReady,
+			reason:  ReasonPodSnapshotNotReady,
 			message: `PodSnapshotContent "podsnapshotcontent-owner-uid" of PodSnapshot "team-a/owner" does not exist`,
 		},
 		{
@@ -332,7 +332,7 @@ func TestSharedSnapshotOfAPodSnapshotDeleteReleasesTheContent(t *testing.T) {
 	t.Run("a SharedSnapshot that recorded no content", func(t *testing.T) {
 		f := newSharedFixture(t, shareOf("llama"))
 		f.reconcile(t, "llama")
-		assertSharedNotReady(t, f, "llama", ReasonSnapshotNotFound)
+		assertSharedNotReady(t, f, "llama", ReasonPodSnapshotNotFound)
 
 		f.delete(t, "llama")
 
