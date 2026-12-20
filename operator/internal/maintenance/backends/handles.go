@@ -31,7 +31,7 @@ const (
 
 // ErrInvalidHandle means that an artifact handle does not name a publication.
 // A retry does not help.
-var ErrInvalidHandle = errors.New("artifact handle does not name a publication")
+var ErrInvalidHandle = errors.New("artifact handle does not name a snapshot")
 
 // publicationHandle returns the content UID and the container that an
 // artifact handle names. A handle has the form

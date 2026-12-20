@@ -377,7 +377,7 @@ func (b *S3Backend) PublicationExists(ctx context.Context, handle string) (bool,
 		if errors.As(err, &apiErr) && (apiErr.ErrorCode() == "NotFound" || apiErr.ErrorCode() == "NoSuchKey") {
 			return false, nil
 		}
-		return false, fmt.Errorf("inspect publication index %q: %w", key, err)
+		return false, fmt.Errorf("inspect snapshot index %q: %w", key, err)
 	}
 	return true, nil
 }
