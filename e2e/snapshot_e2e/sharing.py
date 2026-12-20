@@ -15,6 +15,20 @@ from snapshot_e2e import lifecycle
 SHAREDSNAPSHOTS = "sharedsnapshots"
 
 
+def shared_snapshot_body(
+    name: str, source: dict[str, Any], allowed_namespaces: list[str]
+) -> dict[str, Any]:
+    return {
+        "apiVersion": f"{lifecycle.GROUP}/{lifecycle.VERSION}",
+        "kind": "SharedSnapshot",
+        "metadata": {"name": name},
+        "spec": {
+            "allowedNamespaces": {"from": "List", "names": allowed_namespaces},
+            "source": source,
+        },
+    }
+
+
 def import_body(
     name: str,
     *,
@@ -23,15 +37,16 @@ def import_body(
     allowed_namespaces: list[str],
 ) -> dict[str, Any]:
     """A SharedSnapshot that imports a snapshot from a store by its artifact handles."""
-    return {
-        "apiVersion": f"{lifecycle.GROUP}/{lifecycle.VERSION}",
-        "kind": "SharedSnapshot",
-        "metadata": {"name": name},
-        "spec": {
-            "allowedNamespaces": {"from": "List", "names": allowed_namespaces},
-            "source": {"storage": {"snapshotStoreName": store_name, "artifacts": artifacts}},
-        },
-    }
+    source = {"storage": {"snapshotStoreName": store_name, "artifacts": artifacts}}
+    return shared_snapshot_body(name, source, allowed_namespaces)
+
+
+def share_body(
+    name: str, *, namespace: str, snapshot: str, allowed_namespaces: list[str]
+) -> dict[str, Any]:
+    """A SharedSnapshot that shares the snapshot of a PodSnapshot of this cluster."""
+    source = {"podSnapshotRef": {"namespace": namespace, "name": snapshot}}
+    return shared_snapshot_body(name, source, allowed_namespaces)
 
 
 def create_shared_snapshot(body: dict[str, Any]) -> dict[str, Any]:

@@ -255,7 +255,7 @@ To find the log lines of such a restore, read the handle of the content:
 kubectl get podsnapshotcontent <name> -o jsonpath='{.status.storage.artifacts[0].artifactHandle}'
 ```
 
-See [Share Snapshots Between Clusters](../operate/share-snapshots.md).
+See [Share Snapshots Across Namespaces and Clusters](../operate/share-snapshots.md).
 
 ## Restore Fails at a Step
 

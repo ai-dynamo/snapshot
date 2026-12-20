@@ -982,7 +982,7 @@ the policy. To keep a snapshot that was bound before the upgrade, create the
 file yourself, and do not remove it before the content is deleted.
 
 A snapshot that another cluster imports needs `Retain`; see
-[Share Snapshots Between Clusters](share-snapshots.md).
+[Share Snapshots Across Namespaces and Clusters](share-snapshots.md).
 
 With `Delete`, a deletion removes the artifacts that the content records, and a
 later sweep removes the rest of the directory. Sweeps run every
@@ -1001,7 +1001,7 @@ sweeps only its own directories. The credentials of each cluster can still read
 and delete the snapshots of the others, so share a store only between clusters
 that trust each other. The directories of a cluster that you destroyed stay
 until you remove them. To restore a snapshot in a cluster that did not take
-it, see [Share Snapshots Between Clusters](share-snapshots.md).
+it, see [Share Snapshots Across Namespaces and Clusters](share-snapshots.md).
 
 A store can lie inside another store, for example `team-a` and `team-a/prod`.
 Each store keeps its snapshots in its own `artifacts` directory. The operator
@@ -1024,7 +1024,7 @@ rules, the stores fail after the upgrade. Create them yourself:
   `get` and `patch` on the CRD `sharedsnapshots.nvidia.com`. The operator
   watches `SharedSnapshot` objects in every installation. Without these rules,
   it does not start. See
-  [Share Snapshots Between Clusters](share-snapshots.md).
+  [Share Snapshots Across Namespaces and Clusters](share-snapshots.md).
 - **Operator, in the Snapshot namespace:** `get`, `list` and `watch` on Secrets
   and ConfigMaps.
 - **Agent, cluster-wide:** `get`, `list` and `watch` on `snapshotstores`, and
