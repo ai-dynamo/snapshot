@@ -359,18 +359,18 @@ func (b *S3Backend) ReadMarker(ctx context.Context, contentUID, name string) ([]
 	return data, true, nil
 }
 
-// PublicationExists reports whether the store holds a complete publication at
-// the artifact handle: its index object exists. It reads no data. A store that
+// ArtifactExists reports whether the store holds a complete artifact at
+// the handle: its index object exists. It reads no data. A store that
 // answers "access denied" for an absent object, because the credentials cannot
 // list the bucket, gives an error and not false. A bucket that does not exist
 // gives false: the answer to this request does not tell it from an absent
 // object. The caller checks first that the store is Ready.
-func (b *S3Backend) PublicationExists(ctx context.Context, handle string) (bool, error) {
-	uid, container, err := publicationHandle(handle)
+func (b *S3Backend) ArtifactExists(ctx context.Context, handle string) (bool, error) {
+	uid, container, err := parseArtifactHandle(handle)
 	if err != nil {
 		return false, err
 	}
-	key := b.artifactsPrefix + uid + "/" + containersDirectory + "/" + container + "/" + s3PublicationMark
+	key := b.artifactsPrefix + uid + "/" + containersDirectory + "/" + container + "/" + s3CompleteMark
 	_, err = b.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(key)})
 	if err != nil {
 		var apiErr smithy.APIError

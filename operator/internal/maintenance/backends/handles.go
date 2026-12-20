@@ -14,26 +14,26 @@ import (
 )
 
 const (
-	// containersDirectory holds the publications of a content, one for each
+	// containersDirectory holds the artifacts of a content, one for each
 	// container. PageBroker defines the layout; do not change it here alone.
 	containersDirectory = "containers"
-	// pvcPublicationMark is the file at the root of a publication in a
-	// filesystem store. PageBroker treats a publication as complete when it
+	// pvcCompleteMark is the file at the root of an artifact in a
+	// filesystem store. PageBroker treats an artifact as complete when it
 	// exists.
-	pvcPublicationMark = "manifest.yaml"
-	// s3PublicationMark is the index object of a publication in S3.
-	// PageBroker writes it after every other object of the publication.
-	s3PublicationMark = "index.json"
+	pvcCompleteMark = "manifest.yaml"
+	// s3CompleteMark is the index object of an artifact in S3.
+	// PageBroker writes it after every other object of the artifact.
+	s3CompleteMark = "index.json"
 	// maxArtifactUIDBytes is the longest UID that PageBroker accepts in a
 	// handle.
 	maxArtifactUIDBytes = 256
 )
 
-// ErrInvalidHandle means that an artifact handle does not name a publication.
-// A retry does not help.
+// ErrInvalidHandle means that an artifact handle does not name the artifact
+// of a container. A retry does not help.
 var ErrInvalidHandle = errors.New("artifact handle does not name a snapshot")
 
-// publicationHandle returns the content UID and the container that an
+// parseArtifactHandle returns the content UID and the container that an
 // artifact handle names. A handle has the form
 // "artifacts/<uid>/containers/<container>" and no other, which is also the
 // only form that PageBroker restores from. The UID can be the UID of any
@@ -42,9 +42,9 @@ var ErrInvalidHandle = errors.New("artifact handle does not name a snapshot")
 //
 // The rules are not looser than those of PageBroker, so a handle that passes
 // here is one that a restore accepts. The container is a DNS label, as in
-// PageBroker. That also refuses the names that PageBroker gives to a
-// publication that is not complete, such as "main.pagebroker-partial".
-func publicationHandle(handle string) (uid, container string, err error) {
+// PageBroker. That also refuses the names that PageBroker gives to an
+// artifact that is not complete, such as "main.pagebroker-partial".
+func parseArtifactHandle(handle string) (uid, container string, err error) {
 	segments := strings.Split(handle, "/")
 	if len(segments) != 4 || segments[0] != artifact.DirectoryName || segments[2] != containersDirectory {
 		return "", "", fmt.Errorf("%w: want artifacts/<uid>/containers/<container>", ErrInvalidHandle)

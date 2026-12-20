@@ -578,29 +578,29 @@ func TestSweepTargetsAreTheStoresAloneWhenTheConfiguredBackendHasNoImplementatio
 	assert.Equal(t, "team-a", targets[0].name)
 }
 
-// publishIn writes a complete publication of container main below base.
-func publishIn(t *testing.T, base, uid string) {
+// writeArtifactIn writes a complete artifact of container main below base.
+func writeArtifactIn(t *testing.T, base, uid string) {
 	t.Helper()
 	root := writeDirectory(t, base, uid, nil)
 	require.NoError(t, os.WriteFile(filepath.Join(root, "containers", "main", "manifest.yaml"), []byte("x"), 0o644))
 }
 
-func TestPublicationExistsReadsTheLocationOfTheNamedStore(t *testing.T) {
+func TestArtifactExistsReadsTheLocationOfTheNamedStore(t *testing.T) {
 	const handle = "artifacts/uid-of-another-cluster/containers/main"
 	stores := pvcStores{"store-a": t.TempDir(), "store-b": t.TempDir()}
 	storeA, storeB := readyStore("store-a", "id-a"), readyStore("store-b", "id-b")
 	q, _ := storeQueue(t, stores, storeA, storeB)
-	publishIn(t, stores["store-a"], "uid-of-another-cluster")
+	writeArtifactIn(t, stores["store-a"], "uid-of-another-cluster")
 
-	exists, err := q.PublicationExists(context.Background(), storeA, handle)
+	exists, err := q.ArtifactExists(context.Background(), storeA, handle)
 	require.NoError(t, err)
 	assert.True(t, exists)
 
-	exists, err = q.PublicationExists(context.Background(), storeB, handle)
+	exists, err = q.ArtifactExists(context.Background(), storeB, handle)
 	require.NoError(t, err)
-	assert.False(t, exists, "the publication is in the other store")
+	assert.False(t, exists, "the artifact is in the other store")
 
-	_, err = q.PublicationExists(context.Background(), storeA, "artifacts/uid-of-another-cluster")
+	_, err = q.ArtifactExists(context.Background(), storeA, "artifacts/uid-of-another-cluster")
 	require.ErrorIs(t, err, ErrInvalidHandle)
 }
 
@@ -611,21 +611,21 @@ func (u unreachableStores) BackendFor(context.Context, *snapshotv1alpha1.Snapsho
 	return nil, u.err
 }
 
-func TestPublicationExistsFailsWhenTheStoreCannotBeReached(t *testing.T) {
+func TestArtifactExistsFailsWhenTheStoreCannotBeReached(t *testing.T) {
 	q, _ := newTestQueue(t, t.TempDir())
 	q.UseStores(unreachableStores{err: errors.New("no credentials")})
 
-	_, err := q.PublicationExists(context.Background(), readyStore("store-a", "id-a"), "artifacts/uid-1/containers/main")
+	_, err := q.ArtifactExists(context.Background(), readyStore("store-a", "id-a"), "artifacts/uid-1/containers/main")
 
 	require.ErrorContains(t, err, `reach SnapshotStore "store-a"`)
 }
 
-func TestPublicationExistsFailsWhenTheOperatorServesNoStores(t *testing.T) {
+func TestArtifactExistsFailsWhenTheOperatorServesNoStores(t *testing.T) {
 	base := t.TempDir()
 	q, _ := newTestQueue(t, base)
-	publishIn(t, base, "uid-1")
+	writeArtifactIn(t, base, "uid-1")
 
-	exists, err := q.PublicationExists(context.Background(), readyStore("store-a", "id-a"), "artifacts/uid-1/containers/main")
+	exists, err := q.ArtifactExists(context.Background(), readyStore("store-a", "id-a"), "artifacts/uid-1/containers/main")
 
 	require.ErrorContains(t, err, "does not serve SnapshotStores")
 	assert.False(t, exists, "the store of the installation is not read in place of the named store")

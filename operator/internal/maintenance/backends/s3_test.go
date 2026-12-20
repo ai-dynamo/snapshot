@@ -673,36 +673,36 @@ func TestS3WriteMarkerHandlesALostRaceAndAStoreThatRefusesTheCondition(t *testin
 	}
 }
 
-func TestS3PublicationExistsLooksForTheIndexOfTheHandle(t *testing.T) {
+func TestS3ArtifactExistsLooksForTheIndexOfTheHandle(t *testing.T) {
 	api := &fakeS3API{objects: map[string][]byte{
 		"snapshots/artifacts/uid-1/containers/main/index.json": []byte("{}"),
-		// The payload of a publication that has no index yet.
+		// The payload of an artifact that has no index yet.
 		"snapshots/artifacts/uid-2/containers/main/data/pages": []byte("x"),
 	}}
 	backend := newTestS3Backend(api)
 
-	exists, err := backend.PublicationExists(context.Background(), "artifacts/uid-1/containers/main")
+	exists, err := backend.ArtifactExists(context.Background(), "artifacts/uid-1/containers/main")
 	require.NoError(t, err)
 	assert.True(t, exists)
 	require.Len(t, api.headInputs, 1)
 	assert.Equal(t, "checkpoints", aws.ToString(api.headInputs[0].Bucket))
 	assert.Equal(t, "snapshots/artifacts/uid-1/containers/main/index.json", aws.ToString(api.headInputs[0].Key))
 
-	exists, err = backend.PublicationExists(context.Background(), "artifacts/uid-2/containers/main")
+	exists, err = backend.ArtifactExists(context.Background(), "artifacts/uid-2/containers/main")
 	require.NoError(t, err)
-	assert.False(t, exists, "a publication is complete only with its index")
+	assert.False(t, exists, "an artifact is complete only with its index")
 }
 
-func TestS3PublicationExistsReportsAStoreFailureAsAnError(t *testing.T) {
+func TestS3ArtifactExistsReportsAStoreFailureAsAnError(t *testing.T) {
 	backend := newTestS3Backend(&fakeS3API{headErr: apiError{code: "AccessDenied"}})
 
-	exists, err := backend.PublicationExists(context.Background(), "artifacts/uid-1/containers/main")
+	exists, err := backend.ArtifactExists(context.Background(), "artifacts/uid-1/containers/main")
 
 	require.ErrorContains(t, err, "AccessDenied")
 	assert.False(t, exists)
 }
 
-func TestS3PublicationExistsSendsNoRequestForAHandleThatDoesNotNameAPublication(t *testing.T) {
+func TestS3ArtifactExistsSendsNoRequestForAHandleThatDoesNotNameAnArtifact(t *testing.T) {
 	api := &fakeS3API{}
 	backend := newTestS3Backend(api)
 
@@ -710,7 +710,7 @@ func TestS3PublicationExistsSendsNoRequestForAHandleThatDoesNotNameAPublication(
 		"", "artifacts/uid-1", "artifacts/uid-1/containers/main/index.json", "artifacts/../containers/main",
 		"artifacts/uid-1/containers/..", "other/uid-1/containers/main", "artifacts/uid-1/containers/Main",
 	} {
-		_, err := backend.PublicationExists(context.Background(), handle)
+		_, err := backend.ArtifactExists(context.Background(), handle)
 		require.ErrorIs(t, err, ErrInvalidHandle, "handle %q", handle)
 	}
 	assert.Empty(t, api.headInputs)
@@ -718,7 +718,7 @@ func TestS3PublicationExistsSendsNoRequestForAHandleThatDoesNotNameAPublication(
 
 // The S3 client, not a fake, decides how a missing object looks. This test
 // runs it against an HTTP server.
-func TestS3PublicationExistsReadsTheAnswerOfTheStore(t *testing.T) {
+func TestS3ArtifactExistsReadsTheAnswerOfTheStore(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		status  int
@@ -744,7 +744,7 @@ func TestS3PublicationExistsReadsTheAnswerOfTheStore(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			exists, err := backend.PublicationExists(context.Background(), "artifacts/uid-1/containers/main")
+			exists, err := backend.ArtifactExists(context.Background(), "artifacts/uid-1/containers/main")
 
 			if tc.wantErr {
 				require.Error(t, err)

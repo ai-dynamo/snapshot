@@ -87,9 +87,9 @@ func TestPVCBackendDeleteHandlesRemovesASymlinkAtTheEndOfThePathWithoutItsTarget
 	assert.FileExists(t, filepath.Join(outside, "kept"), "the target of the link stays")
 }
 
-// publish writes a complete publication of one container and returns its
+// writeArtifact writes a complete artifact of one container and returns its
 // directory.
-func publish(t *testing.T, base, uid, container string) string {
+func writeArtifact(t *testing.T, base, uid, container string) string {
 	t.Helper()
 	directory := filepath.Join(base, "artifacts", uid, "containers", container)
 	require.NoError(t, os.MkdirAll(directory, 0o750))
@@ -97,7 +97,7 @@ func publish(t *testing.T, base, uid, container string) string {
 	return directory
 }
 
-func TestPVCBackendPublicationExists(t *testing.T) {
+func TestPVCBackendArtifactExists(t *testing.T) {
 	const handle = "artifacts/uid-1/containers/main"
 	for _, tc := range []struct {
 		name    string
@@ -105,49 +105,49 @@ func TestPVCBackendPublicationExists(t *testing.T) {
 		exists  bool
 		unsafe  bool
 	}{
-		{name: "a complete publication", exists: true, prepare: func(t *testing.T, base string) {
-			publish(t, base, "uid-1", "main")
+		{name: "a complete artifact", exists: true, prepare: func(t *testing.T, base string) {
+			writeArtifact(t, base, "uid-1", "main")
 		}},
 		{name: "an empty store", prepare: func(*testing.T, string) {}},
 		{name: "another container of the content", prepare: func(t *testing.T, base string) {
-			publish(t, base, "uid-1", "sidecar")
+			writeArtifact(t, base, "uid-1", "sidecar")
 		}},
-		{name: "a publication of another content", prepare: func(t *testing.T, base string) {
-			publish(t, base, "uid-2", "main")
+		{name: "an artifact of another content", prepare: func(t *testing.T, base string) {
+			writeArtifact(t, base, "uid-2", "main")
 		}},
 		{name: "a directory with no manifest", prepare: func(t *testing.T, base string) {
-			require.NoError(t, os.Remove(filepath.Join(publish(t, base, "uid-1", "main"), "manifest.yaml")))
+			require.NoError(t, os.Remove(filepath.Join(writeArtifact(t, base, "uid-1", "main"), "manifest.yaml")))
 		}},
 		{name: "a manifest that is a link", unsafe: true, prepare: func(t *testing.T, base string) {
-			manifest := filepath.Join(publish(t, base, "uid-1", "main"), "manifest.yaml")
+			manifest := filepath.Join(writeArtifact(t, base, "uid-1", "main"), "manifest.yaml")
 			require.NoError(t, os.Remove(manifest))
-			require.NoError(t, os.Symlink(filepath.Join(publish(t, base, "uid-2", "main"), "manifest.yaml"), manifest))
+			require.NoError(t, os.Symlink(filepath.Join(writeArtifact(t, base, "uid-2", "main"), "manifest.yaml"), manifest))
 		}},
 		{name: "a manifest that is a directory", unsafe: true, prepare: func(t *testing.T, base string) {
-			manifest := filepath.Join(publish(t, base, "uid-1", "main"), "manifest.yaml")
+			manifest := filepath.Join(writeArtifact(t, base, "uid-1", "main"), "manifest.yaml")
 			require.NoError(t, os.Remove(manifest))
 			require.NoError(t, os.Mkdir(manifest, 0o750))
 		}},
 		{name: "a container directory that is a link", unsafe: true, prepare: func(t *testing.T, base string) {
 			containers := filepath.Join(base, "artifacts", "uid-1", "containers")
 			require.NoError(t, os.MkdirAll(containers, 0o750))
-			require.NoError(t, os.Symlink(publish(t, t.TempDir(), "uid-1", "main"), filepath.Join(containers, "main")))
+			require.NoError(t, os.Symlink(writeArtifact(t, t.TempDir(), "uid-1", "main"), filepath.Join(containers, "main")))
 		}},
 		{name: "a containers directory that is a link", unsafe: true, prepare: func(t *testing.T, base string) {
 			outside := t.TempDir()
-			publish(t, outside, "uid-1", "main")
+			writeArtifact(t, outside, "uid-1", "main")
 			root := filepath.Join(base, "artifacts", "uid-1")
 			require.NoError(t, os.MkdirAll(root, 0o750))
 			require.NoError(t, os.Symlink(filepath.Join(outside, "artifacts", "uid-1", "containers"), filepath.Join(root, "containers")))
 		}},
 		{name: "an artifacts directory that is a link", unsafe: true, prepare: func(t *testing.T, base string) {
 			outside := t.TempDir()
-			publish(t, outside, "uid-1", "main")
+			writeArtifact(t, outside, "uid-1", "main")
 			require.NoError(t, os.Symlink(filepath.Join(outside, "artifacts"), filepath.Join(base, "artifacts")))
 		}},
 		{name: "a content directory that is a link", unsafe: true, prepare: func(t *testing.T, base string) {
 			outside := t.TempDir()
-			publish(t, outside, "uid-1", "main")
+			writeArtifact(t, outside, "uid-1", "main")
 			require.NoError(t, os.MkdirAll(filepath.Join(base, "artifacts"), 0o750))
 			require.NoError(t, os.Symlink(filepath.Join(outside, "artifacts", "uid-1"), filepath.Join(base, "artifacts", "uid-1")))
 		}},
@@ -156,7 +156,7 @@ func TestPVCBackendPublicationExists(t *testing.T) {
 			base := t.TempDir()
 			tc.prepare(t, base)
 
-			exists, err := backends.NewPVCBackend(base).PublicationExists(context.Background(), handle)
+			exists, err := backends.NewPVCBackend(base).ArtifactExists(context.Background(), handle)
 
 			if tc.unsafe {
 				require.ErrorIs(t, err, backends.ErrUnsafeArtifact)
@@ -169,14 +169,14 @@ func TestPVCBackendPublicationExists(t *testing.T) {
 }
 
 // A handle that an administrator wrote must not reach a path outside the
-// publications of the store.
-func TestPVCBackendPublicationExistsRefusesAHandleThatDoesNotNameAPublication(t *testing.T) {
+// artifacts of the store.
+func TestPVCBackendArtifactExistsRefusesAHandleThatDoesNotNameAnArtifact(t *testing.T) {
 	base := t.TempDir()
-	publish(t, base, "uid-1", "main")
-	// PageBroker keeps a publication that is not complete beside the place
+	writeArtifact(t, base, "uid-1", "main")
+	// PageBroker keeps an artifact that is not complete beside the place
 	// of the complete one. It has a manifest too.
-	publish(t, base, "uid-1", "main.pagebroker-partial")
-	publish(t, base, "uid-1", "Main")
+	writeArtifact(t, base, "uid-1", "main.pagebroker-partial")
+	writeArtifact(t, base, "uid-1", "Main")
 	backend := backends.NewPVCBackend(base)
 
 	for _, handle := range []string{
@@ -205,7 +205,7 @@ func TestPVCBackendPublicationExistsRefusesAHandleThatDoesNotNameAPublication(t 
 		"artifacts/uid-1/containers/ma\\in",
 		"artifacts/uid-1/containers/ma\x00in",
 	} {
-		exists, err := backend.PublicationExists(context.Background(), handle)
+		exists, err := backend.ArtifactExists(context.Background(), handle)
 
 		require.ErrorIs(t, err, backends.ErrInvalidHandle, "handle %q", handle)
 		assert.False(t, exists, "handle %q", handle)

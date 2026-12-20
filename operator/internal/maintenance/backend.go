@@ -27,15 +27,15 @@ type Backend interface {
 	// WriteMarker creates a marker file and never changes one that exists. It
 	// reports whether it created the file.
 	WriteMarker(ctx context.Context, contentUID, name string, data []byte) (bool, error)
-	// PublicationExists reports whether the store holds a complete
-	// publication at the artifact handle. The handle can be below the
-	// directory of any content. The error is ErrInvalidHandle for a handle
-	// that does not name a publication.
-	PublicationExists(ctx context.Context, handle string) (bool, error)
+	// ArtifactExists reports whether the store holds a complete artifact
+	// at the handle. The handle can be below the directory of any content.
+	// The error is ErrInvalidHandle for a handle that does not name the
+	// artifact of a container.
+	ArtifactExists(ctx context.Context, handle string) (bool, error)
 }
 
-// ErrInvalidHandle means that an artifact handle does not name a publication.
-// A retry does not help.
+// ErrInvalidHandle means that an artifact handle does not name the artifact
+// of a container. A retry does not help.
 var ErrInvalidHandle = backends.ErrInvalidHandle
 
 // NonTargetArtifactBackend adds failed SnapshotJob non-target artifact cleanup for stores that support
