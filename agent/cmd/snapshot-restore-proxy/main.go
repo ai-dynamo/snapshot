@@ -15,6 +15,7 @@ import (
 	"github.com/go-logr/logr"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/restoreproxy"
+	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
 func main() {
@@ -23,10 +24,10 @@ func main() {
 	signal.Notify(signals, restoreproxy.ForwardedSignals...)
 
 	os.Exit(restoreproxy.Run(restoreproxy.Config{
-		ControlDir: restoreproxy.ControlDirFromEnv(),
-		Args:       os.Args[1:],
-		ProcRoot:   "/proc",
-		Signals:    signals,
+		SentinelDir: podcontract.RestoreSentinelDirPath,
+		Args:        os.Args[1:],
+		ProcRoot:    "/proc",
+		Signals:     signals,
 		// Not internal/logging: it links the container runtime clients, and
 		// this binary is copied into every restore container.
 		Log: logr.FromSlogHandler(slog.NewTextHandler(os.Stderr, nil)).WithName("snapshot-restore-proxy"),
