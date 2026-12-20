@@ -17,12 +17,10 @@ limitations under the License.
 
 # Changelog Entries
 
-[changie](https://changie.dev) builds the [Changelog](../CHANGELOG.md) from the
-files in this directory. Do not edit `CHANGELOG.md`: `make verify-changelog`
-fails when it does not match this directory.
-
 A pull request with a user-visible change adds its entry as one file in
-`unreleased/`. Two pull requests that each add a file merge in any order.
+`unreleased/`, not as an edit to the [Changelog](../CHANGELOG.md). Two pull
+requests that each add a file merge in any order. A release moves the entries
+into the Changelog with [changie](https://changie.dev).
 
 ## Add an Entry
 
@@ -61,15 +59,12 @@ The fields are:
 `make verify-changelog` checks every entry file. `make check` and CI run it.
 changie reads only the files that end in `.yaml`.
 
-## Change a Released Entry
-
-The header of `CHANGELOG.md` is in `header.tpl.md`. Each released version is in
-`<version>.md`. Edit these files, and then run `changie merge` to write
-`CHANGELOG.md` again.
-
 ## Release the Entries
 
 `make changelog VERSION=X.Y.Z` moves the entry files into a new `X.Y.Z` section
-of `CHANGELOG.md`, with the date of today, and then it deletes the entry files.
-The heading of the section links to the GitHub release of the version.
+of `CHANGELOG.md`, under `[Unreleased]`, with the date of today, and then it
+deletes the entry files. The heading of the section links to the GitHub release
+of the version. It refuses to run while `CHANGELOG.md` has entries under
+`[Unreleased]`: move them to entry files first. The rest of `CHANGELOG.md` is a
+normal file, so fix an older section with a normal edit.
 [Release Process](../RELEASE.md) says when to run it.

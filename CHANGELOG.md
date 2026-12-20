@@ -34,7 +34,7 @@ New entries are files in `changelog.d/unreleased/`, as
 [Changelog Entries](changelog.d/README.md) describes, until the next release
 adds them here.
 
-## [Unreleased](https://github.com/ai-dynamo/snapshot/tree/main/changelog.d/unreleased)
+## [Unreleased]
 
 ### Added
 
@@ -376,7 +376,7 @@ adds them here.
   Snapshot never injected it. The `DYN_SNAPSHOT_RESTORE_STANDBY` alias is still
   removed in the next release.
 
-## [0.1.0](https://github.com/ai-dynamo/snapshot/releases/tag/v0.1.0) - 2026-09-06
+## [0.1.0] - 2026-09-06
 
 First release. Snapshot checkpoints a fully initialized GPU pod — running
 process, CPU and GPU memory — and restores that state on another compatible
@@ -403,14 +403,20 @@ Checkpoint and restore require compatible GPU and driver versions between the
 source and target node. See [Limitations](docs/overview/limitations.md) for the current
 boundaries.
 
-## [0.1.0-rc2](https://github.com/ai-dynamo/snapshot/releases/tag/v0.1.0-rc2) - 2026-09-03
+## [0.1.0-rc2] - 2026-09-03
 
 Release candidate for 0.1.0.
 
-## [0.1.0-rc.1](https://github.com/ai-dynamo/snapshot/releases/tag/v0.1.0-rc.1) - 2026-09-01
+## [0.1.0-rc.1] - 2026-09-01
 
 Release candidate for 0.1.0.
 
-## [0.1.0-alpha.1](https://github.com/ai-dynamo/snapshot/releases/tag/v0.1.0-alpha.1) - 2026-08-16
+## [0.1.0-alpha.1] - 2026-08-16
 
 First tagged build, published to validate the release pipeline.
+
+[Unreleased]: https://github.com/ai-dynamo/snapshot/tree/main/changelog.d/unreleased
+[0.1.0]: https://github.com/ai-dynamo/snapshot/releases/tag/v0.1.0
+[0.1.0-rc2]: https://github.com/ai-dynamo/snapshot/releases/tag/v0.1.0-rc2
+[0.1.0-rc.1]: https://github.com/ai-dynamo/snapshot/releases/tag/v0.1.0-rc.1
+[0.1.0-alpha.1]: https://github.com/ai-dynamo/snapshot/releases/tag/v0.1.0-alpha.1

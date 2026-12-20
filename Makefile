@@ -142,23 +142,29 @@ verify-troubleshooting-steps:
 	@sh hack/verify-troubleshooting-steps.sh
 
 # Pull requests add changelog entries as files under changelog.d/unreleased/,
-# so no two of them edit the same lines of CHANGELOG.md, which changie builds
-# from changelog.d/. changelog folds the entries into a VERSION section at
-# release time; verify-changelog runs the same step without writing, so an entry
-# that cannot be placed fails the pull request, and so does a CHANGELOG.md that
-# no longer matches changelog.d/.
+# so no two of them edit the same lines of CHANGELOG.md. verify-changelog
+# renders every entry into a version section without writing it, so an entry
+# that cannot be placed fails the pull request. At release time, changelog
+# writes that section for VERSION, inserts it under [Unreleased] in
+# CHANGELOG.md, and deletes the entry files. The rest of CHANGELOG.md is edited
+# by hand.
 changelog: $(CHANGIE)
 	@test "$(VERSION)" != latest || \
 	  (echo "ERROR: set VERSION to the release version, such as 'make changelog VERSION=0.4.0'"; exit 1)
-	@! sed '1,/^## \[Unreleased\]/d' changelog.d/header.tpl.md | grep -q . || \
-	  (echo "ERROR: move the entries under [Unreleased] in changelog.d/header.tpl.md to changelog.d/unreleased/ first"; exit 1)
+	@! grep -q '^## \[$(VERSION)\]' CHANGELOG.md || \
+	  (echo "ERROR: CHANGELOG.md already has a $(VERSION) section"; exit 1)
+	@! sed -n '/^## \[Unreleased\]/,/^## \[/p' CHANGELOG.md | sed '1d;$$d' | grep -q . || \
+	  (echo "ERROR: move the entries under [Unreleased] in CHANGELOG.md to changelog.d/unreleased/ first"; exit 1)
 	$(CHANGIE) batch "$(VERSION)"
-	$(CHANGIE) merge
+	awk -v section=changelog.d/$(VERSION).md \
+	  '!done && seen && /^## \[/ { while ((getline line < section) > 0) print line; print ""; done = 1 } \
+	   /^## \[Unreleased\]/ { seen = 1 } { print } END { exit !done }' \
+	  CHANGELOG.md > CHANGELOG.md.tmp
+	mv CHANGELOG.md.tmp CHANGELOG.md
+	rm changelog.d/$(VERSION).md
 
 verify-changelog: $(CHANGIE)
 	@$(CHANGIE) batch 0.0.0-check --dry-run --allow-no-changes > /dev/null
-	@$(CHANGIE) merge --dry-run | diff -u CHANGELOG.md - || \
-	  (echo "ERROR: CHANGELOG.md does not match changelog.d/; edit changelog.d/, not CHANGELOG.md, see changelog.d/README.md"; exit 1)
 
 # Run build/test inside a Linux container (local dev only; CI runs on Linux natively).
 linux-build:
