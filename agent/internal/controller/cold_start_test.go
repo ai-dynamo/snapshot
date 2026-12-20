@@ -1377,9 +1377,18 @@ func TestSkipRequestReopensOnlyAPodThatDidNotColdStart(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h, restoreCalls := skipRequestHarness(t, tc.reason, tc.skip, tc.coldStart)
+			// The proxy has its trigger, so the check after a restart does not end the container.
+			h.controller.controlSentinelExistsFn = func(_ int, name string) (bool, error) {
+				return name == podcontract.ColdStartFile, nil
+			}
 
+			coldStarted := tc.coldStart != nil && *tc.coldStart != types.ColdStartEnded
 			h.reconcile(t)
-
+			if coldStarted {
+				// A resync reaches the queue item again.
+				h.reconcile(t)
+				assert.Empty(t, h.kills, "a cold-started Pod keeps its container")
+			}
 			assert.Equal(t, tc.want, *restoreCalls)
 		})
 	}
@@ -1391,39 +1400,8 @@ func TestSkipRequestOnAPodWhoseColdStatusCannotBeReadDoesNotRestore(t *testing.T
 	h.seedPod(t)
 
 	h.reconcile(t)
+	h.reconcile(t)
 
 	assert.Zero(t, *restoreCalls, "the agent does not restore into a container that it cannot tell about")
-}
-
-func TestAnIgnoredSkipRequestIsReportedOnce(t *testing.T) {
-	held := types.ColdStartHeld
-	cases := []struct {
-		name       string
-		reason     string
-		skip       bool
-		coldStart  *types.ColdStartState
-		wantEvents int
-	}{
-		{name: "cold started and asked to skip", reason: podcontract.RestoreReasonIncompatible, skip: true, coldStart: &held, wantEvents: 1},
-		{name: "cold started and did not ask", reason: podcontract.RestoreReasonIncompatible, coldStart: &held},
-		// No commas in these names: t.TempDir() copies the name into a path that the artifact resolver rejects.
-		{name: "refused and did not cold start and asked to skip", reason: podcontract.RestoreReasonIncompatible, skip: true},
-		{name: "failed and cold started and asked to skip", reason: podcontract.RestoreReasonFailed, skip: true, coldStart: &held},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			h, _ := skipRequestHarness(t, tc.reason, tc.skip, tc.coldStart)
-
-			// A resync reaches the queue item again, and it must not repeat the event.
-			h.reconcile(t)
-			h.reconcile(t)
-
-			events := h.events(t, restoreSkipRequestIgnoredReason)
-			require.Len(t, events, tc.wantEvents)
-			if tc.wantEvents > 0 {
-				assert.Equal(t, corev1.EventTypeWarning, events[0].Type)
-				assert.Contains(t, events[0].Message, "cold started")
-			}
-		})
-	}
+	assert.Empty(t, h.kills, "the agent does not touch a container that it cannot tell about")
 }
