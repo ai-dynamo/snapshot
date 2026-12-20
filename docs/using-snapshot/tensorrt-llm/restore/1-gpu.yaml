@@ -52,7 +52,7 @@ spec:
             exec:
               command:
                 - cat
-                - /snapshot-control/trtllm-restore-ready
+                - /tmp/trtllm-restore-ready
             periodSeconds: 1
             failureThreshold: 1800
           volumeMounts:

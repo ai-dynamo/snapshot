@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -90,6 +91,7 @@ type groupHarness struct {
 	captureSchedules   chan captureSchedule
 	joins              *atomic.Int32
 	markers            *recordedRestoreVolumes
+	results            *containerResults
 
 	controller *NodeController
 	ctx        context.Context
@@ -189,7 +191,8 @@ func newGroupHarness(t *testing.T, opts ...groupHarnessOption) *groupHarness {
 		config:  &agenttypes.AgentConfig{NodeName: testNodeName, Storage: agenttypes.StorageSpec{Type: "pvc", BasePath: storage}},
 		runtime: &fakeRuntime{resolveContainerPID: 7, terminateContainerFn: stops.stop},
 		stops:   stops, volumes: volumes, joins: &atomic.Int32{}, markers: &recordedRestoreVolumes{PodControlVolumes: volumes},
-		clock: &atomic.Pointer[time.Time]{}, podDelivery: podDelivery, snapshotDelivery: snapshotDelivery, groups: true, restoreCompletions: &queueAdds[client.ObjectKey]{},
+		results: &containerResults{},
+		clock:   &atomic.Pointer[time.Time]{}, podDelivery: podDelivery, snapshotDelivery: snapshotDelivery, groups: true, restoreCompletions: &queueAdds[client.ObjectKey]{},
 	}
 	for _, option := range opts {
 		option(h)
@@ -483,6 +486,8 @@ func (h *groupHarness) buildController() (*NodeController, <-chan struct{}) {
 	}, funcr.Options{Verbosity: 1})
 	w := newDefaultController(h.config, h.pods, h.snapshots, h.dynamic, h.runtime, noopInjector{}, log)
 	w.podVolumes = h.markers
+	w.writeRestoreSentinelFn = h.results.write
+	w.restoreSentinelExistsFn = h.results.exists
 	hooks := h.hooks
 	// These scenarios supply work orders and publications directly.
 	w.snapshotBoundFn = snapshotAlwaysBound
@@ -510,7 +515,8 @@ func (h *groupHarness) buildController() (*NodeController, <-chan struct{}) {
 		w.checkpointMemberFn = hooks.checkpointMember
 	}
 	if hooks.standalonePublish {
-		w.writeControlSentinelFn = func(int, string, []byte) error { return nil }
+		w.writeRestoreSentinelFn = func(int, string, []byte) error { return nil }
+		w.restoreSentinelExistsFn = func(int, string) (bool, error) { return false, nil }
 		w.controlSentinelExistsFn = func(int, string) (bool, error) { return false, nil }
 	}
 	if h.withoutProxy {
@@ -799,6 +805,53 @@ func (h *groupHarness) release(pod *corev1.Pod, id string) {
 
 func (h *groupHarness) marker(pod *corev1.Pod, name string) ([]byte, error) {
 	return h.volumes.Read(string(pod.UID), "engine", name)
+}
+
+// containerResults stands in for StatusDirPath in each restore
+// container, keyed by the container's host PID.
+type containerResults struct {
+	mu      sync.Mutex
+	files   map[int]map[string]string
+	written []string
+}
+
+func (r *containerResults) seed(pid int, name, data string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.files == nil {
+		r.files = map[int]map[string]string{}
+	}
+	if r.files[pid] == nil {
+		r.files[pid] = map[string]string{}
+	}
+	r.files[pid][name] = data
+}
+
+func (r *containerResults) write(pid int, name string, data []byte) error {
+	r.seed(pid, name, string(data))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.written = append(r.written, fmt.Sprintf("%d/%s", pid, name))
+	return nil
+}
+
+func (r *containerResults) exists(pid int, name string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.files[pid][name]
+	return ok, nil
+}
+
+func (r *containerResults) get(pid int, name string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.files[pid][name]
+}
+
+func (r *containerResults) writes() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.written)
 }
 
 func (h *groupHarness) stop() {
