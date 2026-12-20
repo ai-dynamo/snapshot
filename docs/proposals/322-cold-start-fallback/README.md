@@ -231,13 +231,13 @@ has one condition. It then does these steps, in this order:
    If the agent cannot write the record, it writes no trigger. It ends every
    held destination as it does without cold start.
 2. **Write the triggers.** For each held destination, the agent writes
-   `cold-start` into the destination container's control directory and emits
-   the "cold start requested" event. It writes once, as the agent does for
-   `restore-complete` and `restore-failed`. The agent writes the file through
-   the PID of the container's PID 1, so it lands in the container's own control
-   volume. The agent has no second way to write it by the path of that volume on
-   the node. That path is for a container with no process, and then no proxy
-   exists to read the file.
+   `cold-start` into the destination container's status directory
+   (`/tmp/snapshot-status`) and emits the "cold start requested" event. It
+   writes once, as the agent does for `restore-complete` and `restore-failed`.
+   The agent writes the file through the PID of the container's PID 1, so it
+   lands in the container's own root filesystem, where the proxy reads it. The
+   agent has no second way to write it. A container with no process has no
+   proxy to read the file.
 3. **End a destination whose trigger could not be written.** The agent emits
    the "cold start not possible" event for it and goes on with the others. When
    it has tried every write, it ends the restore of each such destination as it
