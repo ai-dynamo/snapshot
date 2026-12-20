@@ -1,10 +1,9 @@
 kind: Fixed
 body: |-
-  The operator can now create a SnapshotJob's source Job on OpenShift, and on
-  any cluster that enables the `OwnerReferencesPermissionEnforcement` admission
-  plugin. The operator ClusterRole grants `update` on `snapshotjobs/finalizers`,
-  which the plugin requires before the operator can create the source Job
-  (#1002). An install with `rbac.create=false` must add this rule to its own
-  operator ClusterRole. Before, the SnapshotJob kept an empty status and
-  repeated a `SourceJobCreateFailed` event.
+  A node agent that restarts during a checkpoint no longer takes it again,
+  which could publish a damaged snapshot. It fails the checkpoint with
+  `CheckpointInterrupted` and stops only the source container, which the new
+  `status.startedContainerID` records. CRD change: deploy the matching CRDs
+  and node agent together. See
+  [A Checkpoint Fails with `CheckpointInterrupted`](docs/troubleshooting/checkpoints.md#a-checkpoint-fails-with-checkpointinterrupted).
 time: 2026-12-14T00:00:47Z

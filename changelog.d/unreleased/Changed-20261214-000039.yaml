@@ -1,18 +1,9 @@
 kind: Changed
 body: |-
-  Restore semantics: Snapshot replaces the command of every restore destination
-  container with its restore proxy, `/snapshot-control/snapshot-restore-proxy`.
-  The proxy is the container's PID 1: it waits for the restore, forwards signals
-  to the restored process, and exits with its exit code, so the container ends
-  when the restored workload does. The node agent sets the command through NRI
-  when the container is created, and fails the restore if the proxy is not
-  PID 1. The proxy needs NRI v0.10 or newer, enabled in the container runtime:
-  containerd 2.2 or newer. On a node without it, the agent restores without the
-  proxy, as before, and restore Pods need an inert command there. Restore Pods
-  on nodes with the proxy keep the source's command, which never
-  runs, and are expected to use `restartPolicy: Never`: a restored container
-  that starts again ends in `CrashLoopBackOff`. The agent mounts the runtime's
-  NRI socket directory, `/var/run/nri`, and the new chart value
-  `daemonset.nriHostNamespace` limits it to one host namespace, for clusters
-  that share nodes, such as vCluster tenants: each installation sets its own.
+  A restore onto a node whose CPU lacks an instruction set Snapshot knows the
+  source CPU offered, such as AVX-512 on x86_64 or SVE2 on arm64, is refused up
+  front under the new `cpu-features` check rather than restoring a process that
+  dies with `SIGILL`. A snapshot taken before the upgrade recorded no CPU
+  flags and is not checked. See
+  [Runtime compatibility](docs/reference/workload-contract.md#runtime-compatibility).
 time: 2026-12-14T00:00:39Z

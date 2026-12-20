@@ -1,7 +1,13 @@
 kind: Changed
 body: |-
-  PageBroker defaults to a 512 MiB S3 read window per client, increased from
-  128 MiB. Explicit `s3Reader.maxInflightMiB` and
-  `RUNAI_STREAMER_S3_MAX_INFLIGHT_MIB` overrides still take precedence.
-  See [Model Streamer configuration](agent/pagebroker/MODEL_STREAMER.md).
+  **Breaking:** the agent timeout values lost their redundant prefixes.
+  `config.checkpoint.checkpointTimeoutSeconds` is now
+  `config.checkpoint.timeoutSeconds`, and `config.restore.restoreTimeoutSeconds`
+  is now `config.restore.timeoutSeconds`. Defaults are unchanged, so an install
+  that never set either one needs no action. Rename any value you do set: Helm
+  drops an unknown value silently and would leave you on the default, so the
+  chart refuses to render while an old name is still present. The rendered
+  ConfigMap carries both spellings for this release, so a v0.2.0 agent that
+  restarts before the DaemonSet roll reaches its node still finds the key it
+  reads; the old pair goes away in v0.3.0+.
 time: 2026-12-14T00:00:33Z

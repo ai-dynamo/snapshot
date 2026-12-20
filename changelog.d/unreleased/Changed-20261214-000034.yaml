@@ -1,10 +1,8 @@
 kind: Changed
 body: |-
-  Checkpoint and restore failure messages open with the step they came from,
-  as `while <step>: <cause>`, on the pod's `nvidia.com/Restored` condition, the
-  `PodSnapshotContent` `Failed` condition, the restore events and the agent
-  log, which also carries the step as a structured `step` key. Alerts or log
-  filters that match on the previous wrap text need updating. The
-  troubleshooting guide has one entry per step, including the steps inside
-  nsrestore.
+  The user-facing documentation, the CRD field descriptions (`kubectl explain`)
+  and the condition and failure messages follow the naming guide: the phase is
+  a **checkpoint** (the verb) and what it writes is a **snapshot** (the noun).
+  No condition type, reason or label changed, so nothing that matches on those
+  strings needs updating; only the two values above were renamed.
 time: 2026-12-14T00:00:34Z

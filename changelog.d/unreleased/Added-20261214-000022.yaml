@@ -1,5 +1,6 @@
 kind: Added
 body: |-
-  A failed CRIU dump records the CRIU version that produced it, which the agent
-  also logs at startup.
+  Storage shortages on a checkpoint now read distinctly, as
+  `StagingUnavailable`, `ImageTooLarge`, or `StoreExhausted`. See
+  [Storage shortages](docs/troubleshooting/checkpoints.md#a-checkpoint-fails-with-imagetoolarge-stagingunavailable-or-storeexhausted).
 time: 2026-12-14T00:00:22Z

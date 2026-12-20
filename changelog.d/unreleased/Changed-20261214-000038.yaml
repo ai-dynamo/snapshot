@@ -1,12 +1,9 @@
 kind: Changed
 body: |-
-  A checkpoint or restore on a MIG slice is refused up front, under the new
-  `mig-slice` check, because Snapshot supports whole GPUs only. A checkpoint
-  fails before anything is locked, leaving the source process running, with the
-  slice named on the `PodSnapshotContent` `Failed` condition; a restore is
-  refused as incompatible at the inspect gate, and
-  `nvidia.com/snapshot-skip-compat-check` waives it like any other check.
-  Previously nothing named MIG: under
-  DRA, GPU discovery failed with `DRA GPU allocation has no resolvable UUIDs`,
-  and elsewhere a slice was recorded as its parent card.
+  Restoring into a container that has an AppArmor profile or SELinux label now
+  requires a snapshot that saved the processes' labels. The checkpoint records
+  whether it did in the manifest, and a restore without that record is refused
+  up front under the new `lsm-labels` check, which the compatibility bypass does
+  not waive. Checkpoints taken by earlier agent versions don't have the record
+  and must be taken again.
 time: 2026-12-14T00:00:38Z

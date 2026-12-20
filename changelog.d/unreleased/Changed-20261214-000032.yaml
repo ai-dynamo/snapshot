@@ -1,8 +1,6 @@
 kind: Changed
 body: |-
-  S3 restores prepare up to two batches ahead of downloads by default. Configure
-  `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` in Helm
-  values, or `restorePreparationSlots` in the tuning JSON (1–20, default 3),
-  to bound the batches that PageBroker retains. Restart PageBroker after changing it.
-  Shared native admission limits remain unchanged; oversized files run alone.
+  Restore now fails early with a clear error when the agent detects a
+  cgroup v1-only destination. See
+  [Prerequisites](docs/get-started/prerequisites.md#baseline-prerequisites).
 time: 2026-12-14T00:00:32Z

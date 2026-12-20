@@ -1,0 +1,7 @@
+kind: Changed
+body: |-
+  Restore semantics: a restored process sees a `/proc` of its own PID
+  namespace rather than the restore container's (#593), so lookups by PID,
+  such as UCX shared-memory endpoints (#802), work after a restore. Only
+  checkpoints taken after the upgrade get it; take older ones again.
+time: 2026-12-14T00:00:43Z

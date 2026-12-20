@@ -1,6 +1,9 @@
 kind: Added
 body: |-
-  Triton Inference Server recipe: checkpoint and restore the stock Triton image,
-  with no entrypoint program, on one GPU or on eight B200 GPUs. See
-  [Prepare a Triton Inference Server Workload](docs/using-snapshot/supported-frameworks/triton.md).
+  `daemonset.affinity` accepts `nodeAffinity` instead of failing the install.
+  The chart adds the agent's supported architectures to every non-empty
+  required node selector term, so a term such as
+  `example.com/pool DoesNotExist` keeps the agent off those nodes. An install
+  that sets none is unchanged. See
+  [Agent DaemonSet and Access](docs/reference/helm-values.md#agent-daemonset-and-access).
 time: 2026-12-14T00:00:25Z
