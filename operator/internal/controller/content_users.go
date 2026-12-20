@@ -37,23 +37,6 @@ var errSharedSnapshotLimit = errors.New("the content already lists the maximum n
 // full.
 var errPodSnapshotLimit = errors.New("the content already lists the maximum number of PodSnapshots")
 
-// addBoundPodSnapshot adds the PodSnapshot that asked for the checkpoint
-// to status.boundPodSnapshots of its content. It is a no-op when the content
-// already lists the PodSnapshot. It refuses any other PodSnapshot: the rule
-// reads spec.snapshotRef of the content, which is immutable, and never the
-// status of the PodSnapshot.
-func (sr *PodSnapshotReconciler) addBoundPodSnapshot(
-	ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent,
-) error {
-	if content.ListsPodSnapshot(snap) {
-		return nil
-	}
-	if err := verifyCheckpointContent(snap, content); err != nil {
-		return err
-	}
-	return sr.addPodSnapshotToContent(ctx, snap, content)
-}
-
 // addPodSnapshotToContent adds the PodSnapshot to status.boundPodSnapshots of
 // the content. The caller has decided that the PodSnapshot can use the
 // content: it took the checkpoint, or a SharedSnapshot admitted it. It is a
@@ -109,7 +92,7 @@ func podSnapshotBoundContentIndexValues(obj client.Object) []string {
 // case for content from before the list existed.
 //
 // The write carries the resource version of the content, as the write in
-// addBoundPodSnapshot does.
+// addPodSnapshotToContent does.
 func (sr *PodSnapshotReconciler) removeBoundPodSnapshot(
 	ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent,
 ) error {
@@ -134,8 +117,8 @@ func (sr *PodSnapshotReconciler) removeBoundPodSnapshot(
 // being deleted, so content that lost its last user does not get a new one.
 //
 // The write carries the resource version of the content, as the write in
-// addBoundPodSnapshot does. A delete of the content that read an older version
-// fails on its precondition.
+// addPodSnapshotToContent does. A delete of the content that read an older
+// version fails on its precondition.
 func addBoundSharedSnapshot(
 	ctx context.Context, writer client.Client, shared *snapshotv1alpha1.SharedSnapshot, content *snapshotv1alpha1.PodSnapshotContent,
 ) error {

@@ -159,7 +159,7 @@ func (sr *PodSnapshotReconciler) mirrorBoundContent(ctx context.Context, snap *s
 	// list still admits this PodSnapshot.
 	retryFill := false
 	if content.IsCheckpointOf(snap) && !content.ListsPodSnapshot(snap) {
-		if err := sr.addBoundPodSnapshot(ctx, snap, content); err != nil {
+		if err := sr.addPodSnapshotToContent(ctx, snap, content); err != nil {
 			// A list with other entries does not admit this PodSnapshot until
 			// the write succeeds. Return the error and try again: the check
 			// below would fail the PodSnapshot for good.
@@ -649,7 +649,7 @@ func (sr *PodSnapshotReconciler) buildPodSnapshotContent(snap *snapshotv1alpha1.
 // reverse order could leave a bound PodSnapshot that the content does not list. Mirroring the content's status is the bound path's
 // job (mirrorBoundContent), driven by the content watch.
 func (sr *PodSnapshotReconciler) bindContent(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) (ctrl.Result, error) {
-	if err := sr.addBoundPodSnapshot(ctx, snap, content); err != nil {
+	if err := sr.addPodSnapshotToContent(ctx, snap, content); err != nil {
 		return ctrl.Result{}, err
 	}
 	snap.Status.BoundPodSnapshotContentName = ptr.To(content.Name)
@@ -752,7 +752,8 @@ func (sr *PodSnapshotReconciler) handleDelete(ctx context.Context, snap *snapsho
 	// status.BoundPodSnapshotContentName is the authoritative record of the content we created;
 	// cascade-delete keys off it (we do NOT reconstruct the name from the PodSnapshot UID, because
 	// a future bring-your-own-content mode will let the content name diverge from podsnapshotcontent-
-	// <uid>). If it is unset, nothing was bound, so drop the finalizer.
+	// <uid>). If it is unset, a PodSnapshot with a source pod is not bound, so drop the finalizer.
+	// A PodSnapshot that names a SharedSnapshot is looked up in the lists of the contents first.
 	//
 	// Accepted orphan risk (deemed acceptable, not guarded here): a content created via Create whose
 	// status write did not land before the process crashed AND the PodSnapshot was deleted during

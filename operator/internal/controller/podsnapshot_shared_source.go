@@ -102,8 +102,10 @@ func (sr *PodSnapshotReconciler) contentThatLists(
 	ctx context.Context, snap *snapshotv1alpha1.PodSnapshot,
 ) (*snapshotv1alpha1.PodSnapshotContent, *podSnapshotPending, error) {
 	if boundName := ptr.Deref(snap.Status.BoundPodSnapshotContentName, ""); boundName != "" {
-		// The cache can be behind the list write of this binding. The API
-		// server decides that the entry was lost.
+		// The cache can be behind the list write of this binding, so the API
+		// server decides that the entry was lost. Content that the cache does
+		// not have is reported at once: if the cache was behind, the event of
+		// the content runs the next pass.
 		for _, reader := range []client.Reader{sr.Client, sr.NonCacheReadClient} {
 			content := &snapshotv1alpha1.PodSnapshotContent{}
 			if err := reader.Get(ctx, client.ObjectKey{Name: boundName}, content); apierrors.IsNotFound(err) {
