@@ -53,8 +53,8 @@ answers. A new option or feature usually alters these:
 5. Architecture: the overview, if the change adds or removes a component, a
    resource, or a step of the checkpoint or restore flow; a detailed page, if it
    changes how a subsystem works. See [Architecture Docs](#architecture-docs).
-6. The CHANGELOG: one entry file in
-   [`changelog.d/`](../../changelog.d/README.md).
+6. The CHANGELOG: one entry file, as
+   [Changelog Entries](../../changelog.d/README.md) describes.
 
 It rarely alters the answer on these pages, so change them when it does and
 leave them alone when it does not:
