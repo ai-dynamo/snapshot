@@ -202,12 +202,10 @@ func TestFindWhiteoutFiles(t *testing.T) {
 					t.Fatal(err)
 				}
 				for _, name := range []string{"deleted", "etc/stale.lock"} {
-					if err := unix.Mknod(filepath.Join(dir, name), unix.S_IFCHR, 0); err != nil {
-						if errors.Is(err, unix.EPERM) {
-							t.Skipf("cannot create overlay whiteout: %v", err)
-						}
-						t.Fatal(err)
-					}
+					makeWhiteout(t, dir, name)
+				}
+				if err := unix.Mknod(filepath.Join(dir, "null"), unix.S_IFCHR, int(unix.Mkdev(1, 3))); err != nil {
+					t.Fatal(err)
 				}
 				if err := os.Symlink("deleted", filepath.Join(dir, "link")); err != nil {
 					t.Fatal(err)
@@ -595,6 +593,51 @@ func TestApplyRootfsDiff(t *testing.T) {
 	})
 }
 
+func makeWhiteout(t *testing.T, dir, name string) {
+	t.Helper()
+	if err := unix.Mknod(filepath.Join(dir, name), unix.S_IFCHR, 0); err != nil {
+		if errors.Is(err, unix.EPERM) {
+			t.Skipf("cannot create whiteout: %v", err)
+		}
+		t.Fatal(err)
+	}
+}
+
+func TestCaptureOnlyArchivedWhiteouts(t *testing.T) {
+	upper, checkpoint := t.TempDir(), t.TempDir()
+	for _, name := range []string{"deleted", "ignore.pyc", "volume"} {
+		makeWhiteout(t, upper, name)
+	}
+	_, err := CaptureRootfsDiff(upper, checkpoint, RootfsDiffOptions{
+		Exclusions:     types.OverlaySettings{Exclusions: []string{"*.pyc"}},
+		BindMountDests: []string{"/volume"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CaptureDeletedFiles(upper, checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(checkpoint, deletedFilesFilename))
+	if err != nil || string(data) != `["deleted"]` {
+		t.Fatalf("deletions = %s, err = %v", data, err)
+	}
+}
+
+func TestRejectInvalidWhiteoutName(t *testing.T) {
+	upper, checkpoint := t.TempDir(), t.TempDir()
+	makeWhiteout(t, upper, "bad\xff")
+	if _, err := CaptureRootfsDiff(upper, checkpoint, RootfsDiffOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CaptureDeletedFiles(upper, checkpoint); err == nil {
+		t.Fatal("expected an invalid UTF-8 error")
+	}
+	if _, err := os.Stat(filepath.Join(checkpoint, deletedFilesFilename)); !os.IsNotExist(err) {
+		t.Fatal("published a lossy path")
+	}
+}
+
 func TestCaptureDeletedFiles(t *testing.T) {
 	t.Run(".wh. file in the upperdir is not captured", func(t *testing.T) {
 		upperDir := t.TempDir()
@@ -645,8 +688,63 @@ func TestCaptureDeletedFiles(t *testing.T) {
 	})
 }
 
+func TestApplyDeletedFilesSkipsMountedVolume(t *testing.T) {
+	var root, shm unix.Stat_t
+	if err := unix.Stat("/", &root); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Stat("/dev/shm", &shm); err != nil || root.Dev == shm.Dev {
+		t.Skip("need a separate /dev/shm mount")
+	}
+	file, err := os.CreateTemp("/dev/shm", "snapshot-volume-*")
+	if err != nil {
+		t.Skipf("need writable shared memory: %v", err)
+	}
+	defer os.Remove(file.Name())
+	file.Close()
+	checkpoint := t.TempDir()
+	data, err := json.Marshal([]string{strings.TrimPrefix(file.Name(), "/")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(checkpoint, deletedFilesFilename), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ApplyDeletedFiles(checkpoint, "/", testr.New(t)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(file.Name()); err != nil {
+		t.Fatalf("mounted file was removed: %v", err)
+	}
+}
+
 func TestApplyDeletedFiles(t *testing.T) {
 	log := testr.New(t)
+
+	t.Run("directory deletion does not follow symlinks", func(t *testing.T) {
+		root, checkpoint := t.TempDir(), t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "old", "nested"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "keep"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../..", filepath.Join(root, "old", "nested", "link")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(checkpoint, deletedFilesFilename), []byte(`["old/nested/link/keep","old"]`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := ApplyDeletedFiles(checkpoint, root, log); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "keep")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "old")); !os.IsNotExist(err) {
+			t.Fatal("deleted directory remains")
+		}
+	})
 
 	t.Run("deletes listed files from target", func(t *testing.T) {
 		checkpointDir := t.TempDir()

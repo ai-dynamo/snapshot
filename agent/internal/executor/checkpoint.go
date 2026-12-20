@@ -929,7 +929,8 @@ func dumpCheckpoint(
 // instead, because restore would then fail: a dump whose referenced files
 // cannot be read, since restore decodes the same images, and a rootfs diff
 // that may lack a referenced upperdir file, which restore reopens. A full
-// volume is fatal too: it would publish a checkpoint without its file changes.
+// volume or a missing deletion list is also fatal. Otherwise restore could
+// silently bring back files removed by the workload.
 func captureOverlay(upperDir string, overlay types.OverlayManifest, checkpointDir string, log logr.Logger) error {
 	referenced, err := criu.ReadReferencedPaths(checkpointDir)
 	if err != nil {
@@ -956,7 +957,7 @@ func captureOverlay(upperDir string, overlay types.OverlayManifest, checkpointDi
 		if IsOutOfSpace(err) {
 			return &DumpSpaceError{Dir: checkpointDir, Err: fmt.Errorf("capture deleted files: %w", err)}
 		}
-		log.Error(err, "Failed to capture deleted files")
+		return fmt.Errorf("capture deleted files: %w", err)
 	}
 	return nil
 }
