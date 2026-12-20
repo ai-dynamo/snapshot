@@ -713,7 +713,7 @@ spec:
           rule: '!has(self.status) || !has(self.status.storage) || !has(self.spec.source)
             || self.status.storage.artifacts.all(a, self.spec.source.podRef.containers.exists(c,
             c == a.containerName))'
-        - message: containers of imported content must name published containers
+        - message: containers of imported content must name containers in status.storage.artifacts
           rule: has(self.spec.source) || !has(self.spec.containers) || !has(self.status)
             || !has(self.status.storage) || self.spec.containers.all(c, self.status.storage.artifacts.exists(a,
             a.containerName == c.name))

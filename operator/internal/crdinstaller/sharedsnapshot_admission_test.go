@@ -322,7 +322,7 @@ func TestImportedContentPublicationAdmission(t *testing.T) {
 		refusal   string
 	}{
 		{"published-container", "main", ""},
-		{"another-container", "sidecar", "containers of imported content must name published containers"},
+		{"another-container", "sidecar", "containers of imported content must name containers in status.storage.artifacts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			content := importedContent(tc.name)
