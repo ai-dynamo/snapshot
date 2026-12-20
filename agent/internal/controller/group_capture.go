@@ -428,6 +428,9 @@ func (w *memberCapture) runGroupCheckpoint(
 		ContainerPID: target.container.pid, ContentUID: target.artifact.uid, HostPath: target.artifact.path,
 		CuInterposeRequested: target.cuInterposeRequested,
 	}
+	if action := postRestoreAction(content, target.artifact.container); action != nil && action.File != nil {
+		params.PostRestoreFile = action.File.Path
+	}
 	logger := logr.FromContextOrDiscard(ctx).WithValues("attempt", member.attempt, "member", member.id)
 	ctx = logr.NewContext(ctx, logger)
 	captureCtx, cancel := context.WithDeadline(ctx, member.deadline)

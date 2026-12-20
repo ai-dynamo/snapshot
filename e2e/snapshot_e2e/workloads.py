@@ -16,12 +16,22 @@ from snapshot_e2e import k8s
 CONTAINER = "main"
 CONTROL_DIR = "/snapshot-control"
 CHECKPOINT_DIR = "/checkpoints"
-SOURCE_READY = f"{CONTROL_DIR}/ready-for-snapshot"
+# Sentinels live in the container's own filesystem.
+SENTINEL_DIR = "/tmp/snapshot-status"
+SOURCE_READY = f"{SENTINEL_DIR}/ready-for-snapshot"
+# Where workloads for releases before 0.4 write ready-for-snapshot. The upgrade
+# tests create a SnapshotJob with such an operator before the upgrade.
+# TODO: Temporary until no upgrade test starts from a release before v0.4.0.
+LEGACY_SOURCE_READY = f"{CONTROL_DIR}/ready-for-snapshot"
 # Legacy release sentinel: the agent no longer writes it (a capture always
 # terminates the source). Kept only so tests can assert workloads do NOT
 # depend on it.
 SNAPSHOT_COMPLETE = f"{CONTROL_DIR}/snapshot-complete"
-RESTORE_DONE = f"{CONTROL_DIR}/restore-complete"
+RESTORE_DONE = f"{SENTINEL_DIR}/restore-complete"
+# Where agents before 0.4 write restore-complete. The upgrade tests restore
+# with such an agent before the upgrade.
+# TODO: Temporary until no upgrade test starts from a release before v0.4.0.
+LEGACY_RESTORE_DONE = f"{CONTROL_DIR}/restore-complete"
 # The agent's NRI plugin makes the restore proxy PID 1 in restore containers,
 # in place of the container's command.
 RESTORE_PROXY = f"{CONTROL_DIR}/snapshot-restore-proxy"
@@ -175,6 +185,8 @@ def restore_pod(
     source_node: str | None = None,
     snapshot_name: str | None = None,
     memory_limit: str | None = None,
+    # TODO: Temporary until no upgrade test starts from a release before v0.4.0.
+    restore_done: str = RESTORE_DONE,
 ) -> dict[str, Any]:
     # snapshot_name defaults to the lifecycle flow's test-created PodSnapshot
     # (run.snapshot_name); a SnapshotJob-produced PodSnapshot is named after
@@ -191,7 +203,7 @@ def restore_pod(
         {"name": RESTORE_TOKEN_ENV, "value": run.restore_token},
     ]
     spec["containers"][0]["startupProbe"] = {
-        "exec": {"command": ["cat", RESTORE_DONE]},
+        "exec": {"command": ["cat", restore_done]},
         "periodSeconds": 1,
         "failureThreshold": 1800,
     }
@@ -667,6 +679,7 @@ while true; do
   printf 'observation seq=%s cpu=%s file=%s gpu=disabled\\n' "$seq" "$cpu_token" "$file_token" >> {OBSERVATIONS}
   echo "[source] observation seq=$seq"
   if [ "$seq" -eq 0 ]; then
+    mkdir -p {SENTINEL_DIR}
     echo ready > {SOURCE_READY}
   fi
   seq=$((seq + 1))
@@ -685,6 +698,7 @@ cat >/tmp/cuda_hold.c <<'C_EOF'
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #define TOKEN_SIZE 256
 typedef int CUdevice;
@@ -774,6 +788,7 @@ int main(void) {{
       fclose(log);
     }}
     if (seq == 0) {{
+      mkdir("{SENTINEL_DIR}", 0755);
       FILE *ready = fopen("{SOURCE_READY}", "w");
       if (ready) {{ fprintf(ready, "ready\\n"); fclose(ready); }}
     }}
