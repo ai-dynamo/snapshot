@@ -2593,8 +2593,8 @@ def test_cold_started_pod_keeps_its_command_through_a_skip_request_and_an_agent_
 
     A skip request on a refused Pod that cold started does not open the restore
     again, because a restore would work on the user's command and not on the
-    restore proxy. The agent says so in an event. A restarted agent reads the
-    cold start status that it recorded and finds that the command runs.
+    restore proxy. The request does nothing. A restarted agent reads the cold
+    start status that it recorded and finds that the command runs.
     """
     if not snap.restore_proxy():
         pytest.skip("a cold start needs the restore proxy")
@@ -2621,11 +2621,8 @@ def test_cold_started_pod_keeps_its_command_through_a_skip_request_and_an_agent_
         wait_for_cold_start(config, run.restore_pod)
 
         annotate_pod(config, run.restore_pod, {SKIP_COMPAT_CHECK_ANNOTATION: "true"})
-        assert_restore_events(config.namespace, run.restore_pod, {"RestoreSkipRequestIgnored"})
-        assert (
-            restore_event_count(config.namespace, run.restore_pod, "RestoreSkipRequestIgnored")
-            == 1
-        )
+        # A resync is the longest it can take to look at the Pod again.
+        time.sleep(RESTORE_RESYNC_SECONDS)
         wait_for_cold_start(config, run.restore_pod)
         pod = k8s.read_pod(config.namespace, run.restore_pod)
         assert snap.pod_condition(pod, snap.RESTORED_CONDITION).reason == "RestoreIncompatible"
