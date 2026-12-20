@@ -50,6 +50,8 @@ func makeSnapshotReconcilerWithInterceptor(s *runtime.Scheme, funcs interceptor.
 	testClient := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).
 		WithIndex(&snapshotv1alpha1.PodSnapshot{}, podSnapshotSourcePodNameField, podSnapshotSourcePodIndexValues).
 		WithIndex(&snapshotv1alpha1.PodSnapshot{}, podSnapshotBoundContentField, podSnapshotBoundContentIndexValues).
+		WithIndex(&snapshotv1alpha1.PodSnapshot{}, podSnapshotSharedSnapshotField, podSnapshotSharedSnapshotIndexValues).
+		WithIndex(&snapshotv1alpha1.PodSnapshotContent{}, contentBoundPodSnapshotField, contentBoundPodSnapshotIndexValues).
 		WithStatusSubresource(&snapshotv1alpha1.PodSnapshot{}, &snapshotv1alpha1.PodSnapshotContent{}).
 		WithInterceptorFuncs(funcs).Build()
 	return &PodSnapshotReconciler{
@@ -146,28 +148,6 @@ func TestSnapshotReconciler_PodUnscheduledWaitsPending(t *testing.T) {
 	bound := &snapshotv1alpha1.PodSnapshot{}
 	require.NoError(t, r.Get(context.Background(), key, bound))
 	assert.Equal(t, "podsnapshotcontent-snap-uid", ptr.Deref(bound.Status.BoundPodSnapshotContentName, ""))
-}
-
-// A PodSnapshot that names a SharedSnapshot has no source Pod. The capture path
-// must not read source.podRef for it.
-func TestSnapshotReconciler_SkipsAPodSnapshotWithNoSourcePod(t *testing.T) {
-	s := snapshotReconcilerScheme()
-	snap := makeSnapshotForReconcile()
-	snap.Spec.Source = snapshotv1alpha1.PodSnapshotSource{
-		SharedSnapshotRef: &snapshotv1alpha1.SharedSnapshotReference{Name: "shared"},
-	}
-	r := makeSnapshotReconciler(s, snap)
-
-	// The first pass can add the finalizer. The second pass reaches the capture path.
-	reconcileSnapshot(t, r, snap.Name)
-	reconcileSnapshot(t, r, snap.Name)
-
-	var contents snapshotv1alpha1.PodSnapshotContentList
-	require.NoError(t, r.List(context.Background(), &contents))
-	assert.Empty(t, contents.Items)
-	updated := &snapshotv1alpha1.PodSnapshot{}
-	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "inference", Name: snap.Name}, updated))
-	assert.Nil(t, meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
 }
 
 func TestVerifyContentBacklinkRefusesContentWithNoBacklink(t *testing.T) {

@@ -36,6 +36,7 @@ func TestPodSnapshotBindsThroughItsStoreAgainstAnAPIServer(t *testing.T) {
 	var defs []*apiextensionsv1.CustomResourceDefinition
 	for _, def := range []string{
 		crds.PodSnapshotCRD(), crds.PodSnapshotContentCRD(), crds.SnapshotJobCRD(), crds.SnapshotStoreCRD(),
+		crds.SharedSnapshotCRD(),
 	} {
 		var crd apiextensionsv1.CustomResourceDefinition
 		require.NoError(t, yaml.Unmarshal([]byte(def), &crd))
