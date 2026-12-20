@@ -106,17 +106,27 @@ On a pull request, `e2e-cpu.yaml` builds no image. The k3d node pulls the candid
 
 A manual run of `e2e-cpu.yaml` builds the operator, agent, and PageBroker images while creating a k3d cluster. It pushes the images to the cluster's disposable registry and waits for all four tasks before installing the chart. `hack/ci-prepare-cpu-e2e.sh` reports a failed worker's name and exit status, stops its peers, and retains logs on failure or cancellation. The phase summary counts preparation once and lists overlapping image builds separately. Image builds share `hack/ci-build-image.sh` with the build action and only read the standard image caches.
 
-Both kinds of run then execute `pytest -m cpu`. Ordinary CPU tests use three workers; serial tests run alone. Older-runtime tests without the restore proxy run afterwards.
+The single-node job runs `pytest -m cpu`. Ordinary CPU tests use three workers; serial tests run alone. Older-runtime tests without the restore proxy run afterwards.
 
 The CPU workflow and local runner set `SNAPSHOT_E2E_CPU_ONLY=true`. This
-explicit mode requires direct setup and exactly one ready, schedulable node.
+mode requires direct setup and ready, schedulable nodes.
 Workloads do not select GPU-labelled nodes, and the chart overrides clear the
 agent's GPU-node selector. GPU workloads are rejected in this mode.
 
-The installer creates a `ReadWriteOnce` checkpoint claim, backed by the k3d
-helper's hostPath PV. Source and restore stay on the single node; this does not
-provide cross-node shared storage. Without CPU-only mode, the installer and
-environment checks retain their `ReadWriteMany` requirement and GPU placement.
+The single-node job uses a `ReadWriteOnce` claim. The two-node job sets
+`SNAPSHOT_E2E_POD_GROUPS=true`, enables pod groups in the chart, and uses a
+`ReadWriteMany` claim. Its hostPath PV points at the same host directory on both
+k3d nodes. To run this job manually, select `pod_groups` in the CPU workflow.
+The job restores both members on swapped nodes. Its TCP cases check queued
+data, port changes, sidecar reconnection, and cleanup after a member fails.
+The workflow sets `SNAPSHOT_E2E_PAUSE_CRIU=true` to delay CRIU workers on the
+disposable agents. The tests temporarily wrap the CRIU binaries and run one
+case at a time. Enable this only on the disposable two-node CPU cluster named
+by `SNAPSHOT_E2E_K3D_CLUSTER`.
+
+The job also checks coordinator
+reconnection after kubelet token rotation, and refusal of wrong-node,
+wrong-audience, and expired tokens. Allow about ten minutes for token expiry.
 
 The agent chart still defaults to `RuntimeClass/nvidia`, so the disposable k3d
 helper maps that class to `runc`. Removing this runtime-class shim is separate
@@ -538,9 +548,22 @@ manifests: source pod Ready (`ready-for-snapshot`, written only after a
 pre-capture generation) → `PodSnapshot` → restore pod pinned to the source node
 → `nvidia.com/Restored=RestoreSucceeded` → `<framework>-restore-ready` →
 `POST /generate` answers → the placeholder never loaded a model itself.
+`triton` runs the one-GPU stock Triton recipe, which has no guide program: Pod
+readiness replaces the sentinel files, and a KServe v2 inference that gives the
+source's output replaces `/generate`. The eight-GPU Triton recipe has no e2e
+case: `SNAPSHOT_E2E_RECIPE` accepts only `glm-5.3` and `deepseek-v4.1-flash`.
+
+Any guide that runs a stock server has no program, so its `FrameworkSpec`
+sets no restore files and names the server's API in `inference_api`, such as
+the OpenAI-compatible `POST /v1/completions`. Its source pod is Ready when the
+server's own readiness probe passes. The test creates the Secrets that the
+framework's `FrameworkSpec` names, with random values, and copies the hooks of
+the guide's `PodSnapshot` if the guide has one. The restored pod's readiness
+takes the place of the restore-ready file, and the `inference_api` route
+takes the place of `POST /generate`.
 
 ```bash
-# one framework (CI runs one per matrix job); omit the variable for all three
+# one framework (CI runs one per matrix job); omit the variable for all of them
 SNAPSHOT_E2E_FRAMEWORK=vllm \
   uv run --project e2e pytest e2e/tests/test_frameworks.py -vv -s
 
@@ -573,6 +596,8 @@ Model weights come from one of two places:
   sets `HF_HOME=/models` and `HF_HUB_OFFLINE=1`, and drops the guide's download
   init container. In vCluster mode the setup enables `sync.toHost.persistentVolumes`
   so the NFS mount options reach the node. The model must already be in the cache.
+  Triton reads its model repository from the `triton` directory of the cache
+  (`triton/densenet_onnx/config.pbtxt` and `triton/densenet_onnx/1/model.onnx`).
 - **Guide download** (default without the variables): the guides' own plumbing
   runs unchanged. Every recipe's init container downloads into the guides'
   [model cache](../docs/using-snapshot/README.md#model-cache), the `model-cache` PVC, which
@@ -599,7 +624,8 @@ The required durations use these stable boundaries:
 - `restore.to_traffic.duration`: the Snapshot agent's timestamp for the
   `RestoreRequested` event until the framework writes its restore-ready
   sentinel, which happens after its API is listening and its first
-  post-restore generation completes.
+  post-restore generation completes. For a stock server, the end is when the
+  restored pod is Ready.
 - `restore.pod_create_to_traffic.duration`: immediately before restore pod
   creation until the same traffic-ready sentinel. This secondary measurement
   includes scheduling and target discovery.
@@ -786,8 +812,8 @@ The framework e2e workloads use the programs and manifests under
 `docs/using-snapshot/<framework>/` (`vllm`, `sglang`, `tensorrt-llm`). Each
 framework runs the upstream image unmodified. The exact image reference is
 `spec.template.spec.containers[0].image` in that framework's own
-capture manifest, with `app.py` mounted from a ConfigMap (`kubectl create
-configmap <framework>-app --from-file=app.py -n
+capture manifest. A guide with a program has its `app.py` mounted from a
+ConfigMap (`kubectl create configmap <framework>-app --from-file=app.py -n
 "${SNAPSHOT_E2E_TEST_NAMESPACE:-snapshot-e2e}"`) rather than baked into a
 Snapshot-built image. `frameworks.framework_image()` reads the engine image
 straight from that capture manifest, and

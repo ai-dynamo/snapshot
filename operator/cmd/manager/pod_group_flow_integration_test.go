@@ -79,7 +79,7 @@ func startPodGroupManager(t *testing.T, formationTimeout time.Duration, prepare 
 
 	agent := groupFlowPod("snapshot-agent")
 	agent.Labels = agentLabels
-	agent.Annotations = map[string]string{v1alpha1.PodGroupProtocolsAnnotation: "v1"}
+	agent.Annotations = map[string]string{v1alpha1.PodGroupProtocolsAnnotation: v1alpha1.PodGroupProtocolVersion}
 	require.NoError(t, cl.Create(t.Context(), agent))
 	agent.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 	require.NoError(t, cl.Status().Update(t.Context(), agent))

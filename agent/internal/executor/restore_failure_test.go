@@ -47,6 +47,20 @@ func TestRestoreFailureKeepsCauseAndCleanupApart(t *testing.T) {
 	}
 }
 
+func TestRestoreFailureKeepsTheHoldAndNSRestoreErrors(t *testing.T) {
+	holdErr := errors.New("hold failed")
+	criuErr := errors.New("CRIU failed")
+	attempt := errors.Join(failStep(StepKeepPeerConnections, holdErr), failStep(StepRestoreCRIU, criuErr))
+	failure := newRestoreFailure(&changedContainerError{err: attempt}, nil)
+
+	if failure.Step != StepKeepPeerConnections || !failure.ContainerChanged {
+		t.Fatalf("failure = %+v, want the hold step and a changed container", failure)
+	}
+	if !errors.Is(failure, holdErr) || !errors.Is(failure, criuErr) || failure.Error() != attempt.Error() {
+		t.Fatalf("failure = %q, want both step errors once", failure)
+	}
+}
+
 func TestNewRestoreFailureReadsTheMarks(t *testing.T) {
 	cause := errors.New("boom")
 	tests := []struct {
@@ -176,7 +190,7 @@ func TestRestoreFailureSaysWhatIsLeftForTheNextAttempt(t *testing.T) {
 			t.Cleanup(func() {
 				execNSRestoreFunc, validateRestoredProcessFunc, readInitCmdline = originalExec, originalValidate, originalInit
 			})
-			execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+			execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution, *keptConnections) (*RestoreInNamespaceResult, error) {
 				if tt.nsErr != nil {
 					return nil, tt.nsErr
 				}
@@ -265,4 +279,43 @@ func servePageBrokerExchanges(listener *net.UnixListener, directory string, exch
 		}
 	}
 	return nil
+}
+
+func TestRestoreFailureChanges(t *testing.T) {
+	cleanupFailed := errors.New("abort: unavailable")
+	cases := []struct {
+		name    string
+		failure *RestoreFailure
+		want    string
+	}{
+		{name: "untouched", failure: &RestoreFailure{Step: StepMountBundle}},
+		{name: "untouched and non-retryable", failure: &RestoreFailure{Step: StepReadManifest, NonRetryable: true}},
+		{
+			name:    "changed, with the step",
+			failure: &RestoreFailure{Step: StepMountBundle, ContainerChanged: true},
+			want:    "changed the container while mounting agent bundle into placeholder",
+		},
+		{
+			name:    "changed, without a step",
+			failure: &RestoreFailure{ContainerChanged: true},
+			want:    "changed the container",
+		},
+		{
+			name:    "cleanup failed, gives the cause and not the step",
+			failure: &RestoreFailure{Step: StepPrepareRestore, Cleanup: cleanupFailed},
+			want:    "left something it could not undo: abort: unavailable",
+		},
+		{
+			name:    "changed is reported before cleanup",
+			failure: &RestoreFailure{Step: StepMountBundle, ContainerChanged: true, Cleanup: cleanupFailed},
+			want:    "changed the container while mounting agent bundle into placeholder",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.failure.Changes(); got != tc.want {
+				t.Fatalf("Changes() = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }

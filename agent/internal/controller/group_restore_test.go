@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -343,10 +344,15 @@ func TestGroupRestoreStopsAtACommitWriteWhenThePodIPChanges(t *testing.T) {
 // See SNEP-324, Failure handling and recovery.
 func TestGroupRestoreOfTwoMembersThroughTheirSession(t *testing.T) {
 	rg := newRestoreGroup(t)
+	rg.pods[1].Spec.HostNetwork = true
 	t.Log("Drive both members through the SNEP restore session")
 	h := newRestoreHarness(t, rg, withAttemptSession(restoreGroupUID))
+	h.runtime.resolveContainerPIDs = map[string]int{"target-0-engine": 7, "target-1-engine": 8}
 	executorFake := &memberRestore{pods: h.pods}
-	h.setup().restore = executorFake.fn
+	h.setup().restore = func(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, req executor.RestoreRequest, m executor.RestoreMounter) (executor.RestoreResult, error) {
+		assert.Equal(t, req.PodName == rg.pods[1].Name, req.HostNetwork, "host networking follows the destination Pod")
+		return executorFake.fn(ctx, rt, log, req, m)
+	}
 
 	h.step()
 	assert.Equal(t, []bool{false, false}, h.reconcileTargets(rg.pods))
@@ -364,8 +370,9 @@ func TestGroupRestoreOfTwoMembersThroughTheirSession(t *testing.T) {
 		assert.Nil(t, h.condition(pod.Name, podcontract.GroupRestoreFailedCondition))
 	}
 	for i, pod := range rg.pods {
-		assert.Equal(t, fmt.Sprintf("pid=%d\nattempt=restore-group-uid\ncontainerID=target-%d-engine\n", 42+i, i),
-			h.markers.get(fmt.Sprintf("%s/engine/%s", pod.UID, podcontract.RestoreCompleteFile)), "restore-complete names the restored member and its attempt")
+		want := fmt.Sprintf("pid=%d\nattempt=restore-group-uid\ncontainerID=target-%d-engine\n", 42+i, i)
+		assert.Equal(t, want, h.markers.get(fmt.Sprintf("%s/engine/%s", pod.UID, podcontract.RestoreCompleteFile)), "restore-complete names the restored member and its attempt")
+		assert.Equal(t, want, h.results.get(7+i, podcontract.RestoreCompleteFile), "the member's container has its own copy")
 	}
 	assert.Empty(t, h.stops.list())
 	events := eventsForReason(h.pods, restoreRequestedReason)
@@ -629,6 +636,7 @@ func TestFailedAttemptEndsOnlyUnreleasedClaimedDestinations(t *testing.T) {
 			if tc.wantEnd {
 				assert.Equal(t, []string{"target-0-engine"}, h.stops.list())
 				assert.Equal(t, string(restoreFailedSentinelContents), h.markers.get("target-0-uid/engine/"+podcontract.RestoreFailedFile))
+				assert.Equal(t, string(restoreFailedSentinelContents), h.results.get(7, podcontract.RestoreFailedFile), "the container's proxy reads its own copy")
 
 				got := h.condition(pod.Name, podcontract.RestoredCondition)
 				require.NotNil(t, got)
@@ -1160,6 +1168,79 @@ func TestTerminatedReleasedDestinationKeepsItsOutcome(t *testing.T) {
 			assert.Equal(t, podcontract.RestoreReasonSucceeded, h.condition(pod.Name, podcontract.RestoredCondition).Reason)
 			assert.Nil(t, h.condition(pod.Name, podcontract.GroupRestoreFailedCondition))
 			assert.Empty(t, h.stops.list())
+		})
+	}
+}
+
+// TestGroupDestinationThatStartsAfterItsRestoreEndedIsEnded covers a member
+// container that starts again after the Pod's group restore ended. Nothing
+// restores it again, so restore-failed makes its proxy exit.
+func TestGroupDestinationThatStartsAfterItsRestoreEndedIsEnded(t *testing.T) {
+	const againPID = 9
+	for _, tc := range []struct {
+		name      string
+		finalizer bool
+		waiting   bool
+		seed      string
+		lookupErr bool
+		exited    bool
+		wantEnded bool
+		wantRetry bool
+	}{
+		{name: "the container has no result", wantEnded: true},
+		{name: "the finalizer is still present", finalizer: true, wantEnded: true},
+		{name: "the restored container", seed: podcontract.RestoreCompleteFile},
+		{name: "the container already has a failure", seed: podcontract.RestoreFailedFile},
+		{name: "the container is not running", waiting: true},
+		{name: "the runtime lookup fails", lookupErr: true, wantRetry: true},
+		{name: "the container exited before the lookup", lookupErr: true, exited: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			pod := rg.pods[0]
+			markStarted(pod)
+			findRestoredCondition(pod).Status = corev1.ConditionTrue
+			findRestoredCondition(pod).Reason = podcontract.RestoreReasonSucceeded
+			if tc.finalizer {
+				pod.Finalizers = []string{restorePodFinalizer}
+			}
+			status := &pod.Status.ContainerStatuses[0]
+			status.ContainerID = "containerd://target-0-again"
+			status.RestartCount = 1
+			if tc.waiting {
+				status.State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
+			}
+			h := newRestoreHarness(t, rg)
+			h.runtime.resolveContainerPIDs = map[string]int{"target-0-again": againPID}
+			if tc.lookupErr {
+				h.runtime.resolveContainerFn = func(context.Context, string) (int, *specs.Spec, error) {
+					return 0, nil, errors.New("container not found")
+				}
+			}
+			if tc.exited {
+				h.runtime.containerStateFn = func(context.Context, string) (runtimeapi.ContainerState, error) {
+					return runtimeapi.ContainerState_CONTAINER_EXITED, nil
+				}
+			}
+			if tc.seed != "" {
+				h.results.seed(againPID, tc.seed, "seeded")
+			}
+
+			t.Log("Reconcile the Pod after its destination starts again")
+			h.step()
+			assert.Equal(t, tc.wantRetry, h.reconcile(pod))
+			if tc.wantEnded {
+				assert.Equal(t, []string{fmt.Sprintf("%d/%s", againPID, podcontract.RestoreFailedFile)}, h.results.writes())
+				assert.Equal(t, string(restoreFailedSentinelContents), h.results.get(againPID, podcontract.RestoreFailedFile))
+			} else {
+				assert.Empty(t, h.results.writes())
+			}
+			if tc.finalizer {
+				assert.NotContains(t, h.live(pod).Finalizers, restorePodFinalizer)
+			}
+			assert.Empty(t, h.stops.list())
+			assert.Empty(t, h.markers.written, "the volume keeps the restore's own result")
+			assert.Equal(t, podcontract.RestoreReasonSucceeded, h.condition(pod.Name, podcontract.RestoredCondition).Reason)
 		})
 	}
 }

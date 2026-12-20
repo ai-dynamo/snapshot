@@ -277,7 +277,7 @@ func TestPodGroupSnapshotReconciler_CreatesMembersWithTheirOwnSettings(t *testin
 		}
 		f := newCheckpointFixture(group, withReadyCheckpointSources)
 		f.sources[1].Spec.NodeName = "node-2"
-		r, recorder := checkpointReconciler(sharedCheckpointClients(append(f.objects(), testNodeAgent("node-2", true, ptr.To("v1,v2")))...))
+		r, recorder := checkpointReconciler(sharedCheckpointClients(append(f.objects(), testNodeAgent("node-2", true, ptr.To("v1,"+podGroupProtocolVersion)))...))
 
 		reconcileGroup(t, r)
 		res := reconcileGroup(t, r)
@@ -462,7 +462,7 @@ func TestPodGroupSnapshotReconciler_RefusesBeforeCreatingAnything(t *testing.T) 
 				if tc.unscheduled {
 					pod.Spec.NodeName = ""
 				}
-				objs = append(objs, testNodeAgent("node-1", true, ptr.To("v1")))
+				objs = append(objs, testNodeAgent("node-1", true, ptr.To(podGroupProtocolVersion)))
 			}
 			r, recorder := checkpointReconciler(sharedCheckpointClients(objs...))
 
@@ -501,10 +501,10 @@ func TestPodGroupSnapshotReconciler_RefusesBeforeCreatingAnything(t *testing.T) 
 }
 
 func TestPodGroupSnapshotReconciler_AgentGate(t *testing.T) {
-	otherRelease := testNodeAgent("node-1", true, ptr.To("v1"))
+	otherRelease := testNodeAgent("node-1", true, ptr.To(podGroupProtocolVersion))
 	otherRelease.Name = "agent-of-another-release"
 	otherRelease.Labels = labels.Set{"app.kubernetes.io/component": "snapshot-agent", "app.kubernetes.io/instance": "other"}
-	terminating := testNodeAgent("node-1", true, ptr.To("v1"))
+	terminating := testNodeAgent("node-1", true, ptr.To(podGroupProtocolVersion))
 	terminating.DeletionTimestamp = ptr.To(metav1.Now())
 	terminating.Finalizers = []string{"test.example.com/hold"}
 
@@ -515,12 +515,12 @@ func TestPodGroupSnapshotReconciler_AgentGate(t *testing.T) {
 	}{
 		{
 			name:      "no agent on the node",
-			agents:    []client.Object{testNodeAgent("node-2", true, ptr.To("v1")), otherRelease},
+			agents:    []client.Object{testNodeAgent("node-2", true, ptr.To(podGroupProtocolVersion)), otherRelease},
 			wantInMsg: `node "node-1": no node agent Pod runs on it`,
 		},
 		{
 			name:      "an agent that is not Ready",
-			agents:    []client.Object{testNodeAgent("node-1", false, ptr.To("v1"))},
+			agents:    []client.Object{testNodeAgent("node-1", false, ptr.To(podGroupProtocolVersion))},
 			wantInMsg: `node "node-1": agent Pod "agent-node-1" is not Ready`,
 		},
 		{
@@ -534,9 +534,9 @@ func TestPodGroupSnapshotReconciler_AgentGate(t *testing.T) {
 			wantInMsg: `node "node-1": agent Pod "agent-node-1" does not support pod groups`,
 		},
 		{
-			name:      "an agent that supports only v2",
-			agents:    []client.Object{testNodeAgent("node-1", true, ptr.To("v2"))},
-			wantInMsg: `node "node-1": agent Pod "agent-node-1" supports group protocols "v2", not v1`,
+			name:      "an agent without the current group protocol",
+			agents:    []client.Object{testNodeAgent("node-1", true, ptr.To("v1"))},
+			wantInMsg: `node "node-1": agent Pod "agent-node-1" supports group protocols "v1", not ` + podGroupProtocolVersion,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -560,16 +560,29 @@ func TestPodGroupSnapshotReconciler_AgentGate(t *testing.T) {
 		})
 	}
 
-	t.Run("an agent that supports v1 and v2 passes", func(t *testing.T) {
+	t.Run("a rolling upgrade blocks work on both nodes", func(t *testing.T) {
+		r, _ := checkpointReconciler(sharedCheckpointClients(checkpointRequest("a", "b"),
+			checkpointSourcePod("a", "node-1"), checkpointSourcePod("b", "node-2"),
+			testNodeAgent("node-1", true, ptr.To(podGroupProtocolVersion)),
+			testNodeAgent("node-2", true, ptr.To("v2"))))
+		reconcileGroup(t, r)
+		reconcileGroup(t, r)
+		admitted := requirePodGroupCondition(t, getGroup(t, r).Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
+		assert.Equal(t, snapshotv1alpha1.PodGroupReasonAgentNotReady, admitted.Reason)
+		assert.Contains(t, admitted.Message, `node "node-2"`)
+		assert.Empty(t, listMemberPodSnapshots(t, r))
+	})
+
+	t.Run("an agent that lists multiple compatible protocols passes", func(t *testing.T) {
 		r, _ := checkpointReconciler(sharedCheckpointClients(checkpointRequest("a", "b"), checkpointSourcePod("a", "node-1"), checkpointSourcePod("b", "node-2"),
-			testNodeAgent("node-1", true, ptr.To("v1,v2")), testNodeAgent("node-2", true, ptr.To("v2, v1"))))
+			testNodeAgent("node-1", true, ptr.To("v1,"+podGroupProtocolVersion)), testNodeAgent("node-2", true, ptr.To(podGroupProtocolVersion+", v1"))))
 		reconcileGroup(t, r)
 		reconcileGroup(t, r)
 		assert.Len(t, listMemberPodSnapshots(t, r), 2)
 	})
 
 	t.Run("the first unready agent is stable across list order", func(t *testing.T) {
-		first := testNodeAgent("node-1", false, ptr.To("v1"))
+		first := testNodeAgent("node-1", false, ptr.To(podGroupProtocolVersion))
 		last := first.DeepCopy()
 		first.Name, last.Name = "agent-a", "agent-z"
 		firstListed := last.Name
@@ -610,7 +623,7 @@ func TestPodGroupSnapshotReconciler_AgentGate(t *testing.T) {
 	t.Run("every blocking node is named", func(t *testing.T) {
 		r, _ := checkpointReconciler(sharedCheckpointClients(checkpointRequest("a", "b", "c"),
 			checkpointSourcePod("a", "node-2"), checkpointSourcePod("b", "node-1"), checkpointSourcePod("c", "node-3"),
-			testNodeAgent("node-1", false, ptr.To("v1")), testNodeAgent("node-3", true, ptr.To("v1"))))
+			testNodeAgent("node-1", false, ptr.To(podGroupProtocolVersion)), testNodeAgent("node-3", true, ptr.To(podGroupProtocolVersion))))
 		reconcileGroup(t, r)
 		admitted := requirePodGroupCondition(t, getGroup(t, r).Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
 		assert.Equal(t, `waiting for the node agent on 2 node(s): node "node-1": agent Pod "agent-node-1" is not Ready; `+
@@ -1353,7 +1366,7 @@ func TestPodGroupSnapshotReconciler_PinsSourcesFromLiveAdmission(t *testing.T) {
 	}
 	replacement := checkpointSourcePod("a", "node-1")
 	replacement.UID = "replacement-source"
-	live := []client.Object{replacement, checkpointSourcePod("b", "node-1"), testNodeAgent("node-1", true, ptr.To("v1"))}
+	live := []client.Object{replacement, checkpointSourcePod("b", "node-1"), testNodeAgent("node-1", true, ptr.To(podGroupProtocolVersion))}
 	r, _ := checkpointReconciler(checkpointClients(newCheckpointFixture(group, withReadyCheckpointSources).objects(),
 		slices.Concat([]client.Object{group}, live),
 	))
@@ -1416,7 +1429,7 @@ func TestPodGroupSnapshotReconciler_RecordsContentBeforeCreatingMembers(t *testi
 	sourceA := checkpointSourcePod("a", "node-a")
 	sourceB := checkpointSourcePod("b", "node-b")
 	store := checkpointStore(group, sourceA, sourceB,
-		testNodeAgent("node-a", true, ptr.To("v1")), testNodeAgent("node-b", true, ptr.To("v1")))
+		testNodeAgent("node-a", true, ptr.To(podGroupProtocolVersion)), testNodeAgent("node-b", true, ptr.To(podGroupProtocolVersion)))
 	var groupWrites []*snapshotv1alpha1.PodGroupSnapshot
 	var recordWhenBinding snapshotv1alpha1.PodGroupSnapshotContent
 	cache := interceptor.NewClient(store, interceptor.Funcs{
@@ -2511,7 +2524,7 @@ func TestCheckpointRequiresEveryAgentOnTheNode(t *testing.T) {
 
 	t.Log("Publish support for the second agent and admit the group")
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(lagging), lagging))
-	lagging.Annotations = map[string]string{snapshotv1alpha1.PodGroupProtocolsAnnotation: "v1"}
+	lagging.Annotations = map[string]string{snapshotv1alpha1.PodGroupProtocolsAnnotation: podGroupProtocolVersion}
 	require.NoError(t, r.Update(t.Context(), lagging))
 	reconcileGroup(t, r)
 	reconcileGroup(t, r)
@@ -2990,7 +3003,7 @@ func TestPodGroupSnapshotReconciler_RefusesOverlappingSources(t *testing.T) {
 	winner.Name, winner.UID = "winner", "winner-uid"
 	f := newCheckpointFixture(winner, withReadyCheckpointSources)
 	f.sources[1].Spec.NodeName = "node-2"
-	r, _ := checkpointReconciler(sharedCheckpointClients(append(f.objects(), loser, testNodeAgent("node-2", true, ptr.To("v1")))...))
+	r, _ := checkpointReconciler(sharedCheckpointClients(append(f.objects(), loser, testNodeAgent("node-2", true, ptr.To(podGroupProtocolVersion)))...))
 
 	t.Log("Bind the first group and then reconcile both contenders")
 	for _, group := range []*snapshotv1alpha1.PodGroupSnapshot{winner, loser, winner} {

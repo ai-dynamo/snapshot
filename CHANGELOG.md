@@ -177,6 +177,10 @@ adds them here.
   and shared admission bytes. The default remains 10 GB; restart PageBroker
   after changing it.
 
+- [Deploy Model Revisions With Argo CD](docs/operate/argocd.md): checkpoint each
+  revision once and restore replicas from its snapshot using the existing
+  recipe manifests.
+
 - `SnapshotJob.spec.nonTargetArtifacts` lets callers declare shared-PVC writers
   and opt into cleanup after failure; omission or `Retain` preserves output.
   CRD change: deploy the matching CRD and operator together.
@@ -228,9 +232,21 @@ adds them here.
   `snapshotctl restore --apply-seccomp-profile=false` leave the manifest's
   seccomp settings unchanged. The default, `true`, is unchanged (#1002). See
   [`snapshotctl` CLI](docs/reference/cli.md#checkpoint).
+- Restore retry: `config.restore.defaultRetryLimit` (default `0`), or the
+  restore Pod's `nvidia.com/restore-retry-limit`, gives each destination
+  container more restore attempts after the first fails. All attempts share
+  `config.restore.timeoutSeconds`. Each failed attempt gets a
+  `RestoreAttemptFailed` event, and `nvidia.com/restore-retry-status` holds the
+  last failure. Only a failure that left the container untouched is retried,
+  in the same container. See
+  [Restore Retry](docs/design/restore-retry/README.md).
 
 ### Changed
 
+- A node agent that stops during a restore attempt, as in a DaemonSet roll, no
+  longer fails the restore. The next agent on the node runs the attempt again.
+  With a retry limit above 0, the attempt keeps its deadline. See
+  [Restore Retry](docs/design/restore-retry/README.md#agent-restarts).
 - `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` now limits
   the S3 restore batches of PageBroker as a whole, not of each restore. Restores
   that run at the same time share the slots, so raise the value if they slow
@@ -314,9 +330,25 @@ adds them here.
   namespace rather than the restore container's (#593), so lookups by PID,
   such as UCX shared-memory endpoints (#802), work after a restore. Only
   checkpoints taken after the upgrade get it; take older ones again.
+- The workload writes `ready-for-snapshot` in `/tmp/snapshot-status`, in the
+  source container's own filesystem, next to the restore sentinels. A source
+  container that starts again finds no `ready-for-snapshot` from its earlier
+  run. Until v0.7.0, the readiness probe that a `SnapshotJob` adds accepts the
+  file at either path. See
+  [Workload Contract](docs/reference/workload-contract.md#coordinating-with-the-agent).
 
 ### Fixed
 
+- Checkpoint errors now identify whether the agent failed to read security
+  labels or update the manifest after a successful CRIU dump. See
+  [Checkpoint troubleshooting](docs/troubleshooting/checkpoints.md#reading-security-labels-from-the-dump).
+- A restore failure caused by a busy `/dev/shm` is now actionable: the error
+  lists possible holders found through file descriptors, working or root
+  directories, and memory mappings. On nodes without the restore proxy, it also
+  points to the requirement for an inert destination command. Restore still
+  fails rather than leaving a cold-started workload running beside the
+  restored one. See
+  [Restore troubleshooting](docs/troubleshooting/restores.md#restoring-with-criu).
 - A node agent that restarts during a checkpoint no longer takes it again,
   which could publish a damaged snapshot. It fails the checkpoint with
   `CheckpointInterrupted` and stops only the source container, which the new
@@ -375,6 +407,11 @@ adds them here.
   containers no longer run their own command, so nothing needs to stay inert.
   Snapshot never injected it. The `DYN_SNAPSHOT_RESTORE_STANDBY` alias is still
   removed in the next release.
+- `ready-for-snapshot` in the `snapshot-control` volume
+  (`podcontract.LegacyReadyForSnapshotPath`): write
+  `/tmp/snapshot-status/ready-for-snapshot` (`podcontract.ReadyForSnapshotPath`)
+  instead. The readiness probe that a `SnapshotJob` adds stops accepting the
+  old path in v0.7.0.
 
 ## [0.1.0] - 2026-09-06
 
