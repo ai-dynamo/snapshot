@@ -1494,6 +1494,37 @@ PROXY_REGISTERED_LOG = "Registered with the container runtime"
 PROXY_FALLBACK_LOG = "Restoring without the restore proxy"
 
 
+def restart_agent(config: k8s.E2EConfig, node: str, timeout: int = 300) -> None:
+    """Delete the agent pod on node, and wait until its replacement has started.
+
+    The wait ends when the new agent logs whether its restore proxy registered,
+    so a container created next gets the proxy where the node supports it.
+    """
+    old = [
+        pod.metadata.uid
+        for pod in k8s.list_snapshot_pods(config.namespace, config.release, "snapshot-agent")
+        if pod.spec.node_name == node
+    ]
+    k8s.delete_pod(config.namespace, checkpoint_agent_pod(config, node))
+
+    def started() -> bool | None:
+        agents = [
+            pod
+            for pod in k8s.list_snapshot_pods(config.namespace, config.release, "snapshot-agent")
+            if pod.spec.node_name == node
+        ]
+        if len(agents) != 1 or agents[0].metadata.uid in old:
+            return None
+        agent = agents[0]
+        statuses = agent.status.container_statuses or []
+        if agent.status.phase != "Running" or not statuses or not all(s.ready for s in statuses):
+            return None
+        log = k8s.pod_logs(config.namespace, agent.metadata.name, tail_lines=None, container=AGENT_CONTAINER)
+        return True if PROXY_REGISTERED_LOG in log or PROXY_FALLBACK_LOG in log else None
+
+    wait_for(f"the snapshot agent on node {node} to start again", started, timeout)
+
+
 def restore_proxy_on(config: k8s.E2EConfig, node: str) -> bool:
     """Whether restores on node run through the restore proxy.
 
