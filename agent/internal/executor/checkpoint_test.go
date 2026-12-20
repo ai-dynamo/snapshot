@@ -1285,10 +1285,11 @@ cat "${0%/*}/reply" >&"$2"
 
 	for _, test := range []struct {
 		name, message string
+		wantStep      Step
 	}{
-		{name: "labels", message: "security labels"},
-		{name: "manifest", message: "failed to write checkpoint manifest"},
-		{name: "overlay", message: "read the files the dump references"},
+		{name: "labels", message: "core-1.img", wantStep: StepReadSecurityLabels},
+		{name: "manifest", message: "failed to write checkpoint manifest", wantStep: StepUpdateManifest},
+		{name: "overlay", message: "read the files the dump references", wantStep: StepCaptureOverlay},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -1308,8 +1309,11 @@ cat "${0%/*}/reply" >&"$2"
 			err := dumpCheckpoint(t.Context(), &criurpc.CriuOpts{}, &types.CRIUSettings{BinaryPath: binary},
 				manifest, state, dir, timings, logr.Discard())
 			require.ErrorContains(t, err, test.message)
+			assert.Equal(t, test.wantStep, StepOf(err))
+			if test.name == "manifest" {
+				assert.ErrorIs(t, err, unix.EISDIR)
+			}
 			assert.True(t, timings.SourceEnded)
-
 		})
 	}
 }

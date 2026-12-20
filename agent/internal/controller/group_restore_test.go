@@ -344,11 +344,15 @@ func TestGroupRestoreStopsAtACommitWriteWhenThePodIPChanges(t *testing.T) {
 // See SNEP-324, Failure handling and recovery.
 func TestGroupRestoreOfTwoMembersThroughTheirSession(t *testing.T) {
 	rg := newRestoreGroup(t)
+	rg.pods[1].Spec.HostNetwork = true
 	t.Log("Drive both members through the SNEP restore session")
 	h := newRestoreHarness(t, rg, withAttemptSession(restoreGroupUID))
 	h.runtime.resolveContainerPIDs = map[string]int{"target-0-engine": 7, "target-1-engine": 8}
 	executorFake := &memberRestore{pods: h.pods}
-	h.setup().restore = executorFake.fn
+	h.setup().restore = func(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, req executor.RestoreRequest, m executor.RestoreMounter) (executor.RestoreResult, error) {
+		assert.Equal(t, req.PodName == rg.pods[1].Name, req.HostNetwork, "host networking follows the destination Pod")
+		return executorFake.fn(ctx, rt, log, req, m)
+	}
 
 	h.step()
 	assert.Equal(t, []bool{false, false}, h.reconcileTargets(rg.pods))

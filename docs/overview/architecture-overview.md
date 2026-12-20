@@ -182,10 +182,13 @@ restore time into:
    The agent sets `nvidia.com/Restored=True`, and the proxy follows the restored
    process from there, forwarding signals and exiting with its code.
 
-On failure the agent writes `restore-failed`, kills the destination container,
-and reports the reason on the pod condition. When the restore ends, the agent
-records each destination's container. A destination container that starts
-again is restored again in the same pod; see
+With a retry limit above 0, the agent retries a failed attempt that left the
+container untouched, in the same container; see
+[Restore Retry](../design/restore-retry/README.md). When the restore fails, the
+agent writes `restore-failed`, kills the destination container, and reports
+the reason on the pod condition. When the restore ends, the agent records each
+destination's container. A destination container that starts again is
+restored again in the same pod; see
 [Restoring Again](../reference/restore-pod-contract.md#restoring-again).
 
 ```mermaid

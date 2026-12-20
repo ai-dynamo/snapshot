@@ -6,10 +6,10 @@ SPDX-License-Identifier: Apache-2.0
 # Troubleshoot Restores
 
 Use this page when a restore is slow, is refused, or fails. It starts with a
-restore that is slower than expected and a restore that is refused because a
-mount is missing. Then it lists each step a restore can fail at, with the
-likely causes and what to check. To find which step failed, see
-[Reading a Failure Message](reading-a-failure-message.md).
+restore that is slower than expected, a restore that is refused because a
+mount is missing, and restore attempts that fail and retry. Then it lists each
+step a restore can fail at, with the likely causes and what to check. To find
+which step failed, see [Reading a Failure Message](reading-a-failure-message.md).
 
 ## A Restore Is Slower Than Expected
 
@@ -32,6 +32,41 @@ kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.conditions[?(@.type=
 
 Add the volume to the restore Pod at the same `mountPath`. The volume's
 backing store can differ; only the path inside the container has to match.
+
+## Restore Attempts Fail with `RestoreAttemptFailed`
+
+With a retry limit above 0, each failed attempt gets a `RestoreAttemptFailed`
+warning event. It names the attempt, the destination container, the failure,
+and what follows:
+
+- `retrying in place in <backoff>`: the failure left the container untouched,
+  and the same container gets the next attempt.
+- `not retried: another attempt needs a new container`: the failure changed
+  the container, or the container stopped. The restore ends.
+- `no retries left` or another `not retried: <reason>`: the restore ends.
+
+To see each failed attempt and the last failure, read the events and the
+`nvidia.com/restore-retry-status` annotation:
+
+```bash
+kubectl get events -n <ns> --field-selector involvedObject.name=<restore-pod>,reason=RestoreAttemptFailed
+kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.metadata.annotations.nvidia\.com/restore-retry-status}'
+```
+
+A retry needs no action. When every attempt fails at one step, look up that
+step under [Restore Fails at a Step](#restore-fails-at-a-step). When
+`lastFailure.snapshotUnusable` is `true`, the snapshot is missing, corrupt, or
+unsupported. Restore from another `PodSnapshot`.
+
+## A Restore Ends with `RestoreRetriesExhausted`
+
+The restore used all of its attempts, or `config.restore.timeoutSeconds` ran
+out before the next one. The event says which. The `nvidia.com/Restored`
+condition then ends with `RestoreFailed` and the last attempt's failure.
+
+Look up the last failure's step under
+[Restore Fails at a Step](#restore-fails-at-a-step). Delete the Pod to restore
+again.
 
 ## A Restore Fails with `StoreUnavailable`
 
@@ -378,16 +413,45 @@ placeholder for nsrestore to read. Causes are the same as for the bundle mount.
 ### keeping the connections to the pod group's other members
 
 A member of a pod group keeps its TCP connections to the other members. Before
-CRIU runs, the agent drops the packets of those connections in the restore
-Pod's network namespace. CRIU then restores the member and waits, before any
-of its processes runs, until every member has restored its sockets
+CRIU runs, the agent drops the packets of those connections with a filter on
+the restore container's cgroup. CRIU restores the member and waits until
+every member has restored its sockets
 (`sockets-restored`). The agent then lifts the hold, turns `SO_KEEPALIVE` back
 on for the connections that had it, and lets CRIU continue.
 
+This wait uses the Snapshot coordinator session. It has the same members and
+deadline as GPU preparation, so a peer failure can abort CRIU while it waits
+at its post-restore hook.
+
+With `tcpEstablished` enabled, admission checks that the source and restore
+Pod IPs map one to one. Run the source and restore Pods on the Pod network
+with `hostNetwork` disabled.
+
+Admission also checks that the agent can attach a filter to the destination
+container's cgroup, unless the snapshot uses `manageCgroupsMode: ignore`.
+In that mode, the restore fails after staging if the member must keep a TCP
+connection, including one inside the same container. To keep these connections,
+take a new snapshot with `manageCgroupsMode: soft`.
+
+The agent protects an established IPv4 TCP connection when both socket ends
+belong to target containers. For a connection between Pods, each member
+publishes its image's endpoint tuples. Both members must report the same two
+addresses and ports in opposite directions. A sidecar can share a source
+Pod's IP. Its connection is excluded when the target container's image has
+no matching socket. For a pair inside one image, nsrestore reports both final
+tuples after reserving any replacement ports and before it starts CRIU.
+
+To keep a connection between members, connect to the other member's Pod IP.
+An ordinary Kubernetes Service uses a virtual IP that does not match the
+peer's socket address. A headless Service gives clients the Pod IPs directly.
+
 **Likely causes:**
 
-- Another member failed, or the attempt's deadline passed before every member restored its sockets
-- The agent could not write the hold's nftables table in the Pod's network namespace, for example on a node whose kernel lacks nf_tables
+- Another member failed (`MemberFailed`), or the attempt's deadline passed before every member restored its sockets (`DeadlineExceeded`)
+- Another member failed before it told the group of its connections (`read the connections of rank`), and its agent's log carries the step
+- The member's encoded TCP inventory exceeds the 1 MiB per-member limit (`over the limit`). The number of connections that fit depends on the encoded addresses and ports
+- The agent cannot inspect the inherited ingress or egress filter, or attaching the hold would override a filter with `BPF_F_ALLOW_OVERRIDE`. Keep the node's filter policy stable during the hold.
+- The agent could not attach the hold's filter to the restore container's cgroup. The node needs cgroup v2 and Linux 5.9 or newer, and the agent needs `CAP_BPF` and `CAP_NET_ADMIN`
 - nsrestore exited before CRIU restored the sockets, and then the agent log also names the step nsrestore failed at
 
 ```bash
@@ -415,8 +479,10 @@ ended from outside:
   `config.restore.timeoutSeconds`. The cause before the semicolon is
   what was running when time ran out, and it may carry one of the steps
   below. Raise the timeout, or find what stalled in the agent log.
-- `...; the restore was cancelled`: the restore was withdrawn or the agent
-  shut down before nsrestore finished.
+- `...; the restore was cancelled`: the restore was withdrawn before nsrestore
+  finished. An agent that shuts down leaves the attempt to the next agent,
+  which runs it again; see
+  [Agent Restarts](../design/restore-retry/README.md#agent-restarts).
 
 During an upgrade, a node whose agent pod has not rolled yet still reports
 every nsrestore failure under this step. `kubectl rollout status
