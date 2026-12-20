@@ -170,7 +170,7 @@ func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		})
 	}
 
-	store, pending, err := r.importStore(ctx, shared)
+	store, pending, err := r.storeOfImport(ctx, shared)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -206,10 +206,10 @@ func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		fmt.Sprintf("PodSnapshotContent %q is Ready", content.Name))
 }
 
-// importStore returns the SnapshotStore that an import names, or the default
+// storeOfImport returns the SnapshotStore that an import names, or the default
 // store. An import has no namespace, so allowedNamespaces of the store is not
 // read.
-func (r *SharedSnapshotReconciler) importStore(
+func (r *SharedSnapshotReconciler) storeOfImport(
 	ctx context.Context, shared *snapshotv1alpha1.SharedSnapshot,
 ) (*snapshotv1alpha1.SnapshotStore, *sharedSnapshotPending, error) {
 	name := shared.Spec.Source.Storage.SnapshotStoreName
