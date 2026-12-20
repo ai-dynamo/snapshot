@@ -37,14 +37,14 @@ const (
 	importHandle    = "artifacts/origin-uid/containers/main"
 )
 
-// fakePublications answers the publication check from a set of handles.
-type fakePublications struct {
+// fakeArtifacts answers the artifact check from a set of handles.
+type fakeArtifacts struct {
 	found map[string]bool
 	err   error
 	calls []string
 }
 
-func (p *fakePublications) PublicationExists(_ context.Context, store *snapshotv1alpha1.SnapshotStore, handle string) (bool, error) {
+func (p *fakeArtifacts) ArtifactExists(_ context.Context, store *snapshotv1alpha1.SnapshotStore, handle string) (bool, error) {
 	p.calls = append(p.calls, store.Name+" "+handle)
 	if p.err != nil {
 		return false, p.err
@@ -53,9 +53,9 @@ func (p *fakePublications) PublicationExists(_ context.Context, store *snapshotv
 }
 
 type sharedFixture struct {
-	r            *SharedSnapshotReconciler
-	c            client.Client
-	publications *fakePublications
+	r       *SharedSnapshotReconciler
+	c       client.Client
+	inStore *fakeArtifacts
 }
 
 func newSharedFixture(t *testing.T, objects ...client.Object) *sharedFixture {
@@ -75,12 +75,12 @@ func newSharedFixtureWithInterceptor(t *testing.T, funcs interceptor.Funcs, obje
 		WithIndex(&snapshotv1alpha1.SharedSnapshot{}, sharedSnapshotStoreField, sharedSnapshotStoreIndexValues("default")).
 		WithIndex(&snapshotv1alpha1.PodSnapshot{}, podSnapshotBoundContentField, podSnapshotBoundContentIndexValues).
 		WithInterceptorFuncs(funcs).Build()
-	publications := &fakePublications{found: map[string]bool{importHandle: true}}
+	inStore := &fakeArtifacts{found: map[string]bool{importHandle: true}}
 	return &sharedFixture{
 		r: &SharedSnapshotReconciler{
-			Client: c, APIReader: c, Publications: publications, DefaultStoreName: "default", BindingEnabled: true,
+			Client: c, APIReader: c, Artifacts: inStore, DefaultStoreName: "default", BindingEnabled: true,
 		},
-		c: c, publications: publications,
+		c: c, inStore: inStore,
 	}
 }
 
@@ -260,11 +260,11 @@ func TestSharedSnapshotImportCreatesContentAndBecomesReady(t *testing.T) {
 	ready := readyCondition(content.Status.Conditions)
 	assert.Equal(t, metav1.ConditionTrue, ready.Status)
 	assert.Equal(t, ReasonArtifactFound, ready.Reason)
-	assert.Equal(t, []string{importStoreName + " " + importHandle}, f.publications.calls)
+	assert.Equal(t, []string{importStoreName + " " + importHandle}, f.inStore.calls)
 
 	// A second pass changes nothing and does not ask the store again.
 	f.reconcile(t, "llama")
-	assert.Len(t, f.publications.calls, 1)
+	assert.Len(t, f.inStore.calls, 1)
 	assert.Equal(t, content.ResourceVersion, f.content(t, importedName()).ResourceVersion)
 }
 
@@ -333,14 +333,14 @@ func TestSharedSnapshotImportWaitsForItsStore(t *testing.T) {
 			assertSharedNotReady(t, f, "llama", tc.reason)
 			assert.Empty(t, f.shared(t, "llama").Status.ContentName)
 			assert.Empty(t, f.contents(t), "no content is created before the store can be used")
-			assert.Empty(t, f.publications.calls)
+			assert.Empty(t, f.inStore.calls)
 		})
 	}
 }
 
-func TestSharedSnapshotImportRetriesUntilThePublicationIsFound(t *testing.T) {
+func TestSharedSnapshotImportRetriesUntilTheArtifactIsFound(t *testing.T) {
 	f := newSharedFixture(t, importStore(importStoreName, importStoreID), importOf("llama"))
-	f.publications.found = nil
+	f.inStore.found = nil
 
 	first := f.reconcile(t, "llama")
 	second := f.reconcile(t, "llama")
@@ -350,13 +350,13 @@ func TestSharedSnapshotImportRetriesUntilThePublicationIsFound(t *testing.T) {
 	cond := assertSharedNotReady(t, f, "llama", ReasonArtifactNotFound)
 	assert.Contains(t, cond.Message, `holds no complete snapshot at the artifact handle of container "main"`)
 	content := f.content(t, importedName())
-	require.NotNil(t, content, "the content exists before its publication is found")
+	require.NotNil(t, content, "the content exists before its artifact is found")
 	contentReady := readyCondition(content.Status.Conditions)
 	assert.Equal(t, metav1.ConditionFalse, contentReady.Status)
 	assert.Equal(t, ReasonArtifactNotFound, contentReady.Reason, "the content names the same reason")
 	assert.Len(t, content.Status.SharedSnapshots, 1)
 
-	f.publications.found = map[string]bool{importHandle: true}
+	f.inStore.found = map[string]bool{importHandle: true}
 	third := f.reconcile(t, "llama")
 
 	assert.Zero(t, third)
@@ -375,7 +375,7 @@ func TestSharedSnapshotImportReportsAStoreThatCannotBeChecked(t *testing.T) {
 		reason string
 		retry  time.Duration
 	}{
-		"the handle does not name a publication": {
+		"the handle does not name an artifact": {
 			err:    fmt.Errorf("%w: want artifacts/<uid>/containers/<container>", maintenance.ErrInvalidHandle),
 			reason: ReasonArtifactHandleInvalid,
 		},
@@ -386,7 +386,7 @@ func TestSharedSnapshotImportReportsAStoreThatCannotBeChecked(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			f := newSharedFixture(t, importStore(importStoreName, importStoreID), importOf("llama"))
-			f.publications.err = tc.err
+			f.inStore.err = tc.err
 
 			result := f.reconcile(t, "llama")
 
@@ -414,7 +414,7 @@ func TestSharedSnapshotImportsOfOneArtifactShareOneContent(t *testing.T) {
 	assert.Equal(t, []snapshotv1alpha1.BoundSharedSnapshot{
 		{Name: "first", UID: "first-uid"}, {Name: "second", UID: "second-uid"},
 	}, f.content(t, importedName()).Status.SharedSnapshots)
-	assert.Len(t, f.publications.calls, 1, "content that is Ready is not checked again")
+	assert.Len(t, f.inStore.calls, 1, "content that is Ready is not checked again")
 }
 
 func TestSharedSnapshotImportRefusesContentWithOtherContainerSettings(t *testing.T) {
@@ -477,7 +477,7 @@ func TestSharedSnapshotImportUsesTheContentThatTookTheCheckpoint(t *testing.T) {
 	content := f.content(t, "podsnapshotcontent-owner-uid")
 	assert.Equal(t, []snapshotv1alpha1.BoundSharedSnapshot{{Name: "llama", UID: "llama-uid"}}, content.Status.SharedSnapshots)
 	assert.Empty(t, content.Status.Conditions, "the agent marks content that took a checkpoint, not the operator")
-	assert.Empty(t, f.publications.calls)
+	assert.Empty(t, f.inStore.calls)
 
 	// The agent marks the content Ready.
 	base := content.DeepCopy()
@@ -488,7 +488,7 @@ func TestSharedSnapshotImportUsesTheContentThatTookTheCheckpoint(t *testing.T) {
 	f.reconcile(t, "llama")
 
 	assertSharedReady(t, f, "llama")
-	assert.Empty(t, f.publications.calls)
+	assert.Empty(t, f.inStore.calls)
 }
 
 func TestSharedSnapshotImportReportsContentThatFailed(t *testing.T) {

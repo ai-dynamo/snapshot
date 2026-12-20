@@ -221,9 +221,9 @@ func main() {
 	}
 
 	// The maintenance queue reaches the stores, so it also checks the
-	// publication of an imported snapshot.
+	// artifact of an imported snapshot.
 	mustSetupSharedSnapshotController(mgr, &controller.SharedSnapshotReconciler{
-		Publications:     maintenanceQueue,
+		Artifacts:        maintenanceQueue,
 		DefaultStoreName: *defaultSnapshotStore,
 		BindingEnabled:   *bindNewContents,
 	})

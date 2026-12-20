@@ -33,10 +33,10 @@ import (
 	"github.com/ai-dynamo/snapshot/api/v1alpha1/crds"
 )
 
-// switchedPublications finds every publication, or none.
-type switchedPublications struct{ found atomic.Bool }
+// switchedArtifacts finds every artifact, or none.
+type switchedArtifacts struct{ found atomic.Bool }
 
-func (p *switchedPublications) PublicationExists(context.Context, *snapshotv1alpha1.SnapshotStore, string) (bool, error) {
+func (p *switchedArtifacts) ArtifactExists(context.Context, *snapshotv1alpha1.SnapshotStore, string) (bool, error) {
 	return p.found.Load(), nil
 }
 
@@ -75,9 +75,9 @@ func TestSharedSnapshotImportAgainstAnAPIServer(t *testing.T) {
 	require.NoError(t, (&PodSnapshotReconciler{
 		Client: mgr.GetClient(), NonCacheReadClient: mgr.GetAPIReader(), Recorder: record.NewFakeRecorder(100),
 	}).SetupWithManager(mgr))
-	publications := &switchedPublications{}
+	inStore := &switchedArtifacts{}
 	require.NoError(t, (&SharedSnapshotReconciler{
-		Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Publications: publications,
+		Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Artifacts: inStore,
 		DefaultStoreName: "default", BindingEnabled: true,
 	}).SetupWithManager(mgr))
 	managerCtx, stop := context.WithCancel(ctx)
@@ -179,7 +179,7 @@ func TestSharedSnapshotImportAgainstAnAPIServer(t *testing.T) {
 	assert.False(t, snapshotv1alpha1.IsPodSnapshotContentSucceeded(created))
 
 	// A change of the spec starts the next attempt ahead of the retry delay.
-	publications.found.Store(true)
+	inStore.found.Store(true)
 	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(first), first))
 	first.Spec.AllowedNamespaces = snapshotv1alpha1.AllowedNamespaces{
 		From: snapshotv1alpha1.NamespacesFromList, Names: []string{"team-a"},

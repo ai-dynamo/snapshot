@@ -59,8 +59,8 @@ const (
 	// ReasonArtifactNotFound means that the store holds no complete snapshot
 	// at an artifact handle.
 	ReasonArtifactNotFound = "ArtifactNotFound"
-	// ReasonArtifactHandleInvalid means that an artifact handle does not have
-	// the form of a publication.
+	// ReasonArtifactHandleInvalid means that an artifact handle does not name
+	// the artifact of a container.
 	ReasonArtifactHandleInvalid = "ArtifactHandleInvalid"
 	// ReasonArtifactFound is on imported content that the operator marked
 	// Ready: the store holds the snapshot at each artifact handle.
@@ -77,10 +77,10 @@ const (
 	sharedSnapshotStoreField = "spec.source.storage.snapshotStoreName"
 )
 
-// publicationChecker reports whether a store holds a complete publication at
-// an artifact handle. The maintenance queue is the implementation.
-type publicationChecker interface {
-	PublicationExists(ctx context.Context, store *snapshotv1alpha1.SnapshotStore, handle string) (bool, error)
+// artifactChecker reports whether a store holds a complete artifact at an
+// artifact handle. The maintenance queue is the implementation.
+type artifactChecker interface {
+	ArtifactExists(ctx context.Context, store *snapshotv1alpha1.SnapshotStore, handle string) (bool, error)
 }
 
 // SharedSnapshotReconciler resolves a SharedSnapshot to a PodSnapshotContent
@@ -89,7 +89,7 @@ type publicationChecker interface {
 // This release resolves source.storage, which imports a snapshot by its
 // artifact handles. The content is the one that already has the same store and
 // handles, or new content with no source pod. The operator marks new content
-// Ready when the store holds the publication of each handle.
+// Ready when the store holds the artifact at each handle.
 // +kubebuilder:rbac:groups=nvidia.com,resources=sharedsnapshots,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=nvidia.com,resources=sharedsnapshots/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=nvidia.com,resources=sharedsnapshots/finalizers,verbs=update
@@ -100,8 +100,8 @@ type SharedSnapshotReconciler struct {
 	client.Client
 	// APIReader reads without a cache.
 	APIReader client.Reader
-	// Publications checks the publication of an artifact handle in a store.
-	Publications publicationChecker
+	// Artifacts checks whether a store holds the artifact at a handle.
+	Artifacts artifactChecker
 
 	// DefaultStoreName is the store of an import that names none.
 	DefaultStoreName string
@@ -123,8 +123,8 @@ type sharedSnapshotPending struct {
 }
 
 func (r *SharedSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if r.APIReader == nil || r.Publications == nil {
-		return errors.New("shared snapshot reconciler requires a non-cache reader and a publication checker")
+	if r.APIReader == nil || r.Artifacts == nil {
+		return errors.New("shared snapshot reconciler requires a non-cache reader and an artifact checker")
 	}
 	indexer := mgr.GetFieldIndexer()
 	if err := indexer.IndexField(context.Background(), &snapshotv1alpha1.PodSnapshotContent{},
@@ -416,9 +416,9 @@ func contentUsability(
 
 // contentReadiness says why the content is not Ready, or nil when it is.
 // Imported content has no agent to mark it: the operator marks it Ready when
-// the store holds the publication of each artifact handle. Ready then means
-// that the publication was found. It does not mean that a restore on a given
-// node works.
+// the store holds the artifact at each artifact handle. Ready then means that
+// the artifacts were found. It does not mean that a restore on a given node
+// works.
 func (r *SharedSnapshotReconciler) contentReadiness(
 	ctx context.Context, shared *snapshotv1alpha1.SharedSnapshot, store *snapshotv1alpha1.SnapshotStore,
 	content *snapshotv1alpha1.PodSnapshotContent,
@@ -433,7 +433,7 @@ func (r *SharedSnapshotReconciler) contentReadiness(
 		}
 		return &sharedSnapshotPending{reason: ReasonContentNotReady, message: message}, nil
 	}
-	pending := r.publicationsPending(ctx, shared, store, content)
+	pending := r.artifactsPending(ctx, shared, store, content)
 	// The content names the same reason as the SharedSnapshot.
 	condition := metav1.Condition{
 		Type:               snapshotv1alpha1.PodSnapshotConditionReady,
@@ -454,15 +454,15 @@ func (r *SharedSnapshotReconciler) contentReadiness(
 	return pending, nil
 }
 
-// publicationsPending says why the publication of an artifact handle was not
+// artifactsPending says why the artifact at an artifact handle was not
 // found in the store, or nil when the store holds each one.
-func (r *SharedSnapshotReconciler) publicationsPending(
+func (r *SharedSnapshotReconciler) artifactsPending(
 	ctx context.Context, shared *snapshotv1alpha1.SharedSnapshot, store *snapshotv1alpha1.SnapshotStore,
 	content *snapshotv1alpha1.PodSnapshotContent,
 ) *sharedSnapshotPending {
 	// The content records the same handles as the SharedSnapshot.
 	for _, artifact := range shared.Spec.Source.Storage.Artifacts {
-		found, err := r.Publications.PublicationExists(ctx, store, artifact.ArtifactHandle)
+		found, err := r.Artifacts.ArtifactExists(ctx, store, artifact.ArtifactHandle)
 		switch {
 		case errors.Is(err, maintenance.ErrInvalidHandle):
 			return &sharedSnapshotPending{
