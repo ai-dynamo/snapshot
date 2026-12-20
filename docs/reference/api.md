@@ -193,10 +193,20 @@ must do for each hook is in the
 | `lifecycle.postRestore.periodSeconds`          | int32         | `1`     | Seconds between attempts.                                                                    |
 | `lifecycle.postRestore.timeoutSeconds`         | int32         | `1`     | Seconds each attempt may take.                                                               |
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:280189ef233eeb1b4e1e9eaaf579d4e77160ddba7227464aed199ef9000874b3 -->
+
 A probe sets exactly one of `file` or `httpGet`, and `postRestore` exactly one
 of `file` or `httpPost`. A file path is absolute and clean (no empty, `.` or
 `..` parts) and at most 4096 characters, and the two hooks' file paths must
 differ.
+
+A `postRestore` file cannot use names that Snapshot reserves in
+`/tmp/snapshot-status` or on the `snapshot-control` volume. See
+[the file path check](../../agent/internal/lifecyclehooks/path.go).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Without a `checkpointReadinessProbe`, the node agent checkpoints once the
 container is Ready, as before. With one, the probe decides instead, and a
@@ -463,11 +473,14 @@ workload and the node agent share.
 | Mount path  | `/snapshot-control`    | Where the workload sees the control directory.                                                      |
 | Environment | `SNAPSHOT_CONTROL_DIR` | Exposes the mount path to the workload (legacy name: `DYN_SNAPSHOT_CONTROL_DIR`).                   |
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:62fd22138a6e9f37e7c1f4848a4ff4e72a4cb698e0d83da8296a452daeee2859 -->
+
 Sentinel files inside the volume:
 
 | File                  | Written by | Meaning                                                                        |
 |-----------------------|------------|--------------------------------------------------------------------------------|
-| `restore-complete`    | Node agent | The restore finished and the workload may resume.                              |
 | `refresh-environment` | Node agent | [Refreshing the Environment](workload-contract.md#refreshing-the-environment). |
 | `cuda-checkpoint-job` | Node agent | The persisted CUDA checkpoint job file.                                        |
 
@@ -478,6 +491,16 @@ that starts again finds none:
 | File                               | Written by | Meaning                                                                                                                                                                                                           |
 |------------------------------------|------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `/tmp/snapshot-status/ready-for-snapshot` | Workload   | The model is loaded and it is safe to checkpoint. The source readiness probe gates on this. Until v0.7.0, the probe that a `SnapshotJob` adds also accepts the deprecated `/snapshot-control/ready-for-snapshot`. |
+
+Snapshot writes restore results in the destination container's filesystem.
+See the [status file definitions](../../api/podcontract/protocol.go).
+
+| File                                   | Written by | Meaning |
+|----------------------------------------|------------|---------|
+| `/tmp/snapshot-status/restore-complete` | Node agent | The state is restored. The startup gate and restore proxy read this file. |
+| `/tmp/snapshot-status/restore-failed`   | Node agent | The restore failed or the destination cannot be restored again. |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 A checkpoint always terminates the source process, so there is no
 `snapshot-complete` sentinel. Checkpointing also requires a seccomp profile that

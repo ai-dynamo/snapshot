@@ -26,18 +26,23 @@ A snapshot-ready workload has two parts:
 
 ## Coordinating with the Agent
 
-The workload and the Snapshot node agent coordinate through a shared directory: a
-per-pod `emptyDir` the agent mounts into the container. The workload finds it
-through an environment variable and signals across it with sentinel files.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:54d8781566c09905b9d97d6e19a72a227cd5660d540d5640bdb3bedfc074fe64 -->
+
+The workload and the Snapshot node agent coordinate through these files and
+environment variables:
 
 | Name | Direction | Meaning |
 |------|-----------|---------|
 | `SNAPSHOT_CONTROL_DIR` | agent → workload | Path to the shared directory (mounted at `/snapshot-control`). The workload reads it here rather than hard-coding the path. |
 | `ready-for-snapshot` | workload writes | The workload is quiesced and safe to checkpoint. Without a `checkpointReadinessProbe`, the source pod's readiness probe gates on this file. The workload writes it in the container's own filesystem, at `/tmp/snapshot-status/ready-for-snapshot`, not in the shared directory, and creates the directory when it is missing. Until v0.7.0, the readiness probe that a `SnapshotJob` adds also accepts the deprecated `/snapshot-control/ready-for-snapshot`. |
-| `restore-complete` | agent writes, workload waits | The workload's state is restored; it may resume. |
+| `/tmp/snapshot-status/restore-complete` | agent writes, workload waits | The workload's state is restored. Use [Lifecycle Hooks](#lifecycle-hooks) for new integrations. |
 | `refresh-environment` | agent writes, workload reads | The destination container's environment, for the workload to refresh values that must follow the restore Pod. It exists before `restore-complete`; see [Refreshing the Environment](#refreshing-the-environment). |
 | `SNAPSHOT_RESTORE_STANDBY` | deprecated | Restore containers no longer run their own command, so nothing has to stay inert. Snapshot never set it. |
 | `<framework>-restore-ready` | workload writes | A workload-chosen sentinel meaning "restored and serving." The restore pod's readiness probe gates on it. The workload writes it in the container's own filesystem, such as `/tmp/vllm-restore-ready`, not in the shared directory: a file on a volume stays when the container starts again, so the probe would pass before the restored workload serves. |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 `/tmp/snapshot-status` is for Snapshot's files only. The checkpoint leaves out
 everything in it, so a file that the workload keeps there is missing after a
@@ -94,6 +99,10 @@ workload useful and operable.
 
 ### Restore (Restored Workload)
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:16b16752e5502c74aef20d6d997cc2af766e4f3117d96791920089e86e4851b8 -->
+
 8. **MUST NOT** rely on its entrypoint running in the restore container.
    Snapshot replaces the restore container's command with its restore proxy,
    which waits for the restore and then follows the restored process. The
@@ -101,7 +110,8 @@ workload useful and operable.
    at startup happens again. On nodes without the restore proxy, the restore
    Pod's own inert command runs instead; see
    [Nodes Without the Restore Proxy](restore-pod-contract.md#nodes-without-the-restore-proxy).
-9. **MUST** wait for `restore-complete` before touching the engine.
+9. **MUST** wait for the [`postRestore` action](#lifecycle-hooks) or
+   `/tmp/snapshot-status/restore-complete` before touching the engine.
 10. **MUST** bring the engine back to a serving-ready state in this order: let
     `cuda-checkpoint` restore GPU memory (CUDA contexts, streams, and device
     allocations) before resuming generation, then validate the engine responds
@@ -110,6 +120,8 @@ workload useful and operable.
 11. **SHOULD** write the `<framework>-restore-ready` sentinel in the container's
     own filesystem, and only after the API socket is actually listening, so
     readiness reflects true serving capacity.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Refreshing the Environment
 
@@ -192,26 +204,32 @@ own signals in the `PodSnapshot`'s
   a POST with an empty body, that tells the workload it may resume. It replaces
   step 9's wait on `restore-complete`.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:efca8925631fda0761b4e8a1cfab8e27b22be8c77df079de956f36bb00c3ca3f -->
+
 A workload that uses them:
 
 - **MUST** have a shell in the image for a file hook: `/bin/sh`,
   `/usr/bin/sh`, `/bin/busybox`, or `/busybox/sh`. Snapshot reads and
   creates the file by running a shell command in the container, as the
   container's user, so the file can be anywhere that user can reach, volumes
-  included.
+  included. For a `postRestore` file, see the reserved paths under
+  [Container Settings](api.md#container-settings).
 - **MUST NOT** have the `postRestore` file in place before the restore, not even
   in the checkpointed filesystem: Snapshot takes an existing file as the
-  notification, so the application is never notified. A path on an
-  `emptyDir` that only the restore Pod mounts avoids this. A file on a volume
-  that outlives the Pod, such as a `PersistentVolumeClaim`, stays there for the
-  next restore unless the workload removes it. In a restore Pod with several
-  destination containers, give each its own path, for example with `subPath`.
+  notification. Use a path in the container's root filesystem. If you use a
+  volume, remove the file after reading it. An `emptyDir` can retain the file
+  across container restarts and block the next restore. Give each destination
+  container its own path, for example with `subPath`.
 - **MUST** answer HTTP on all of the container's addresses, not only the source
   Pod's IP: requests go to the Pod IP, which changes on restore. A NetworkPolicy
   must let the node agent reach the port.
 - **MUST** answer the `postRestore` POST with a 2xx and handle it more than
   once. Snapshot retries until it gets one, and repeats it after an agent
   restart. Snapshot does not follow redirects, so answer at the configured path.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Pod Requirements
 
@@ -362,18 +380,22 @@ The documented engines are examples, not the boundary: any inference server that
 satisfies this contract is snapshot-ready, and the node agent checkpoints and
 restores it with no Snapshot-side change. To bring one:
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b2da46f943aa507362821f23161b995295a77764efde11262433becc13cde10c -->
+
 1. **Map each requirement to the engine's API.** Fill in its own column of the
    [table](#matching-configuration-per-engine-calls): warm up, stop in-flight
    work, park and restore GPU memory, resume. Any mechanism qualifies as long as
    it meets the requirement; an engine with no explicit memory-park call can
    rely on a synchronous request returning idle, as TensorRT-LLM does.
-2. **Implement the checkpoint and restore steps over the shared directory.** Read
-   `SNAPSHOT_CONTROL_DIR`, write `/tmp/snapshot-status/ready-for-snapshot` once
-   quiesced, wait on `restore-complete`, and write a
-   `<framework>-restore-ready` sentinel once the API is serving.
+2. **Implement the [checkpoint](#checkpoint-source-workload) and
+   [restore](#restore-restored-workload) steps.**
 3. **Meet the requirements in [Runtime Compatibility](#runtime-compatibility)
    and [Pod Requirements](#pod-requirements)**, then package it by either
    method above.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Nothing about the engine's identity is special to Snapshot; satisfying the
 contract is the whole requirement.

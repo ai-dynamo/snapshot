@@ -58,6 +58,10 @@ performs no API read to discover the checkpointed source.
 Non-Go producers can implement the declarative form directly. This fan-out
 example restores the checkpointed `main` process into two destination containers:
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0732eec4e315d577608015c61a6c654abd92f1bc8e522f2c5815ef47b5fa88c5 -->
+
 ```yaml
 apiVersion: v1
 kind: Pod
@@ -89,7 +93,7 @@ spec:
           subPath: engine-0
       startupProbe:
         exec:
-          command: ["cat", "/snapshot-control/restore-complete"]
+          command: ["cat", "/tmp/snapshot-status/restore-complete"]
         timeoutSeconds: 1
         periodSeconds: 1
         failureThreshold: 1800
@@ -110,12 +114,14 @@ spec:
           subPath: engine-1
       startupProbe:
         exec:
-          command: ["cat", "/snapshot-control/restore-complete"]
+          command: ["cat", "/tmp/snapshot-status/restore-complete"]
         timeoutSeconds: 1
         periodSeconds: 1
         failureThreshold: 1800
         successThreshold: 1
 ```
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 The container mapping is optional for a single same-name restore. Every
 destination mounts the one shared `snapshot-control` `emptyDir` at
@@ -136,8 +142,12 @@ support it, as described in
 The restore proxy binary in the volume, about 10 MB per destination container,
 counts against the agent's memory limit.
 
-The `restore-complete` startup probe shown above is optional workload lifecycle
-policy, except on a group target (see
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a109ac48e895cd18c24d67daff34e6189b3bd5439093263828c8e0f10ff9cb8e -->
+
+The startup probe reads `/tmp/snapshot-status/restore-complete` in the
+destination container. The probe is optional, except on a group target (see
 [Group Restore Targets](#group-restore-targets)), which always carries it. Set
 `Options.EnableStartupGate` when Kubernetes must withhold readiness and
 liveness until restore completes. Kubernetes supports only one
@@ -145,9 +155,12 @@ startup probe, so the builder then replaces any existing startup probe with the
 canonical restore-completion gate while preserving workload liveness and
 readiness probes. Its failure threshold allows 1,800 consecutive one-second
 failures; if restoration exceeds that budget, kubelet kills the container, and
-the restore is lost (see restart policy below). A group target's budget is
+the restore attempt ends. A group target's budget is
 longer: see [Group Restore Targets](#group-restore-targets). The node agent
-always writes the sentinel but does not require or inspect the optional probe.
+writes the completion file even when the optional probe is absent. See the
+[restore Pod builder](../../api/podcontract/restore_pod.go).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 `Options.SeccompProfile` controls the localhost profile on restore destination
 containers only. The standard Snapshot Helm installation deploys
@@ -203,21 +216,41 @@ neither option, still needs liveness probes with an `initialDelaySeconds` or
 `failureThreshold` that covers the longest restore you expect. Only
 `Options.EnableStartupGate` holds back both.
 
-Restore Pods are expected to use `restartPolicy: Never`. A Pod gets one restore:
-a container that starts again in the same Pod finds that restore already used,
-and its proxy exits with code 112. With `restartPolicy: Always` or `OnFailure`,
-as in a Deployment, the container then ends in `CrashLoopBackOff` once the
-restored workload exits. Delete the Pod to restore again.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6d04354db32cbec958a66dab5ae0efca44144927901d016510928af81dcf8947 -->
+
+### Container Restarts
+
+When kubelet starts a new destination container in a standalone restore Pod,
+Snapshot can restore it again from the same snapshot. Snapshot skips the new
+container if it already has a restore result or the configured `postRestore`
+file. Keep `/tmp/snapshot-status` in the container's root filesystem so the
+result does not persist across restarts. Use real directories for `/tmp`
+and `/tmp/snapshot-status`; the agent rejects symbolic links on this path.
+See the [marker writer](../../agent/internal/runtime/restore_sentinel.go) and the
+[restart checks](../../agent/internal/controller/restore_again.go).
+
+A group restore still runs once per claimed Pod. See
+[Group Restore Targets](#group-restore-targets).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Cold start
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:52b412673118d12da3be37dd8bcd157a64e45285744fc42ac8e242991fe7b9e7 -->
+
 The agent can ask the proxy to give up on the restore and run the container's
 own command in its place, by writing an empty `cold-start` file in the
-container's control directory (`/snapshot-control`). The proxy checks for it
-before `restore-complete` and `restore-failed`, so it wins over both. It removes
+destination container's `/tmp/snapshot-status` directory. The proxy checks
+for it before `restore-complete` and `restore-failed`, so it wins over both. It removes
 the file, so a restarted container does not find it, then replaces itself with
 the command that follows the `--`, looked up in the container's `PATH`. That
 command is PID 1, with the environment and user the Pod spec gives.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 A cold start runs exactly the command in the Pod spec, so on a node with the
 proxy it must be the real workload command. An inert placeholder such as
@@ -228,8 +261,13 @@ nothing.
 
 The proxy reserves these exit codes:
 
-- 112 (`RestoreNotRepeatableExitCode`): the Pod's one restore is used up. The
-  restore failed, or an earlier container in the Pod already used it.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:2259c6b4bc0e9b3010b43c9d2acfb5144258cf29a56d50274786b7d7141e4dd1 -->
+
+- 112 (`RestoreNotRepeatableExitCode`): the proxy found an existing restore
+  result at startup, received `restore-failed` while waiting, or found a
+  completion record for a different container.
 - 113 (`RestoreProxyErrorExitCode`): the proxy could not follow the restored
   process. On a cold start: there was no command after the `--`, or the proxy
   could not remove the `cold-start` file.
@@ -237,6 +275,8 @@ The proxy reserves these exit codes:
   but could not be run.
 - 127 (`ColdStartCommandNotFoundExitCode`): on a cold start, the command was not
   found.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Every other exit code is the restored workload's own, or, after a cold start,
 the command's own, or 128 plus the number of the signal that ended it.
@@ -263,6 +303,10 @@ and the agent restores the workload beside it. On such nodes:
   (see [Cold start](#cold-start)).
 - Add a liveness probe that checks the workload itself, such as its API.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:18210091e6c93aba326879b6b84847c34c52b75eebb8890ed519f71ebac98e20 -->
+
 Without the proxy:
 
 - The container does not end when the restored workload exits, and the
@@ -270,10 +314,13 @@ Without the proxy:
   workload; the liveness probe is what notices.
 - Signals reach the inert command, not the workload. When the Pod is deleted,
   the workload gets no `SIGTERM`; it is killed at the end of the grace period.
-- After a failed restore, the agent kills the container. If it starts again, it
-  runs the inert command and is not restored. Delete the Pod to restore again.
+- After a failed restore, the agent kills the container. See
+  [Container Restarts](#container-restarts) for when Snapshot restores a new
+  container in the same Pod.
 - The proxy's exit codes, 112, 113, 126 and 127, do not apply, and there is no
   cold start.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Group Restore Targets
 
@@ -346,15 +393,24 @@ declaration to choose the destination and makes the proxy its PID 1. This
 can happen before the operator claims the Pod. If the callback cannot resolve
 the destination, kubelet retries container creation.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a9a5d9a5a019ca2934a121bda2098117478075c80c44e4c29046fa9c9e04fd20 -->
+
 The agent reports `Restored=False` with `GroupPending` while the Pod waits
 for its claim, formation, or pins. It restores a formed member only into
 the pinned Pod and destination container, on the pinned node and primary IP.
 Before it changes the workload, the agent sets `nvidia.com/RestoreStarted`.
-On release it writes the attempt UID and destination container ID in
-`restore-complete` under `attempt` and `containerID`. A proxy waiting for that
-file checks the container ID before following the restored process. If the ID
-differs, the proxy exits with code 112. Old files without a container ID retain
-their existing behavior.
+On release the agent writes `restore-complete` in the destination container's
+`/tmp/snapshot-status`. The file records the attempt UID and container ID in
+`attempt` and `containerID`. The proxy checks the ID before following the
+restored process. The agent keeps a copy on the control volume as proof of
+release. If a destination container starts after the attempt ends and has no
+result, the agent writes `restore-failed` in it. Its proxy exits with code 112.
+See the [release code](../../agent/internal/controller/group_restore_destination.go)
+and [cleanup code](../../agent/internal/controller/group_restore_cleanup.go).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 If the agent reports a group-level failure, it writes
 `nvidia.com/GroupRestoreFailed=True` and `nvidia.com/Restored=False` in the same
