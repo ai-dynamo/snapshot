@@ -2236,7 +2236,7 @@ def restore_event_count(namespace: str, pod_name: str, reason: str) -> int:
 # was refused. The condition keeps its reason and says what happened.
 RESTORE_FAILURE_POLICY_ANNOTATION = "nvidia.com/restore-failure-policy"
 FALLBACK_SENTENCE = "Falling back to the container command"
-RESTORE_FAILED_FILE = f"{snap.CONTROL_DIR}/restore-failed"
+RESTORE_FAILED_FILE = f"{snap.SENTINEL_DIR}/restore-failed"
 # What RESTORE_COMMAND runs once the restore proxy has replaced itself with it.
 COLD_STARTED_COMMAND = "sleep infinity"
 
@@ -2652,7 +2652,7 @@ AGENT_COMPONENT = "snapshot-agent"
 PAUSE_AGENT_KEY = "snapshot-e2e.nvidia.com/pause-agent"
 AGENT_RESTARTED = "the agent restarted before the cold start was requested"
 RESULT_LOST = "The agent restarted before it wrote the restore result."
-RESTORE_COMPLETE_FILE = f"{snap.CONTROL_DIR}/restore-complete"
+RESTORE_COMPLETE_FILE = f"{snap.SENTINEL_DIR}/restore-complete"
 # While the proxy is PID 1, its command line ends with the container command
 # ("... snapshot-restore-proxy -- /bin/bash -lc exec sleep infinity"), so the
 # command alone cannot tell a waiting proxy from a command that runs.
