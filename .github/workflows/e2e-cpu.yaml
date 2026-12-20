@@ -25,6 +25,10 @@ on:
   # as the GPU suite that depends on it.
   workflow_call:
     inputs:
+      pod_groups:
+        description: Run the two-node pod group suite.
+        type: boolean
+        default: false
       snapshot_tag:
         description: >-
           Agent and PageBroker image tag to install from GHCR. When set, the
@@ -53,6 +57,10 @@ on:
         default: ""
   workflow_dispatch:
     inputs:
+      pod_groups:
+        description: Run the two-node pod group suite.
+        type: boolean
+        default: false
       qualify_restore_failure:
         description: "Corrupt a checkpoint and require restore success; this probe must fail"
         type: boolean
@@ -71,7 +79,7 @@ on:
 
 concurrency:
   # PR runs cancel superseded runs; manual qualification retains its evidence.
-  group: snapshot-e2e-cpu-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  group: snapshot-e2e-cpu-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}-${{ inputs.pod_groups && 'pod-groups' || 'single-node' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -98,6 +106,7 @@ env:
   SNAPSHOT_E2E_RESTORE_PROXY: "true"
   SNAPSHOT_E2E_MODE: direct
   SNAPSHOT_E2E_CPU_ONLY: "true"
+  SNAPSHOT_E2E_POD_GROUPS: ${{ inputs.pod_groups && 'true' || 'false' }}
   SNAPSHOT_E2E_TEST_NAMESPACE: snapshot-e2e
   SNAPSHOT_E2E_SNAPSHOT_RELEASE: snapshot
   SNAPSHOT_E2E_PVC_NAME: snapshot-pvc
@@ -119,7 +128,7 @@ env:
 
 jobs:
   cpu-e2e:
-    name: CPU checkpoint/restore
+    name: ${{ inputs.pod_groups && 'Two-node CPU checkpoint/restore' || 'CPU checkpoint/restore' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -348,8 +357,31 @@ jobs:
         timeout-minutes: 5
         run: uv run --locked --project e2e pytest e2e/tests -m environment -vv
 
+      - name: Set up Go for the coordinator test client
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        if: ${{ inputs.pod_groups }}
+        with:
+          go-version-file: go.work
+          cache-dependency-path: coordinator/go.sum
+
+      - name: Run two-node CPU checkpoint/restore and coordinator authentication tests
+        if: ${{ inputs.pod_groups }}
+        timeout-minutes: 30
+        env:
+          CGO_ENABLED: "0"
+          SNAPSHOT_E2E_COORDINATOR_TEST: ${{ runner.temp }}/coordinator.test
+          SNAPSHOT_E2E_PAUSE_CRIU: "true"
+          SNAPSHOT_E2E_REQUIRED_TESTS: test_pod_group_restores_on_swapped_nodes,test_pod_group_tcp,test_pod_group_coordinator_tokens
+        run: |
+          set -euo pipefail
+          go test -c -tags=snapshot_e2e -o "${SNAPSHOT_E2E_COORDINATOR_TEST}" ./coordinator
+          # The TCP cases pause CRIU on these two disposable agents. Run one case at a time.
+          uv run --locked --project e2e pytest e2e/tests -m pod_group -vv \
+            --junit-xml="${RUNNER_TEMP}/cpu-e2e-pod-groups-junit.xml"
+
       - name: Run CPU checkpoint/restore tests
         id: cpu_tests
+        if: ${{ !inputs.pod_groups }}
         timeout-minutes: 25
         env:
           # Dispatch-only negative control; normal PR runs disable it.
@@ -360,8 +392,8 @@ jobs:
           # deselected or skips, so each execution phase guards the tests it
           # selects. Restart cases mutate the shared operator Deployment and
           # must run alone.
-          parallel_required_tests="test_one_cpu_snapshot_restores_into_two_containers,test_snapshotjob_cpu_captures_and_restore_recovers_state,test_snapshotjob_saves_container_settings_in_the_checkpoint,test_checkpoint_waits_for_the_checkpoint_readiness_probe,test_checkpoint_readiness_probe_that_can_never_run_fails,test_post_restore_notifies_the_restored_application,test_post_restore_runs_for_each_restored_copy,test_restore_from_a_damaged_checkpoint_fails_and_keeps_the_snapshot,test_snapshotjob_deadline_removed_pod_retains_non_target_artifacts,test_snapshotjob_deadline_exceeded_when_helper_overruns,test_restore_reads_a_node_cache_copy_instead_of_the_snapshot_store,test_restore_without_a_node_cache_copy_reads_the_snapshot_store,test_restore_ignores_a_node_cache_copy_of_another_checkpoint,test_a_checkpoint_that_succeeds_carries_its_limit_and_spends_none,test_the_agent_reports_the_criu_build_it_runs"
-          serial_required_tests="test_a_checkpoint_succeeds_on_a_retry_once_staging_frees,test_a_dump_that_runs_out_of_staging_spends_its_retries,test_snapshotjob_fails_when_capture_fails_after_helper_succeeds,test_snapshotjob_fails_when_helper_fails_after_capture,test_snapshotjob_restart_preserves_capture_waiting_for_helper,test_snapshotjob_restart_preserves_pending_capture"
+          parallel_required_tests="test_one_cpu_snapshot_restores_into_two_containers,test_snapshotjob_cpu_captures_and_restore_recovers_state,test_snapshotjob_saves_container_settings_in_the_checkpoint,test_checkpoint_waits_for_the_checkpoint_readiness_probe,test_checkpoint_readiness_probe_that_can_never_run_fails,test_post_restore_notifies_the_restored_application,test_post_restore_runs_for_each_restored_copy,test_restored_cpu_container_that_starts_again_is_restored_again,test_cpu_container_whose_restore_failed_is_restored_when_it_starts_again,test_restore_from_a_damaged_checkpoint_fails_and_keeps_the_snapshot,test_cpu_restore_retries_in_place_once_the_checkpoint_is_repaired,test_restore_from_an_unreadable_manifest_ends_once_its_retries_run_out,test_restore_from_a_damaged_checkpoint_ends_on_the_attempt_that_changed_the_container,test_snapshotjob_deadline_removed_pod_retains_non_target_artifacts,test_snapshotjob_deadline_exceeded_when_helper_overruns,test_restore_reads_a_node_cache_copy_instead_of_the_snapshot_store,test_restore_without_a_node_cache_copy_reads_the_snapshot_store,test_restore_ignores_a_node_cache_copy_of_another_checkpoint,test_a_checkpoint_that_succeeds_carries_its_limit_and_spends_none,test_the_agent_reports_the_criu_build_it_runs"
+          serial_required_tests="test_a_checkpoint_succeeds_on_a_retry_once_staging_frees,test_restored_cpu_container_that_starts_again_after_an_agent_restart_is_restored_again,test_a_dump_that_runs_out_of_staging_spends_its_retries,test_snapshotjob_fails_when_capture_fails_after_helper_succeeds,test_snapshotjob_fails_when_helper_fails_after_capture,test_snapshotjob_restart_preserves_capture_waiting_for_helper,test_snapshotjob_restart_preserves_pending_capture"
           start=$(date +%s)
           # Recorded even when the suite fails, so a slow run is still
           # measurable; the trap keeps the pipeline's exit status.
@@ -391,9 +423,10 @@ jobs:
 
       # On nodes whose runtime is too old for the restore proxy, the agent
       # restores without it. Check that path on k3s 1.32, whose containerd 2.1
-      # has NRI v0.8, with the images built above and two tests: a restore,
-      # and a failed one. Only after a pass, as it replaces the cluster that
-      # the diagnostics below would read.
+      # has NRI v0.8, with the images built above and five tests: a restore,
+      # a failed one, a retry in place, a failure a retry limit does not
+      # retry, and a restore again. Only after a pass, as it replaces the
+      # cluster that the diagnostics below would read.
       - name: Run CPU tests without the restore proxy
         if: ${{ steps.cpu_tests.outcome == 'success' }}
         timeout-minutes: 25
@@ -402,7 +435,10 @@ jobs:
           SNAPSHOT_E2E_RESTORE_PROXY: "false"
           SNAPSHOT_E2E_REQUIRED_TESTS: >-
             test_one_cpu_snapshot_restores_into_two_containers,
-            test_restore_from_a_damaged_checkpoint_fails_and_keeps_the_snapshot
+            test_restore_from_a_damaged_checkpoint_fails_and_keeps_the_snapshot,
+            test_cpu_restore_retries_in_place_once_the_checkpoint_is_repaired,
+            test_restore_from_a_damaged_checkpoint_ends_on_the_attempt_that_changed_the_container,
+            test_restored_cpu_container_that_starts_again_is_restored_again
         run: |
           set -euo pipefail
           hack/k3d-cpu-e2e.sh cluster-down-keep-registry
@@ -416,7 +452,7 @@ jobs:
               --phase "${phase}" --skip-host-preflight
           done
           uv run --locked --project e2e pytest e2e/tests/test_snapshot_lifecycle.py -vv \
-            -k "test_one_cpu_snapshot_restores_into_two_containers or test_restore_from_a_damaged_checkpoint_fails_and_keeps_the_snapshot"
+            -k "test_one_cpu_snapshot_restores_into_two_containers or test_restore_from_a_damaged_checkpoint_fails_and_keeps_the_snapshot or test_cpu_restore_retries_in_place_once_the_checkpoint_is_repaired or test_restore_from_a_damaged_checkpoint_ends_on_the_attempt_that_changed_the_container or test_restored_cpu_container_that_starts_again_is_restored_again"
 
       # Last, and unconditional: the phases worth comparing are exactly the
       # ones a failing run also pays for.
@@ -452,6 +488,14 @@ jobs:
           if [ -f "${RUNNER_TEMP}/cpu-e2e-serial-junit.xml" ]; then
             cp "${RUNNER_TEMP}/cpu-e2e-serial-junit.xml" "${out}/cpu-e2e-serial-junit.xml"
           fi
+          if [ "${SNAPSHOT_E2E_POD_GROUPS}" = true ]; then
+            cp "${RUNNER_TEMP}/cpu-e2e-pod-groups-junit.xml" "${out}/"
+            kubectl logs -n "${SNAPSHOT_E2E_TEST_NAMESPACE}" \
+              -l app.kubernetes.io/component=snapshot-coordinator \
+              --tail=-1 --prefix >"${out}/coordinator.log"
+            kubectl get podgroupsnapshots,podgroupsnapshotcontents,podgrouprestores \
+              -A -o yaml >"${out}/pod-groups.yaml"
+          fi
           kubectl get pods -A -o wide >"${out}/pods.txt"
           kubectl describe pods -n "${SNAPSHOT_E2E_TEST_NAMESPACE}" >"${out}/pods-describe.txt"
           kubectl get events -n "${SNAPSHOT_E2E_TEST_NAMESPACE}" \
@@ -470,7 +514,7 @@ jobs:
         if: ${{ failure() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: e2e-cpu-${{ github.run_id }}-${{ github.run_attempt }}
+          name: e2e-cpu-${{ github.run_id }}-${{ github.run_attempt }}${{ inputs.pod_groups && '-pod-groups' || '' }}
           path: ${{ env.DIAGNOSTICS_DIR }}
           if-no-files-found: ignore
           retention-days: 7

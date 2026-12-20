@@ -1,0 +1,113 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package runtime
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/ai-dynamo/snapshot/api/podcontract"
+)
+
+// WriteRestoreSentinel writes a restore sentinel into the workload container's
+// StatusDirPath, accessed through the agent's /host/proc/<pid>/root
+// view of the container's mount namespace, and creates the directory when it
+// is missing.
+//
+// hostPID must be a PID inside the container's mount namespace (the container
+// task PID is the canonical choice). The sentinel is observed by the restore
+// proxy via inotify on the directory.
+//
+// It writes through a handle on the directory (openContainerSentinelDir), with
+// WriteFileInDir.
+func WriteRestoreSentinel(hostPID int, name string, contents []byte) error {
+	return writeRestoreSentinel(HostProcPath, hostPID, name, contents)
+}
+
+func writeRestoreSentinel(procRoot string, hostPID int, name string, contents []byte) error {
+	dir, err := openContainerSentinelDir(procRoot, hostPID, true)
+	if err != nil {
+		return fmt.Errorf("restore sentinel %q: %w", name, err)
+	}
+	defer dir.Close()
+	return WriteFileInDir(dir, name, 0o644, func(w io.Writer) error {
+		_, err := w.Write(contents)
+		return err
+	})
+}
+
+// openContainerSentinelDir opens StatusDirPath in the container that
+// hostPID runs in, through procRoot/<pid>/root. The container owns /tmp and
+// can make it, or the directory, a link to a volume, so neither is followed.
+// With create, it makes the directory, and its parent when the image has none.
+// Without create, a missing directory is a nil file and no error.
+func openContainerSentinelDir(procRoot string, hostPID int, create bool) (*os.File, error) {
+	rootFD, rootPath, err := openContainerRoot(procRoot, hostPID)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(rootFD)
+	parent, base := filepath.Split(strings.TrimPrefix(podcontract.StatusDirPath, "/"))
+	parent = strings.TrimSuffix(parent, "/")
+	createdParent := false
+	if create {
+		err := unix.Mkdirat(rootFD, parent, 0o755)
+		if err != nil && !errors.Is(err, unix.EEXIST) {
+			return nil, fmt.Errorf("create /%s in container root %s: %w", parent, rootPath, err)
+		}
+		createdParent = err == nil
+	}
+	parentFD, err := unix.Openat2(rootFD, parent, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if !create && errors.Is(err, unix.ENOENT) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open /%s in container root %s: %w", parent, rootPath, err)
+	}
+	defer unix.Close(parentFD)
+	// Through the handle, not the path: the container could swap the path for
+	// a link, and the umask narrowed the mode Mkdirat gave it.
+	if createdParent {
+		if err := unix.Fchmod(parentFD, 0o1777); err != nil {
+			return nil, fmt.Errorf("set the mode of /%s in container root %s: %w", parent, rootPath, err)
+		}
+	}
+	if create {
+		if err := unix.Mkdirat(parentFD, base, 0o755); err != nil && !errors.Is(err, unix.EEXIST) {
+			return nil, fmt.Errorf("create %s in container root %s: %w", podcontract.StatusDirPath, rootPath, err)
+		}
+	}
+	fd, err := unix.Openat(parentFD, base, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if !create && errors.Is(err, unix.ENOENT) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open %s in container root %s: %w", podcontract.StatusDirPath, rootPath, err)
+	}
+	return os.NewFile(uintptr(fd), filepath.Join(rootPath, podcontract.StatusDirPath)), nil
+}
+
+// RestoreSentinelExists reports whether a restore sentinel exists in the
+// workload container's StatusDirPath. A missing directory holds no
+// sentinel. It returns an error when the container's root cannot be inspected,
+// so callers do not mistake an inaccessible container for a missing sentinel.
+// Only a regular file counts; anything else under the name is an error.
+func RestoreSentinelExists(hostPID int, name string) (bool, error) {
+	return restoreSentinelExists(HostProcPath, hostPID, name)
+}
+
+func restoreSentinelExists(procRoot string, hostPID int, name string) (bool, error) {
+	return sentinelExists("restore sentinel", name, func() (*os.File, error) {
+		return openContainerSentinelDir(procRoot, hostPID, false)
+	})
+}
