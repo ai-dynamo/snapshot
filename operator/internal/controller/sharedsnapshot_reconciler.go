@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -154,11 +153,11 @@ func (r *SharedSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	shared := &snapshotv1alpha1.SharedSnapshot{}
 	if err := r.Get(ctx, req.NamespacedName, shared); err != nil {
-		r.forget(req.Name)
+		r.resetRetry(req.Name)
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !shared.DeletionTimestamp.IsZero() {
-		r.forget(shared.Name)
+		r.resetRetry(shared.Name)
 		return ctrl.Result{}, r.handleDelete(ctx, shared)
 	}
 	if err := r.addFinalizer(ctx, shared); err != nil {
@@ -202,7 +201,7 @@ func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if pending != nil {
 		return r.notReady(ctx, shared, pending)
 	}
-	r.forget(shared.Name)
+	r.resetRetry(shared.Name)
 	return ctrl.Result{}, r.setReady(ctx, shared, metav1.ConditionTrue, ReasonSnapshotReady,
 		fmt.Sprintf("PodSnapshotContent %q is Ready", content.Name))
 }
@@ -220,7 +219,7 @@ func (r *SharedSnapshotReconciler) importStore(
 	if !r.BindingEnabled {
 		return nil, &sharedSnapshotPending{
 			reason:  ReasonStoreNotReady,
-			message: fmt.Sprintf("store %q cannot hold an import while new contents are not bound to a store", name),
+			message: "the operator cannot import a snapshot while new contents are not bound to a store",
 		}, nil
 	}
 	if name == "" {
@@ -245,77 +244,101 @@ func (r *SharedSnapshotReconciler) importStore(
 	return store, nil, nil
 }
 
-// resolveContent returns the content of the SharedSnapshot. The first pass
-// chooses it and records its name in status.contentName, which is write-once:
-// the content that already has the same store and artifact handles, or new
-// content with a name derived from them. Two imports of one artifact therefore
-// resolve to one content.
+// resolveContent returns the content of the SharedSnapshot, or the reason why
+// the SharedSnapshot cannot use it.
+func (r *SharedSnapshotReconciler) resolveContent(
+	ctx context.Context, shared *snapshotv1alpha1.SharedSnapshot, store *snapshotv1alpha1.SnapshotStore,
+) (*snapshotv1alpha1.PodSnapshotContent, *sharedSnapshotPending, error) {
+	name, pending, err := r.contentName(ctx, shared, store)
+	if err != nil || pending != nil {
+		return nil, pending, err
+	}
+	content, pending, err := r.getOrCreateContent(ctx, shared, store, name)
+	if err != nil || pending != nil {
+		return nil, pending, err
+	}
+	return content, contentUsability(shared, content, store), nil
+}
+
+// contentName returns the name in status.contentName. The first pass chooses
+// the name and records it there, and the field is write-once. The name is the
+// one of the content that already has the same store and artifact handles, or
+// a name derived from them. Two imports of one snapshot therefore resolve to
+// one content.
 //
 // The name is recorded before the content is created. If the SharedSnapshot is
 // deleted before the content lists it, its finalizer still finds the content
 // by that name.
-func (r *SharedSnapshotReconciler) resolveContent(
+func (r *SharedSnapshotReconciler) contentName(
 	ctx context.Context, shared *snapshotv1alpha1.SharedSnapshot, store *snapshotv1alpha1.SnapshotStore,
-) (*snapshotv1alpha1.PodSnapshotContent, *sharedSnapshotPending, error) {
-	artifacts := shared.Spec.Source.Storage.Artifacts
-	derivedName := importedContentName(store.Status.StoreID, artifacts)
-	name := shared.Status.ContentName
-	if name == "" {
-		existing, err := r.contentOfArtifacts(ctx, store.Status.StoreID, artifacts)
-		if err != nil {
-			return nil, nil, err
-		}
-		name = derivedName
-		if existing != nil {
-			// Content that cannot serve this SharedSnapshot is not recorded.
-			// When that content is gone, the SharedSnapshot gets its own.
-			if pending := contentUsability(shared, existing, store); pending != nil {
-				return nil, pending, nil
-			}
-			name = existing.Name
-		}
-		base := shared.DeepCopy()
-		shared.Status.ContentName = name
-		if err := r.Status().Patch(ctx, shared, client.MergeFrom(base)); err != nil {
-			return nil, nil, fmt.Errorf("record PodSnapshotContent %q on SharedSnapshot %q: %w", name, shared.Name, err)
-		}
+) (string, *sharedSnapshotPending, error) {
+	if shared.Status.ContentName != "" {
+		return shared.Status.ContentName, nil, nil
 	}
+	artifacts := shared.Spec.Source.Storage.Artifacts
+	name := importedContentName(store.Status.StoreID, artifacts)
+	existing, err := r.contentOfArtifacts(ctx, store.Status.StoreID, artifacts)
+	if err != nil {
+		return "", nil, err
+	}
+	if existing != nil {
+		// Content that cannot serve this SharedSnapshot is not recorded.
+		// When that content is gone, the SharedSnapshot gets its own.
+		if pending := contentUsability(shared, existing, store); pending != nil {
+			return "", pending, nil
+		}
+		name = existing.Name
+	}
+	base := shared.DeepCopy()
+	shared.Status.ContentName = name
+	if err := r.Status().Patch(ctx, shared, client.MergeFrom(base)); err != nil {
+		return "", nil, fmt.Errorf("record PodSnapshotContent %q on SharedSnapshot %q: %w", name, shared.Name, err)
+	}
+	return name, nil, nil
+}
 
+// getOrCreateContent returns the content with the recorded name. It creates
+// the content of an import that does not exist yet.
+func (r *SharedSnapshotReconciler) getOrCreateContent(
+	ctx context.Context, shared *snapshotv1alpha1.SharedSnapshot, store *snapshotv1alpha1.SnapshotStore, name string,
+) (*snapshotv1alpha1.PodSnapshotContent, *sharedSnapshotPending, error) {
 	content := &snapshotv1alpha1.PodSnapshotContent{}
 	err := r.Get(ctx, client.ObjectKey{Name: name}, content)
-	if apierrors.IsNotFound(err) {
-		if name != derivedName {
-			// The content took a checkpoint in this cluster and is gone. Its
-			// name is fixed on the SharedSnapshot, and content with that name
-			// cannot be an import.
-			return nil, &sharedSnapshotPending{
-				reason: ReasonContentNotUsable,
-				message: fmt.Sprintf("PodSnapshotContent %q does not exist; delete this SharedSnapshot and create it again",
-					name),
-			}, nil
+	if err == nil {
+		return content, nil, nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return nil, nil, fmt.Errorf("get PodSnapshotContent %q: %w", name, err)
+	}
+	if name != importedContentName(store.Status.StoreID, shared.Spec.Source.Storage.Artifacts) {
+		// The recorded name is not the name of an import from this store: the
+		// content took a checkpoint in this cluster, or the store has another
+		// ID now. The name is fixed on the SharedSnapshot, and content with
+		// that name cannot be created here.
+		return nil, &sharedSnapshotPending{
+			reason: ReasonContentNotUsable,
+			message: fmt.Sprintf("PodSnapshotContent %q does not exist; delete this SharedSnapshot and create it again",
+				name),
+		}, nil
+	}
+	content = importedContent(shared, name, store)
+	err = r.Create(ctx, content)
+	if apierrors.IsAlreadyExists(err) {
+		// Another SharedSnapshot created the content and the cache does not
+		// have it yet.
+		if err := r.APIReader.Get(ctx, client.ObjectKey{Name: name}, content); err != nil {
+			return nil, nil, fmt.Errorf("get PodSnapshotContent %q: %w", name, err)
 		}
-		content = importedContent(shared, name, store)
-		err = r.Create(ctx, content)
-		switch {
-		case apierrors.IsAlreadyExists(err):
-			// Another SharedSnapshot created the content and the cache does not
-			// have it yet.
-			err = r.APIReader.Get(ctx, client.ObjectKey{Name: name}, content)
-		case err == nil:
-			// The store came from the cache. As for a checkpoint, it is read
-			// again from the API server, and content of a store that is gone,
-			// terminating or replaced is deleted. The next pass reports the
-			// store.
-			if err := confirmStoreStillUsable(ctx, r.APIReader, r.Client, store.Name, content); err != nil {
-				return nil, nil, err
-			}
-		}
+		return content, nil, nil
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("get or create PodSnapshotContent %q: %w", name, err)
+		return nil, nil, fmt.Errorf("create PodSnapshotContent %q: %w", name, err)
 	}
-	if pending := contentUsability(shared, content, store); pending != nil {
-		return nil, pending, nil
+	// The store came from the cache. As for a checkpoint, it is read again
+	// from the API server, and content of a store that is gone, terminating
+	// or replaced is deleted. The next pass reports the store.
+	if err := confirmStoreStillUsable(ctx, r.APIReader, r.Client, store.Name, content); err != nil {
+		return nil, nil, err
 	}
 	return content, nil, nil
 }
@@ -364,6 +387,13 @@ func contentUsability(
 	}
 	artifacts := shared.Spec.Source.Storage.Artifacts
 	switch {
+	// Content that is being deleted is reported first. When it is gone, its
+	// other properties do not matter.
+	case !content.DeletionTimestamp.IsZero():
+		return &sharedSnapshotPending{
+			reason:  ReasonContentNotReady,
+			message: fmt.Sprintf("PodSnapshotContent %q is being deleted", content.Name),
+		}
 	case content.Spec.PodGroup != nil:
 		return notUsable("is a member of a pod group, which cannot be shared")
 	case content.Spec.Storage == nil || content.Spec.Storage.StoreID != store.Status.StoreID:
@@ -379,11 +409,6 @@ func contentUsability(
 			message: fmt.Sprintf("spec.containers differs from the container settings of PodSnapshotContent %q, "+
 				"which already holds this snapshot; spec.containers is immutable, so create this SharedSnapshot "+
 				"again with the same settings", content.Name),
-		}
-	case !content.DeletionTimestamp.IsZero():
-		return &sharedSnapshotPending{
-			reason:  ReasonContentNotReady,
-			message: fmt.Sprintf("PodSnapshotContent %q is being deleted", content.Name),
 		}
 	}
 	return nil
@@ -535,7 +560,7 @@ func (r *SharedSnapshotReconciler) notReady(
 		return ctrl.Result{}, err
 	}
 	if !pending.retry {
-		r.forget(shared.Name)
+		r.resetRetry(shared.Name)
 		return ctrl.Result{}, nil
 	}
 	return ctrl.Result{RequeueAfter: r.nextRetry(shared.Name)}, nil
@@ -545,14 +570,13 @@ func (r *SharedSnapshotReconciler) setReady(ctx context.Context, shared *snapsho
 	status metav1.ConditionStatus, reason, message string,
 ) error {
 	base := shared.DeepCopy()
-	meta.SetStatusCondition(&shared.Status.Conditions, metav1.Condition{
+	if !meta.SetStatusCondition(&shared.Status.Conditions, metav1.Condition{
 		Type:               snapshotv1alpha1.PodSnapshotConditionReady,
 		Status:             status,
 		Reason:             reason,
 		Message:            message,
 		ObservedGeneration: shared.Generation,
-	})
-	if reflect.DeepEqual(base.Status, shared.Status) {
+	}) {
 		return nil
 	}
 	return r.Status().Patch(ctx, shared, client.MergeFrom(base))
@@ -570,7 +594,9 @@ func (r *SharedSnapshotReconciler) nextRetry(name string) time.Duration {
 	return retryDelay(r.failures[name])
 }
 
-func (r *SharedSnapshotReconciler) forget(name string) {
+// resetRetry drops the count of failed attempts for the SharedSnapshot. The
+// next attempt that fails waits the shortest delay again.
+func (r *SharedSnapshotReconciler) resetRetry(name string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.failures, name)

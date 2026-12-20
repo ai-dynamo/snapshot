@@ -523,10 +523,13 @@ func TestSharedSnapshotImportRefusesContentItCannotUse(t *testing.T) {
 
 	// The cleanup of content that is being deleted can still delete the data,
 	// so no imported content is created for the artifact before it is gone.
+	// The import has other container settings than the content. They do not
+	// matter: when the content is gone, the import gets its own content.
 	t.Run("content of the artifact that is being deleted", func(t *testing.T) {
 		leaving := checkpointContent(true)
 		leaving.DeletionTimestamp = ptr.To(metav1.Now())
-		f := newSharedFixture(t, importStore(importStoreName, importStoreID), leaving, importOf("llama"))
+		f := newSharedFixture(t, importStore(importStoreName, importStoreID), leaving,
+			importOf("llama", withContainerSettings(5)))
 
 		result := f.reconcile(t, "llama")
 
