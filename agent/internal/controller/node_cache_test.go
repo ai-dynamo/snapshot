@@ -245,7 +245,7 @@ func (a *nodeCacheTestAccess) ReportMissing(d localcopy.Decision, _ string) {
 }
 
 func TestResolveRestoreArtifactUsesManagedCacheDecision(t *testing.T) {
-	for _, mode := range []string{"unsynced", "removing", "missing", "hit", "manual"} {
+	for _, mode := range []string{"unsynced", "removing", "untracked", "pending", "missing", "hit", "manual"} {
 		t.Run(mode, func(t *testing.T) {
 			w, content := nodeCacheController(t)
 			w.config.PageBroker.RestoreMode = "staged"
@@ -262,6 +262,14 @@ func TestResolveRestoreArtifactUsesManagedCacheDecision(t *testing.T) {
 			case "removing":
 				access.decision.Removing = true
 				wantMiss = "the copy on this node is being removed"
+			case "untracked":
+				access.decision.Selected = false
+				access.decision.Tracked = false
+				access.decision.Ready = false
+				wantMiss = "this node holds no copy"
+			case "pending":
+				access.decision.Ready = false
+				wantMiss = "this node holds no copy"
 			case "missing":
 				wantMiss = "this node holds no copy"
 			case "manual":

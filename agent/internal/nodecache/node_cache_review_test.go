@@ -38,7 +38,7 @@ func addMissingCheckBarrier(t *testing.T, h *cacheHarness, name string) {
 	content.Name = name
 	content.UID = ktypes.UID(name)
 	require.NoError(t, h.client.Create(context.Background(), content))
-	testutil.WriteNodeCacheCopy(t, h.controller.basePath, name, "", "main")
+	writeManagedCopy(t, h.controller.basePath, name, "", "main")
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
 		o.Spec.Snapshots = append(o.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: name, ContentUID: name, ContentName: name, Policies: []string{"policy"}})
 	})
@@ -97,7 +97,7 @@ func TestCacheMissingPatchFailureRechecksReappearingCopy(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Missing patch was not attempted")
 	}
-	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	addMissingCheckBarrier(t, h, "barrier-one")
 	once.Do(func() { close(release) })
 	waitMissingCheckBarrier(t, reads, "barrier-one")
@@ -152,7 +152,7 @@ func TestCacheRemovalRecoversWithdrawnPendingPublication(t *testing.T) {
 	h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
 	root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
 	require.NoError(t, err)
-	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	sentinel := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "manual", "manual", "main")
 	excluded := make(chan string, 1)
 	h.broker.delete = func(context.Context, string, string) error {
@@ -186,7 +186,7 @@ func TestCacheRemovalDanglingContainerLinkIsNotMissing(t *testing.T) {
 		}
 		return cl.Get(ctx, key, result, opts...)
 	}})
-	path := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "", "main")
+	path := writeManagedCopy(t, h.controller.basePath, "content-uid", "", "main")
 	require.NoError(t, os.Remove(path))
 	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "absent"), path))
 	h.start()
@@ -209,7 +209,7 @@ func TestCachePendingRemovalKeepsProofAcrossRetriesAndReselection(t *testing.T) 
 			obj.Spec.Snapshots = nil
 			obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
 			h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
-			path := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+			path := writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 			root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
 			require.NoError(t, err)
 			var calls atomic.Int32
@@ -246,7 +246,7 @@ func TestCachePendingRemovalKeepsProofAcrossRetriesAndReselection(t *testing.T) 
 }
 
 func TestCachePendingRemovalRejectsUnsafeOrUnrelatedTrees(t *testing.T) {
-	for _, kind := range []string{"empty", "no manifest", "wrong UID", "unexpected root file", "payload symlink", "container symlink", "dangling root"} {
+	for _, kind := range []string{"manual", "empty", "no manifest", "wrong UID", "unexpected root file", "payload symlink", "container symlink", "dangling root"} {
 		t.Run(kind, func(t *testing.T) {
 			obj, _ := cacheFixture(false)
 			row := cachePending(obj.Spec.Snapshots[0], nil)
@@ -267,10 +267,12 @@ func TestCachePendingRemovalRejectsUnsafeOrUnrelatedTrees(t *testing.T) {
 			if kind == "wrong UID" {
 				uid = "different"
 			}
-			path := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", uid, "main")
+			path := writeManagedCopy(t, h.controller.basePath, "content-uid", uid, "main")
 			root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
 			require.NoError(t, err)
 			switch kind {
+			case "manual":
+				require.NoError(t, os.Remove(filepath.Join(root, ".snapshot-managed")))
 			case "empty":
 				require.NoError(t, os.RemoveAll(filepath.Join(root, "containers")))
 			case "no manifest":
@@ -362,7 +364,7 @@ func TestCacheReadyRemovalRestartsWhileReaderStaysBusy(t *testing.T) {
 	obj, content := cacheReadyFixture()
 	obj.Spec.Snapshots = nil
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
 	require.NoError(t, err)
 	h.start()
@@ -406,7 +408,7 @@ func TestCachePendingRemovalSecondRestartRetainsLostIdentityEvidence(t *testing.
 		}
 		return cl.Get(ctx, key, result, opts...)
 	}})
-	path := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	path := writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	removedManifest := make(chan struct{})
 	h.broker.delete = func(context.Context, string, string) error {
 		if err := os.Remove(filepath.Join(path, "manifest.yaml")); err != nil {
@@ -454,7 +456,7 @@ func TestCacheWithdrawnPendingHoldSurvivesReaderBusyRestart(t *testing.T) {
 			root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
 			require.NoError(t, err)
 			if present {
-				testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+				writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 			}
 			h.start()
 			active := h
@@ -614,7 +616,7 @@ func TestCacheRemovalSecondRestartResumesDetachedCopy(t *testing.T) {
 			}
 			obj.Spec.Snapshots = nil
 			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-			published := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+			published := writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 			root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
 			require.NoError(t, err)
 			detached := filepath.Join(h.controller.basePath, ".delete", "content-uid")
@@ -687,7 +689,7 @@ func TestCacheWithdrawnPendingRejectsUnsafeDetachedPaths(t *testing.T) {
 			switch kind {
 			case "both trees":
 				require.NoError(t, os.Mkdir(path, 0o700))
-				testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+				writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 			case "uid regular file":
 				require.NoError(t, os.WriteFile(path, nil, 0o600))
 			default:
@@ -719,7 +721,7 @@ func TestCacheDetachedRemovalObjectReplacementPreservesNewCopy(t *testing.T) {
 		}
 		return cl.Get(ctx, key, result, opts...)
 	}})
-	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
 	require.NoError(t, err)
 	detached := filepath.Join(h.controller.basePath, ".delete", "content-uid")
@@ -747,7 +749,7 @@ func TestCacheDetachedRemovalObjectReplacementPreservesNewCopy(t *testing.T) {
 	current.Status = snapshotv1alpha1.SnapshotNodeCacheStatus{}
 	current.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{selected}
 	require.NoError(t, h.client.Create(h.queryContext, current))
-	newCopy := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	newCopy := writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	manual := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "manual", "manual", "main")
 	h.controller.notify()
 	waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.CacheUID == "replacement" && d.Removing })
