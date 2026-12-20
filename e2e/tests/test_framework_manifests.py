@@ -188,7 +188,7 @@ def test_stock_server_is_ready_through_its_own_http_route(
     assert port in {declared["name"] for declared in source_main["ports"]}
     restore_main = fw.main_container(restore)
     assert restore_main["startupProbe"]["exec"]["command"] == [
-        "cat", f"{workloads.CONTROL_DIR}/restore-complete",
+        "cat", workloads.RESTORE_DONE,
     ]
     assert restore_main["readinessProbe"]["httpGet"]["port"] == port
 
@@ -439,7 +439,9 @@ def test_control_file_names_match_the_guide_program(spec: frameworks.FrameworkSp
         sentinels.append(error_file)
     for path in sentinels:
         name = path.rsplit("/", 1)[-1]
-        assert f'"{name}"' in program, f"{spec.name}/app.py does not write {name!r}"
+        assert f'"{path}"' in program or f'"{name}"' in program, (
+            f"{spec.name}/app.py does not write {name!r}"
+        )
 
 
 @pytest.mark.workload

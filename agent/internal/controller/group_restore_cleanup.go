@@ -4,8 +4,10 @@
 package controller
 
 import (
+	"context"
 	"fmt"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -54,6 +56,48 @@ func groupDestinationToEnd(pod *corev1.Pod, restore *snapshotv1alpha1.PodGroupRe
 		}
 	}
 	return destination, destination != ""
+}
+
+// endRestartedDestination ends a destination container that started after the
+// Pod's group restore ended. Nothing restores it again, and the group startup
+// gate does not expire, so its restore proxy would wait forever. With
+// restore-failed in its StatusDirPath, the proxy exits with code 112.
+// The restored container is left alone: restore-complete is written there
+// before the Pod's restore ends.
+func (f destinationFactory) endRestartedDestination(ctx context.Context, pod *corev1.Pod) error {
+	if pod.DeletionTimestamp != nil || !isRestorePodActive(pod) {
+		return nil
+	}
+	name, found := groupDestinationToEnd(pod, nil)
+	if !found {
+		return nil
+	}
+	status := containerStatus(pod, name)
+	if status == nil || status.State.Running == nil || status.ContainerID == "" {
+		return nil
+	}
+	id := snapshotruntime.StripCRIScheme(status.ContainerID)
+	hostPID, _, err := f.runtime.ResolveContainer(ctx, id)
+	if err != nil {
+		if f.containerGone(ctx, id) {
+			return nil
+		}
+		return fmt.Errorf("resolve restore container %q: %w", id, err)
+	}
+	for _, result := range []string{podcontract.RestoreCompleteFile, podcontract.RestoreFailedFile} {
+		exists, err := f.restoreSentinelExists(hostPID, result)
+		if err != nil {
+			return fmt.Errorf("check %s in restore container %q: %w", result, id, err)
+		}
+		if exists {
+			return nil
+		}
+	}
+	logr.FromContextOrDiscard(ctx).Info("Ending a destination container that started after its group restore ended", "container", name)
+	if err := f.writeRestoreSentinel(hostPID, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
+		return fmt.Errorf("write %s in restore container %q: %w", podcontract.RestoreFailedFile, id, err)
+	}
+	return nil
 }
 
 // groupDestinationTerminated accepts a terminal Pod or a destination that

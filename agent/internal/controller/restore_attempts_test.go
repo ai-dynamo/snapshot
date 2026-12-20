@@ -85,7 +85,7 @@ func newAttemptHarness(t *testing.T, annotations map[string]string, restoreErr e
 		h.seen = savedAttempts(w, pod.UID, "main")
 		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 77}, restoreErr
 	}
-	w.writeControlSentinelFn = func(_ int, name string, _ []byte) error {
+	w.writeRestoreSentinelFn = func(_ int, name string, _ []byte) error {
 		h.calls = append(h.calls, "write "+name)
 		return nil
 	}

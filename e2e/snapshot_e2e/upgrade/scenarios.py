@@ -107,6 +107,31 @@ def has_restore_proxy(agent_tag: str) -> bool:
     return has_feature(agent_tag, RESTORE_PROXY_RELEASE)
 
 
+# The first release whose sentinels are in the container's own filesystem, not
+# on the control volume: the agent writes restore-complete there, and the
+# operator probes ready-for-snapshot there.
+# TODO: Temporary until no upgrade test starts from a release before v0.4.0,
+# which is after v0.6.0 while the tests start from the last three minor
+# releases. Then delete this, restore_done_path, source_ready_path and their
+# tests, workloads.LEGACY_RESTORE_DONE, workloads.LEGACY_SOURCE_READY, and the
+# restore_done parameters and arguments.
+SENTINEL_DIR_RELEASE = (0, 4)
+
+
+def restore_done_path(agent_tag: str) -> str:
+    """Where the agent at agent_tag writes restore-complete."""
+    if has_feature(agent_tag, SENTINEL_DIR_RELEASE):
+        return workloads.RESTORE_DONE
+    return workloads.LEGACY_RESTORE_DONE
+
+
+def source_ready_path(tag: str) -> str:
+    """Where the operator at tag probes ready-for-snapshot."""
+    if has_feature(tag, SENTINEL_DIR_RELEASE):
+        return workloads.SOURCE_READY
+    return workloads.LEGACY_SOURCE_READY
+
+
 # Agents before this release don't record the security labels of a
 # checkpointed process. A newer agent needs them to restore into a container
 # under an LSM profile, such as AppArmor, so on such a node it refuses an older
@@ -177,10 +202,18 @@ def restore_from_snapshot(
     """
     namespace = ctx.config.namespace
     run = state.run
+    agent_tag = restoring_agent_tag(ctx, upgraded=upgraded)
+    # TODO: Temporary until no upgrade test starts from a release before v0.4.0.
+    restore_done = restore_done_path(agent_tag)
     delete_source(ctx, state)
     k8s.create_pod(
         lifecycle.restore_pod(
-            config=ctx.config, run=run, gpu=gpu, source_node=state.node, snapshot_name=snapshot_name
+            config=ctx.config,
+            run=run,
+            gpu=gpu,
+            source_node=state.node,
+            snapshot_name=snapshot_name,
+            restore_done=restore_done,
         )
     )
     if not restore_succeeded(namespace, run.restore_pod, checkpointed_by=ctx.settings.from_tag):
@@ -193,7 +226,8 @@ def restore_from_snapshot(
         restore_token=run.restore_token,
         checkpoint_observations=state.observations,
         gpu=gpu,
-        proxy=has_restore_proxy(restoring_agent_tag(ctx, upgraded=upgraded)),
+        proxy=has_restore_proxy(agent_tag),
+        restore_done=restore_done,
     )
     return pod
 
@@ -268,6 +302,8 @@ def gated_snapshotjob_template(ctx: UpgradeContext, state: ScenarioState) -> dic
     template = workloads.snapshotjob_pod_template(config=ctx.config, run=state.run, gpu=False)
     container = template["spec"]["containers"][0]
     *shell, script = container["command"]
+    # The source Pod keeps the readiness probe of the operator before the upgrade.
+    script = script.replace(workloads.SOURCE_READY, source_ready_path(ctx.settings.from_tag))
     container["command"] = [*shell, f"while [ ! -f {SNAPSHOTJOB_GATE} ]; do sleep 1; done\n{script}"]
     return template
 
