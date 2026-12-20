@@ -358,7 +358,8 @@ func (w *NodeController) coldStartAfterRefusal(ctx context.Context, pod *corev1.
 	}
 	w.startColdStarts(ctx, pod, results, base)
 	verdict := tallyRestoreResults(results).withColdStart(base)
-	return w.finishRestore(ctx, pod, verdict.status, verdict.reason, verdict.message) != nil, true
+	// A refused restore reached no container, so it records none, as refuseRestore does.
+	return w.finishRestore(ctx, pod, nil, verdict.status, verdict.reason, verdict.message) != nil, true
 }
 
 // heldForColdStartError is the error of a destination held for a cold start. It

@@ -796,7 +796,7 @@ func newHoldHarness(t *testing.T, policy string, annotations map[string]string, 
 		h.pod.Annotations[key] = value
 	}
 	h.controller.runtime = &fakeRuntime{resolveContainerPID: 4242}
-	h.controller.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
+	h.controller.writeRestoreSentinelFn = func(pid int, name string, _ []byte) error {
 		h.writes = append(h.writes, fmt.Sprintf("%d %s", pid, name))
 		return nil
 	}
@@ -951,7 +951,7 @@ func TestARefusedPodColdStartsOnlyWhenItCan(t *testing.T) {
 func TestAColdStartThatCannotBeWrittenEndsAsBefore(t *testing.T) {
 	h := newHoldHarness(t, string(podcontract.RestoreFailurePolicyColdStart), nil)
 	h.failWith(untouched(errors.New("artifact is missing")))
-	h.controller.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
+	h.controller.writeRestoreSentinelFn = func(pid int, name string, _ []byte) error {
 		h.writes = append(h.writes, fmt.Sprintf("%d %s", pid, name))
 		if name == podcontract.ColdStartFile {
 			return errors.New("no space left on device")
