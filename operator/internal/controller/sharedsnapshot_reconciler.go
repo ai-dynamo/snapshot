@@ -46,9 +46,6 @@ const (
 
 	// ReasonSnapshotReady is on a SharedSnapshot whose content is Ready.
 	ReasonSnapshotReady = "SnapshotReady"
-	// ReasonSourceNotSupported is on a SharedSnapshot with a source that this
-	// release does not resolve.
-	ReasonSourceNotSupported = "SourceNotSupported"
 	// ReasonContentNotReady means that the content exists and is not Ready.
 	ReasonContentNotReady = "ContentNotReady"
 	// ReasonContentNotUsable means that the content cannot serve the
@@ -90,16 +87,20 @@ type artifactChecker interface {
 // SharedSnapshotReconciler resolves a SharedSnapshot to a PodSnapshotContent
 // and reports the result in the Ready condition.
 //
-// This release resolves source.storage, which imports a snapshot by its
-// artifact handles. The content is the one that already has the same store and
-// handles, or new content with no source pod. The operator marks new content
-// Ready when the store holds the artifact at each handle.
+// source.storage imports a snapshot by its artifact handles. The content is
+// the one that already has the same store and handles, or new content with no
+// source pod. The operator marks new content Ready when the store holds the
+// artifact at each handle.
+//
+// source.podSnapshotRef shares the snapshot of a PodSnapshot of this cluster.
+// The content is the one that the PodSnapshot is bound to.
 // +kubebuilder:rbac:groups=nvidia.com,resources=sharedsnapshots,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=nvidia.com,resources=sharedsnapshots/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=nvidia.com,resources=sharedsnapshots/finalizers,verbs=update
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshotcontents,verbs=create;get;list;watch;delete
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshotcontents/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=nvidia.com,resources=snapshotstores,verbs=get;list;watch
+// +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshots,verbs=get;list;watch
 type SharedSnapshotReconciler struct {
 	client.Client
 	// APIReader reads without a cache.
@@ -146,6 +147,14 @@ func (r *SharedSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		sharedSnapshotStoreField, sharedSnapshotStoreIndexValues(r.DefaultStoreName)); err != nil {
 		return fmt.Errorf("index SharedSnapshots by store: %w", err)
 	}
+	if err := indexer.IndexField(context.Background(), &snapshotv1alpha1.SharedSnapshot{},
+		sharedSnapshotPodSnapshotField, sharedSnapshotPodSnapshotIndexValues); err != nil {
+		return fmt.Errorf("index SharedSnapshots by PodSnapshot: %w", err)
+	}
+	if err := indexer.IndexField(context.Background(), &snapshotv1alpha1.SharedSnapshot{},
+		sharedSnapshotContentField, sharedSnapshotContentIndexValues); err != nil {
+		return fmt.Errorf("index SharedSnapshots by content: %w", err)
+	}
 	// The predicate drops the status writes of this controller. Without it, a
 	// write of the Ready condition would start the next attempt at once, ahead
 	// of the retry delay.
@@ -154,6 +163,7 @@ func (r *SharedSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&snapshotv1alpha1.SharedSnapshot{}, builder.WithPredicates(storeSpecOrDeletionChanged)).
 		Watches(&snapshotv1alpha1.PodSnapshotContent{}, handler.EnqueueRequestsFromMapFunc(r.contentToSharedSnapshots)).
 		Watches(&snapshotv1alpha1.SnapshotStore{}, handler.EnqueueRequestsFromMapFunc(r.storeToSharedSnapshots)).
+		Watches(&snapshotv1alpha1.PodSnapshot{}, handler.EnqueueRequestsFromMapFunc(r.podSnapshotToSharedSnapshots)).
 		Complete(r)
 }
 
@@ -171,10 +181,7 @@ func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, err
 	}
 	if shared.Spec.Source.Storage == nil {
-		return r.notReady(ctx, shared, &sharedSnapshotPending{
-			reason:  ReasonSourceNotSupported,
-			message: "source.podSnapshotRef is not supported yet; only source.storage is",
-		})
+		return r.reconcilePodSnapshotSource(ctx, shared)
 	}
 
 	store, pending, err := r.storeOfImport(ctx, shared)
@@ -191,14 +198,12 @@ func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if pending != nil {
 		return r.notReady(ctx, shared, pending)
 	}
-	if err := addBoundSharedSnapshot(ctx, r.Client, shared, content); errors.Is(err, errSharedSnapshotLimit) {
-		return r.notReady(ctx, shared, &sharedSnapshotPending{
-			reason: ReasonSharedSnapshotLimitReached,
-			message: fmt.Sprintf("PodSnapshotContent %q already lists %d SharedSnapshots",
-				content.Name, maxBoundSharedSnapshots),
-		})
-	} else if err != nil {
+	pending, err = r.listSharedSnapshot(ctx, shared, content)
+	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if pending != nil {
+		return r.notReady(ctx, shared, pending)
 	}
 
 	pending, err = r.contentReadiness(ctx, shared, store, content)
@@ -211,6 +216,22 @@ func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	r.resetRetry(shared.Name)
 	return ctrl.Result{}, r.setReady(ctx, shared, metav1.ConditionTrue, ReasonSnapshotReady,
 		fmt.Sprintf("PodSnapshotContent %q is Ready", content.Name))
+}
+
+// listSharedSnapshot adds the SharedSnapshot to status.sharedSnapshots of the
+// content. It returns the reason to wait when the list is full.
+func (r *SharedSnapshotReconciler) listSharedSnapshot(
+	ctx context.Context, shared *snapshotv1alpha1.SharedSnapshot, content *snapshotv1alpha1.PodSnapshotContent,
+) (*sharedSnapshotPending, error) {
+	err := addBoundSharedSnapshot(ctx, r.Client, shared, content)
+	if errors.Is(err, errSharedSnapshotLimit) {
+		return &sharedSnapshotPending{
+			reason: ReasonSharedSnapshotLimitReached,
+			message: fmt.Sprintf("PodSnapshotContent %q already lists %d SharedSnapshots",
+				content.Name, maxBoundSharedSnapshots),
+		}, nil
+	}
+	return nil, err
 }
 
 // storeOfImport returns the SnapshotStore that an import names, or the default
@@ -434,11 +455,7 @@ func (r *SharedSnapshotReconciler) contentReadiness(
 		return nil, nil
 	}
 	if !content.IsImported() {
-		message := fmt.Sprintf("PodSnapshotContent %q is not Ready", content.Name)
-		if snapshotv1alpha1.IsPodSnapshotContentFailed(content) {
-			message = fmt.Sprintf("PodSnapshotContent %q failed", content.Name)
-		}
-		return &sharedSnapshotPending{reason: ReasonContentNotReady, message: message}, nil
+		return contentNotReady(content), nil
 	}
 	pending := r.artifactsPending(ctx, shared, store, content)
 	// The content names the same reason as the SharedSnapshot.
@@ -459,6 +476,16 @@ func (r *SharedSnapshotReconciler) contentReadiness(
 		}
 	}
 	return pending, nil
+}
+
+// contentNotReady is the reason for content that took a checkpoint and is not
+// Ready. The agent marks that content, so the operator only waits.
+func contentNotReady(content *snapshotv1alpha1.PodSnapshotContent) *sharedSnapshotPending {
+	message := fmt.Sprintf("PodSnapshotContent %q is not Ready", content.Name)
+	if snapshotv1alpha1.IsPodSnapshotContentFailed(content) {
+		message = fmt.Sprintf("PodSnapshotContent %q failed", content.Name)
+	}
+	return &sharedSnapshotPending{reason: ReasonContentNotReady, message: message}
 }
 
 func (r *SharedSnapshotReconciler) artifactCheckTimeout() time.Duration {
@@ -731,10 +758,12 @@ func sharedSnapshotStoreIndexValues(defaultStoreName string) client.IndexerFunc 
 }
 
 // contentToSharedSnapshots returns the SharedSnapshots that a change of the
-// content can affect: the ones that the content lists, and the ones that
-// import an artifact handle of the content. The second group includes a
-// SharedSnapshot that waits for a place in the list, and one whose container
-// settings differ from this content.
+// content can affect: the ones that the content lists, the ones that recorded
+// the content in status.contentName, and the ones that import an artifact
+// handle of the content. The second group includes a SharedSnapshot of a
+// PodSnapshot that waits for a place in the list. The third group includes an
+// import that waits for a place, and one whose container settings differ from
+// this content.
 func (r *SharedSnapshotReconciler) contentToSharedSnapshots(ctx context.Context, obj client.Object) []reconcile.Request {
 	content, ok := obj.(*snapshotv1alpha1.PodSnapshotContent)
 	if !ok {
@@ -743,6 +772,13 @@ func (r *SharedSnapshotReconciler) contentToSharedSnapshots(ctx context.Context,
 	names := map[string]struct{}{}
 	for _, bound := range content.Status.SharedSnapshots {
 		names[bound.Name] = struct{}{}
+	}
+	recorded := &snapshotv1alpha1.SharedSnapshotList{}
+	if err := r.List(ctx, recorded, client.MatchingFields{sharedSnapshotContentField: content.Name}); err != nil {
+		log.FromContext(ctx).Error(err, "Unable to list SharedSnapshots of a content", "content", content.Name)
+	}
+	for i := range recorded.Items {
+		names[recorded.Items[i].Name] = struct{}{}
 	}
 	if content.Status.Storage != nil {
 		for _, artifact := range content.Status.Storage.Artifacts {

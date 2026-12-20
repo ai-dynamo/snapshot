@@ -196,13 +196,13 @@ func TestSharedSnapshotImportAgainstAnAPIServer(t *testing.T) {
 
 	// A PodSnapshot in an allowed namespace binds to the content through the
 	// SharedSnapshot. One in another namespace waits.
-	user := func(namespace string) *snapshotv1alpha1.PodSnapshot {
+	user := func(namespace, shared string) *snapshotv1alpha1.PodSnapshot {
 		t.Helper()
 		require.NoError(t, cl.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}))
 		snap := &snapshotv1alpha1.PodSnapshot{
 			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "llama"},
 			Spec: snapshotv1alpha1.PodSnapshotSpec{Source: snapshotv1alpha1.PodSnapshotSource{
-				SharedSnapshotRef: &snapshotv1alpha1.SharedSnapshotReference{Name: "first"},
+				SharedSnapshotRef: &snapshotv1alpha1.SharedSnapshotReference{Name: shared},
 			}},
 		}
 		require.NoError(t, cl.Create(ctx, snap))
@@ -216,7 +216,7 @@ func TestSharedSnapshotImportAgainstAnAPIServer(t *testing.T) {
 		*snap = *stored
 		return meta.FindStatusCondition(stored.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady)
 	}
-	allowed, refused := user("team-a"), user("team-b")
+	allowed, refused := user("team-a", "first"), user("team-b", "first")
 	require.Eventually(t, func() bool {
 		ready := userReady(allowed)
 		return ready != nil && ready.Status == metav1.ConditionTrue
@@ -237,6 +237,48 @@ func TestSharedSnapshotImportAgainstAnAPIServer(t *testing.T) {
 		ready := userReady(refused)
 		return ready != nil && ready.Status == metav1.ConditionTrue
 	}, storeEventually, storeTick)
+
+	// A SharedSnapshot of a PodSnapshot uses the content of that PodSnapshot.
+	// The PodSnapshot here is itself bound through a SharedSnapshot. A
+	// SharedSnapshot whose PodSnapshot does not exist waits for it.
+	share := func(name, namespace string) *snapshotv1alpha1.SharedSnapshot {
+		t.Helper()
+		shared := &snapshotv1alpha1.SharedSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: snapshotv1alpha1.SharedSnapshotSpec{
+				AllowedNamespaces: snapshotv1alpha1.AllowedNamespaces{From: snapshotv1alpha1.NamespacesFromAll},
+				Source: snapshotv1alpha1.SharedSnapshotSource{
+					PodSnapshotRef: &snapshotv1alpha1.SharedPodSnapshotReference{Namespace: namespace, Name: "llama"},
+				},
+			},
+		}
+		require.NoError(t, cl.Create(ctx, shared))
+		return shared
+	}
+	ofUser := share("of-user", "team-a")
+	eventuallyReason("of-user", ReasonSnapshotReady)
+	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(ofUser), ofUser))
+	assert.Equal(t, contentName, ofUser.Status.ContentName)
+	assert.ElementsMatch(t, []string{"first", "of-user"}, listed())
+	waiting := share("waiting", "team-c")
+	eventuallyReason("waiting", ReasonSnapshotNotFound)
+
+	// The PodSnapshot that it waits for binds through of-user. That wakes the
+	// SharedSnapshot, which then uses the same content.
+	late := user("team-c", "of-user")
+	eventuallyReason("waiting", ReasonSnapshotReady)
+	assert.ElementsMatch(t, []string{"first", "of-user", "waiting"}, listed())
+
+	// A SharedSnapshot of a PodSnapshot is a user of the content like an
+	// import. Its delete removes only its entry.
+	remove(ofUser)
+	remove(waiting)
+	require.NoError(t, cl.Delete(ctx, late))
+	require.Eventually(t, func() bool {
+		return apierrors.IsNotFound(cl.Get(ctx, client.ObjectKeyFromObject(late), &snapshotv1alpha1.PodSnapshot{}))
+	}, storeEventually, storeTick)
+	require.Eventually(t, func() bool { return assert.ObjectsAreEqual([]string{"first"}, listed()) }, storeEventually, storeTick)
+	require.Eventually(t, func() bool { return len(content().Status.BoundPodSnapshots) == 2 }, storeEventually, storeTick)
 
 	// A second import of the artifact uses the same content. One with other
 	// container settings does not.
