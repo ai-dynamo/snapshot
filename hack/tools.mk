@@ -36,6 +36,7 @@ PROTOC         := $(TOOLS_BIN_DIR)/protoc
 MDTOC          := $(TOOLS_BIN_DIR)/mdtoc
 MDTOC_VERSION_STAMP := $(TOOLS_BIN_DIR)/.mdtoc-version
 CHANGIE        := $(TOOLS_BIN_DIR)/changie
+CHANGIE_VERSION_STAMP := $(TOOLS_BIN_DIR)/.changie-version
 SETUP_ENVTEST  := $(TOOLS_BIN_DIR)/setup-envtest
 
 # A tool that type-checks our source has to be built with at least our Go
@@ -93,8 +94,16 @@ $(MDTOC): force-mdtoc-version-check
 	  printf '%s\n' "$(MDTOC_VERSION)" > "$(MDTOC_VERSION_STAMP)"; \
 	fi
 
-$(CHANGIE):
-	GOBIN=$(TOOLS_BIN_DIR) GOWORK=off go install github.com/miniscruff/changie@$(CHANGIE_VERSION)
+.PHONY: force-changie-version-check
+force-changie-version-check:
+
+$(CHANGIE): force-changie-version-check
+	@if test ! -x "$@" || test ! -f "$(CHANGIE_VERSION_STAMP)" || \
+	    test "$$(cat "$(CHANGIE_VERSION_STAMP)")" != "$(CHANGIE_VERSION)"; then \
+	  mkdir -p $(TOOLS_BIN_DIR); \
+	  GOBIN=$(TOOLS_BIN_DIR) GOWORK=off go install github.com/miniscruff/changie@$(CHANGIE_VERSION) && \
+	  printf '%s\n' "$(CHANGIE_VERSION)" > "$(CHANGIE_VERSION_STAMP)"; \
+	fi
 
 $(SETUP_ENVTEST):
 	GOBIN=$(TOOLS_BIN_DIR) GOWORK=off go install sigs.k8s.io/controller-runtime/tools/setup-envtest@$(SETUP_ENVTEST_VERSION)
