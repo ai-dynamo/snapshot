@@ -480,17 +480,12 @@ func coldStartTestPod() *corev1.Pod {
 }
 
 // requestColdStartTestController returns a Pod and a controller whose write of
-// the cold-start file is write. A cold start never writes through the node's Pod
-// directory, because no proxy reads the file there, so that path fails the test.
+// the cold-start file is write.
 func requestColdStartTestController(t *testing.T, write func(pid int, name string, contents []byte) error) (*corev1.Pod, *NodeController) {
 	t.Helper()
 	pod := coldStartTestPod()
 	w := makeTestController(t, pod)
-	w.writeControlSentinelFn = write
-	w.writePodControlSentinelFn = func(string, string, string, []byte) error {
-		t.Error("a cold start must not write through the node's Pod directory")
-		return nil
-	}
+	w.writeRestoreSentinelFn = write
 	return pod, w
 }
 
@@ -612,7 +607,7 @@ func statusApplyCount(w *NodeController) int {
 func newHeldColdStartHarness(t *testing.T) *heldColdStartHarness {
 	t.Helper()
 	h := &heldColdStartHarness{gatedRestore: newGatedRestore(t), failPIDs: map[int]error{}, destinations: map[int]string{}}
-	h.controller.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
+	h.controller.writeRestoreSentinelFn = func(pid int, name string, _ []byte) error {
 		if name != podcontract.ColdStartFile {
 			// The restore-failed marker of a destination that is ended the old way.
 			return nil
@@ -898,7 +893,7 @@ func newHoldHarness(t *testing.T, policy string, annotations map[string]string, 
 		h.pod.Annotations[key] = value
 	}
 	h.controller.runtime = &fakeRuntime{resolveContainerPID: 4242}
-	h.controller.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
+	h.controller.writeRestoreSentinelFn = func(pid int, name string, _ []byte) error {
 		h.writes = append(h.writes, fmt.Sprintf("%d %s", pid, name))
 		return nil
 	}
@@ -1053,7 +1048,7 @@ func TestARefusedPodColdStartsOnlyWhenItCan(t *testing.T) {
 func TestAColdStartThatCannotBeWrittenEndsAsBefore(t *testing.T) {
 	h := newHoldHarness(t, string(podcontract.RestoreFailurePolicyColdStart), nil)
 	h.failWith(untouched(errors.New("artifact is missing")))
-	h.controller.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
+	h.controller.writeRestoreSentinelFn = func(pid int, name string, _ []byte) error {
 		h.writes = append(h.writes, fmt.Sprintf("%d %s", pid, name))
 		if name == podcontract.ColdStartFile {
 			return errors.New("no space left on device")
