@@ -171,12 +171,17 @@ With the vLLM with ModelExpress recipe, a new replica copies the weights from a
 running replica. To check it, see
 [Confirm the RDMA Transfer](supported-frameworks/vllm-modelexpress.md#confirm-the-rdma-transfer).
 
-## One Restore per Pod
+<!-- coderabbit-ai-generated:v1 -->
 
-A pod gets one restore. The supported frameworks use a Deployment, which restarts
-containers, so if the restored process exits, the container ends in
-`CrashLoopBackOff` instead of starting again. Delete the pod to restore a new
-replica.
+<!-- coderabbit-ai-generated-section:v1:1c2e835d3dc09291ac5b77ef980fa610c5ab6c6714211f1033aa1f2151354167 -->
+
+## Container Restarts
+
+Snapshot can restore a new container in the same standalone restore Pod.
+See [Container Restarts](../reference/restore-pod-contract.md#container-restarts)
+for the conditions.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Generate Restore Pods Programmatically
 

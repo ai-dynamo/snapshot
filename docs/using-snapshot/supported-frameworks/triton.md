@@ -53,12 +53,19 @@ command. Snapshot then restores the checkpointed server with its models loaded.
 Triton needs no call to resume. For this reason, the recipe sets no
 `postRestore` hook.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0825b9445828dc3bfc8784cf5541e8367ab27ea8a6cc304b0d6415c1dc195001 -->
+
 The restore Pod has two probes. A startup probe waits for the
-`restore-complete` file, which Snapshot writes when the restore is complete.
+`/tmp/snapshot-status/restore-complete` file. See the
+[Restore Pod Contract](../../reference/restore-pod-contract.md).
 The readiness probe, on `/v2/health/ready`, starts only after that. As a
 result, the Pod is Ready when the server is restored and answers. To make sure
 that the restore worked, see
 [Verify the Restored Pod](../restore.md#verify-the-restored-pod).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Image and Settings
 

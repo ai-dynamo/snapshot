@@ -151,6 +151,10 @@ sequenceDiagram
 The same four stages the [benchmarks](performance.md) break
 restore time into:
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:3503eda5fd605151e2866de9122c3c8980b1e34a57c666505aefba4123234e23 -->
+
 1. **Agent setup.** The agent's restore queue picks up a pod on its node
    carrying `restore-from`. It preflights the `PodSnapshot`, the bound content
    and the artifact, runs the [Compatibility Gates](#compatibility-gates),
@@ -173,7 +177,7 @@ restore time into:
    GPU engine or `cuda-checkpoint` depending on how the snapshot was taken.
 4. **Wake / remap.** Temporary mounts are released, the PageBroker transaction
    is committed, and the restored process is validated. The agent then writes
-   `restore-complete` into the control volume, which is what the restored
+   `restore-complete` in the destination container, which is what the restored
    workload is blocked on; it leaves quiescence and resumes serving. A workload
    with a `lifecycle.postRestore` action waits for that action instead, which
    the agent runs next, and the restore succeeds only once it succeeds; see
@@ -181,11 +185,12 @@ restore time into:
    The agent sets `nvidia.com/Restored=True`, and the proxy follows the restored
    process from there, forwarding signals and exiting with its code.
 
-A pod gets exactly one restore. With a retry limit above 0, the agent retries
-a failed attempt that left the container untouched, in the same container; see
-[Restore Retry](../design/restore-retry/README.md). When the restore fails, the
-agent writes `restore-failed`, kills the destination container, and reports
-the reason on the pod condition; restoring again means creating a new pod.
+With a retry limit above 0, the agent can retry a failed attempt that left
+the container untouched. See [Restore Retry](../design/restore-retry/README.md).
+For a new container in the same Pod, see
+[Container Restarts](../reference/restore-pod-contract.md#container-restarts).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```mermaid
 sequenceDiagram

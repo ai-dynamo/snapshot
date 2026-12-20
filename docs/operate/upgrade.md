@@ -36,6 +36,10 @@ one of two ways:
 For the defaults a new chart version can change, see
 [Helm Chart Values](../reference/helm-values.md).
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:94da7120d6abd9c9c61fbc46e42e378330a24edb1434e800998702aec71b3442 -->
+
 During the upgrade:
 
 - The node agent restarts on each GPU node. Let running checkpoints finish
@@ -43,12 +47,27 @@ During the upgrade:
   `CheckpointInterrupted`.
 - The operator restarts and updates the CRDs. See
   [How the CRDs Are Updated](#how-the-crds-are-updated).
-- Snapshots taken with an older version still restore. If one cannot, the
-  restore fails with a clear error.
+- Snapshots taken with an older version generally still restore. Follow the
+  migration below if your workload waits on the old completion path.
 
 If you use a private node agent image, set its pull secret in the same
 `helm upgrade`. Otherwise the new chart defaults remove the image access the
 agent needs.
+
+### Move Off the Old Restore Completion Path
+
+If your workload waits for `/snapshot-control/restore-complete`, change it
+to use a [`lifecycle.postRestore` action](../reference/workload-contract.md#lifecycle-hooks).
+Build a new image and take a new snapshot. The agent can still read the old
+file during [recovery after an agent restart](../../agent/internal/controller/controller.go).
+It does not write the old file for new standalone restores.
+
+If you maintain your own restore Pod manifests, update probes that read the
+old file to use `/tmp/snapshot-status/restore-complete`. The
+[restore Pod validator](../../api/podcontract/legacy_restore_probe.go) rejects
+exec probes that reference the old path.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Pod Groups
 
