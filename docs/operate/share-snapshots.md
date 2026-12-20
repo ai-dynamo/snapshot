@@ -86,7 +86,7 @@ These rules apply:
   delete the `PodSnapshot` and create another with the same name, the
   `SharedSnapshot` keeps the first snapshot.
 - The `SharedSnapshot` is a user of the snapshot, as a `PodSnapshot` is. The
-  snapshot stays when you delete the `PodSnapshot` that took the checkpoint.
+  snapshot stays when you delete the `PodSnapshot` that took it.
   See [What a Deletion Removes](#what-a-deletion-removes).
 - The `PodSnapshot` can be one that names another `SharedSnapshot`. Both
   objects then use the same snapshot.
@@ -392,8 +392,8 @@ The following table lists the reasons on a `SharedSnapshot`.
 | Reason | Meaning | What to do |
 | --- | --- | --- |
 | `SnapshotReady` | The snapshot is found, and a `PodSnapshot` can bind | Nothing |
-| `SnapshotNotFound` | The `PodSnapshot` in `source.podSnapshotRef` does not exist | Check the namespace and the name. The `SharedSnapshot` becomes `Ready` when the `PodSnapshot` exists and is `Ready` |
-| `SnapshotNotReady` | The `PodSnapshot` in `source.podSnapshotRef` is not `Ready`, failed, or is being deleted. The message says which | Wait until the `PodSnapshot` is `Ready`. If it failed, name a `PodSnapshot` that is `Ready` in a new `SharedSnapshot` |
+| `PodSnapshotNotFound` | The `PodSnapshot` in `source.podSnapshotRef` does not exist | Check the namespace and the name. The `SharedSnapshot` becomes `Ready` when the `PodSnapshot` exists and is `Ready` |
+| `PodSnapshotNotReady` | The `PodSnapshot` in `source.podSnapshotRef` is not `Ready`, failed, or is being deleted. The message says which | Wait until the `PodSnapshot` is `Ready`. If it failed, name a `PodSnapshot` that is `Ready` in a new `SharedSnapshot` |
 | `StoreNotFound` | The named store does not exist, or the name is empty and the cluster has no default store | Create the store |
 | `StoreNotReady` | The store is not `Ready`, or `operator.bindNewContents` is off. The message says which | Repair the store, see [Create a Store](configure-storage.md#create-a-store), or turn on `operator.bindNewContents` |
 | `StoreTerminating` | The store is being deleted | Wait until the store is gone, then create it again |

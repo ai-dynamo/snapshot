@@ -67,8 +67,8 @@ checkpoint. Imported content requires `storage` with a `snapshotStoreName` and
 
 | Field                   | Type         | Required | Description                                                                                                                                                                                                      |
 |-------------------------|--------------|----------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `snapshotRef.namespace` | string       | with `snapshotRef` | Namespace of the `PodSnapshot` that took the checkpoint. |
-| `snapshotRef.name`      | string       | with `snapshotRef` | Name of the `PodSnapshot` that took the checkpoint. |
+| `snapshotRef.namespace` | string       | with `snapshotRef` | Namespace of the `PodSnapshot` that took the snapshot. |
+| `snapshotRef.name`      | string       | with `snapshotRef` | Name of the `PodSnapshot` that took the snapshot. |
 | `snapshotRef.uid`       | string       | no       | UID recorded at binding time, to detect a delete-and-recreate.                                                                                                                                                   |
 | `source.podRef`         | PodReference | with `source` | The pod to dump (`name` / `uid` / `containers`). |
 | `source.nodeName`       | string       | with `source` | Node the source pod runs on; selects the node agent that performs the dump. |
