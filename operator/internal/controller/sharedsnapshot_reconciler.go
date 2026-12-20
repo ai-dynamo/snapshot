@@ -198,7 +198,7 @@ func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if pending != nil {
 		return r.notReady(ctx, shared, pending)
 	}
-	pending, err = r.listSharedSnapshot(ctx, shared, content)
+	pending, err = r.addSharedSnapshotToContent(ctx, shared, content)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -218,9 +218,9 @@ func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		fmt.Sprintf("PodSnapshotContent %q is Ready", content.Name))
 }
 
-// listSharedSnapshot adds the SharedSnapshot to status.sharedSnapshots of the
-// content. It returns the reason to wait when the list is full.
-func (r *SharedSnapshotReconciler) listSharedSnapshot(
+// addSharedSnapshotToContent adds the SharedSnapshot to status.sharedSnapshots
+// of the content. It returns the reason to wait when the list is full.
+func (r *SharedSnapshotReconciler) addSharedSnapshotToContent(
 	ctx context.Context, shared *snapshotv1alpha1.SharedSnapshot, content *snapshotv1alpha1.PodSnapshotContent,
 ) (*sharedSnapshotPending, error) {
 	err := addBoundSharedSnapshot(ctx, r.Client, shared, content)

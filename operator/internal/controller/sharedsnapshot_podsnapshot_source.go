@@ -44,7 +44,7 @@ func (r *SharedSnapshotReconciler) reconcilePodSnapshotSource(
 		return ctrl.Result{}, err
 	}
 	if pending == nil {
-		pending, err = r.listSharedSnapshot(ctx, shared, content)
+		pending, err = r.addSharedSnapshotToContent(ctx, shared, content)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
