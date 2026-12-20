@@ -70,10 +70,12 @@ Face connections.
 The source and restore pods must use the same immutable image and mount the
 Snapshot control volume at `/snapshot-control`.
 
-The program writes `ready-for-snapshot` and `trtllm-restore-ready` into the control
-volume. Snapshot and the pod's readiness check read those files to know when the
-process is safe to checkpoint and when the restore is complete. The recipe
-manifests already mount it. If you write your own manifest, see
+The program writes `ready-for-snapshot` in `/tmp/snapshot-status` and
+`trtllm-restore-ready` in `/tmp`, both in the container's own filesystem, so a
+container that starts again finds neither. Snapshot and the pod's readiness
+check read those files to know when the process is safe to checkpoint and when
+the restore is complete. The recipe manifests already mount the control volume.
+If you write your own manifest, see
 [Pod Requirements](../../reference/workload-contract.md#pod-requirements).
 
 ## Create the app.py ConfigMap
