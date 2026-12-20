@@ -231,9 +231,11 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 		clientBuilder = clientBuilder.WithRuntimeObjects(object)
 	}
 	coreObjects := []runtime.Object{}
+	podIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 	if pod != nil {
 		coreObjects = append(coreObjects, pod)
 		clientBuilder = clientBuilder.WithRuntimeObjects(pod)
+		require.NoError(t, podIndexer.Add(pod))
 	}
 	clientBuilder = clientBuilder.WithStatusSubresource(&corev1.Pod{})
 	cfg := &types.AgentConfig{
@@ -247,7 +249,7 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 		write:             func(context.Context, string, string, string, []byte) error { return nil },
 	}
 	w.manifests.fetch = nil
-	w.restorePodLister = corev1listers.NewPodLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}))
+	w.restorePodLister = corev1listers.NewPodLister(podIndexer)
 	w.sendSignalFn = (&testNodeProcesses{}).Signal
 	w.reviveGPUProcessesFn = (&testNodeProcesses{}).Revive
 	w.groupStatus = targetstatus.NewWriter(w.clientset)

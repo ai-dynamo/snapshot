@@ -318,3 +318,14 @@ func (w *NodeController) failNotRestoredAgain(ctx context.Context, pod *corev1.P
 	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, podcontract.RestoreReasonFailed, message)
 	return nil
 }
+
+// containerReplaced reports whether the cached Pod status shows the
+// destination running a container other than the one this restore ran in.
+func (op *restoreOperation) containerReplaced() bool {
+	pod, err := op.controller.restorePodLister.Pods(op.pod.Namespace).Get(op.pod.Name)
+	if err != nil || pod.UID != op.pod.UID {
+		return false
+	}
+	running := restoreContainerIDFromStatus(pod, op.destination)
+	return running != "" && running != snapshotruntime.StripCRIScheme(op.containerID)
+}
