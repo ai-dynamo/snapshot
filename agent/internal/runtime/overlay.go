@@ -544,10 +544,16 @@ func removeRootfsEntry(parent int, name string) error {
 	if err != nil {
 		return err
 	}
+	// A mount protects its ancestors, but not its siblings.
+	var firstErr error
 	for _, child := range children {
-		if err := removeRootfsEntry(int(dir.Fd()), child); err != nil && !errors.Is(err, unix.ENOENT) {
-			return err
+		err := removeRootfsEntry(int(dir.Fd()), child)
+		if err != nil && !errors.Is(err, unix.ENOENT) && firstErr == nil {
+			firstErr = err
 		}
+	}
+	if firstErr != nil {
+		return firstErr
 	}
 	return unix.Unlinkat(parent, name, unix.AT_REMOVEDIR)
 }

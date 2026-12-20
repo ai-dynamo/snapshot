@@ -688,6 +688,49 @@ func TestCaptureDeletedFiles(t *testing.T) {
 	})
 }
 
+func TestRemoveRootfsEntryContinuesAfterChildError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read mode 000 directories")
+	}
+	root := t.TempDir()
+	old := filepath.Join(root, "old")
+	for _, name := range []string{"a", "b"} {
+		if err := os.MkdirAll(filepath.Join(old, name), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Block the first entry in filesystem order, which need not be alphabetical.
+	dir, err := os.Open(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := dir.Readdirnames(-1)
+	dir.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked := filepath.Join(old, names[0])
+	if err := os.Chmod(blocked, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(blocked, 0755)
+
+	parent, err := os.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	if err := removeRootfsEntry(int(parent.Fd()), "old"); !errors.Is(err, unix.EACCES) {
+		t.Fatalf("expected the first child error, got %v", err)
+	}
+	if _, err := os.Stat(blocked); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(old, names[1])); !os.IsNotExist(err) {
+		t.Fatal("accessible sibling was left behind")
+	}
+}
+
 func TestApplyDeletedFilesSkipsMountedVolume(t *testing.T) {
 	var root, shm unix.Stat_t
 	if err := unix.Stat("/", &root); err != nil {
