@@ -498,7 +498,7 @@ func verifyCheckpointContent(snap *snapshotv1alpha1.PodSnapshot, content *snapsh
 		return nil
 	}
 	ref := ptr.Deref(content.Spec.PodSnapshotRef, snapshotv1alpha1.PodSnapshotReference{})
-	return fmt.Errorf("PodSnapshotContent %q is the checkpoint of %s/%s (uid %q), not %s/%s (uid %q)",
+	return fmt.Errorf("PodSnapshotContent %q holds the snapshot of %s/%s (uid %q), not %s/%s (uid %q)",
 		content.Name, ref.Namespace, ref.Name, ref.UID, snap.Namespace, snap.Name, snap.UID)
 }
 

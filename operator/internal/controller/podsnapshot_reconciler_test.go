@@ -174,7 +174,7 @@ func TestVerifyContentBacklinkRefusesContentWithNoBacklink(t *testing.T) {
 	snap := makeSnapshotForReconcile()
 	content := &snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: "imported"}}
 	require.ErrorContains(t, verifyContentBacklink(snap, content), "does not list PodSnapshot")
-	require.ErrorContains(t, verifyCheckpointContent(snap, content), "is the checkpoint of")
+	require.ErrorContains(t, verifyCheckpointContent(snap, content), "holds the snapshot of")
 }
 
 func TestSnapshotReconciler_BuildsWorkOrderAndBinds(t *testing.T) {
