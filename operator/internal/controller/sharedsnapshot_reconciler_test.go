@@ -259,7 +259,7 @@ func TestSharedSnapshotImportCreatesContentAndBecomesReady(t *testing.T) {
 	assert.Empty(t, content.Status.BoundPodSnapshots)
 	ready := readyCondition(content.Status.Conditions)
 	assert.Equal(t, metav1.ConditionTrue, ready.Status)
-	assert.Equal(t, ReasonPublicationFound, ready.Reason)
+	assert.Equal(t, ReasonArtifactFound, ready.Reason)
 	assert.Equal(t, []string{importStoreName + " " + importHandle}, f.publications.calls)
 
 	// A second pass changes nothing and does not ask the store again.
@@ -347,13 +347,13 @@ func TestSharedSnapshotImportRetriesUntilThePublicationIsFound(t *testing.T) {
 
 	assert.Equal(t, storeRetryBase, first.RequeueAfter)
 	assert.Equal(t, 2*storeRetryBase, second.RequeueAfter, "the delay grows with each attempt that fails")
-	cond := assertSharedNotReady(t, f, "llama", ReasonPublicationNotFound)
-	assert.Contains(t, cond.Message, `container "main"`)
+	cond := assertSharedNotReady(t, f, "llama", ReasonArtifactNotFound)
+	assert.Contains(t, cond.Message, `holds no complete snapshot at the artifact handle of container "main"`)
 	content := f.content(t, importedName())
 	require.NotNil(t, content, "the content exists before its publication is found")
 	contentReady := readyCondition(content.Status.Conditions)
 	assert.Equal(t, metav1.ConditionFalse, contentReady.Status)
-	assert.Equal(t, ReasonPublicationNotFound, contentReady.Reason, "the content names the same reason")
+	assert.Equal(t, ReasonArtifactNotFound, contentReady.Reason, "the content names the same reason")
 	assert.Len(t, content.Status.SharedSnapshots, 1)
 
 	f.publications.found = map[string]bool{importHandle: true}

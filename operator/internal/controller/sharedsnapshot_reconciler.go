@@ -57,15 +57,15 @@ const (
 	// ReasonSharedSnapshotLimitReached means that the content already lists the
 	// maximum number of SharedSnapshots.
 	ReasonSharedSnapshotLimitReached = "SharedSnapshotLimitReached"
-	// ReasonPublicationNotFound means that the store has no complete
-	// publication at an artifact handle.
-	ReasonPublicationNotFound = "PublicationNotFound"
+	// ReasonArtifactNotFound means that the store holds no complete snapshot
+	// at an artifact handle.
+	ReasonArtifactNotFound = "ArtifactNotFound"
 	// ReasonArtifactHandleInvalid means that an artifact handle does not have
 	// the form of a publication.
 	ReasonArtifactHandleInvalid = "ArtifactHandleInvalid"
-	// ReasonPublicationFound is on imported content that the operator marked
-	// Ready.
-	ReasonPublicationFound = "PublicationFound"
+	// ReasonArtifactFound is on imported content that the operator marked
+	// Ready: the store holds the snapshot at each artifact handle.
+	ReasonArtifactFound = "ArtifactFound"
 
 	// contentArtifactField indexes PodSnapshotContents by the store ID and the
 	// artifact handle of each published artifact.
@@ -130,7 +130,7 @@ func (r *SharedSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	indexer := mgr.GetFieldIndexer()
 	if err := indexer.IndexField(context.Background(), &snapshotv1alpha1.PodSnapshotContent{},
 		contentArtifactField, contentArtifactIndexValues); err != nil {
-		return fmt.Errorf("index PodSnapshotContents by artifact: %w", err)
+		return fmt.Errorf("index PodSnapshotContents by artifact handle: %w", err)
 	}
 	if err := indexer.IndexField(context.Background(), &snapshotv1alpha1.SharedSnapshot{},
 		sharedSnapshotHandleField, sharedSnapshotHandleIndexValues); err != nil {
@@ -331,7 +331,7 @@ func (r *SharedSnapshotReconciler) contentOfArtifacts(
 	contents := &snapshotv1alpha1.PodSnapshotContentList{}
 	key := artifactIndexKey(storeID, artifacts[0].ArtifactHandle)
 	if err := r.List(ctx, contents, client.MatchingFields{contentArtifactField: key}); err != nil {
-		return nil, fmt.Errorf("list PodSnapshotContents of an artifact: %w", err)
+		return nil, fmt.Errorf("list PodSnapshotContents by artifact handle: %w", err)
 	}
 	candidates := slices.DeleteFunc(contents.Items, func(content snapshotv1alpha1.PodSnapshotContent) bool {
 		return !sameArtifacts(content.Status.Storage.Artifacts, artifacts)
@@ -369,7 +369,7 @@ func contentUsability(
 	case content.Spec.Storage == nil || content.Spec.Storage.StoreID != store.Status.StoreID:
 		return notUsable(fmt.Sprintf("is not in store %q", store.Name))
 	case content.Status.Storage == nil && !content.IsImported():
-		return notUsable("has no published artifact")
+		return notUsable("records no artifact handle")
 	case content.Status.Storage != nil && !sameArtifacts(content.Status.Storage.Artifacts, artifacts):
 		return notUsable("records other artifact handles")
 	// The comparison treats a list that is absent as an empty one.
@@ -377,7 +377,7 @@ func contentUsability(
 		return &sharedSnapshotPending{
 			reason: ReasonContainerSettingsDiffer,
 			message: fmt.Sprintf("spec.containers differs from the container settings of PodSnapshotContent %q, "+
-				"which already holds this artifact; spec.containers is immutable, so create this SharedSnapshot "+
+				"which already holds this snapshot; spec.containers is immutable, so create this SharedSnapshot "+
 				"again with the same settings", content.Name),
 		}
 	case !content.DeletionTimestamp.IsZero():
@@ -413,8 +413,8 @@ func (r *SharedSnapshotReconciler) contentReadiness(
 	condition := metav1.Condition{
 		Type:               snapshotv1alpha1.PodSnapshotConditionReady,
 		Status:             metav1.ConditionTrue,
-		Reason:             ReasonPublicationFound,
-		Message:            "the store holds the publication of each artifact handle",
+		Reason:             ReasonArtifactFound,
+		Message:            "the store holds the snapshot at each artifact handle",
 		ObservedGeneration: content.Generation,
 	}
 	if pending != nil {
@@ -445,18 +445,18 @@ func (r *SharedSnapshotReconciler) publicationsPending(
 				message: fmt.Sprintf("the artifact handle of container %q is not valid: %v", artifact.ContainerName, err),
 			}
 		case err != nil:
-			log.FromContext(ctx).Error(err, "Unable to check the publication of an artifact handle",
+			log.FromContext(ctx).Error(err, "Unable to check an artifact handle in the store",
 				"store", store.Name, "content", content.Name, "container", artifact.ContainerName)
 			return &sharedSnapshotPending{
 				reason: ReasonStoreUnreachable,
-				message: fmt.Sprintf("the publication of container %q could not be checked in store %q: %v",
+				message: fmt.Sprintf("the artifact handle of container %q could not be checked in store %q: %v",
 					artifact.ContainerName, store.Name, err),
 				retry: true,
 			}
 		case !found:
 			return &sharedSnapshotPending{
-				reason: ReasonPublicationNotFound,
-				message: fmt.Sprintf("store %q has no complete publication at the artifact handle of container %q",
+				reason: ReasonArtifactNotFound,
+				message: fmt.Sprintf("store %q holds no complete snapshot at the artifact handle of container %q",
 					store.Name, artifact.ContainerName),
 				retry: true,
 			}

@@ -169,7 +169,7 @@ func TestSharedSnapshotImportAgainstAnAPIServer(t *testing.T) {
 	// The API server admits the content of an import: no source pod, no
 	// PodSnapshot, a store with the policy Retain, and the artifact handles.
 	first := create("first", 30)
-	eventuallyReason("first", ReasonPublicationNotFound)
+	eventuallyReason("first", ReasonArtifactNotFound)
 	created := content()
 	require.NotNil(t, created)
 	assert.True(t, created.IsImported())
