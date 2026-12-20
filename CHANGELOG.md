@@ -47,6 +47,19 @@ commit-level history for each release is on its
   Deployment, so each new pod restores from the same snapshot. See
   [Restore More Replicas](docs/using-snapshot/restore.md#restore-more-replicas).
 
+- `SharedSnapshot` (short name `sharedsnap`) is a new cluster-scoped kind. With
+  it, a cluster restores a snapshot that another cluster took, with no new
+  checkpoint and no copy of the data. An administrator names a `SnapshotStore`
+  at the location of the snapshot, its artifact handle, and the namespaces
+  that can use it. A `PodSnapshot` in one of those namespaces names the
+  `SharedSnapshot` in `source.sharedSnapshotRef`, and a Pod restores from it
+  as from any other `PodSnapshot`. Both clusters need
+  `operator.bindNewContents`, and the store of the cluster that took the
+  snapshot needs `reclaimPolicy: Retain`. **CRD change:** install the new CRDs
+  before the upgrade. With `rbac.create: false`, add the `sharedsnapshots`
+  rules to the role of the operator, or the operator does not start. See
+  [Share Snapshots Between Clusters](docs/operate/share-snapshots.md).
+
 - With `rbac.create`, the chart creates a ValidatingAdmissionPolicy and its
   binding, `<fullname>-agent-content-users`. The new
   `status.boundPodSnapshots` of a `PodSnapshotContent` records which

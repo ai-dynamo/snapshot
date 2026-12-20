@@ -390,12 +390,15 @@ content it is bound to. Two checks change:
   recorded in the artifact manifest equals the UID of the content. This check
   guards against a restore from data that belongs to another content. A shared
   content is the one that took the checkpoint, and the check is unchanged. An
-  imported content has a different UID than the one in the manifest, and the
-  agent skips this comparison for it. It still checks the container name in the
-  manifest. For an import, the identity of the artifact is the store and the
-  artifact handle. The agent passes both to PageBroker, as for any content.
-  PageBroker refuses a handle from another store, and a publication that does
-  not match its handle. These existing checks apply to an import unchanged.
+  imported content has a different UID than the one in the manifest. For it,
+  the agent takes the UID from the artifact handle, which has the form
+  `artifacts/<uid>/containers/<container>`, and compares the manifest with that
+  UID. The lookup in the node cache uses the same UID. The agent still checks
+  the container name in the manifest. For an import, the identity of the
+  artifact is the store and the artifact handle. The agent passes both to
+  PageBroker, as for any content. PageBroker refuses a handle from another
+  store, and a publication that does not match its handle. These existing
+  checks apply to an import unchanged.
 
 The compatibility checks read the artifact manifest and do not change. A restore
 in another cluster is refused on an incompatible node for the same reasons as in
@@ -723,7 +726,7 @@ The following code assumes one `PodSnapshot` for each content and changes:
 | Operator | Mapping of content events to `PodSnapshot` | Enqueue every listed `PodSnapshot`. |
 | Operator | `handleDelete` of `PodSnapshot` | Delete the content only for the last user. |
 | Agent | Checkpoint path | Skip a content with no source pod. |
-| Agent | `validateRestoreManifest` | Skip the content UID check for an import. |
+| Agent | `validateRestoreManifest` | For an import, compare the manifest with the UID in the artifact handle. |
 | Operator | Content reconcile | Add no cleanup finalizer and write no `.origin` file for an import. |
 | Operator | Store access of the maintenance backends | Add a check that a publication exists. |
 

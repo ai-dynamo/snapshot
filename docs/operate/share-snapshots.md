@@ -1,0 +1,330 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
+# Share Snapshots Between Clusters
+
+This page shows how to restore a snapshot in a cluster that did not take it.
+Use it to promote a snapshot, for example from a development cluster to a
+production cluster. You do not checkpoint the workload again, and Snapshot
+copies no data. Both clusters read the snapshot from one location in a
+snapshot store.
+
+On this page, cluster A is the cluster that took the snapshot. Cluster B is
+the cluster that imports it.
+
+An administrator of cluster B creates a `SharedSnapshot`. It names the
+snapshot in the store and the namespaces that can use it. A user in one of
+those namespaces creates a `PodSnapshot` that names the `SharedSnapshot`. The
+user restores from that `PodSnapshot` as from any other.
+
+## Requirements
+
+Check these requirements before you start:
+
+- **Store binding is on in both clusters.** Set
+  `operator.bindNewContents: true`; see
+  [Enable Artifact Addressing](configure-storage.md#enable-artifact-addressing).
+  A snapshot that cluster A takes with the value off has no artifact handle,
+  and you cannot import it.
+- **The store in cluster A has `reclaimPolicy: Retain`.** Set it before you
+  checkpoint. With `Delete`, cluster A removes the data when the last
+  `PodSnapshot` of the snapshot is deleted there. The snapshot in cluster B
+  then has no data. For a snapshot that exists, see
+  [Keep Snapshots with Retain](configure-storage.md#keep-snapshots-with-retain).
+- **Cluster B has a `SnapshotStore` at the same location.** For an S3 store,
+  that is the same bucket and prefix. For a PVC store, that is the same
+  directory of the same volume. The store must be `Ready`.
+- **Cluster B can write to the location.** A store is `Ready` only after the
+  operator wrote a test object to it. The credentials of cluster B can
+  therefore also change and delete the data. Import a snapshot only between
+  clusters that trust each other; see
+  [Share a Store Between Clusters](configure-storage.md#share-a-store-between-clusters).
+- **Cluster B runs the same Snapshot release as cluster A, or a newer one.**
+
+You can also import a snapshot in the cluster that took it, for example after
+its `PodSnapshot` was deleted. The same rule applies: the data must be
+retained. Use the store that holds the snapshot.
+
+## Read the Snapshot in Cluster A
+
+Do these steps in cluster A:
+
+1. Checkpoint the pod into the store that has `reclaimPolicy: Retain`. See
+   [Checkpoint a Pod](../using-snapshot/checkpoint.md). Name the store in
+   `spec.snapshotStoreName` of the `PodSnapshot`, unless it is the default
+   store.
+
+2. Read the name of the content that the `PodSnapshot` is bound to:
+
+   ```bash
+   kubectl get podsnapshot <snapshot> \
+     --namespace <namespace> \
+     --output jsonpath='{.status.boundSnapshotContentName}{"\n"}'
+   ```
+
+3. Read the store name and the artifact handle from the content:
+
+   ```bash
+   kubectl get podsnapshotcontent <content> \
+     --output jsonpath='{.spec.storage.snapshotStoreName}{"\n"}{.status.storage.artifacts}{"\n"}'
+   ```
+
+   The output has the store name and one entry for the checkpointed container:
+
+   ```text
+   team-a
+   [{"artifactHandle":"artifacts/<uid>/containers/main","containerName":"main"}]
+   ```
+
+   The artifact handle is relative to the location of the store. It is valid
+   in both clusters. Copy it without a change.
+
+4. Read the location of that store:
+
+   ```bash
+   kubectl get snapshotstore <store> --output jsonpath='{.spec}{"\n"}'
+   ```
+
+5. Read the container settings of the snapshot:
+
+   ```bash
+   kubectl get podsnapshotcontent <content> \
+     --output jsonpath='{.spec.containers}{"\n"}'
+   ```
+
+   A restore in cluster B does not read these settings from the store. If the
+   output is not empty, copy the settings to the `SharedSnapshot` in the next
+   section.
+
+## Import the Snapshot in Cluster B
+
+Do these steps in cluster B as an administrator:
+
+1. Create a `SnapshotStore` at the location from step 4 of the previous
+   section. See [Create a Store](configure-storage.md#create-a-store). Skip
+   this step if cluster B has a store at that location.
+
+2. Wait until the store is `Ready`:
+
+   ```bash
+   kubectl wait snapshotstore/<store> --for=condition=Ready --timeout=5m
+   ```
+
+3. Write the `SharedSnapshot` to the file `shared-snapshot.yaml`:
+
+   ```yaml
+   apiVersion: nvidia.com/v1alpha1
+   kind: SharedSnapshot
+   metadata:
+     name: llama-stable
+   spec:
+     allowedNamespaces:
+       from: List
+       names:
+         - serving-a
+         - serving-b
+     source:
+       storage:
+         snapshotStoreName: shared-store
+         artifacts:
+           - containerName: main
+             artifactHandle: artifacts/<uid>/containers/main
+     containers:
+       - name: main
+         lifecycle:
+           postRestore:
+             httpPost:
+               path: /resume
+               port: 8000
+   ```
+
+   Set the fields as follows:
+
+   - **`allowedNamespaces`:** the namespaces that can use the snapshot.
+     `from: All` admits every namespace, including one that is created later.
+   - **`source.storage.snapshotStoreName`:** the store of cluster B. An empty
+     value selects the default store.
+   - **`source.storage.artifacts`:** the entry that you copied from cluster A.
+   - **`containers`:** the container settings that a restore applies. Leave
+     the field out if the snapshot has none.
+
+   You can edit `allowedNamespaces` later. `source` and `containers` cannot
+   change. For each field, see
+   [API Reference](../reference/api.md#sharedsnapshot).
+
+4. Create the `SharedSnapshot`:
+
+   ```bash
+   kubectl apply --filename shared-snapshot.yaml
+   ```
+
+5. Wait until the `SharedSnapshot` is `Ready`:
+
+   ```bash
+   kubectl wait sharedsnapshot/llama-stable --for=condition=Ready --timeout=5m
+   ```
+
+   `Ready` means that the operator found the snapshot at the artifact handle.
+   It does not mean that a restore works on a given node. If the object does
+   not become `Ready`, see
+   [When an Object Is Not Ready](#when-an-object-is-not-ready).
+
+## Restore in an Allowed Namespace
+
+Do these steps in cluster B as a user of an allowed namespace:
+
+1. Write a `PodSnapshot` that names the `SharedSnapshot` to the file
+   `pod-snapshot.yaml`:
+
+   ```yaml
+   apiVersion: nvidia.com/v1alpha1
+   kind: PodSnapshot
+   metadata:
+     name: llama
+     namespace: serving-a
+   spec:
+     source:
+       sharedSnapshotRef:
+         name: llama-stable
+   ```
+
+   This `PodSnapshot` checkpoints no pod.
+
+2. Create the `PodSnapshot`:
+
+   ```bash
+   kubectl apply --filename pod-snapshot.yaml
+   ```
+
+3. Wait until the `PodSnapshot` is `Ready`:
+
+   ```bash
+   kubectl wait podsnapshot/llama \
+     --namespace serving-a \
+     --for=condition=Ready \
+     --timeout=5m
+   ```
+
+4. Create a restore Pod with the annotation `nvidia.com/restore-from: llama`.
+   See [Restore a Pod](../using-snapshot/restore.md).
+
+Write the restore Pod as for a restore in cluster A. The restore runs the same
+compatibility checks as a restore in cluster A. `snapshotctl restore` does not
+accept a `PodSnapshot` that names a `SharedSnapshot`; see
+[`snapshotctl` CLI](../reference/cli.md).
+
+## How Access Works
+
+`allowedNamespaces` of the `SharedSnapshot` is the grant:
+
+- The operator checks the namespace of a `PodSnapshot` one time, when it binds
+  the `PodSnapshot` to the snapshot.
+- A `PodSnapshot` in a namespace that is not allowed waits with
+  `NamespaceNotAllowed`. It binds when you add its namespace.
+- A `PodSnapshot` that is bound keeps its binding when you remove its
+  namespace or delete the `SharedSnapshot`. To remove that access, delete the
+  `PodSnapshot`.
+- The operator does not check `allowedNamespaces` of the `SnapshotStore` on
+  this path. A namespace that the store does not admit can restore a shared
+  snapshot.
+
+`SharedSnapshot` is cluster-scoped. The chart grants access to it only to the
+operator, and creates no role for users. A `SharedSnapshot` gives the allowed
+namespaces the process memory of the snapshot. That memory can hold model
+weights, request data, and credentials. Grant the permission to create or
+change a `SharedSnapshot` as you grant cluster-admin. A user in an allowed
+namespace needs only the permission to create a `PodSnapshot`.
+
+## What a Deletion Removes
+
+The following table shows the result of each deletion in cluster B.
+
+| You delete | Result |
+| --- | --- |
+| A `PodSnapshot` that names the `SharedSnapshot` | Pods in that namespace cannot restore from it. Other `PodSnapshot` objects of the snapshot are not affected |
+| The `SharedSnapshot` | No new `PodSnapshot` can bind through it. A `PodSnapshot` that is bound stays `Ready` and can restore |
+| The last `PodSnapshot` and the last `SharedSnapshot` of the snapshot | The operator deletes the `PodSnapshotContent` of the snapshot |
+
+The data always stays in the store. Imported content records
+`reclaimPolicy: Retain`, whatever the policy of the store in cluster B is.
+The operator in cluster B removes no data and writes nothing to the store when
+it deletes that content. To remove the data, see
+[The Data of a Deleted Snapshot Stays in the Store](../troubleshooting/checkpoints.md#the-data-of-a-deleted-snapshot-stays-in-the-store).
+
+## Use One Snapshot in More Than One SharedSnapshot
+
+Two `SharedSnapshot` objects that name the same store and the same artifact
+handle use one `PodSnapshotContent`. Use this to give different sets of
+namespaces access to one snapshot. A `PodSnapshot` is checked against the
+`SharedSnapshot` that it names.
+
+`spec.containers` of the two objects must be equal. If they differ, the second
+object stays not `Ready` with `ContainerSettingsDiffer`.
+
+## Limits
+
+The following limits apply to an imported snapshot:
+
+- At most 64 `PodSnapshot` objects of a cluster can use one snapshot. The next
+  one waits with `PodSnapshotLimitReached`.
+- At most 64 `SharedSnapshot` objects of a cluster can name one snapshot. The
+  next one waits with `SharedSnapshotLimitReached`.
+- `allowedNamespaces.names` has at most 64 entries.
+- A `SharedSnapshot` names the artifact handle of one container, and
+  `containers` has at most one entry.
+- You cannot share the snapshot of a pod group member. Such a snapshot
+  restores only with its group.
+
+## When an Object Is Not Ready
+
+The `Ready` condition gives a reason and a message. To read it for a
+`SharedSnapshot`, run this command:
+
+```bash
+kubectl get sharedsnapshot <name> \
+  --output jsonpath='{.status.conditions[?(@.type=="Ready")]}{"\n"}'
+```
+
+The following table lists the reasons on a `SharedSnapshot`.
+
+| Reason | Meaning | What to do |
+| --- | --- | --- |
+| `SnapshotReady` | The snapshot is found, and a `PodSnapshot` can bind | Nothing |
+| `StoreNotFound` | The named store does not exist, or the name is empty and the cluster has no default store | Create the store |
+| `StoreNotReady` | The store is not `Ready`, or `operator.bindNewContents` is off. The message says which | Repair the store, see [Create a Store](configure-storage.md#create-a-store), or turn on `operator.bindNewContents` |
+| `StoreTerminating` | The store is being deleted | Wait until the store is gone, then create it again |
+| `StoreUnreachable` | The operator could not check the artifact handle in the store. The message has the error. The operator tries again | Check the credentials of the store and the network path to it |
+| `ArtifactNotFound` | The store has no complete snapshot at the artifact handle. The operator tries again | Compare the handle with the one in cluster A. Check that the store points at the same location, and that cluster A retained the data |
+| `ArtifactHandleInvalid` | The artifact handle does not have the form `artifacts/<uid>/containers/<container>` | Delete the `SharedSnapshot`, and create it again with the handle from cluster A |
+| `ContentNotReady` | The `PodSnapshotContent` of the snapshot is being deleted, or it is not `Ready` | Wait. The operator tries again when the content changes |
+| `ContentNotUsable` | The `PodSnapshotContent` that holds the snapshot cannot be used, or it is gone. The message says why | Follow the message. If it says so, delete the `SharedSnapshot` and create it again |
+| `ContainerSettingsDiffer` | `spec.containers` differs from the settings of the `PodSnapshotContent` that already holds the snapshot | Delete the `SharedSnapshot`, and create it again with the same settings |
+| `SharedSnapshotLimitReached` | 64 `SharedSnapshot` objects already name the snapshot | Delete a `SharedSnapshot` that you do not need |
+
+A `PodSnapshot` that names a `SharedSnapshot` is `Ready` or it waits. It does
+not get the `Failed` condition. When the operator binds it, the `PodSnapshot`
+gets the Event `SharedSnapshotBound`. The following table lists the reasons
+while it waits.
+
+| Reason | Meaning | What to do |
+| --- | --- | --- |
+| `SharedSnapshotNotFound` | The named `SharedSnapshot` does not exist | Check the name. The `PodSnapshot` binds when the `SharedSnapshot` exists |
+| `SharedSnapshotNotReady` | The `SharedSnapshot` is not `Ready`, or it is being deleted | Ask the administrator to check the `SharedSnapshot` |
+| `NamespaceNotAllowed` | `allowedNamespaces` of the `SharedSnapshot` does not admit this namespace | Ask the administrator to add the namespace |
+| `ContentNotReady` | The `PodSnapshotContent` of the snapshot does not exist, is being deleted, or is not `Ready` | Wait. If it does not change, ask the administrator to check the `SharedSnapshot` |
+| `ContentNotUsable` | The `SharedSnapshot` was created again and names other content than the one this `PodSnapshot` is bound to | Delete the `PodSnapshot` and create it again |
+| `PodSnapshotLimitReached` | 64 `PodSnapshot` objects already use the snapshot | Delete a `PodSnapshot` of the snapshot that you do not need |
+
+When a restore fails, see
+[Troubleshoot Restores](../troubleshooting/restores.md).
+
+## Next Steps
+
+- [Configure Storage](configure-storage.md) - Create stores and set their
+  reclaim policy
+- [Restore a Pod](../using-snapshot/restore.md) - Start a new replica from a
+  snapshot
+- [API Reference](../reference/api.md#sharedsnapshot) - The fields of
+  `SharedSnapshot`

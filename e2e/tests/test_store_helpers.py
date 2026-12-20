@@ -158,14 +158,20 @@ def test_the_cpu_store_job_requires_every_store_test() -> None:
         for name in value.split(",")
     }
 
-    assert required == function_names(ROOT / "e2e" / "tests" / "test_snapshot_stores.py")
+    tests = ROOT / "e2e" / "tests"
+    assert required == function_names(tests / "test_snapshot_stores.py") | function_names(
+        tests / "test_shared_snapshot_import.py"
+    )
 
 
 def test_the_s3_job_requires_tests_that_exist() -> None:
     script = step_script(WORKFLOWS / "e2e.yaml", "e2e-s3-stores", "Run snapshot store tests over S3")
     required = set(re.search(r'REQUIRED_TESTS="([^"]+)"', script).group(1).split(","))
 
-    assert required == {"test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore"}
+    assert required == {
+        "test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore",
+        "test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows",
+    }
     assert required <= defined_tests()
 
 
