@@ -197,11 +197,6 @@ func (q *Queue) processEnsureOrigin(ctx context.Context, key WorkItemKey) error 
 	if content.UID != key.UID || !content.DeletionTimestamp.IsZero() {
 		return nil
 	}
-	// The record names the PodSnapshot of the content. Content with no
-	// PodSnapshot, such as imported content, gets no record.
-	if content.Spec.PodSnapshotRef == nil {
-		return nil
-	}
 	backend, err := q.backendForContent(ctx, content)
 	if err != nil {
 		return err
