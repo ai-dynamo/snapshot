@@ -62,20 +62,19 @@ import (
 // snapshot execution for checkpoint and restore requests. Both paths are workqueue
 // driven, with typed reads/writes via an uncached controller-runtime client.
 type NodeController struct {
-	config                    *types.AgentConfig
-	clientset                 kubernetes.Interface
-	client                    client.Client
-	dynClient                 dynamic.Interface
-	runtime                   snapshotruntime.Runtime
-	injector                  executor.RestoreMounter
-	log                       logr.Logger
-	checkpointFn              func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error)
-	restoreFn                 func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error)
-	writeRestoreSentinelFn    func(int, string, []byte) error
-	writePodControlSentinelFn func(string, string, string, []byte) error
-	restoreSentinelExistsFn   func(int, string) (bool, error)
-	controlSentinelExistsFn   func(int, string) (bool, error)
-	sendSignalFn              func(logr.Logger, int, syscall.Signal, string) error
+	config                  *types.AgentConfig
+	clientset               kubernetes.Interface
+	client                  client.Client
+	dynClient               dynamic.Interface
+	runtime                 snapshotruntime.Runtime
+	injector                executor.RestoreMounter
+	log                     logr.Logger
+	checkpointFn            func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error)
+	restoreFn               func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error)
+	writeRestoreSentinelFn  func(int, string, []byte) error
+	restoreSentinelExistsFn func(int, string) (bool, error)
+	controlSentinelExistsFn func(int, string) (bool, error)
+	sendSignalFn            func(logr.Logger, int, syscall.Signal, string) error
 	// hostProcPath is where the agent reads the node's processes; tests point it elsewhere.
 	hostProcPath string
 
@@ -358,20 +357,19 @@ func newDefaultController(
 		retryStatusQueue: newRetryStatusQueue(retryStatusRetryDelay),
 		retryStatusStore: retrystatus.NewAnnotationStore(clientset, restoreStatusFieldManager),
 
-		restoreFn:                 executor.Restore,
-		writeRestoreSentinelFn:    snapshotruntime.WriteRestoreSentinel,
-		writePodControlSentinelFn: snapshotruntime.WritePodControlSentinel,
-		restoreSentinelExistsFn:   snapshotruntime.RestoreSentinelExists,
-		controlSentinelExistsFn:   snapshotruntime.ControlSentinelExists,
-		sendSignalFn:              snapshotruntime.SendSignalToPID,
-		hostProcPath:              snapshotruntime.HostProcPath,
-		reviveGPUProcessesFn:      cuda.ReviveProcessTree,
-		hookExec:                  rt,
-		hookHTTP:                  lifecyclehooks.NewHTTPClient(),
-		nowFn:                     time.Now,
-		postRestoreWaitFn:         waitOrDone,
-		groupStatus:               targetstatus.NewWriter(clientset),
-		podVolumes:                snapshotruntime.PodControlVolumes{PodsDir: snapshotruntime.KubeletPodsDir},
+		restoreFn:               executor.Restore,
+		writeRestoreSentinelFn:  snapshotruntime.WriteRestoreSentinel,
+		restoreSentinelExistsFn: snapshotruntime.RestoreSentinelExists,
+		controlSentinelExistsFn: snapshotruntime.ControlSentinelExists,
+		sendSignalFn:            snapshotruntime.SendSignalToPID,
+		hostProcPath:            snapshotruntime.HostProcPath,
+		reviveGPUProcessesFn:    cuda.ReviveProcessTree,
+		hookExec:                rt,
+		hookHTTP:                lifecyclehooks.NewHTTPClient(),
+		nowFn:                   time.Now,
+		postRestoreWaitFn:       waitOrDone,
+		groupStatus:             targetstatus.NewWriter(clientset),
+		podVolumes:              snapshotruntime.PodControlVolumes{PodsDir: snapshotruntime.KubeletPodsDir},
 	}
 	w.artifacts = restoreArtifacts{config: cfg, log: log, storage: &w.storage}
 	w.compatibility = restoreCompatibility{config: cfg, clientset: clientset, log: log, compare: compat.Compare, manifests: &w.manifests}
@@ -1368,9 +1366,6 @@ func (w *NodeController) resolveRestoreContainerID(ctx context.Context, pod *cor
 
 // runRestore runs the full restore workflow for one destination container:
 //  1. Call executor.Restore (inspect placeholder → nsrestore inside namespace).
-//     nsrestore clears any stale restore-complete and restore-failed sentinels
-//     on the pod control volume before CRIU, so a prior incarnation cannot
-//     release the restored process early.
 //  2. Write a restore-complete sentinel holding the restored PID: the
 //     CRIU-restored process resumes inside the polling loop that waits on
 //     this file, exits quiescence, and resumes the engine. On failure, write
@@ -1546,12 +1541,11 @@ func (op *restoreOperation) failRestore(ctx context.Context, restoreErr error) e
 	// Re-resolve because restore may fail before discovering the placeholder PID.
 	placeholderHostPID, _, err := w.runtime.ResolveContainer(ctx, op.containerID)
 	if err != nil {
-		// Nothing can be killed, so the marker is the only way the container's
-		// proxy learns that no restore is coming.
-		op.markRestoreFailedThroughNode(ctx)
+		// With no process in the container, there is no root filesystem to
+		// write restore-failed into, and nothing to kill.
 		return errors.Join(restoreErr, fmt.Errorf("placeholder PID could not be resolved after restore failure: %w", err))
 	}
-	op.markRestoreFailed(ctx, placeholderHostPID)
+	op.markRestoreFailed(placeholderHostPID)
 	if err := op.killPlaceholder(placeholderHostPID, "restore failed"); err != nil {
 		return errors.Join(restoreErr, fmt.Errorf("placeholder could not be killed after restore failure: %w", err))
 	}
@@ -1566,7 +1560,7 @@ func (op *restoreOperation) completeRestore(ctx context.Context, restored execut
 	contents := podcontract.FormatRestoreComplete(podcontract.RestoreComplete{PID: restored.RestoredPID})
 	if err := w.writeRestoreSentinelFn(placeholderHostPID, podcontract.RestoreCompleteFile, contents); err != nil {
 		op.log.Error(err, "Failed to write restore-complete sentinel")
-		op.markRestoreFailed(ctx, placeholderHostPID)
+		op.markRestoreFailed(placeholderHostPID)
 		if killErr := op.killPlaceholder(placeholderHostPID, "restore sentinel failed"); killErr != nil {
 			return errors.Join(fmt.Errorf("failed to write restore-complete sentinel: %w", err), fmt.Errorf("placeholder could not be killed: %w", killErr))
 		}
@@ -1579,31 +1573,9 @@ func (op *restoreOperation) completeRestore(ctx context.Context, restored execut
 // the placeholder, so the restore proxy stops waiting for a restore that will
 // not come even when the kill does not land. It is best effort: the kill must
 // happen whether or not the marker was written.
-//
-// A failed attempt may already have stopped the container, so the PID the
-// runtime just reported can be gone. The marker then goes through the node.
-func (op *restoreOperation) markRestoreFailed(ctx context.Context, placeholderHostPID int) {
+func (op *restoreOperation) markRestoreFailed(placeholderHostPID int) {
 	if err := op.controller.writeRestoreSentinelFn(placeholderHostPID, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
-		op.log.Error(err, "Failed to write restore-failed sentinel through the container; trying the host path")
-		op.markRestoreFailedThroughNode(ctx)
-	}
-}
-
-// markRestoreFailedThroughNode writes the restore-failed sentinel for a
-// container with no process to write through, using the node's path of the
-// control volume. kubelet names that path after the Pod's UID on the node,
-// which in a vCluster differs from this Pod's; the runtime knows it while the
-// container exists.
-func (op *restoreOperation) markRestoreFailedThroughNode(ctx context.Context) {
-	w := op.controller
-	podUID := string(op.pod.UID)
-	if nodeUID, uidErr := w.runtime.ResolveContainerPodUID(ctx, op.containerID); uidErr == nil {
-		podUID = nodeUID
-	} else {
-		op.log.V(1).Info("Cannot read the Pod's UID on the node; using its own", "error", uidErr.Error())
-	}
-	if markErr := w.writePodControlSentinelFn(podUID, op.destination, podcontract.RestoreFailedFile, restoreFailedSentinelContents); markErr != nil {
-		op.log.Error(markErr, "Failed to write restore-failed sentinel through the host path")
+		op.log.Error(err, "Failed to write restore-failed sentinel")
 	}
 }
 
