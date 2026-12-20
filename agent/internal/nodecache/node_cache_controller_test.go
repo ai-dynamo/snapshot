@@ -701,13 +701,30 @@ func TestNodeCachePublicationAfterWithdrawalRetainsOwnership(t *testing.T) {
 	var once sync.Once
 	defer once.Do(func() { close(release) })
 	h.broker.commit = func(context.Context, string) error { <-release; return nil }
+	removed := make(chan struct{})
+	var finish sync.Once
+	defer finish.Do(func() { close(removed) })
+	h.broker.delete = func(ctx context.Context, _, _ string) error {
+		select {
+		case <-removed:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	h.start()
 	h.call("commit")
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots = nil })
 	once.Do(func() { close(release) })
+	assert.Equal(t, "content-uid", h.call("delete").uid)
 	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 	assert.Empty(t, ready.Spec.Snapshots)
 	assert.Equal(t, int64(10), ready.Status.Used.Value())
+	finish.Do(func() { close(removed) })
+	cleaned := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+		return len(o.Status.Snapshots) == 0
+	})
+	assert.True(t, cleaned.Status.Used.IsZero())
 }
 
 func TestNodeCacheAliasChangeDoesNotCancelFill(t *testing.T) {
