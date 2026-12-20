@@ -65,6 +65,7 @@ type Controller struct {
 	broker             Broker
 	wake               chan struct{}
 	results            chan cacheWorkResult
+	capacityRequests   chan chan cacheCapacity
 	reads              chan cacheReadResult
 	object             *snapshotv1alpha1.SnapshotNodeCache
 	identity           ktypes.UID
@@ -89,7 +90,8 @@ type Config struct {
 // New constructs an idle controller. Run owns its workers and shutdown.
 func New(cfg Config, clk clock.WithTicker, live client.Client, dynamicClient dynamic.Interface, eventClient kubernetes.Interface, broker Broker) *Controller {
 	return &Controller{node: cfg.NodeName, basePath: cfg.BasePath, maxSize: cfg.MaxSize.DeepCopy(), attemptTimeout: cfg.AttemptTimeout, clock: clk, client: live, dynamic: dynamicClient, events: eventClient, broker: broker,
-		statusSlot: make(chan struct{}, 1), wake: make(chan struct{}, 1), results: make(chan cacheWorkResult, 4), reads: make(chan cacheReadResult, 1), probes: make(map[string]cacheProbeResult), changes: make(map[string]*cacheStatusChange)}
+		capacityRequests: make(chan chan cacheCapacity),
+		statusSlot:       make(chan struct{}, 1), wake: make(chan struct{}, 1), results: make(chan cacheWorkResult, 4), reads: make(chan cacheReadResult, 1), probes: make(map[string]cacheProbeResult), changes: make(map[string]*cacheStatusChange)}
 }
 
 func (c *Controller) notify() {
@@ -150,6 +152,13 @@ func (c *Controller) Run(ctx context.Context) error {
 			if c.readAgain {
 				c.readAgain = false
 				c.nextRead = c.clock.Now()
+			}
+		case reply := <-c.capacityRequests:
+			if c.object == nil {
+				reply <- cacheCapacity{err: errCacheWithdrawn}
+			} else {
+				free, err := cacheFreeBytes(c.object, c.maxSize)
+				reply <- cacheCapacity{free: free, err: err}
 			}
 		case result := <-c.results:
 			c.acceptWork(workerCtx, result)

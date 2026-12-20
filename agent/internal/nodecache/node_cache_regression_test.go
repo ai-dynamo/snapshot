@@ -15,8 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ai-dynamo/snapshot/agent/internal/localcopy/testutil"
-
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
@@ -71,7 +69,7 @@ func TestCacheInspectionFailureDoesNotStarveGrantedUID(t *testing.T) {
 				require.NoError(t, os.MkdirAll(filepath.Dir(root), 0o700))
 				require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "missing"), root))
 			} else {
-				testutil.WriteNodeCacheCopy(t, h.controller.basePath, "bad", "bad", "main")
+				writeManagedCopy(t, h.controller.basePath, "bad", "bad", "main")
 				other := content.DeepCopy()
 				other.Name = "bad"
 				other.UID = "bad"
@@ -265,6 +263,9 @@ func TestCacheLostCommitRecoversWithoutSourceMetadata(t *testing.T) {
 				return err
 			}
 			if err = os.MkdirAll(path, 0o700); err != nil {
+				return err
+			}
+			if err = markManagedCopy(path); err != nil {
 				return err
 			}
 			if err = types.WriteManifest(path, &types.CheckpointManifest{Artifact: types.ArtifactManifest{ContentUID: "content-uid", ContainerName: container}}); err != nil {
@@ -467,6 +468,9 @@ func TestCacheUnknownPublicationChecksEveryExpectedContainer(t *testing.T) {
 		if err = types.WriteManifest(path, &types.CheckpointManifest{Artifact: types.ArtifactManifest{ContentUID: "content-uid", ContainerName: "main"}}); err != nil {
 			return err
 		}
+		if err = markManagedCopy(path); err != nil {
+			return err
+		}
 		return errors.New("reply lost")
 	}
 	h.start()
@@ -571,7 +575,7 @@ func TestCacheSlowInspectionsDoNotStarveGrantedUID(t *testing.T) {
 		other.UID = ktypes.UID(uid)
 		other.ResourceVersion = ""
 		require.NoError(t, h.client.Create(context.Background(), other))
-		testutil.WriteNodeCacheCopy(t, h.controller.basePath, uid, uid, "main")
+		writeManagedCopy(t, h.controller.basePath, uid, uid, "main")
 	}
 	h.broker.stage = func(_ context.Context, r FillRequest) (uint64, error) {
 		allow.Store(true)
@@ -618,7 +622,7 @@ func addPublicationWitness(t *testing.T, h *cacheHarness) {
 	content.Name = "publication-witness"
 	content.UID = "publication-witness"
 	require.NoError(t, h.client.Create(context.Background(), content))
-	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "publication-witness", "", "main")
+	writeManagedCopy(t, h.controller.basePath, "publication-witness", "", "main")
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
 		o.Spec.Snapshots = append(o.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: "witness", ContentName: "publication-witness", ContentUID: "publication-witness", Policies: []string{"policy"}})
 	})
@@ -666,7 +670,7 @@ func unreadableCachePublication(t *testing.T, kind string, deleteSource bool) (*
 	started := &snapshotv1alpha1.SnapshotNodeCache{}
 	require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, started))
 	before := cacheRow(started, "content-uid").DeepCopy()
-	main := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	main := writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	second, err := nsmount.ResolveArtifactPath(h.controller.basePath, "content-uid", "second")
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(second, 0o700))
@@ -819,7 +823,7 @@ func addNamedInspectionWitness(t *testing.T, h *cacheHarness, name string) {
 	content.Name = name
 	content.UID = ktypes.UID(name)
 	require.NoError(t, h.client.Create(context.Background(), content))
-	testutil.WriteNodeCacheCopy(t, h.controller.basePath, name, "", "main")
+	writeManagedCopy(t, h.controller.basePath, name, "", "main")
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
 		o.Spec.Snapshots = append(o.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: name, ContentName: name, ContentUID: name, Policies: []string{"policy"}})
 	})
@@ -849,7 +853,7 @@ func TestCacheGrantWaitsForItsOwnConclusiveInspection(t *testing.T) {
 		}
 		return cl.Get(ctx, key, result, opts...)
 	}})
-	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	h.start()
 	select {
 	case <-first:
@@ -895,7 +899,7 @@ func TestCacheStaleGrantProbeRechecksPlacedCopy(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("first negative probe did not settle")
 	}
-	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	h.tick(time.Minute)
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
 		o.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
@@ -917,7 +921,7 @@ func TestCacheCommitAllowanceIncludesConcurrentAdoption(t *testing.T) {
 	otherContent.UID = "adopted"
 	otherContent.ResourceVersion = ""
 	require.NoError(t, h.client.Create(context.Background(), otherContent))
-	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "adopted", "adopted", "main")
+	writeManagedCopy(t, h.controller.basePath, "adopted", "adopted", "main")
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
@@ -966,7 +970,7 @@ func TestCacheAbsentCopyDoesNotReadContent(t *testing.T) {
 				return cl.Get(ctx, key, result, opts...)
 			}})
 			// The parent exists, but the copy being inspected does not.
-			testutil.WriteNodeCacheCopy(t, h.controller.basePath, "other-uid", "other-uid", "main")
+			writeManagedCopy(t, h.controller.basePath, "other-uid", "other-uid", "main")
 			h.start()
 			h.call("clean")
 			// A conclusively absent interrupted copy spends its final attempt.
@@ -996,7 +1000,7 @@ func TestCacheInspectionDistinguishesVanishedRootFromMissingChild(t *testing.T) 
 		}
 		return cl.Get(ctx, key, result, opts...)
 	}})
-	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	h.start()
 	h.call("stage")
 	h.call("commit")
@@ -1009,7 +1013,7 @@ func denyCacheInspection(t *testing.T, h *cacheHarness, kind string) func() {
 	if os.Geteuid() == 0 {
 		t.Skip("requires an unprivileged user to deny filesystem reads")
 	}
-	path := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	path := writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	manifest := filepath.Join(path, "manifest.yaml")
 	denied := manifest
 	if kind == "container" {
@@ -1241,7 +1245,7 @@ func TestCacheAPIPermissionDenialDoesNotSpendAttempt(t *testing.T) {
 		}
 		return cl.Get(ctx, key, result, opts...)
 	}})
-	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	h.start()
 	waitCachePermissionInspection(t, h, witness, "api-denied")
 	stored := &snapshotv1alpha1.SnapshotNodeCache{}

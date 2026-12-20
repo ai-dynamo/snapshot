@@ -344,7 +344,36 @@ func TestNodeCacheWatchScopeAndHeartbeatWithoutGrant(t *testing.T) {
 	}
 }
 
-func TestNodeCacheAdoptionOverLimitAndUnsafeTrees(t *testing.T) {
+func markManagedCopy(containerPath string) error {
+	return os.WriteFile(filepath.Join(containerPath, "..", "..", ".snapshot-managed"), nil, 0o600)
+}
+
+func writeManagedCopy(t *testing.T, basePath, uid, manifestUID, container string) string {
+	t.Helper()
+	path := testutil.WriteNodeCacheCopy(t, basePath, uid, manifestUID, container)
+	require.NoError(t, markManagedCopy(path))
+	return path
+}
+
+func TestNodeCacheRefusesManualCopy(t *testing.T) {
+	obj, content := cacheFixture(true)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	path := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	h.start()
+	h.call("clean")
+	status := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+		row := cacheRow(o, "content-uid")
+		return row != nil && (row.State == snapshotv1alpha1.NodeCacheCopyReady || row.LastFailureTime != nil)
+	})
+	row := cacheRow(status, "content-uid")
+	assert.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, row.State)
+	assert.Equal(t, errCacheInvalidCopy.Error(), row.Message)
+	assert.True(t, status.Status.Used.IsZero())
+	assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+	assert.FileExists(t, filepath.Join(path, "manifest.yaml"))
+}
+
+func TestNodeCacheRecoveryOverLimitAndUnsafeTrees(t *testing.T) {
 	for _, kind := range []string{"complete", "wrong UID", "symlink"} {
 		t.Run(kind, func(t *testing.T) {
 			obj, content := cacheFixture(false)
@@ -354,7 +383,7 @@ func TestNodeCacheAdoptionOverLimitAndUnsafeTrees(t *testing.T) {
 			if kind == "wrong UID" {
 				uid = "different"
 			}
-			path := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", uid, "main")
+			path := writeManagedCopy(t, h.controller.basePath, "content-uid", uid, "main")
 			require.NoError(t, os.WriteFile(filepath.Join(path, "payload"), []byte("payload"), 0o600))
 			if kind == "symlink" {
 				require.NoError(t, os.Symlink(t.TempDir(), filepath.Join(path, "unsafe")))
@@ -534,7 +563,7 @@ func TestNodeCacheRestartInterruptedAttempt(t *testing.T) {
 			obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
 			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 			if complete {
-				testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+				writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 			}
 			h.start()
 			h.call("clean")
@@ -596,6 +625,9 @@ func TestNodeCacheLostCommitReplyVerifiesPublishedTree(t *testing.T) {
 			return err
 		}
 		if err = types.WriteManifest(path, &types.CheckpointManifest{Artifact: types.ArtifactManifest{ContentUID: "content-uid", ContainerName: "main"}}); err != nil {
+			return err
+		}
+		if err = markManagedCopy(path); err != nil {
 			return err
 		}
 		return errors.New("commit reply lost")
@@ -753,33 +785,30 @@ func TestNodeCacheContactLossCancelsHangingRead(t *testing.T) {
 	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
 }
 
-func TestNodeCacheFailedFinalReadDoesNotChargeAttempt(t *testing.T) {
-	var refuse atomic.Bool
+func TestNodeCacheCommitDoesNotDependOnAnotherAPIRead(t *testing.T) {
 	obj, content := cacheFixture(true)
-	h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-		if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok && refuse.Load() {
-			return errors.New("API unavailable")
-		}
-		return cl.Get(ctx, key, obj, opts...)
-	}})
-	release := make(chan struct{})
-	var once sync.Once
-	defer once.Do(func() { close(release) })
-	h.broker.stage = func(context.Context, FillRequest) (uint64, error) { refuse.Store(true); return 10, nil }
-	h.broker.abort = func(ctx context.Context) error {
-		select {
-		case <-release:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	var offline atomic.Bool
+	var h *cacheHarness
+	h = newCacheHarness(t, obj, content, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if offline.Load() && ctx != h.queryContext {
+				return errors.New("API unavailable")
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+	})
+	h.broker.stage = func(context.Context, FillRequest) (uint64, error) {
+		offline.Store(true)
+		return 10, nil
+	}
+	h.broker.commit = func(context.Context, string) error {
+		offline.Store(false)
+		return nil
 	}
 	h.start()
-	h.call("abort")
-	refuse.Store(false)
-	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots[0].Source = nil })
-	once.Do(func() { close(release) })
-	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
+	h.call("commit")
+	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	assert.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
 }
 
 func TestNodeCacheFillHonorsEarlierCallerDeadlineWithoutRounding(t *testing.T) {
@@ -833,6 +862,9 @@ func TestNodeCacheConflictAdoptsWithoutDownloadEvent(t *testing.T) {
 			return 0, err
 		}
 		if err = types.WriteManifest(path, &types.CheckpointManifest{Artifact: types.ArtifactManifest{ContentUID: "content-uid", ContainerName: "main"}}); err != nil {
+			return 0, err
+		}
+		if err = markManagedCopy(path); err != nil {
 			return 0, err
 		}
 		return 0, errCacheConflict

@@ -57,6 +57,11 @@ const (
 	cacheWorkFill
 )
 
+type cacheCapacity struct {
+	free uint64
+	err  error
+}
+
 type cacheWorkResult struct {
 	kind                 cacheWorkKind
 	fill                 *cacheFill
@@ -116,16 +121,19 @@ func (c *Controller) runFill(ctx context.Context, f *cacheFill) cacheWorkResult 
 		}
 	}
 	if err == nil {
-		live, readErr := c.liveObject(ctx)
-		if readErr != nil || live.UID != f.cacheUID || !cacheGrantMatches(live, f.snapshot) || !cacheRowsEqual(cacheRow(live, f.snapshot.ContentUID), f.started) {
-			err = errCacheWithdrawn
-		} else {
-			free, sizeErr := cacheFreeBytes(live, c.maxSize)
-			if sizeErr != nil {
-				err = errCacheAccounting
-			} else if result.size > free {
+		// The controller can recover another published copy while Stage runs.
+		// Use its current accounting without fetching the assignment again.
+		reply := make(chan cacheCapacity, 1)
+		select {
+		case c.capacityRequests <- reply:
+			limit := <-reply
+			if limit.err != nil {
+				err = limit.err
+			} else if result.size > limit.free {
 				err = errCacheSizeLimit
 			}
+		case <-ctx.Done():
+			err = ctx.Err()
 		}
 	}
 	if err == nil {
