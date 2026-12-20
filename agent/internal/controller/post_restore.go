@@ -52,6 +52,19 @@ func postRestoreAction(content *snapshotv1alpha1.PodSnapshotContent, sourceConta
 	return nil
 }
 
+// postRestoreFilePath returns the path of a file action, or "".
+func postRestoreFilePath(action *snapshotv1alpha1.PostRestoreAction) string {
+	if action == nil || action.File == nil {
+		return ""
+	}
+	return action.File.Path
+}
+
+// postRestoreTimeout returns the time each attempt of the action may take.
+func postRestoreTimeout(action *snapshotv1alpha1.PostRestoreAction) time.Duration {
+	return time.Duration(max(action.TimeoutSeconds, 1)) * time.Second
+}
+
 // newPostRestoreHandler returns the handler for the action's kind and the
 // time between its attempts. It is the only place that tells the kinds apart.
 // A file action runs through exec, and an HTTP action sends through client.
@@ -61,7 +74,7 @@ func newPostRestoreHandler(action *snapshotv1alpha1.PostRestoreAction, exec life
 		return nil, 0, nil
 	}
 	period := time.Duration(max(action.PeriodSeconds, 1)) * time.Second
-	timeout := time.Duration(max(action.TimeoutSeconds, 1)) * time.Second
+	timeout := postRestoreTimeout(action)
 	switch {
 	case action.File != nil:
 		return &lifecyclehooks.FilePostRestore{Exec: exec, Path: action.File.Path, Timeout: timeout}, period, nil
