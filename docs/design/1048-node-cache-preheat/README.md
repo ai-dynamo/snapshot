@@ -101,8 +101,11 @@ A few terms first:
 
 ### How It Works
 
-Here is the life of one copy, from the policy to the first restore that
-uses it.
+Snapshot cannot migrate manual copies to policy management. Before applying
+the first policy, remove all manually placed copies from the node cache on
+each selected node. Leave the original snapshots in the snapshot store.
+
+The following steps show how a node gets and uses a copy.
 
 1. The administrator creates a policy that selects a snapshot and a group of
    nodes.
@@ -117,8 +120,8 @@ uses it.
    step.
 6. The cache controller reports the copy as `Ready` in the status. The
    coordinator removes the source and lets the next node fill.
-7. A restore on the node reads the copy. A restore that starts before the
-   copy is in place reads the snapshot store and does not wait.
+7. A restore uses a selected copy once the controller reports it as
+   `Ready`. Until then, it reads the snapshot store without waiting.
 
 Illustration I1 shows steps 1 to 6.
 
@@ -142,12 +145,9 @@ sequenceDiagram
 
 *I1: One copy, from the policy to `Ready`.*
 
-Later, the coordinator removes the copy from the list when its content is
-deleted or when no policy selects it for the node. The cache controller then
-removes the copy, after the restores that read it end.
-
-None of this is mandatory: with no policy, nothing is copied and restores
-behave as in SNEP-1001.
+When the last policy stops selecting a content on a node, Snapshot removes
+the managed copy after its readers finish. Deleting the content also removes
+the copy. Changing a policy never deletes data from the snapshot store.
 
 ### Limitations, Risks, and Mitigations
 
@@ -160,8 +160,9 @@ behave as in SNEP-1001.
   ([Fill](#fill)). A damaged copy can fail a restore.
 - **Manually deleted copy:** Manually deleting a copy that a policy selects
   is not supported ([Failure and Recovery](#failure-and-recovery)).
-- **Node cache disabled:** Disabling the node cache does not remove the
-  copies. They stay on the disk until the administrator deletes them.
+- **Node cache disabled:** Disabling the cache or unsetting
+  `storage.nodeCache.maxSize` stops managed cleanup. To clear managed copies,
+  delete the policies and wait for removal before disabling management.
 - **Node that returns:** A node that comes back after its Node object was
   deleted can hold copies that no policy selects
   ([Failure and Recovery](#failure-and-recovery)). The administrator deletes
@@ -171,15 +172,14 @@ behave as in SNEP-1001.
   existing compatibility checks refuse the restore. Select nodes by a label
   that describes the hardware.
 - **No speed check:** Snapshot does not check that the node cache is on a
-  fast disk. A restore reads a copy whenever the node holds one, also when
-  the snapshot store would be faster. Select only nodes whose node cache is
-  on a fast local disk.
+  fast disk. A restore uses a selected `Ready` copy even when the snapshot
+  store would be faster. Select nodes with a fast local disk.
 - **Load on the node:** A fill uses the disk, the network, and PageBroker on
   a node that can also run restores.
 - **One size limit:** All nodes use the same size limit. Set a limit that
   fits the node with the smallest disk.
-- **Existing copies:** A copy that is already in the node cache is counted
-  even when it exceeds the size limit ([Fill](#fill)).
+- **Existing copies:** The controller counts recovered managed copies even
+  when they exceed the size limit ([Fill](#fill)).
 - **500 copies on a node:** A node cache object lists at most 500 copies, the
   first by namespace and name. Snapshot does not fill the others, and reports
   their count ([API](#api)).
@@ -238,10 +238,10 @@ rules:
   it has read all policies, `PodSnapshot` objects, `PodSnapshotContent`
   objects, and Nodes. If it cannot, it changes nothing.
 
-Snapshot manages only the copies that a policy selects. It does not list,
-count, or remove a copy that no policy selects. A copy that an
-administrator placed as in SNEP-1001 becomes managed when a policy selects
-it ([Fill](#fill)).
+The cache controller never adopts or removes manual copies. Clear manual
+copies before adding a node to a policy, including through a label change.
+Without a policy, Snapshot starts no new fills. It finishes removing copies
+that policies no longer select.
 
 A snapshot from another cluster is supported.
 [SNEP-740](../740-shared-snapshot/README.md) creates a `PodSnapshotContent`
@@ -320,14 +320,12 @@ A fill goes like this:
    recreates the directories and the file modes that the snapshot records,
    as SNEP-1001 requires for a copy.
 5. PageBroker checks that every listed file is present with the listed size.
-6. The cache controller checks that the entry still has the source. If the
-   source was removed, it cancels the fill. If it cannot read the object,
-   the copy is not moved into place, and the rule in
-   [Fill Queue](#fill-queue) cancels the fill.
-7. PageBroker renames the directory to `artifacts/<uid>`, as in SNEP-1001.
-   It never replaces an existing copy or publishes while `.delete/<uid>`
-   remains.
-8. The cache controller reports the copy as `Ready`, with its size and the
+   It adds an empty `.snapshot-managed` file to the temporary directory.
+6. The cache controller checks the remaining space against its local
+   accounting and asks PageBroker to commit. PageBroker renames the directory
+   to `artifacts/<uid>`. It never replaces an existing copy or publishes
+   while `.delete/<uid>` remains.
+7. The cache controller reports the copy as `Ready`, with its size and the
    UID of its directory.
 
 Illustration I2 shows the steps.
@@ -343,10 +341,10 @@ sequenceDiagram
     Note over PB: 3. Refuse a copy that does not fit the size limit
     Store->>PB: 4. Files
     PB->>Cache: 4. Write the files into .fill/
-    Note over PB: 5. Check that every file is present with its size
-    Note over CC: 6. Check that the entry still has the source
-    PB->>Cache: 7. Rename the directory to its path under artifacts/
-    Note over CC: 8. Report the copy as Ready, with its size
+    Note over PB: 5. Check file sizes and mark the managed copy
+    CC->>PB: 6. Commit if the copy still fits
+    PB->>Cache: 6. Publish all containers in one rename
+    Note over CC: 7. Report the copy as Ready, with its size
 ```
 
 *I2: One fill.*
@@ -355,13 +353,11 @@ A restore never sees a partial copy, because the copy appears under
 `artifacts/` in one step. A failed or cancelled fill deletes its temporary
 directory.
 
-If a complete copy is already under `artifacts/`, the cache controller
-reports it as `Ready` without a download and without a source. A copy is
-complete when it holds a manifest that names this content for each container
-of the content, and only directories and regular files. For an imported
-content, the manifest names the UID in the artifact handle. The cache
-controller counts the copy with the size of its files, also above the size
-limit.
+After a restart or a lost commit reply, the controller can recover a managed
+copy without a download. It checks the marker, each container's manifest,
+and the file types. The marker records ownership. It does not verify file
+contents. If a manual copy occupies the path, the fill fails and leaves
+the files in place.
 
 **Size limit.**
 
@@ -394,8 +390,8 @@ minute after the first failure and five minutes after the second.
   `RetriesExhausted`, and the cache controller makes no further attempt.
 - To try again, the administrator deletes the node cache object of the
   node. The coordinator creates it again, and every count starts at zero.
-  A fill that is running is cancelled. The copies on the disk stay, and are
-  reported as `Ready` again.
+  A fill that is running is cancelled. The controller recovers complete
+  managed copies from disk and reports them as `Ready` again.
 
 ### Removal
 
@@ -434,9 +430,13 @@ took the snapshot. When another copy in `spec.snapshots` has the same
 directory, the cache controller keeps the directory and only removes the
 status row.
 
-A fill of a copy that is no longer in `spec.snapshots` is cancelled. If a
-policy selects the copy again during its removal, the removal ends first,
-and the status row is removed before the coordinator can grant a new fill.
+The controller cancels an active fill when it sees that the coordinator
+withdrew the source. It does not read the assignment again before commit.
+If PageBroker publishes first, the controller accounts for the copy.
+It removes the copy during reconciliation if no policy still selects it.
+
+If a policy selects the copy again during removal, the controller finishes
+removal and clears the status row. The coordinator can then grant a new fill.
 The fill cannot publish over unfinished removal.
 
 To remove a copy from one node only, the administrator changes the labels of
@@ -478,8 +478,8 @@ A lost status reply requires a fresh status read before more work starts.
   described in [Fill Queue](#fill-queue). The node cache object keeps its
   last content.
 - **Node that returns:** A node that comes back after its Node object was
-  deleted can still hold copies. A copy that a policy selects again is
-  reported as `Ready`. Snapshot does not remove the others.
+  deleted can still hold copies. The controller recovers managed copies
+  that a policy selects again. It leaves the others on disk.
 - **Full disk:** A fill that cannot write fails ([Fill](#fill)).
 - **Manually deleted copy:** The status reports the copy as `Ready` until a
   restore on the node does not find it. The restore reads the snapshot
@@ -733,8 +733,12 @@ and broker restarts, lost replies, status conflicts, and object replacement.
 for an S3 store:
 
 - A policy fills the copy on the selected nodes only, and a restore reads it.
-- Deleting the policy, or the last selected snapshot of the content, removes
-  the copy.
+- Deleting the last policy that selects a content removes its managed copy.
+  Disabling management leaves the files on disk.
+- A manual copy at the destination stays untouched. The controller never
+  reports it as `Ready`.
+- Withdraw a selection during a fill. If publication wins the race, the
+  controller removes the copy even after a restart.
 - With more selected nodes than the store limit, no more than the limit
   fill at the same time.
 - A copy that does not fit within the size limit is `Failed` with the reason
