@@ -297,7 +297,7 @@ type Clients struct {
 }
 
 // NewNodeController constructs the capture and restore controller with shared agent resources.
-func NewNodeController(cfg *types.AgentConfig, rt snapshotruntime.Runtime, clients Clients, stores snapshotstore.Source, resolver *snapshotstore.Resolver, access localcopy.Access, log logr.Logger) *NodeController {
+func NewNodeController(cfg *types.AgentConfig, rt snapshotruntime.Runtime, clients Clients, resolver *snapshotstore.Resolver, access localcopy.Access, log logr.Logger) *NodeController {
 	w := newDefaultController(cfg, clients.Kubernetes, clients.API, clients.Dynamic, rt, nsmount.New(log), log)
 	w.artifacts.nodeCacheAccess = access
 	if resolver != nil {

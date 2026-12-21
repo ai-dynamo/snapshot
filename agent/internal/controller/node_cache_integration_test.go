@@ -78,7 +78,7 @@ func TestRestoreReportsMissingThroughCacheController(t *testing.T) {
 			cache := nodecache.New(nodecache.Config{NodeName: obj.Name, BasePath: w.artifacts.nodeCacheBasePath, MaxSize: resource.MustParse("1Mi"), AttemptTimeout: time.Hour}, clocktesting.NewFakeClock(time.Now()), live, dynamic, events, broker)
 			base := w.artifacts.nodeCacheBasePath
 			w.config.Storage.NodeCacheEnabled = true
-			w = NewNodeController(w.config, w.runtime, Clients{Kubernetes: events, API: live, Dynamic: dynamic}, nil, nil, cache.RestoreAccess(), logr.Discard())
+			w = NewNodeController(w.config, w.runtime, Clients{Kubernetes: events, API: live, Dynamic: dynamic}, nil, cache.RestoreAccess(), logr.Discard())
 			w.artifacts.nodeCacheBasePath = base
 			artifacts := w.artifacts
 			if path == "group" {
