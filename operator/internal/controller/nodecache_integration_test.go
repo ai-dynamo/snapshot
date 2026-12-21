@@ -152,6 +152,7 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 				Snapshots: []snapshotv1alpha1.CachePolicySnapshot{{Namespace: "team-a"}},
 			},
 		}))
+		awaitCache(t, "node-b", present(0))
 		meta.SetStatusCondition(&content.Status.Conditions, metav1.Condition{
 			Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue, Reason: "Ready",
 		})
@@ -168,6 +169,66 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 			Namespace: "team-a", Name: "llm-warm", ContentUID: string(content.UID), ContentName: "snapcontent-warm",
 			Policies: []string{"gpu-pool-a", "probe"},
 		}}, nodeCache.Spec.Snapshots)
+	})
+
+	t.Run("binding updates withdraw and select the copy", func(t *testing.T) {
+		snapshot.Status.BoundPodSnapshotContentName = nil
+		require.NoError(t, cl.Status().Update(ctx, snapshot))
+		awaitCache(t, "node-a", present(0))
+		awaitCache(t, "node-b", present(0))
+
+		snapshot.Status.BoundPodSnapshotContentName = &content.Name
+		require.NoError(t, cl.Status().Update(ctx, snapshot))
+		awaitCache(t, "node-a", present(1))
+		awaitCache(t, "node-b", present(1))
+	})
+
+	t.Run("content readiness updates withdraw and select the copy", func(t *testing.T) {
+		for _, status := range []metav1.ConditionStatus{metav1.ConditionFalse, metav1.ConditionTrue} {
+			meta.SetStatusCondition(&content.Status.Conditions, metav1.Condition{
+				Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: status, Reason: "ReadinessChanged",
+			})
+			require.NoError(t, cl.Status().Update(ctx, content))
+			count := 0
+			if status == metav1.ConditionTrue {
+				count = 1
+			}
+			awaitCache(t, "node-a", present(count))
+			awaitCache(t, "node-b", present(count))
+		}
+	})
+
+	t.Run("snapshot labels and policy selectors change selection", func(t *testing.T) {
+		probe := &snapshotv1alpha1.SnapshotCachePolicy{}
+		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "probe"}, probe))
+		setSelector := func(value string) {
+			t.Helper()
+			for _, selected := range []*snapshotv1alpha1.SnapshotCachePolicy{policy, probe} {
+				selected.Spec.Snapshots[0].Selector = map[string]string{"preheat": value}
+				require.NoError(t, cl.Update(ctx, selected))
+			}
+		}
+		setSelector("true")
+		awaitCache(t, "node-a", present(0))
+		awaitCache(t, "node-b", present(0))
+
+		for _, value := range []string{"true", "false", "true"} {
+			snapshot.Labels = map[string]string{"preheat": value}
+			require.NoError(t, cl.Update(ctx, snapshot))
+			count := 0
+			if value == "true" {
+				count = 1
+			}
+			awaitCache(t, "node-a", present(count))
+			awaitCache(t, "node-b", present(count))
+		}
+
+		setSelector("false")
+		awaitCache(t, "node-a", present(0))
+		awaitCache(t, "node-b", present(0))
+		setSelector("true")
+		awaitCache(t, "node-a", present(1))
+		awaitCache(t, "node-b", present(1))
 	})
 
 	t.Run("the list follows the policies", func(t *testing.T) {

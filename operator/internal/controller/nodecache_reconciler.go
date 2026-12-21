@@ -25,8 +25,8 @@ import (
 
 const snapshotNodeCacheControllerName = "snapshotnodecache"
 
-// nodeCachePass is the one work item of the controller. Every watched change
-// maps to it, so a burst of changes runs one pass over the cluster.
+// nodeCachePass is the one work item of the controller. Accepted watch events
+// map to it, so a burst of changes runs one pass over the cluster.
 var nodeCachePass = reconcile.Request{NamespacedName: types.NamespacedName{Name: "all-nodes"}}
 
 // SnapshotNodeCacheReconciler writes into the SnapshotNodeCache of each node
@@ -50,11 +50,34 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 		contents  snapshotv1alpha1.PodSnapshotContentList
 		caches    snapshotv1alpha1.SnapshotNodeCacheList
 	)
-	for _, list := range []client.ObjectList{&policies, &nodes, &snapshots, &contents, &caches} {
+	if err := r.List(ctx, &policies); err != nil {
+		return ctrl.Result{}, fmt.Errorf("list %T: %w", &policies, err)
+	}
+	listCaches := func() error {
+		if err := r.List(ctx, &caches); err != nil {
+			return fmt.Errorf("list %T: %w", &caches, err)
+		}
+		return nil
+	}
+	if len(policies.Items) == 0 {
+		if err := listCaches(); err != nil {
+			return ctrl.Result{}, err
+		}
+		if len(caches.Items) == 0 {
+			return ctrl.Result{}, nil
+		}
+	}
+	for _, list := range []client.ObjectList{&nodes, &snapshots, &contents} {
 		if err := r.List(ctx, list); err != nil {
 			return ctrl.Result{}, fmt.Errorf("list %T: %w", list, err)
 		}
 	}
+	if len(policies.Items) > 0 {
+		if err := listCaches(); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	selected := selectNodeCacheCopies(policies.Items, nodes.Items, snapshots.Items, contents.Items)
 	existingNodes := make(map[string]struct{}, len(nodes.Items))
 	for i := range nodes.Items {
@@ -149,8 +172,8 @@ func sourceIndex(snapshots []snapshotv1alpha1.NodeCacheSnapshot) int {
 	return -1
 }
 
-// SetupWithManager maps every change of a policy, a Node, a PodSnapshot, a
-// PodSnapshotContent or a SnapshotNodeCache to the one pass.
+// SetupWithManager maps selection-relevant updates and cache changes to the
+// one pass. Initial, create and delete events remain enabled.
 func (r *SnapshotNodeCacheReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	onePass := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{nodeCachePass}
@@ -158,11 +181,47 @@ func (r *SnapshotNodeCacheReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(snapshotNodeCacheControllerName).
 		Watches(&snapshotv1alpha1.SnapshotNodeCache{}, onePass).
-		Watches(&snapshotv1alpha1.SnapshotCachePolicy{}, onePass).
-		Watches(&snapshotv1alpha1.PodSnapshot{}, onePass).
-		Watches(&snapshotv1alpha1.PodSnapshotContent{}, onePass).
+		Watches(&snapshotv1alpha1.SnapshotCachePolicy{}, onePass, builder.WithPredicates(cachePolicySelectionChanged())).
+		Watches(&snapshotv1alpha1.PodSnapshot{}, onePass, builder.WithPredicates(snapshotSelectionChanged())).
+		Watches(&snapshotv1alpha1.PodSnapshotContent{}, onePass, builder.WithPredicates(contentSelectionChanged())).
 		Watches(&corev1.Node{}, onePass, builder.WithPredicates(nodeSelectionChanged())).
 		Complete(r)
+}
+
+// snapshotSelectionChanged tracks identity, labels and the bound content.
+func snapshotSelectionChanged() predicate.Predicate {
+	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		before, okBefore := e.ObjectOld.(*snapshotv1alpha1.PodSnapshot)
+		after, okAfter := e.ObjectNew.(*snapshotv1alpha1.PodSnapshot)
+		if !okBefore || !okAfter || before == nil || after == nil {
+			return true
+		}
+		return before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.Labels, after.Labels) || !apiequality.Semantic.DeepEqual(before.Status.BoundPodSnapshotContentName, after.Status.BoundPodSnapshotContentName)
+	}}
+}
+
+// contentSelectionChanged tracks whether the selected content remains usable.
+func contentSelectionChanged() predicate.Predicate {
+	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		before, okBefore := e.ObjectOld.(*snapshotv1alpha1.PodSnapshotContent)
+		after, okAfter := e.ObjectNew.(*snapshotv1alpha1.PodSnapshotContent)
+		if !okBefore || !okAfter || before == nil || after == nil {
+			return true
+		}
+		return before.UID != after.UID || snapshotv1alpha1.IsPodSnapshotContentSucceeded(before) != snapshotv1alpha1.IsPodSnapshotContentSucceeded(after) || before.DeletionTimestamp.IsZero() != after.DeletionTimestamp.IsZero()
+	}}
+}
+
+// cachePolicySelectionChanged ignores policy metadata that selection never reads.
+func cachePolicySelectionChanged() predicate.Predicate {
+	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		before, okBefore := e.ObjectOld.(*snapshotv1alpha1.SnapshotCachePolicy)
+		after, okAfter := e.ObjectNew.(*snapshotv1alpha1.SnapshotCachePolicy)
+		if !okBefore || !okAfter || before == nil || after == nil {
+			return true
+		}
+		return before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.Spec, after.Spec)
+	}}
 }
 
 // nodeSelectionChanged drops the Node updates that change no label. A Node
