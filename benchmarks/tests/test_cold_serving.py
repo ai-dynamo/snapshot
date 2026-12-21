@@ -7,23 +7,26 @@ import ast
 import asyncio
 import io
 import json
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler
-from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
+from snapshot_benchmarks.cli import ENGINES
+from snapshot_benchmarks.workload import app_configmap
 
 
-def serve_function(framework, namespace):
-    path = ROOT / "docs/using-snapshot" / framework / "app.py"
-    tree = ast.parse(path.read_text())
+def workload_function(framework, function_name, namespace):
+    engine = ENGINES[framework]
+    path = engine.guide_dir / "app.py"
+    configmap = app_configmap(engine, "test", "benchmark")
+    tree = ast.parse(configmap["data"]["app.py"], filename=str(path))
     function = next(
         node
         for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and node.name == "serve_api"
+        and node.name == function_name
     )
     module = ast.Module(
         body=[
@@ -35,10 +38,10 @@ def serve_function(framework, namespace):
         type_ignores=[],
     )
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
-    return namespace["serve_api"]
+    return namespace[function_name]
 
 
-@pytest.mark.parametrize("framework", ["sglang", "tensorrt-llm"])
+@pytest.mark.parametrize("framework", ["sglang", "trtllm"])
 @pytest.mark.parametrize("scenario", ["restore", "disconnect", "error", "timeout"])
 def test_sync_server_closes_cold_listener_before_return(tmp_path, framework, scenario):
     events, servers = [], []
@@ -82,12 +85,13 @@ def test_sync_server_closes_cold_listener_before_return(tmp_path, framework, sce
     def generate(engine, prompt):
         if scenario == "error" and servers[0].connections == 1:
             raise RuntimeError("Generation failed")
-        return ["Paris"] if framework == "tensorrt-llm" else "Paris"
+        return ["Paris"] if framework == "trtllm" else "Paris"
 
-    serve = serve_function(
-        framework,
+    serve = workload_function(
+        framework, "serve_api",
         dict(
             HTTPServer=Server,
+            RESTORE_READY=tmp_path / "test-restore-ready",
             BaseHTTPRequestHandler=BaseHTTPRequestHandler,
             CONTROL_DIR=tmp_path,
             json=json,
@@ -143,10 +147,11 @@ def test_async_cold_server_awaits_shutdown(tmp_path, client_delay):
     async def generate(*args):
         return "Paris"
 
-    serve = serve_function(
-        "vllm",
+    serve = workload_function(
+        "vllm", "serve_api",
         dict(
             FastAPI=App,
+            RESTORE_READY=tmp_path / "test-restore-ready",
             uvicorn=NS(Server=Server, Config=lambda app, **kwargs: app),
             asyncio=asyncio,
             CONTROL_DIR=tmp_path,
@@ -164,3 +169,36 @@ def test_async_cold_server_awaits_shutdown(tmp_path, client_delay):
         asyncio.run(serve(object(), "warmup", cold_timeout=2))
         assert events == ["application_ready", "shutdown"]
     assert not list(tmp_path.glob("*-restore-ready"))
+
+
+def test_sglang_serves_cold_response_before_checkpoint(tmp_path):
+    events = []
+
+    class CheckpointStarted(Exception):
+        pass
+
+    def start_checkpoint(engine):
+        raise CheckpointStarted
+
+    main = workload_function(
+        "sglang",
+        "main",
+        dict(
+            parse_args=lambda: NS(mode="snapshot", engine_args={}),
+            READY_FOR_SNAPSHOT=tmp_path / "ready-for-snapshot",
+            configure_capture_environment=lambda: None,
+            create_engine=lambda *_: NS(shutdown=lambda: None),
+            generate_text=lambda _, prompt: events.append(prompt) or "Berlin",
+            serve_api=lambda _engine, _text, *, cold_timeout: events.append(cold_timeout),
+            pause_generation=start_checkpoint,
+            phase=lambda _: nullcontext(),
+            mark=events.append,
+            CONTROL_DIR=tmp_path,
+            benchmark_token=None,
+            benchmark_first_response=True,
+            benchmark_first_response_timeout=37,
+        ),
+    )
+    with pytest.raises(CheckpointStarted):
+        main()
+    assert events[-3:] == ["The capital city of Germany is", "first_inference_complete", 37]
