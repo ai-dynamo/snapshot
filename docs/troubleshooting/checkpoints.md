@@ -485,8 +485,9 @@ from a fresh replica after you correct the problem.
 
 After the dump, the agent records the container's upper directory as a rootfs
 diff, keeping every file the dump references even when an exclusion pattern
-matches it. If the agent cannot write the diff, the checkpoint fails rather
-than publishing a snapshot without the container's file changes. The dump has
+matches it, and the list of files the container deleted. If the agent cannot
+write either, the checkpoint fails rather than publishing a snapshot without
+the container's file changes. The dump has
 already stopped the source, so a failure here means re-taking the checkpoint
 from a fresh replica.
 
@@ -497,7 +498,7 @@ from a fresh replica.
 - The staging directory is out of space or not writable
 
 ```bash
-kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'rootfs diff'
+kubectl logs $agent -n <snapshot-ns> -c agent | grep -Ei 'rootfs diff|capture deleted files'
 ```
 
 ### committing PageBroker checkpoint
