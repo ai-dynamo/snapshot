@@ -106,6 +106,29 @@ For a pod group restore, a member that cannot use its store fails before it
 joins the attempt. Its Pod reports `StoreUnavailable`. A member that has
 already released can finish its post-restore action without the store.
 
+## A Restarted Container Exits with Code 112 and `Restored` Turns `False`
+
+A destination container started again after its restore ended, and the agent
+did not restore it again. Without the restore proxy, the container keeps its
+own command. A volume kept a file from the earlier container: the
+`lifecycle.postRestore` file, or, when a volume is mounted at `/tmp`,
+`restore-complete` or `restore-failed` in `/tmp/snapshot-status`. The reason is
+`RestoreFailed`, or `RestorePartiallySucceeded` when another destination of the
+Pod is restored again. The message names each container and what it found:
+
+```bash
+kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.conditions[?(@.type=="nvidia.com/Restored")].message}'
+```
+
+Put the `postRestore` file in the container's own filesystem, or delete it
+after the application reads it, and do not mount a volume at `/tmp`. Then
+delete the Pod and create it again, which also deletes its `emptyDir`. When the
+volume outlives the Pod, such as a `PersistentVolumeClaim`, do these steps in
+this order: delete the Pod, remove the file from the volume, and, when the
+volume is mounted at `/tmp`, the `/tmp/snapshot-status` directory, then create
+the Pod again. A Pod that starts before you remove them is not restored. See
+[Restoring Again](../reference/restore-pod-contract.md#restoring-again).
+
 ## A Group Restore Pod Stays at `GroupPending`
 
 Check that the Pod names a `PodGroupSnapshot` in its namespace and carries the
@@ -526,7 +549,7 @@ kubectl exec <restore-pod> -n <ns> -c <container> -- nvidia-smi -L
 
 ### restoring with CRIU
 
-nsrestore prepares the placeholder's mounts and sentinels for CRIU, runs the
+nsrestore prepares the placeholder's mounts for CRIU, runs the
 CRIU restore, and reads the restored process table. For a CRIU failure the
 cause is the last error CRIU logged and the agent log holds the key lines of
 `restore.log`. The other causes name the operation that failed, such as
@@ -622,7 +645,8 @@ The Pod's `nvidia.com/Restored` condition becomes `False` with reason
 `RestoreFailed`, and nothing is restored.
 
 Likely causes:
-- **The path is one of Snapshot's own files** in the snapshot-control volume.
+- **The path is one of Snapshot's own files** in the snapshot-control volume or
+  in `/tmp/snapshot-status`.
 - **The port name is not one of the destination container's ports.**
 - **The HTTP path does not parse** as a URL path.
 
@@ -654,7 +678,10 @@ at debug level.
 
 A file that already exists before the restore does not fail it: the agent takes
 it as the notification, so the restore succeeds and the application is never
-notified. Use a path that only Snapshot writes, such as one on an `emptyDir`
-that the restore Pod mounts for this purpose. A file on a volume that outlives
-the Pod, such as a `PersistentVolumeClaim`, stays there from an earlier restore
-until the application removes it.
+notified. Put the file in the container's own filesystem, such as under `/tmp`,
+or delete it after the application reads it. A file on a volume stays there
+after the restore. A container that starts again and finds it is not restored
+again. On a volume that outlives the Pod, such as a `PersistentVolumeClaim`,
+the file also stays for the next Pod. See
+[Lifecycle Hooks](../reference/workload-contract.md#lifecycle-hooks) and
+[Restoring Again](../reference/restore-pod-contract.md#restoring-again).
