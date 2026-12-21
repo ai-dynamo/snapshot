@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
@@ -89,9 +90,26 @@ type Config struct {
 
 // New constructs an idle controller. Run owns its workers and shutdown.
 func New(cfg Config, clk clock.WithTicker, live client.Client, dynamicClient dynamic.Interface, eventClient kubernetes.Interface, broker Broker) *Controller {
-	return &Controller{node: cfg.NodeName, basePath: cfg.BasePath, maxSize: cfg.MaxSize.DeepCopy(), attemptTimeout: cfg.AttemptTimeout, clock: clk, client: live, dynamic: dynamicClient, events: eventClient, broker: broker,
+	// Four slots cover the bounded fill, probe, clean and downstream removal
+	// workers, so completed workers can report while the owner drains shutdown.
+	return &Controller{
+		node:             cfg.NodeName,
+		basePath:         cfg.BasePath,
+		maxSize:          cfg.MaxSize.DeepCopy(),
+		attemptTimeout:   cfg.AttemptTimeout,
+		clock:            clk,
+		client:           live,
+		dynamic:          dynamicClient,
+		events:           eventClient,
+		broker:           broker,
 		capacityRequests: make(chan chan cacheCapacity),
-		statusSlot:       make(chan struct{}, 1), wake: make(chan struct{}, 1), results: make(chan cacheWorkResult, 4), reads: make(chan cacheReadResult, 1), probes: make(map[string]cacheProbeResult), changes: make(map[string]*cacheStatusChange)}
+		statusSlot:       make(chan struct{}, 1),
+		wake:             make(chan struct{}, 1),
+		results:          make(chan cacheWorkResult, 4),
+		reads:            make(chan cacheReadResult, 1),
+		probes:           make(map[string]cacheProbeResult),
+		changes:          make(map[string]*cacheStatusChange),
+	}
 }
 
 func (c *Controller) notify() {
@@ -240,6 +258,7 @@ func (c *Controller) acceptRead(ctx context.Context, r cacheReadResult) {
 }
 
 func (c *Controller) resetObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
+	c.retireFailures(true)
 	if c.fill != nil {
 		c.fill.cancel(errCacheWithdrawn)
 	}
@@ -257,6 +276,8 @@ func (c *Controller) resetObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
 }
 
 func (c *Controller) reconcile(ctx context.Context) {
+	c.retireFailures(false)
+	defer c.retireFailures(false)
 	obj := c.object
 	if obj == nil {
 		return
@@ -551,4 +572,19 @@ func (c *Controller) logFailure(ctx context.Context, place string, err error, fi
 }
 func logCacheBackendFailure(ctx context.Context, message string, err error, fields ...any) {
 	log.FromContext(ctx).Error(cacheSafeFailure(err), message, append(fields, "errorType", fmt.Sprintf("%T", err))...)
+}
+
+// Retain UID errors only while their work belongs to the accepted object.
+// Shared operation errors survive selection and identity changes.
+func (c *Controller) retireFailures(reset bool) {
+	for key := range c.lastLogged {
+		kind, uid, keyed := strings.Cut(key, "/")
+		if !keyed || (kind != "probe" && kind != "patch") {
+			continue
+		}
+		current := c.object != nil && (cacheSelection(c.object, uid) != nil || cacheRow(c.object, uid) != nil)
+		if reset || !current && c.changes[uid] == nil {
+			delete(c.lastLogged, key)
+		}
+	}
 }

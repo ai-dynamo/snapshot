@@ -12,6 +12,7 @@ import (
 	"github.com/ai-dynamo/snapshot/api/storage/coordination"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -212,10 +213,13 @@ func (c *Controller) fillRequest(ctx context.Context, f *cacheFill) (FillRequest
 	defer cancel()
 	if err := c.client.Get(readCtx, client.ObjectKey{Name: f.snapshot.ContentName}, content); err != nil {
 		live, liveErr := c.liveObject(ctx)
-		if liveErr != nil || live.UID != f.cacheUID || !cacheGrantMatches(live, f.snapshot) {
+		if ctx.Err() != nil {
+			return request, context.Cause(ctx)
+		}
+		if apierrors.IsNotFound(liveErr) || liveErr == nil && (live.UID != f.cacheUID || !cacheGrantMatches(live, f.snapshot)) {
 			return request, errCacheWithdrawn
 		}
-		return request, errCacheUnavailable
+		return request, cacheSafeFailure(err)
 	}
 	if string(content.UID) != f.snapshot.ContentUID || !content.DeletionTimestamp.IsZero() || !snapshotv1alpha1.IsPodSnapshotContentSucceeded(content) {
 		return request, errCacheUnavailable
@@ -289,17 +293,16 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 		if c.probe != r.probe {
 			return
 		}
-		var inspectionErr error
-		if cacheProbeInconclusive(r.inspection) {
-			inspectionErr = r.inspection.err
-		}
-		c.logFailure(ctx, "probe/"+r.probe.snapshot.ContentUID, inspectionErr, "contentUID", r.probe.snapshot.ContentUID)
-
 		c.probe.cancel()
 		c.probe = nil
 		if c.object == nil || c.identity != r.probe.cacheUID {
 			return
 		}
+		var inspectionErr error
+		if cacheProbeInconclusive(r.inspection) {
+			inspectionErr = r.inspection.err
+		}
+		c.logFailure(ctx, "probe/"+r.probe.snapshot.ContentUID, inspectionErr, "contentUID", r.probe.snapshot.ContentUID)
 		if recovery := r.probe.recovery; recovery != nil {
 			if cacheProbeInconclusive(r.inspection) {
 				recovery.inspection = r.inspection

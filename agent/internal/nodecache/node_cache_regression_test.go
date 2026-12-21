@@ -1371,3 +1371,102 @@ func TestCacheGrantContentIdentityChangeCancelsFill(t *testing.T) {
 		})
 	}
 }
+
+func TestCacheTransientAttemptReadsKeepRetryHistory(t *testing.T) {
+	obj, content := cacheFixture(true)
+	contentWaiting := make(chan struct{})
+	backgroundHeld := make(chan struct{})
+	releaseBackground := make(chan struct{})
+	grantFailed := make(chan struct{})
+	var waiting, armed, failed atomic.Bool
+	var held sync.Once
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+		switch result.(type) {
+		case *snapshotv1alpha1.PodSnapshotContent:
+			if !failed.Swap(true) {
+				waiting.Store(true)
+				close(contentWaiting)
+				select {
+				case <-backgroundHeld:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				armed.Store(true)
+				return errors.New("temporary content read failure")
+			}
+		case *snapshotv1alpha1.SnapshotNodeCache:
+			if armed.CompareAndSwap(true, false) {
+				waiting.Store(false)
+				close(grantFailed)
+				return errors.New("temporary grant read failure")
+			}
+			if waiting.Load() {
+				block := false
+				held.Do(func() { block = true; close(backgroundHeld) })
+				if block {
+					select {
+					case <-releaseBackground:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+			}
+		}
+		return cl.Get(ctx, key, result, opts...)
+	}})
+	h.start()
+	var release sync.Once
+	defer release.Do(func() { close(releaseBackground) })
+	select {
+	case <-contentWaiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fill did not read content after its durable start")
+	}
+	h.controller.notify()
+	select {
+	case <-grantFailed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fill did not check its grant after the content read failure")
+	}
+	release.Do(func() { close(releaseBackground) })
+	// Both failed reads belong to the same durable attempt.
+	settled := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+		row := cacheRow(o, "content-uid")
+		return row != nil && (row.LastFailureTime != nil || row.State == snapshotv1alpha1.NodeCacheCopyReady)
+	})
+	row := cacheRow(settled, "content-uid")
+	require.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, row.State)
+	require.EqualValues(t, 1, row.Attempts)
+	require.NotNil(t, row.LastFailureTime)
+	require.Equal(t, errCacheUnavailable.Error(), row.Message)
+	require.NotContains(t, cacheOperations(h.broker), "stage")
+	h.tick(time.Minute - time.Nanosecond)
+	require.NotContains(t, cacheOperations(h.broker), "stage")
+	h.tick(time.Nanosecond)
+	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+}
+
+func TestCacheRetiresOnlyObsoleteFailureKeys(t *testing.T) {
+	obj, _ := cacheFixture(false)
+	c := &Controller{object: obj, identity: obj.UID}
+	ctx := context.Background()
+	failure := errors.New("safe temporary failure")
+	c.logFailure(ctx, "read", failure)
+	for i := range 100 {
+		uid := fmt.Sprintf("uid-%d", i)
+		c.object.Spec.Snapshots[0].ContentUID = uid
+		c.logFailure(ctx, "probe/"+uid, failure)
+		c.logFailure(ctx, "probe/"+uid, failure)
+		c.retireFailures(false)
+		require.Len(t, c.lastLogged, 2)
+		require.Contains(t, c.lastLogged, "probe/"+uid)
+	}
+	c.object.Spec.Snapshots = nil
+	c.retireFailures(false)
+	require.Equal(t, map[string]string{"read": failure.Error()}, c.lastLogged)
+	c.logFailure(ctx, "patch/content-uid", failure)
+	c.resetObject(nil)
+	require.Equal(t, map[string]string{"read": failure.Error()}, c.lastLogged)
+	c.logFailure(ctx, "patch/content-uid", failure)
+	require.Contains(t, c.lastLogged, "patch/content-uid")
+}
