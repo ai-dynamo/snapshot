@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "checkpoint_transaction_descriptor.hpp"
+#include "node_cache.hpp"
 #include "pagebroker_types.hpp"
 #include "restore_transaction_descriptor.hpp"
 #include "transaction.hpp"
@@ -59,6 +60,7 @@ class Broker {
   // Serves a target or a descriptor whose store is a directory.
   const TransferEngine& FilesystemArtifactEngine(const IOEngine* engine = nullptr) const;
   Response Metadata(const Request& request);
+  Response FillNodeCache(const Request& request);
   TransactionHandle CreateOrGetTransaction(const std::string& transaction_id);
   TransactionHandle FindTransaction(const std::string& transaction_id);
   // Acquires transactions_mutex_ and removes only the matching transaction instance.
@@ -95,6 +97,7 @@ class Broker {
   Response Abort(const Request& request);
   std::chrono::seconds lifetime_;
   Path staging_root_;
+  NodeCache node_cache_;
   Engines io_engines_;
   // True when the daemon started with an S3 store for requests that name no storage.
   bool startup_store_ = false;

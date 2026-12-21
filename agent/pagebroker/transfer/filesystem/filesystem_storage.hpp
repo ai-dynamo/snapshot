@@ -15,6 +15,9 @@
 namespace snapshot::pagebroker::filesystem_storage {
 using Path = std::filesystem::path;
 
+// A failed query is a storage error, not a full disk.
+uintmax_t AvailableBytes(const Path& filesystem);
+
 // Returns an existing source directory beneath storage_root, rejecting symlink components.
 Path SourcePath(const StorageBackend& source, const Path& storage_root);
 
@@ -53,6 +56,18 @@ void RemoveStaging(const Path& directory);
 // Copies the planned files into staging and applies saved permissions.
 void StageRestore(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation = {});
 
+// Copies a whole publication to disk and checks cancellation between file chunks.
+// A failed copy leaves partial files, which the caller removes.
+void CopyPublication(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation = {});
+
+// Makes a finished copy survive a node crash: flushes the files and directory
+// entries of the filesystem that contains directory. The call also waits for
+// other writes on that filesystem and does not stop on cancellation.
+void SyncFilesystem(const Path& directory);
+
+// Renames an entry, reporting a transaction conflict if the destination exists.
+void RenameNoReplace(const Path& from, const Path& to);
+
 // Scans a checkpoint tree into an inventory, enforcing the entry limit.
 CheckpointInventory BuildCheckpointInventory(
     const Path& source, Cancellation cancellation = {}, std::size_t limit = std::numeric_limits<std::size_t>::max());
@@ -63,7 +78,7 @@ CheckpointInventory BuildCpuRestoreInventory(const Path& source, Cancellation ca
 // Opens a local directory without following its final symlink.
 FileDescriptor OpenDirectory(const Path& directory);
 
-// Retains the source descriptor and scans files only when staging is requested.
+// Retains the source descriptor and scans files for staged restores and full copies.
 // A metadata read takes the manifest alone and does not scan.
 PreparedRestore PrepareRestore(const StorageBackend& source, const Path& storage_root,
     TransferMode mode, Cancellation cancellation = {}, bool metadata_only = false);

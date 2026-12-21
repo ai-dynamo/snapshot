@@ -606,4 +606,66 @@ TEST(TransactionTest, DeadlineStartsAtPrepareAndIsNotExtendedWithOrWithoutLimits
     EXPECT_TRUE(transaction.expired(deadline));
   }
 }
+
+TEST(TransactionTest, SlotOnlyAdmissionIgnoresBytesAndReleasesExactlyOnce)
+{
+  auto resources = std::make_shared<TransactionResources>(4, 2);
+  Transaction restore;
+  restore.PrepareTransfer(resources, 4);
+  auto expect_full = [&] {
+    Transaction blocked;
+    try {
+      blocked.PrepareTransfer(resources, 0, nullptr, kDefaultTransactionLifetime, {}, Transaction::Admission::SlotOnly);
+      ADD_FAILURE() << "fill bypassed shared slot limit";
+    } catch (const TransferError& error) {
+      EXPECT_EQ(error.code, Failure::UNAVAILABLE);
+    }
+  };
+  {
+    Transaction fill;
+    ASSERT_NO_THROW(fill.PrepareTransfer(resources, 0, nullptr, kDefaultTransactionLifetime, {}, Transaction::Admission::SlotOnly));
+    EXPECT_EQ(resources->active, 2u);
+    EXPECT_EQ(resources->reserved, 4u);
+    expect_full();
+    ExpectCleanup(fill);
+    ExpectCleanup(fill);
+    EXPECT_EQ(resources->active, 1u);
+    EXPECT_EQ(resources->reserved, 4u);
+  }
+  EXPECT_EQ(resources->active, 1u);
+  EXPECT_EQ(resources->reserved, 4u);
+  Transaction replacement;
+  ASSERT_NO_THROW(replacement.PrepareTransfer(resources, 0, nullptr, kDefaultTransactionLifetime, {}, Transaction::Admission::SlotOnly));
+  expect_full();
+}
+
+
+TEST(TransactionTest, SlotOnlyExpiryRetainsItsSlotUntilFailedCleanupIsRetried)
+{
+  test::TemporaryDirectory root;
+  const auto parent = root.path() / "parent";
+  const auto staged = parent / "fill";
+  auto resources = std::make_shared<TransactionResources>(0, 1);
+  Transaction fill;
+  fill.PrepareTransfer(resources, 0, nullptr, kDefaultTransactionLifetime, {}, Transaction::Admission::SlotOnly);
+  fs::create_directories(staged);
+  fill.OwnDirectory(staged);
+  fill.set_state(Transaction::State::STAGED);
+  ASSERT_TRUE(fill.ExpireTransfer(Cancellation::Clock::time_point::max()));
+  fs::remove_all(parent);
+  std::ofstream(parent) << "blocks cleanup";
+  std::error_code error;
+  fill.CleanupTransfer(error);
+  EXPECT_TRUE(error);
+  EXPECT_EQ(resources->active, 1u);
+  EXPECT_FALSE(fill.retain_terminal());
+  fs::remove(parent);
+  fs::create_directories(staged);
+  ExpectCleanup(fill);
+  ExpectCleanup(fill);
+  EXPECT_EQ(resources->active, 0u);
+  Transaction replacement;
+  EXPECT_NO_THROW(replacement.PrepareTransfer(resources, 0, nullptr, kDefaultTransactionLifetime, {}, Transaction::Admission::SlotOnly));
+}
+
 }  // namespace snapshot::pagebroker
