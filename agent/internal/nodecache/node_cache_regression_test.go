@@ -19,6 +19,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -30,6 +31,7 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 func cacheOperations(b *fakeCacheBroker) []string {
@@ -1449,7 +1451,8 @@ func TestCacheTransientAttemptReadsKeepRetryHistory(t *testing.T) {
 func TestCacheRetiresOnlyObsoleteFailureKeys(t *testing.T) {
 	obj, _ := cacheFixture(false)
 	c := &Controller{object: obj, identity: obj.UID}
-	ctx := context.Background()
+	logged := 0
+	ctx := log.IntoContext(context.Background(), funcr.New(func(_, _ string) { logged++ }, funcr.Options{}))
 	failure := errors.New("safe temporary failure")
 	c.logFailure(ctx, "read", failure)
 	for i := range 100 {
@@ -1458,6 +1461,7 @@ func TestCacheRetiresOnlyObsoleteFailureKeys(t *testing.T) {
 		c.logFailure(ctx, "probe/"+uid, failure)
 		c.logFailure(ctx, "probe/"+uid, failure)
 		c.retireFailures(false)
+		require.Equal(t, i+2, logged)
 		require.Len(t, c.lastLogged, 2)
 		require.Contains(t, c.lastLogged, "probe/"+uid)
 	}
@@ -1467,6 +1471,8 @@ func TestCacheRetiresOnlyObsoleteFailureKeys(t *testing.T) {
 	c.logFailure(ctx, "patch/content-uid", failure)
 	c.resetObject(nil)
 	require.Equal(t, map[string]string{"read": failure.Error()}, c.lastLogged)
+	before := logged
 	c.logFailure(ctx, "patch/content-uid", failure)
+	require.Equal(t, before+1, logged)
 	require.Contains(t, c.lastLogged, "patch/content-uid")
 }
