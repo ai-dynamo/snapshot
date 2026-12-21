@@ -1,10 +1,8 @@
 kind: Fixed
 body: |-
-  The operator can now create a SnapshotJob's source Job on OpenShift, and on
-  any cluster that enables the `OwnerReferencesPermissionEnforcement` admission
-  plugin. The operator ClusterRole grants `update` on `snapshotjobs/finalizers`,
-  which the plugin requires before the operator can create the source Job
-  (#1002). An install with `rbac.create=false` must add this rule to its own
-  operator ClusterRole. Before, the SnapshotJob kept an empty status and
-  repeated a `SourceJobCreateFailed` event.
+  A `helm upgrade` that changes only an agent setting, a `config.*` value or
+  `pageBroker.restoreMode`, now restarts the agent pod on each node. The agent
+  reads these settings at startup, so the change used to reach the ConfigMap
+  and no running agent. See
+  [Helm Chart Values](docs/reference/helm-values.md#agent-config-config).
 time: 2026-12-14T00:00:53Z

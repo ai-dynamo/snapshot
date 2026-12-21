@@ -4,4 +4,4 @@ body: |-
   containers no longer run their own command, so nothing needs to stay inert.
   Snapshot never injected it. The `DYN_SNAPSHOT_RESTORE_STANDBY` alias is still
   removed in the next release.
-time: 2026-12-14T00:00:56Z
+time: 2026-12-14T00:00:58Z
