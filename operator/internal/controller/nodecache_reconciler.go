@@ -150,10 +150,9 @@ func countStoredSources(caches []snapshotv1alpha1.SnapshotNodeCache) int {
 func (r *SnapshotNodeCacheReconciler) applyNodeCachePlans(ctx context.Context, plans []nodeCachePlan, remaining map[string]snapshotv1alpha1.SnapshotNodeCacheSpec, readyNodes map[string]bool, available int) (bool, error) {
 	var failures []error
 	granted := false
-	now := r.Now()
 	for i := range plans {
 		cache := plans[i].cache
-		newGrant := queueNodeCacheFill(&plans[i], readyNodes[cache.Name], now, available)
+		newGrant := queueNodeCacheFill(&plans[i], readyNodes[cache.Name], r.Now(), available)
 		if apiequality.Semantic.DeepEqual(plans[i].spec, cache.Spec) {
 			continue
 		}

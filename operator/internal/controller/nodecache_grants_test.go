@@ -534,3 +534,37 @@ func TestSnapshotNodeCacheNoPoliciesCleansUpLiveObjects(t *testing.T) {
 	_, err = getNodeCache(t, live, "a")
 	require.True(t, apierrors.IsNotFound(err))
 }
+
+func TestSnapshotNodeCacheRechecksFreshnessAfterSlowWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		delay time.Duration
+		want  map[string]string
+	}{
+		{"at five minutes", 10 * time.Second, map[string]string{"a": "uid-c1", "b": "uid-c1"}},
+		{"after five minutes", 20 * time.Second, map[string]string{"a": "uid-c1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := nodeCacheNow
+			advanced := false
+			cl := nodeCacheClient(t, grantObjects(queuedNode{name: "a"}, queuedNode{name: "b", statusAge: 4*time.Minute + 50*time.Second})...).WithInterceptorFuncs(interceptor.Funcs{
+				Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if err := cl.Update(ctx, obj, opts...); err != nil {
+						return err
+					}
+					if obj.GetName() == "a" && !advanced {
+						now = now.Add(tc.delay)
+						advanced = true
+					}
+					return nil
+				},
+			}).Build()
+			r := nodeCacheReconciler(cl, 2)
+			r.Now = func() time.Time { return now }
+			_, err := r.Reconcile(t.Context(), nodeCachePass)
+			require.NoError(t, err)
+			require.True(t, advanced, "A's successful update must advance the clock")
+			require.Equal(t, tc.want, storedGrants(t, cl))
+		})
+	}
+}
