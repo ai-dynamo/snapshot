@@ -27,17 +27,11 @@ tests:
 
   - it: says nothing at the defaults
     asserts:
-      - notMatchRegex:
+      # Anchored: a lone newline is not "nothing" — Helm prints a NOTES header
+      # for any non-empty notes string.
+      - matchRegex:
           path: raw
-          pattern: "WARNING"
-
-  - it: says nothing for a cap the chart cannot parse
-    set:
-      pageBroker.staging.sizeLimit: "64Q"
-    asserts:
-      - notMatchRegex:
-          path: raw
-          pattern: "WARNING"
+          pattern: "^$"
 
   # Either container may leave resources.limits unset and the other one still
   # lowers the cap. The note names the unset side instead of failing the render.

@@ -2,11 +2,6 @@
 SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 SPDX-License-Identifier: Apache-2.0
 */ -}}
-{{- /*
-Nothing is rejected: a chart that refused to render would break installs that
-work today, so a cap the chart lowered is said out loud instead. See
-docs/operate/configure-storage.md#how-the-cap-is-chosen.
-*/ -}}
 {{- with include "snapshot.stagingSizeLimitLowered" . }}
 WARNING: {{ . | trim }}
-{{- end }}
+{{- end -}}
