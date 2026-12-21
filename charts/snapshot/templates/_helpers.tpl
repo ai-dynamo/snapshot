@@ -170,12 +170,21 @@ to hold.
 {{- end }}
 
 {{/*
+The staging sizeLimit as configured, with the chart's default. Kept in one
+helper so snapshot.stagingSizeLimit and the warning about lowering it cannot
+disagree. Falls back when pageBroker.staging is explicitly null, as helm upgrade
+--reuse-values leaves it.
+*/}}
+{{- define "snapshot.stagingSizeLimitConfigured" -}}
+{{- ((.Values.pageBroker).staging | default dict).sizeLimit | default "56Gi" -}}
+{{- end -}}
+
+{{/*
 The staging sizeLimit, lowered to leave the agent room to survive filling it.
-Sizing is in docs/operate/configure-storage.md. Falls back when pageBroker.staging is
-explicitly null, as helm upgrade --reuse-values leaves it.
+Sizing is in docs/operate/configure-storage.md.
 */}}
 {{- define "snapshot.stagingSizeLimit" -}}
-{{- $configured := ((.Values.pageBroker).staging | default dict).sizeLimit | default "56Gi" -}}
+{{- $configured := include "snapshot.stagingSizeLimitConfigured" . -}}
 {{- $cap := include "snapshot.stagingCapBytes" . -}}
 {{- $configuredBytes := include "snapshot.quantityBytes" $configured -}}
 {{- if or (not $cap) (not $configuredBytes) -}}
@@ -189,17 +198,17 @@ explicitly null, as helm upgrade --reuse-values leaves it.
 
 {{/*
 The lowering snapshot.stagingSizeLimit just did, as a sentence, or empty when
-the configured value is the one that renders. Compared as bytes, not as text:
-an increase never lowers anything and must not claim it did. Both numbers are
-named so a staging volume smaller than the configured cap explains itself in
-the release notes after an upgrade. See
+the configured value is the one that renders. Both come from
+snapshot.stagingSizeLimit, so the note names the configured value against the
+one that actually rendered and cannot claim a lowering that did not happen.
+Both numbers are named so a staging volume smaller than the configured cap
+explains itself in the release notes after an upgrade. See
 docs/operate/configure-storage.md#how-the-cap-is-chosen.
 */}}
 {{- define "snapshot.stagingSizeLimitLowered" -}}
-{{- $configured := ((.Values.pageBroker).staging | default dict).sizeLimit | default "56Gi" -}}
-{{- $cap := include "snapshot.stagingCapBytes" . -}}
-{{- $configuredBytes := include "snapshot.quantityBytes" $configured -}}
-{{- if and $cap $configuredBytes (gt (int64 $configuredBytes) (int64 $cap)) -}}
+{{- $configured := include "snapshot.stagingSizeLimitConfigured" . -}}
+{{- $cap := include "snapshot.stagingSizeLimit" . -}}
+{{- if ne $configured $cap -}}
 pageBroker.staging.sizeLimit {{ $configured }} was lowered to {{ $cap }} bytes. The staging volume and the container that writes it share one memory budget, so the chart keeps the cap below the smaller memory limit (daemonset.resources.limits.memory {{ (((.Values.daemonset).resources).limits).memory | default "unset" }}, pageBroker.resources.limits.memory {{ (((.Values.pageBroker).resources).limits).memory | default "unset" }}), less 8Gi of headroom, or an eighth of a smaller limit. Raise both limits to leave at least 8Gi above {{ $configured }} to keep it. See docs/operate/configure-storage.md#how-the-cap-is-chosen.
 {{- end -}}
 {{- end }}
