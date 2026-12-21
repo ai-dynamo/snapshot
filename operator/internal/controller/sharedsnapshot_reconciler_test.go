@@ -37,15 +37,21 @@ const (
 	importHandle    = "artifacts/origin-uid/containers/main"
 )
 
-// fakeArtifacts answers the artifact check from a set of handles.
+// fakeArtifacts answers the artifact check from a set of handles. With
+// noAnswer, it waits until the context of the check ends.
 type fakeArtifacts struct {
-	found map[string]bool
-	err   error
-	calls []string
+	found    map[string]bool
+	err      error
+	noAnswer bool
+	calls    []string
 }
 
-func (p *fakeArtifacts) ArtifactExists(_ context.Context, store *snapshotv1alpha1.SnapshotStore, handle string) (bool, error) {
+func (p *fakeArtifacts) ArtifactExists(ctx context.Context, store *snapshotv1alpha1.SnapshotStore, handle string) (bool, error) {
 	p.calls = append(p.calls, store.Name+" "+handle)
+	if p.noAnswer {
+		<-ctx.Done()
+		return false, ctx.Err()
+	}
 	if p.err != nil {
 		return false, p.err
 	}
@@ -369,6 +375,19 @@ func TestSharedSnapshotImportRetriesUntilTheArtifactIsFound(t *testing.T) {
 	f.r.mu.Lock()
 	defer f.r.mu.Unlock()
 	assert.Empty(t, f.r.failures)
+}
+
+func TestSharedSnapshotImportDoesNotWaitForAStoreThatDoesNotAnswer(t *testing.T) {
+	f := newSharedFixture(t, importStore(importStoreName, importStoreID), importOf("llama"))
+	f.inStore.noAnswer = true
+	f.r.ArtifactCheckTimeout = 10 * time.Millisecond
+
+	result := f.reconcile(t, "llama")
+
+	assert.Equal(t, storeRetryBase, result.RequeueAfter)
+	cond := assertSharedNotReady(t, f, "llama", ReasonStoreUnreachable)
+	assert.Contains(t, cond.Message, context.DeadlineExceeded.Error())
+	assert.Len(t, f.inStore.calls, 1)
 }
 
 func TestSharedSnapshotImportReportsAStoreThatCannotBeChecked(t *testing.T) {
