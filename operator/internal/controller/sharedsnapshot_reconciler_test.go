@@ -190,8 +190,10 @@ func importOf(name string, mutate ...func(*snapshotv1alpha1.SharedSnapshot)) *sn
 func withContainerSettings(period int32) func(*snapshotv1alpha1.SharedSnapshot) {
 	return func(shared *snapshotv1alpha1.SharedSnapshot) {
 		shared.Spec.Containers = []snapshotv1alpha1.ContainerSnapshotConfig{{
-			Name:                     "main",
-			CheckpointReadinessProbe: &snapshotv1alpha1.CheckpointReadinessProbe{PeriodSeconds: period},
+			Name: "main",
+			Lifecycle: &snapshotv1alpha1.SnapshotLifecycle{
+				PostRestore: &snapshotv1alpha1.PostRestoreAction{PeriodSeconds: period},
+			},
 		}}
 	}
 }
@@ -439,7 +441,7 @@ func TestSharedSnapshotImportRefusesContentWithOtherContainerSettings(t *testing
 	f.reconcile(t, "second")
 
 	assertSharedReady(t, f, "second")
-	assert.Equal(t, int32(60), f.content(t, importedName()).Spec.Containers[0].CheckpointReadinessProbe.PeriodSeconds)
+	assert.Equal(t, int32(60), f.content(t, importedName()).Spec.Containers[0].Lifecycle.PostRestore.PeriodSeconds)
 }
 
 // Two imports with other settings can both record the derived name before the

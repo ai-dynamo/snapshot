@@ -113,12 +113,12 @@ func TestSharedSnapshotImportAgainstAnAPIServer(t *testing.T) {
 				}},
 				Containers: []snapshotv1alpha1.ContainerSnapshotConfig{{
 					Name: "main",
-					CheckpointReadinessProbe: &snapshotv1alpha1.CheckpointReadinessProbe{
-						CheckpointReadinessProbeHandler: snapshotv1alpha1.CheckpointReadinessProbeHandler{
-							File: &snapshotv1alpha1.ControlFileAction{Path: "/tmp/ready"},
+					Lifecycle: &snapshotv1alpha1.SnapshotLifecycle{PostRestore: &snapshotv1alpha1.PostRestoreAction{
+						PostRestoreHandler: snapshotv1alpha1.PostRestoreHandler{
+							File: &snapshotv1alpha1.ControlFileAction{Path: "/tmp/restored"},
 						},
 						PeriodSeconds: period,
-					},
+					}},
 				}},
 			},
 		}
@@ -212,7 +212,7 @@ func TestSharedSnapshotImportAgainstAnAPIServer(t *testing.T) {
 	remove(second)
 	eventuallyReason("third", ReasonSnapshotReady)
 	require.Eventually(t, func() bool { return assert.ObjectsAreEqual([]string{"third"}, listed()) }, storeEventually, storeTick)
-	assert.Equal(t, int32(60), content().Spec.Containers[0].CheckpointReadinessProbe.PeriodSeconds)
+	assert.Equal(t, int32(60), content().Spec.Containers[0].Lifecycle.PostRestore.PeriodSeconds)
 
 	remove(third)
 	require.Eventually(t, func() bool { return content() == nil }, storeEventually, storeTick)
