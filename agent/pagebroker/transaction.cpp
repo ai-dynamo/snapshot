@@ -3,6 +3,7 @@
 
 #include "transaction.hpp"
 
+#include <filesystem>
 #include <utility>
 
 #include "transfer/filesystem/filesystem_storage.hpp"
@@ -96,7 +97,7 @@ Transaction::~Transaction()
 
 void
 Transaction::PrepareTransfer(std::shared_ptr<TransactionResources> resources, uintmax_t initial_bytes,
-    const PublishedArtifact* artifact, std::chrono::steady_clock::duration lifetime, std::string origin)
+    const PublishedArtifact* artifact, std::chrono::steady_clock::duration lifetime, std::string origin, Admission admission)
 {
   deadline_ = Cancellation::Clock::now() + lifetime;
   if (artifact)
@@ -105,9 +106,14 @@ Transaction::PrepareTransfer(std::shared_ptr<TransactionResources> resources, ui
   if (!resources)
     return;
   std::lock_guard lock(resources->mutex);
-  if (resources->active >= resources->transaction_limit || resources->reserved >= resources->byte_limit ||
-      initial_bytes > resources->byte_limit - resources->reserved)
-    throw TransferError(Failure::INSUFFICIENT_STORAGE, "staging admission limit reached");
+  const bool slot_only = admission == Admission::SlotOnly;
+  if (slot_only && initial_bytes != 0)
+    throw std::invalid_argument("slot-only admission requires zero staging bytes");
+  if (resources->active >= resources->transaction_limit ||
+      (!slot_only && (resources->reserved >= resources->byte_limit ||
+          initial_bytes > resources->byte_limit - resources->reserved)))
+    throw TransferError(slot_only ? Failure::UNAVAILABLE : Failure::INSUFFICIENT_STORAGE,
+        slot_only ? "S3 transaction admission limit reached" : "staging admission limit reached");
   if (publication_ && !resources->destinations.insert(publication_->artifact.artifact_handle()).second)
     throw TransferError(Failure::TRANSACTION_CONFLICT, "checkpoint ID is already owned by a transaction");
   resources_ = std::move(resources);
@@ -120,6 +126,21 @@ void
 Transaction::OwnDirectory(const Path& directory)
 {
   transfer_directory_ = directory;
+}
+
+void
+Transaction::CreateFillDirectory(Path directory)
+{
+  if (!transfer_directory_.empty())
+    throw std::logic_error("transaction already owns a directory");
+  filesystem_storage::CreateDirectoryExclusive(directory, std::filesystem::perms::owner_all);
+  transfer_directory_ = std::move(directory);
+}
+
+bool
+Transaction::OwnsDirectory(const Path& directory) const
+{
+  return !directory.empty() && transfer_directory_ == directory;
 }
 
 void
