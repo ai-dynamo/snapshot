@@ -144,8 +144,8 @@ NodeCache::StageFill(const v1::FillNodeCacheRequest& fill, const TransferEngine&
 void
 NodeCache::PublishFill(Transaction& transaction, const NodeCacheFillDescriptor& fill)
 {
-  EnsureNodeCacheDirectory(fill.final_directory().parent_path());
+  EnsureNodeCacheDirectory(fill.final_directory.parent_path());
   transaction.cancellation().ThrowIfCancelled();
-  filesystem_storage::RenameNoReplace(fill.fill_directory(), fill.final_directory());
+  filesystem_storage::RenameNoReplace(fill.fill_directory, fill.final_directory);
 }
 }  // namespace snapshot::pagebroker

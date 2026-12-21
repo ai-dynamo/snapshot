@@ -16,7 +16,6 @@
 
 #include "checkpoint_transaction_descriptor.hpp"
 #include "cancellation.hpp"
-#include "node_cache_fill_descriptor.hpp"
 #include "restore_transaction_descriptor.hpp"
 #include "gpu/engine.hpp"
 #include "transaction_defaults.hpp"
@@ -32,6 +31,11 @@ struct TransactionResources {
   uintmax_t reserved = 0;
   unsigned active = 0;
   std::set<std::string> destinations;
+};
+
+struct NodeCacheFillDescriptor {
+  Path fill_directory;
+  Path final_directory;
 };
 
 class Transaction {

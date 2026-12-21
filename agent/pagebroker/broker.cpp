@@ -683,7 +683,7 @@ Broker::FillNodeCache(const Request& request)
 
     auto response = Reply(request);
     response.mutable_fill_node_cache_complete()->set_size_bytes(size_bytes);
-    transaction->set_descriptor(NodeCacheFillDescriptor(fill_directory, final_directory));
+    transaction->set_descriptor(NodeCacheFillDescriptor{fill_directory, final_directory});
     transaction->set_state(Transaction::State::STAGED);
     return response;
   }
@@ -914,7 +914,7 @@ Broker::Commit(const Request& request)
     }
     // Publication already succeeded. The reaper retries any ownership cleanup.
     std::error_code cleanup_error;
-    transaction->RemoveStaging(fill->fill_directory(), cleanup_error);
+    transaction->RemoveStaging(fill->fill_directory, cleanup_error);
     (void)transaction->TryClearDescriptor();
     transaction->set_state(Transaction::State::COMMITTED);
     return CommitSucceeded(request);

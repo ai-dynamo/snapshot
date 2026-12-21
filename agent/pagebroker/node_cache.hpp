@@ -7,7 +7,6 @@
 #include <exception>
 #include <string>
 
-#include "node_cache_fill_descriptor.hpp"
 #include "transaction.hpp"
 #include "transfer/engine/transfer_engine.hpp"
 
