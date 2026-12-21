@@ -303,8 +303,43 @@ func TestNodeCacheChangedDropsHeartbeats(t *testing.T) {
 		{name: "copy state changes", after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
 			o.Status.Snapshots[0].State = snapshotv1alpha1.NodeCacheCopyReady
 		}, want: true},
-		{name: "used size changes", after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+		{name: "used size changes", before: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow}
+		}, after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
 			o.Status.Used = resource.NewQuantity(10, resource.BinarySI)
+		}},
+		{name: "maximum size changes", before: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow}
+			o.Status.MaxSize = resource.NewQuantity(10, resource.BinarySI)
+		}, after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.MaxSize = resource.NewQuantity(20, resource.BinarySI)
+		}},
+		{name: "both sizes change with a fresh heartbeat", before: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.Used = resource.NewQuantity(10, resource.BinarySI)
+			o.Status.MaxSize = resource.NewQuantity(20, resource.BinarySI)
+		}, after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.Used = resource.NewQuantity(20, resource.BinarySI)
+			o.Status.MaxSize = resource.NewQuantity(30, resource.BinarySI)
+		}},
+		{name: "size changes as stale status becomes fresh", before: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow.Add(-nodeCacheStatusMaxAge - time.Second)}
+			o.Status.Used = resource.NewQuantity(10, resource.BinarySI)
+		}, after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.Used = resource.NewQuantity(20, resource.BinarySI)
+		}, want: true},
+		{name: "maximum size increases and a SizeLimit failure clears", before: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.MaxSize = resource.NewQuantity(10, resource.BinarySI)
+			o.Status.Snapshots[0].State = snapshotv1alpha1.NodeCacheCopyFailed
+			o.Status.Snapshots[0].Reason = snapshotv1alpha1.NodeCacheCopySizeLimit
+		}, after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.MaxSize = resource.NewQuantity(20, resource.BinarySI)
+			o.Status.Snapshots = nil
+		}, want: true},
+		{name: "used size changes as a copy becomes Ready", before: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.Used = resource.NewQuantity(10, resource.BinarySI)
+		}, after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.Used = resource.NewQuantity(20, resource.BinarySI)
+			o.Status.Snapshots[0].State = snapshotv1alpha1.NodeCacheCopyReady
 		}, want: true},
 		{name: "source granted", after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
 			o.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}

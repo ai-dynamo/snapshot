@@ -294,9 +294,8 @@ func cachePolicySelectionChanged() predicate.Predicate {
 	}}
 }
 
-// nodeCacheChanged drops the updates that only move status.updatedAt
-// on a status that was already fresh. An agent writes that time once a
-// minute while it has a copy to fill.
+// nodeCacheChanged ignores storage totals and routine fresh heartbeats.
+// The agent handles capacity and reports retry eligibility through the copy list.
 func nodeCacheChanged(now func() time.Time) predicate.Predicate {
 	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
@@ -307,6 +306,8 @@ func nodeCacheChanged(now func() time.Time) predicate.Predicate {
 			}
 			beforeStatus, afterStatus := before.Status, after.Status
 			beforeStatus.UpdatedAt, afterStatus.UpdatedAt = nil, nil
+			beforeStatus.Used, afterStatus.Used = nil, nil
+			beforeStatus.MaxSize, afterStatus.MaxSize = nil, nil
 			if !apiequality.Semantic.DeepEqual(before.Spec, after.Spec) ||
 				!apiequality.Semantic.DeepEqual(beforeStatus, afterStatus) ||
 				!apiequality.Semantic.DeepEqual(before.DeletionTimestamp, after.DeletionTimestamp) {
