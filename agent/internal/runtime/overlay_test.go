@@ -272,6 +272,10 @@ func TestCheckUpperDirReadable(t *testing.T) {
 	if err := CheckUpperDirReadable(filepath.Join(t.TempDir(), "unmounted")); err == nil {
 		t.Error("an upperdir the agent cannot see returned no error")
 	}
+	// A regular file opens, so only the listing can reject it.
+	if err := CheckUpperDirReadable(filepath.Join(populated, "generated.txt")); err == nil {
+		t.Error("an upperdir that opens but cannot be listed returned no error")
+	}
 }
 
 func TestCaptureRootfsDiff(t *testing.T) {
