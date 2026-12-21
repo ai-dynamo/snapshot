@@ -393,7 +393,7 @@ The following table lists the reasons on a `SharedSnapshot`.
 | --- | --- | --- |
 | `SnapshotReady` | The snapshot is found, and a `PodSnapshot` can bind | Nothing |
 | `PodSnapshotNotFound` | The `PodSnapshot` in `source.podSnapshotRef` does not exist | Check the namespace and the name. The `SharedSnapshot` becomes `Ready` when the `PodSnapshot` exists and is `Ready` |
-| `PodSnapshotNotReady` | The `PodSnapshot` in `source.podSnapshotRef` is not `Ready`, failed, or is being deleted. The message says which | Wait until the `PodSnapshot` is `Ready`. If it failed, name a `PodSnapshot` that is `Ready` in a new `SharedSnapshot` |
+| `PodSnapshotNotReady` | The `PodSnapshot` in `source.podSnapshotRef` is not `Ready`, failed, or is being deleted. The message says which | Wait until the `PodSnapshot` is `Ready`. If it failed or is being deleted, name a `PodSnapshot` that is `Ready` in a new `SharedSnapshot` |
 | `StoreNotFound` | The named store does not exist, or the name is empty and the cluster has no default store | Create the store |
 | `StoreNotReady` | The store is not `Ready`, or `operator.bindNewContents` is off. The message says which | Repair the store, see [Create a Store](configure-storage.md#create-a-store), or turn on `operator.bindNewContents` |
 | `StoreTerminating` | The store is being deleted | Wait until the store is gone, then create it again |
