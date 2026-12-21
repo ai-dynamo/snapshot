@@ -3,6 +3,7 @@
 
 #include "node_cache.hpp"
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -17,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "file_descriptor.hpp"
 #include "transfer/filesystem/filesystem_storage.hpp"
 
 namespace snapshot::pagebroker {
@@ -26,6 +28,7 @@ namespace {
 // Holds fills in progress and temporary entries awaiting cleanup.
 constexpr char kNodeCacheFillDirectory[] = ".fill";
 constexpr char kNodeCacheDeleteDirectory[] = ".delete";
+constexpr char kManagedCopyMarker[] = ".snapshot-managed";
 // Retry failed authorized cleanup without rescanning published copies.
 constexpr auto kRecoveryRetryInterval = std::chrono::seconds(1);
 
@@ -178,6 +181,12 @@ NodeCache::StageFill(const v1::FillNodeCacheRequest& fill, const TransferEngine&
   }
   sources.clear();  // Only the destination is needed while syncing the fill.
   cancellation.ThrowIfCancelled();
+  // Publish the marker with the copy. After a lost Commit reply or a cache
+  // object reset, the agent must distinguish our copies from manual ones.
+  FileDescriptor marker(open((fill_directory / kManagedCopyMarker).c_str(),
+      O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, S_IRUSR));
+  if (marker.get() < 0)
+    throw std::system_error(errno, std::generic_category(), "mark managed node cache copy");
   filesystem_storage::SyncFilesystem(fill_directory);
   cancellation.ThrowIfCancelled();
 

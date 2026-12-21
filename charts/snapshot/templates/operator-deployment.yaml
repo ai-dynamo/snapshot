@@ -83,6 +83,9 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           args:
+            {{- if include "snapshot.nodeCacheManaged" . }}
+            - {{ printf "--node-cache-max-store-fills=%v" (get .Values.storage.nodeCache "maxStoreFills" | default 2) | quote }}
+            {{- end }}
             - {{ printf "--snapshot-storage-base-path=%v" .Values.storage.pvc.basePath | quote }}
             - {{ printf "--artifact-cleanup-scan-interval=%v" .Values.operator.artifactCleanup.scanInterval | quote }}
             - {{ printf "--artifact-cleanup-batch-size=%v" .Values.operator.artifactCleanup.batchSize | quote }}

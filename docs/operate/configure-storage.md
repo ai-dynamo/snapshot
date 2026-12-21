@@ -320,17 +320,17 @@ checkpoints. With `storage.nodeCache.enabled: true`, a restore reads a copy
 found on its node, and reads the snapshot store when the node holds none. With
 the setting off, which is the default, nothing changes.
 
-Snapshot never writes to the node cache. An administrator places and removes
-the copies with their own tools.
+Without `storage.nodeCache.maxSize`, the cache stays in manual mode. An
+administrator places and removes the copies with their own tools. With a
+positive size limit, policies control which copies Snapshot fills and removes.
+In managed mode, only PageBroker writes to the cache. The agent reads the
+cache and updates the status of the node's `SnapshotNodeCache`.
 
 A restore from a copy does not read the snapshot store. It therefore also
 works after the installation is pointed at another store. Remove the copies
 when that is not wanted.
 
-The sections below describe how to place, check and remove copies of a
-checkpoint on a node.
-
-Place the copy before the workloads that restore from that checkpoint are
+In manual mode, place the copy before workloads that use that checkpoint are
 scheduled to the node. A copy can also be added while such workloads are
 running. In that case it must appear in the node cache in a single step, by a
 rename of a complete directory, as [Place a Copy](#place-a-copy) describes. A
@@ -338,6 +338,83 @@ restore that starts while the copy is still being written then reads the
 snapshot store, and never a partial copy.
 
 The examples use `/mnt/nvme/snapshot-cache` as the directory.
+
+### Manage Copies with Policies
+
+Set `storage.nodeCache.enabled: true` and a positive `maxSize`, such as `100Gi`,
+to enable managed copies. `maxSize` limits the total Ready bytes on each node.
+
+**Before you apply the first policy**, remove all manually placed copies from
+the local cache on each selected node. Do the same before adding a node to a
+policy through a label change. Keep the originals in the snapshot store.
+Snapshot cannot migrate manual copies. If a manual copy occupies the target
+directory, the fill fails and leaves the files in place.
+
+PageBroker reserves `.fill/` and `.delete/` under the cache root. It adds
+`.snapshot-managed` to a copy before it publishes the directory under
+`artifacts/`. This lets the agent recover managed copies after a restart.
+In managed mode, restores use only selected copies that the agent reports
+as `Ready`. Other restores read the snapshot store.
+
+A fill has a `fillTimeout` of `2h`. `maxStoreFills` defaults to `2` and limits
+fills across all nodes of the installation. A size must be whole bytes; a
+timeout must be positive and fit within 4,294,967,295 seconds.
+
+Create a policy after you install the cache CRDs and upgrade all components:
+
+```yaml
+apiVersion: nvidia.com/v1alpha1
+kind: SnapshotCachePolicy
+metadata:
+  name: model-cache
+spec:
+  nodeSelector:
+    snapshot-cache: "true"
+  snapshots:
+    - namespace: inference
+      name: model-ready
+```
+
+Label the intended nodes with `snapshot-cache=true`. Without a policy, Snapshot
+fills no copies. Check `kubectl get snapshotnodecaches` and inspect the object
+with the node's name. Its status lists Ready copies, bytes used and failures.
+Each Ready row records its directory UID in `status.snapshots[].artifactUID`.
+For current contents, this equals `contentUID`.
+`CopyReady`, `CopyFailed`, `CopyRemoved` and `CopyMissing` Events name the result.
+A transient fill failure retries after 1 minute, then 5 minutes, up to three
+attempts. `SizeLimit` spends no attempt and clears when space becomes available.
+`Missing` and exhausted retries need deselection and reselection to try again.
+
+When the last policy stops selecting a copy, Snapshot removes it after
+readers finish. This also applies if PageBroker publishes the copy while
+the policy changes. The original stays in the snapshot store.
+To clear managed copies, delete the policies and wait for removal before
+you disable the cache or unset `maxSize`. Either setting stops cleanup and
+leaves the remaining files on disk.
+
+If another selected copy uses the same directory, Snapshot removes only the
+withdrawn status row and keeps the directory.
+Snapshot does not evict copies to admit another. During removal, new restores
+fall back to the store. A restore that already chose the copy can fail and must
+be retried. If a Ready copy is confirmed absent during restore, the agent writes
+`Failed/Missing`, releases its accounted bytes and uses the store. Do not delete
+selected copies by hand.
+
+If the cache object changes during a deletion, Snapshot excludes the copy
+until it can confirm the result of the deletion. A restart during
+removal resumes cleanup under `.delete/<uid>`, even without its manifest.
+PageBroker first renames the whole copy out of `artifacts/` on the same
+filesystem. It reports success only when the renamed tree is gone. Ready bytes
+stay charged until cleanup completes, then reselection can grant a fresh fill.
+These recovery rules cover process restarts, not sudden loss of node power.
+An unverifiable pre-existing Pending tree still under `artifacts/` needs an
+administrator to verify its identity before cleanup.
+
+Bound PVC and S3 content uses its published descriptor. Existing unbound content
+can fill from the configured default PVC if it is mounted; an unbound S3 source
+is not supported. The agent can recover a managed copy without the store.
+Manual copies remain readable with managed mode off. The following sections
+describe manual copy placement.
 
 ### Prepare the Nodes
 

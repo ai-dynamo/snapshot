@@ -247,7 +247,9 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
      memory limits, so a change to either limit must also roll both. The default
      store name is left out because only the operator reads it. */}}
 {{- define "snapshot.operatorConfigChecksum" -}}
-{{- toYaml (dict "storage" (omit .Values.storage "defaultStoreName") "pageBrokerS3" .Values.pageBroker.s3 "modelStreamer" .Values.pageBroker.transferEngine.modelStreamer "stagingSizeLimit" (include "snapshot.stagingSizeLimit" .)) | sha256sum -}}
+{{- $storage := omit .Values.storage "defaultStoreName" "nodeCache" -}}
+{{- $_ := set $storage "nodeCache" (omit (.Values.storage.nodeCache | default dict) "maxStoreFills") -}}
+{{- toYaml (dict "storage" $storage "pageBrokerS3" .Values.pageBroker.s3 "modelStreamer" .Values.pageBroker.transferEngine.modelStreamer "stagingSizeLimit" (include "snapshot.stagingSizeLimit" .)) | sha256sum -}}
 {{- end -}}
 {{- define "snapshot.modelStreamerConfigPath" -}}{{ include "snapshot.modelStreamerMountDir" . }}/model-streamer.json{{- end -}}
 
@@ -259,7 +261,11 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
      not restart the operator. storage.nodeCache.enabled, the one other value
      config.yaml renders, already changes the pod template. */}}
 {{- define "snapshot.agentConfigChecksum" -}}
-{{- toYaml (dict "config" .Values.config "restoreMode" .Values.pageBroker.restoreMode) | sha256sum -}}
+{{- $cache := dict -}}
+{{- if include "snapshot.nodeCacheManaged" . -}}
+{{- $cache = dict "maxSize" .Values.storage.nodeCache.maxSize "fillTimeout" (get .Values.storage.nodeCache "fillTimeout" | default "2h") -}}
+{{- end -}}
+{{- toYaml (dict "config" .Values.config "restoreMode" .Values.pageBroker.restoreMode "nodeCache" $cache) | sha256sum -}}
 {{- end -}}
 
 {{/* PageBroker's S3 limits object: the configured limits, with the staging
@@ -594,5 +600,39 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Managed mode requires an explicit positive size. Keep manual values files
+     valid, and never let a default turn an explicit zero into a limit. */}}
+{{- define "snapshot.nodeCacheManaged" -}}
+{{- $cache := .Values.storage.nodeCache | default dict -}}
+{{- if and $cache.enabled (hasKey $cache "maxSize") (ne $cache.maxSize nil) -}}
+{{- $size := $cache.maxSize | toString -}}
+{{- $bytes := include "snapshot.quantityBytes" $size -}}
+{{- $number := regexFind "^[0-9]+(\\.[0-9]+)?" $size | float64 -}}
+{{- $suffix := regexReplaceAll "^[0-9]+(\\.[0-9]+)?" $size "" -}}
+{{- $factors := dict "" 1 "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 "Pi" 1125899906842624 "Ei" 1152921504606846976 "k" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000 "P" 1000000000000000 "E" 1000000000000000000 -}}
+{{- $exact := $size | float64 -}}
+{{- if hasKey $factors $suffix -}}{{- $exact = mulf $number (get $factors $suffix) | float64 -}}{{- end -}}
+{{- if or (eq $bytes "") (le ($bytes | int64) 0) (lt $exact 1.0) (ne (floor $exact) $exact) -}}
+{{- fail "storage.nodeCache.maxSize must be positive whole bytes within int64" -}}
+{{- end -}}
+{{- $timeout := "2h" -}}
+{{- if hasKey $cache "fillTimeout" -}}{{- $timeout = $cache.fillTimeout -}}{{- end -}}
+{{- $seconds := 0.0 -}}
+{{- $units := dict "ns" 0.000000001 "us" 0.000001 "µs" 0.000001 "ms" 0.001 "s" 1 "m" 60 "h" 3600 -}}
+{{- range regexFindAll "[0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h)" $timeout -1 -}}
+{{- $unit := regexFind "[a-zµ]+$" . -}}
+{{- $value := regexFind "^[0-9]+(\\.[0-9]+)?" . | float64 -}}
+{{- $seconds = addf $seconds (mulf $value (get $units $unit)) | float64 -}}
+{{- end -}}
+{{- if or (not (regexMatch "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$" $timeout)) (le $seconds 0.0) (gt $seconds 4294967295.0) -}}
+{{- fail "storage.nodeCache.fillTimeout must be a positive duration within uint32 seconds" -}}
+{{- end -}}
+{{- if and (hasKey $cache "maxStoreFills") (le (int64 $cache.maxStoreFills) 0) -}}
+{{- fail "storage.nodeCache.maxStoreFills must be a positive integer" -}}
+{{- end -}}
+true
 {{- end -}}
 {{- end -}}

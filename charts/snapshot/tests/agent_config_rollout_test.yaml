@@ -38,3 +38,37 @@ tests:
       - equal:
           path: spec.template.metadata.annotations["openshift.io/required-scc"]
           value: privileged
+
+  - it: records the effective managed cache configuration
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 1Gi
+    asserts:
+      - matchSnapshot:
+          path: spec.template.metadata.annotations
+
+  - it: keeps the agent configuration when only the global fill limit changes
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 1Gi
+      storage.nodeCache.maxStoreFills: 3
+    asserts:
+      - matchSnapshot:
+          path: spec.template.metadata.annotations
+
+  - it: rolls the agent when the cache size changes
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 2Gi
+    asserts:
+      - matchSnapshot:
+          path: spec.template.metadata.annotations
+
+  - it: rolls the agent when the fill timeout changes
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 1Gi
+      storage.nodeCache.fillTimeout: 1h
+    asserts:
+      - matchSnapshot:
+          path: spec.template.metadata.annotations
