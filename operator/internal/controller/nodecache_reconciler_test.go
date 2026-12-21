@@ -6,6 +6,8 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -331,4 +334,281 @@ func TestNodeCacheChangedDropsHeartbeats(t *testing.T) {
 	assert.True(t, changed.Update(event.UpdateEvent{ObjectOld: &corev1.Node{}, ObjectNew: fresh}))
 	assert.True(t, changed.Update(event.UpdateEvent{ObjectOld: fresh, ObjectNew: &corev1.Node{}}))
 	assert.Equal(t, saved, fresh)
+}
+
+func TestSnapshotNodeCacheIdleNeedsOnlyPolicyAndCacheLists(t *testing.T) {
+	var lists []client.ObjectList
+	writes := 0
+	cl := nodeCacheClient(t).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			lists = append(lists, list)
+			return cl.List(ctx, list, opts...)
+		},
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			writes++
+			return cl.Create(ctx, obj, opts...)
+		},
+		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			writes++
+			return cl.Update(ctx, obj, opts...)
+		},
+		Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			writes++
+			return cl.Delete(ctx, obj, opts...)
+		},
+	}).Build()
+	r := nodeCacheReconciler(cl, 2)
+	result, err := r.Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	require.Zero(t, result)
+	require.Zero(t, writes)
+	require.Len(t, lists, 2)
+	require.IsType(t, &snapshotv1alpha1.SnapshotCachePolicyList{}, lists[0])
+	require.IsType(t, &snapshotv1alpha1.SnapshotNodeCacheList{}, lists[1])
+	var caches snapshotv1alpha1.SnapshotNodeCacheList
+	require.NoError(t, cl.List(t.Context(), &caches))
+	require.Empty(t, caches.Items)
+	node := cacheNode("n1", nil)
+	policy := cachePolicy("p", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"})
+	require.NoError(t, cl.Create(t.Context(), &node))
+	require.NoError(t, cl.Create(t.Context(), &policy))
+	lists = nil
+	writes = 0
+	_, err = r.Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	require.Len(t, lists, 5)
+	require.IsType(t, &snapshotv1alpha1.SnapshotCachePolicyList{}, lists[0])
+	require.IsType(t, &corev1.NodeList{}, lists[1])
+	require.IsType(t, &snapshotv1alpha1.PodSnapshotList{}, lists[2])
+	require.IsType(t, &snapshotv1alpha1.PodSnapshotContentList{}, lists[3])
+	require.IsType(t, &snapshotv1alpha1.SnapshotNodeCacheList{}, lists[4])
+	require.Equal(t, 1, writes)
+	stored, err := getNodeCache(t, cl, "n1")
+	require.NoError(t, err)
+	require.Empty(t, stored.Spec.Snapshots)
+}
+
+func TestSnapshotNodeCacheNoPoliciesFinishesWithdrawal(t *testing.T) {
+	for _, state := range []snapshotv1alpha1.NodeCacheCopyState{snapshotv1alpha1.NodeCacheCopyReady, snapshotv1alpha1.NodeCacheCopyPending} {
+		t.Run(string(state), func(t *testing.T) {
+			node := cacheNode("n1", nil)
+			entry := cacheEntry("team-a", "first", "c1", "p")
+			entry.Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			cache := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "n1", UID: "cache-uid"}, Spec: snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: []snapshotv1alpha1.NodeCacheSnapshot{entry}}, Status: snapshotv1alpha1.SnapshotNodeCacheStatus{Snapshots: []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: state}}}}
+			var lists []client.ObjectList
+			cl := nodeCacheClient(t, &node, cache).WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					lists = append(lists, list)
+					return cl.List(ctx, list, opts...)
+				},
+				Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					require.Len(t, lists, 5, "finish every read before withdrawal")
+					return cl.Update(ctx, obj, opts...)
+				},
+			}).Build()
+			r := nodeCacheReconciler(cl, 2)
+			_, err := r.Reconcile(t.Context(), nodeCachePass)
+			require.NoError(t, err)
+			stored, err := getNodeCache(t, cl, "n1")
+			require.NoError(t, err)
+			require.Len(t, lists, 5)
+			require.IsType(t, &snapshotv1alpha1.SnapshotCachePolicyList{}, lists[0])
+			require.IsType(t, &snapshotv1alpha1.SnapshotNodeCacheList{}, lists[1])
+			require.IsType(t, &corev1.NodeList{}, lists[2])
+			require.IsType(t, &snapshotv1alpha1.PodSnapshotList{}, lists[3])
+			require.IsType(t, &snapshotv1alpha1.PodSnapshotContentList{}, lists[4])
+			require.Empty(t, stored.Spec.Snapshots)
+			require.Equal(t, cache.Status, stored.Status)
+			require.Equal(t, cache.UID, stored.UID)
+			stored.Status.Snapshots = nil
+			require.NoError(t, cl.Status().Update(t.Context(), stored))
+			_, err = r.Reconcile(t.Context(), nodeCachePass)
+			require.NoError(t, err)
+			_, err = getNodeCache(t, cl, "n1")
+			require.True(t, apierrors.IsNotFound(err))
+		})
+	}
+}
+
+func TestSnapshotNodeCacheNoPoliciesListFailureNeverWrites(t *testing.T) {
+	for _, failed := range []client.ObjectList{&snapshotv1alpha1.SnapshotCachePolicyList{}, &snapshotv1alpha1.SnapshotNodeCacheList{}, &corev1.NodeList{}, &snapshotv1alpha1.PodSnapshotList{}, &snapshotv1alpha1.PodSnapshotContentList{}} {
+		t.Run(fmt.Sprintf("%T", failed), func(t *testing.T) {
+			failure := errors.New("required list unavailable")
+			node := cacheNode("n1", nil)
+			cache := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Spec: snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "first", "c1", "p")}}, Status: snapshotv1alpha1.SnapshotNodeCacheStatus{Snapshots: []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyReady}}}}
+			writes := 0
+			cl := nodeCacheClient(t, &node, cache).WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if reflect.TypeOf(list) == reflect.TypeOf(failed) {
+						return failure
+					}
+					return cl.List(ctx, list, opts...)
+				},
+				Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+					writes++
+					return nil
+				},
+				Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+					writes++
+					return nil
+				},
+				Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
+					writes++
+					return nil
+				},
+			}).Build()
+			_, err := nodeCacheReconciler(cl, 2).Reconcile(t.Context(), nodeCachePass)
+			require.ErrorIs(t, err, failure)
+			require.Zero(t, writes)
+			stored, err := getNodeCache(t, cl, "n1")
+			require.NoError(t, err)
+			require.Equal(t, cache.Spec, stored.Spec)
+			require.Equal(t, cache.Status, stored.Status)
+		})
+	}
+}
+
+func assertNodeCacheSelectionEventDefaults(t *testing.T, changed predicate.Predicate, obj client.Object) {
+	t.Helper()
+	assert.True(t, changed.Create(event.CreateEvent{Object: obj}))
+	assert.True(t, changed.Delete(event.DeleteEvent{Object: obj}))
+	assert.True(t, changed.Generic(event.GenericEvent{Object: obj}))
+	assert.True(t, changed.Update(event.UpdateEvent{ObjectOld: &corev1.Node{}, ObjectNew: obj}))
+	assert.True(t, changed.Update(event.UpdateEvent{ObjectOld: obj, ObjectNew: &corev1.Node{}}))
+	assert.True(t, changed.Update(event.UpdateEvent{ObjectNew: obj}))
+}
+
+func TestSnapshotSelectionChanged(t *testing.T) {
+	base := boundSnapshot("team-a", "snapshot", "c1", map[string]string{"app": "a"})
+	base.UID = "snapshot-uid"
+	for _, tc := range []struct {
+		name   string
+		change func(*snapshotv1alpha1.PodSnapshot, *snapshotv1alpha1.PodSnapshot)
+		want   bool
+	}{
+		{"unchanged", func(a, b *snapshotv1alpha1.PodSnapshot) {}, false},
+		{"same binding through another pointer", func(a, b *snapshotv1alpha1.PodSnapshot) {
+			value := *a.Status.BoundPodSnapshotContentName
+			b.Status.BoundPodSnapshotContentName = &value
+		}, false},
+		{"new binding", func(a, b *snapshotv1alpha1.PodSnapshot) { a.Status.BoundPodSnapshotContentName = nil }, true},
+		{"binding removed", func(a, b *snapshotv1alpha1.PodSnapshot) { b.Status.BoundPodSnapshotContentName = nil }, true},
+		{"rebound", func(a, b *snapshotv1alpha1.PodSnapshot) { value := "c2"; b.Status.BoundPodSnapshotContentName = &value }, true},
+		{"labels changed", func(a, b *snapshotv1alpha1.PodSnapshot) { b.Labels["app"] = "b" }, true},
+		{"present empty label", func(a, b *snapshotv1alpha1.PodSnapshot) { b.Labels["empty"] = "" }, true},
+		{"labels removed", func(a, b *snapshotv1alpha1.PodSnapshot) { b.Labels = nil }, true},
+		{"replacement", func(a, b *snapshotv1alpha1.PodSnapshot) { b.UID = "replacement" }, true},
+		{"annotations and finalizers", func(a, b *snapshotv1alpha1.PodSnapshot) {
+			b.Annotations = map[string]string{"note": "new"}
+			b.Finalizers = []string{"test.example/hold"}
+			b.ResourceVersion = "2"
+		}, false},
+		{"own readiness ignored", func(a, b *snapshotv1alpha1.PodSnapshot) {
+			b.Status.Conditions = []metav1.Condition{{Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue, Message: "updated"}}
+		}, false},
+		{"relevant labels with ignored metadata", func(a, b *snapshotv1alpha1.PodSnapshot) {
+			b.Labels["app"] = "b"
+			b.Annotations = map[string]string{"note": "new"}
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := base.DeepCopy(), base.DeepCopy()
+			tc.change(a, b)
+			assert.Equal(t, tc.want, snapshotSelectionChanged().Update(event.UpdateEvent{ObjectOld: a, ObjectNew: b}))
+		})
+	}
+	assertNodeCacheSelectionEventDefaults(t, snapshotSelectionChanged(), &base)
+}
+
+func TestContentSelectionChanged(t *testing.T) {
+	base := readyContent("c1")
+	stamp := metav1.NewTime(time.Unix(1, 0))
+	for _, tc := range []struct {
+		name   string
+		change func(*snapshotv1alpha1.PodSnapshotContent, *snapshotv1alpha1.PodSnapshotContent)
+		want   bool
+	}{
+		{"unchanged", func(a, b *snapshotv1alpha1.PodSnapshotContent) {}, false},
+		{"readiness lost", func(a, b *snapshotv1alpha1.PodSnapshotContent) { b.Status.Conditions[0].Status = metav1.ConditionFalse }, true},
+		{"readiness gained", func(a, b *snapshotv1alpha1.PodSnapshotContent) { a.Status.Conditions[0].Status = metav1.ConditionFalse }, true},
+		{"missing becomes Ready", func(a, b *snapshotv1alpha1.PodSnapshotContent) { a.Status.Conditions = nil }, true},
+		{"Ready becomes missing", func(a, b *snapshotv1alpha1.PodSnapshotContent) { b.Status.Conditions = nil }, true},
+		{"false becomes missing", func(a, b *snapshotv1alpha1.PodSnapshotContent) {
+			a.Status.Conditions[0].Status = metav1.ConditionFalse
+			b.Status.Conditions = nil
+		}, false},
+		{"missing becomes false", func(a, b *snapshotv1alpha1.PodSnapshotContent) {
+			a.Status.Conditions = nil
+			b.Status.Conditions[0].Status = metav1.ConditionFalse
+		}, false},
+		{"deletion starts while Ready", func(a, b *snapshotv1alpha1.PodSnapshotContent) { b.DeletionTimestamp = &stamp }, true},
+		{"deletion ends", func(a, b *snapshotv1alpha1.PodSnapshotContent) { a.DeletionTimestamp = &stamp }, true},
+		{"deletion remains in progress", func(a, b *snapshotv1alpha1.PodSnapshotContent) {
+			a.DeletionTimestamp = &stamp
+			other := metav1.NewTime(time.Unix(2, 0))
+			b.DeletionTimestamp = &other
+		}, false},
+		{"replacement", func(a, b *snapshotv1alpha1.PodSnapshotContent) { b.UID = "replacement" }, true},
+		{"Ready reason and message", func(a, b *snapshotv1alpha1.PodSnapshotContent) {
+			b.Status.Conditions[0].Reason = "AnotherReason"
+			b.Status.Conditions[0].Message = "progress"
+		}, false},
+		{"unrelated progress condition", func(a, b *snapshotv1alpha1.PodSnapshotContent) {
+			b.Status.Conditions = append(b.Status.Conditions, metav1.Condition{Type: "Progressing", Status: metav1.ConditionTrue})
+		}, false},
+		{"metadata only", func(a, b *snapshotv1alpha1.PodSnapshotContent) {
+			b.Labels = map[string]string{"extra": "label"}
+			b.Annotations = map[string]string{"note": "new"}
+			b.Finalizers = []string{"test.example/hold"}
+		}, false},
+		{"readiness with annotation", func(a, b *snapshotv1alpha1.PodSnapshotContent) {
+			b.Status.Conditions[0].Status = metav1.ConditionFalse
+			b.Annotations = map[string]string{"note": "new"}
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := base.DeepCopy(), base.DeepCopy()
+			tc.change(a, b)
+			assert.Equal(t, tc.want, contentSelectionChanged().Update(event.UpdateEvent{ObjectOld: a, ObjectNew: b}))
+		})
+	}
+	assertNodeCacheSelectionEventDefaults(t, contentSelectionChanged(), &base)
+}
+
+func TestCachePolicySelectionChanged(t *testing.T) {
+	base := cachePolicy("p", map[string]string{"pool": "a"}, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"})
+	base.UID = "policy-uid"
+	for _, tc := range []struct {
+		name   string
+		change func(*snapshotv1alpha1.SnapshotCachePolicy)
+		want   bool
+	}{
+		{"unchanged", func(b *snapshotv1alpha1.SnapshotCachePolicy) {}, false},
+		{"replacement", func(b *snapshotv1alpha1.SnapshotCachePolicy) { b.UID = "replacement" }, true},
+		{"node selector", func(b *snapshotv1alpha1.SnapshotCachePolicy) { b.Spec.NodeSelector["pool"] = "b" }, true},
+		{"namespace", func(b *snapshotv1alpha1.SnapshotCachePolicy) { b.Spec.Snapshots[0].Namespace = "team-b" }, true},
+		{"name", func(b *snapshotv1alpha1.SnapshotCachePolicy) { b.Spec.Snapshots[0].Name = "warm" }, true},
+		{"snapshot selector", func(b *snapshotv1alpha1.SnapshotCachePolicy) {
+			b.Spec.Snapshots[0].Selector = map[string]string{"preheat": "true"}
+		}, true},
+		{"entries removed", func(b *snapshotv1alpha1.SnapshotCachePolicy) { b.Spec.Snapshots = nil }, true},
+		{"metadata only", func(b *snapshotv1alpha1.SnapshotCachePolicy) {
+			b.Labels = map[string]string{"new": "label"}
+			b.Annotations = map[string]string{"note": "new"}
+			b.Finalizers = []string{"test.example/hold"}
+			b.ResourceVersion = "2"
+			b.Generation++
+		}, false},
+		{"spec and annotation", func(b *snapshotv1alpha1.SnapshotCachePolicy) {
+			b.Spec.NodeSelector["pool"] = "b"
+			b.Annotations = map[string]string{"note": "new"}
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := base.DeepCopy(), base.DeepCopy()
+			tc.change(b)
+			assert.Equal(t, tc.want, cachePolicySelectionChanged().Update(event.UpdateEvent{ObjectOld: a, ObjectNew: b}))
+		})
+	}
+	assertNodeCacheSelectionEventDefaults(t, cachePolicySelectionChanged(), &base)
 }

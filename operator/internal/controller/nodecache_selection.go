@@ -32,6 +32,9 @@ func selectNodeCacheCopies(
 	snapshots []snapshotv1alpha1.PodSnapshot,
 	contents []snapshotv1alpha1.PodSnapshotContent,
 ) map[string]snapshotv1alpha1.SnapshotNodeCacheSpec {
+	if len(policies) == 0 {
+		return map[string]snapshotv1alpha1.SnapshotNodeCacheSpec{}
+	}
 	// A copy is listed only for a content that is Ready and not being deleted.
 	usable := make(map[string]types.UID, len(contents))
 	for i := range contents {
