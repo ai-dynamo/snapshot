@@ -95,8 +95,10 @@ Do these steps in cluster A:
    ```
 
    A restore in cluster B does not read these settings from the store. If the
-   output is not empty, copy the settings to the `SharedSnapshot` in the next
-   section.
+   output has a `lifecycle` field, copy the `name` and the `lifecycle` of the
+   container to the `SharedSnapshot` in the next section. Do not copy
+   `checkpointReadinessProbe`. A `SharedSnapshot` does not checkpoint a pod,
+   and the API server refuses a `SharedSnapshot` that sets this field.
 
 ## Import the Snapshot in Cluster B
 
@@ -147,8 +149,9 @@ Do these steps in cluster B as an administrator:
    - **`source.storage.snapshotStoreName`:** the store of cluster B. An empty
      value selects the default store.
    - **`source.storage.artifacts`:** the entry that you copied from cluster A.
-   - **`containers`:** the container settings that a restore applies. Leave
-     the field out if the snapshot has none.
+   - **`containers`:** the container settings that a restore applies: the
+     `name` and the `lifecycle` that you copied from cluster A. Leave the
+     field out if the snapshot has no `lifecycle`.
 
    You can edit `allowedNamespaces` later. `source` and `containers` cannot
    change. For each field, see
