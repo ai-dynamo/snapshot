@@ -279,7 +279,6 @@ func (c *Controller) fillRequest(ctx context.Context, f *cacheFill) (FillRequest
 	if len(publications) > 0 {
 		return request, errCacheUnavailable
 	}
-	f.expectedContainers = append([]string(nil), content.Spec.Source.PodRef.Containers...)
 	request.Binding = content.Spec.Storage.DeepCopy()
 	return request, nil
 }

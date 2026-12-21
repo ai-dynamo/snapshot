@@ -324,6 +324,10 @@ func (c *Controller) reconcile(ctx context.Context) {
 	now := c.clock.Now()
 	c.nextRead = now.Add(cacheHeartbeat)
 	defer func() {
+		if c.object == nil || c.object.UID != obj.UID {
+			c.nextRead = now
+			return
+		}
 		if next := c.nextReadTime(now); next.Before(c.nextRead) {
 			c.nextRead = next
 		}
@@ -332,6 +336,9 @@ func (c *Controller) reconcile(ctx context.Context) {
 	// replayed when its status patch conflicts or loses its response.
 	for uid, change := range c.changes {
 		done, accepted := c.persistChange(ctx, uid, change)
+		if c.object == nil || c.object.UID != obj.UID {
+			return
+		}
 		if !done {
 			return
 		}
@@ -353,6 +360,9 @@ func (c *Controller) reconcile(ctx context.Context) {
 	}
 	if err := c.refreshStatus(ctx); err != nil {
 		c.nextRead = now.Add(cacheRetryInterval)
+		return
+	}
+	if c.object == nil || c.object.UID != obj.UID {
 		return
 	}
 	if !c.cleaning && !c.cleaned && !now.Before(c.cleanRetry) {
@@ -675,11 +685,13 @@ func logCacheBackendFailure(ctx context.Context, message string, err error, fiel
 func (c *Controller) retireFailures(reset bool) {
 	for key := range c.lastLogged {
 		kind, uid, keyed := strings.Cut(key, "/")
-		if !keyed || (kind != "probe" && kind != "patch") {
+		if !keyed || (kind != "probe" && kind != "patch" && kind != "delete") {
 			continue
 		}
 		current := c.object != nil && (cacheSelection(c.object, uid) != nil || cacheRow(c.object, uid) != nil)
-		if reset || !current && c.changes[uid] == nil {
+		_, pendingDelete := c.unresolvedDeletes[uid]
+		deletion := (kind == "delete" || kind == "probe") && (pendingDelete || c.activeRemoval != nil && c.activeRemoval.uid == uid)
+		if !deletion && (reset || !current && c.changes[uid] == nil && c.removals[uid] == nil) {
 			delete(c.lastLogged, key)
 		}
 	}

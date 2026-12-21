@@ -157,14 +157,12 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 		if err != nil {
 			return false, false
 		}
+		c.installObject(live)
 		if live.UID != change.cacheUID || !live.DeletionTimestamp.IsZero() {
-			c.installObject(live)
 			return true, false
 		}
-		c.installObject(live)
 		actual := cacheRow(live, uid)
 		if change.missing != nil && change.missingRetry && cacheRowsEqual(actual, change.before) {
-			c.installObject(live)
 			return true, false
 		}
 		if change.refusedFree != nil {
@@ -186,11 +184,9 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 		}
 		if !confirmed {
 			if !cacheRowsEqual(actual, change.before) {
-				c.installObject(live)
 				return true, false
 			}
 			if change.start != nil && !cacheGrantMatches(live, change.start.snapshot) {
-				c.installObject(live)
 				return true, false
 			}
 			if change.missing != nil && c.restore.Lookup(uid) != change.missing.decision {
@@ -199,7 +195,6 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 			if change.selectedContentName != "" {
 				selected := cacheSelection(live, uid)
 				if selected == nil || selected.ContentName != change.selectedContentName {
-					c.installObject(live)
 					return true, false
 				}
 			}
@@ -228,8 +223,8 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 				}
 				continue
 			}
+			c.installObject(live)
 		}
-		c.installObject(live)
 		if change.event != "" {
 			c.emitCacheEvent(ctx, live, change)
 		}
@@ -249,7 +244,6 @@ func (c *Controller) liveObject(ctx context.Context) (*snapshotv1alpha1.Snapshot
 func (c *Controller) refreshStatus(ctx context.Context) error {
 	before := c.object
 	if before.UID != c.identity || !before.DeletionTimestamp.IsZero() {
-		c.installObject(before)
 		return fmt.Errorf("node cache identity changed")
 	}
 	live := before.DeepCopy()
@@ -281,9 +275,8 @@ func (c *Controller) refreshStatus(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		live = written
+		c.installObject(written)
 	}
-	c.installObject(live)
 	return nil
 }
 
