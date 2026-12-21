@@ -4,6 +4,7 @@
 #include "node_cache.hpp"
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <filesystem>
@@ -83,7 +84,14 @@ NodeCache::NodeCache(Path root) : root_(std::move(root)) {}
 Path
 NodeCache::FillDirectory(const std::string& content_uid, const std::string& transaction_id) const
 {
-  return root_ / kNodeCacheFillDirectory / (content_uid + "." + transaction_id);
+  const auto component = content_uid + "." + transaction_id;
+  errno = 0;
+  const auto limit = pathconf(root_.c_str(), _PC_NAME_MAX);
+  if (limit == -1 && errno != 0)
+    throw std::system_error(errno, std::generic_category(), "query node cache filename limit");
+  if (limit >= 0 && component.size() > static_cast<size_t>(limit))
+    throw std::invalid_argument("node cache staging filename is too long");
+  return root_ / kNodeCacheFillDirectory / component;
 }
 
 Path

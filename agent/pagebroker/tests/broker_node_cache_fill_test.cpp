@@ -6,6 +6,9 @@
 #include "transfer/filesystem/filesystem_storage.hpp"
 
 #include <condition_variable>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <future>
 #include <initializer_list>
 #include <iterator>
@@ -166,6 +169,62 @@ class BrokerNodeCacheFillTest : public BrokerTransferTest {
   const Path published_ = cache_ / "artifacts/content-uid";
   Broker broker_{staging_, storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, cache_};
 };
+
+TEST_F(BrokerNodeCacheFillTest, RefusesAFifoAfterInventoryWithoutWaitingForAWriter)
+{
+  const auto publication = Publish("main");
+  const auto source = Path(filesystem_storage::ArtifactDirectory(publication).filesystem().directory()) / "pages.img";
+  auto request = Fill({{"main", publication}});
+  std::promise<bool> replaced;
+  auto replacement = replaced.get_future();
+  auto pending = std::async(std::launch::async, [&] {
+    test::ScopedMkdirHook hook([&](const char* path) {
+      if (Path(path) != fills_ / "content-uid.fill")
+        return;
+      fs::remove(source);
+      replaced.set_value(mkfifo(source.c_str(), 0600) == 0);
+    });
+    return broker_.HandleRequest(request);
+  });
+  const bool signaled = replacement.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+  const bool changed = signaled && replacement.get();
+  const bool ready = pending.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+  // Unblock the old blocking open before collecting the worker or asserting.
+  FileDescriptor writer(!ready && changed ? open(source.c_str(), O_RDWR | O_NONBLOCK) : -1);
+  const auto response = pending.get();
+  EXPECT_TRUE(changed);
+  EXPECT_TRUE(ready);
+  EXPECT_EQ(response.failure().code(), Failure::ARTIFACT_CORRUPT) << response.DebugString();
+  EXPECT_FALSE(fs::exists(fills_ / "content-uid.fill"));
+  EXPECT_FALSE(fs::exists(published_));
+  request.mutable_commit();
+  EXPECT_TRUE(broker_.HandleRequest(request).has_failure());
+}
+
+TEST_F(BrokerNodeCacheFillTest, ChecksTheCompleteStagingFilenameBeforeS3Io)
+{
+  const auto limit = pathconf(cache_.c_str(), _PC_NAME_MAX);
+  ASSERT_GT(limit, 0);
+  const std::string uid = "content-uid";
+  Broker broker(staging_, storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, cache_, storage_, 1);
+  auto engine = std::make_unique<NodeCacheS3Engine>();
+  const auto* observed = engine.get();
+  UseEngine(broker, std::move(engine));
+  auto request = Fill({{"main", S3Publication()}});
+  request.set_transaction_id(std::string(limit - uid.size(), 'x'));
+  EXPECT_EQ(broker.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
+  EXPECT_EQ(observed->validations, 0u);
+  EXPECT_FALSE(fs::exists(fills_));
+  EXPECT_FALSE(fs::exists(published_));
+  request.set_transaction_id(std::string(limit - uid.size() - 1, 'x'));
+  const auto response = broker.HandleRequest(request);
+  ASSERT_TRUE(response.has_fill_node_cache_complete()) << response.DebugString();
+  const auto staged = fills_ / (uid + "." + request.transaction_id());
+  EXPECT_TRUE(fs::is_directory(staged));
+  request.mutable_abort();
+  EXPECT_TRUE(broker.HandleRequest(request).has_abort_complete());
+  EXPECT_FALSE(fs::exists(staged));
+}
 
 TEST_F(BrokerNodeCacheFillTest, CommitPublishesAllContainersTogether)
 {
@@ -579,6 +638,7 @@ TEST_F(BrokerNodeCacheFillTest, AbortUnderS3LoadCancelsTheFillAndReleasesItsSlot
 {
   Broker broker(staging_, storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, cache_, storage_, 1);
   std::promise<void> started;
+  auto start = started.get_future();
   auto engine = std::make_unique<NodeCacheS3Engine>();
   engine->before_copy = [&](Cancellation cancellation) {
     std::mutex mutex;
@@ -591,7 +651,11 @@ TEST_F(BrokerNodeCacheFillTest, AbortUnderS3LoadCancelsTheFillAndReleasesItsSlot
   UseEngine(broker, std::move(engine));
   const auto fill = Fill({{"main", S3Publication()}});
   auto pending = std::async(std::launch::async, [&] { return broker.HandleRequest(fill); });
-  started.get_future().wait();
+  if (start.wait_for(std::chrono::seconds(1)) != std::future_status::ready) {
+    // The callback has its own deadline, so draining also bounds teardown.
+    const auto result = pending.get();
+    FAIL() << "fill did not start: " << result.DebugString();
+  }
   auto abort = RequestFor(fill.transaction_id());
   abort.mutable_abort();
   const auto aborted = broker.HandleRequest(abort);
