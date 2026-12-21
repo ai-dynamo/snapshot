@@ -47,7 +47,7 @@ class NodeCacheReaders {
         if (found->second.operation != Operation::Idle)
           throw TransferError(Failure::UNAVAILABLE, "node cache copy change is in progress");
         if (operation == Operation::Removing && found->second.readers > 0)
-          throw TransferError(Failure::NODE_CACHE_COPY_IN_USE, "a restore is using the node cache copy");
+          throw TransferError(Failure::NODE_CACHE_COPY_IN_USE, "a restore or fill is using the node cache copy");
       }
       owner_.entries_[uid_].operation = operation;
     }

@@ -4,6 +4,7 @@
 #include "tests/broker_transfer_fixture.hpp"
 
 #include <future>
+#include <string>
 #include <system_error>
 #include <vector>
 #include <stop_token>
@@ -503,6 +504,46 @@ TEST_F(BrokerNodeCacheDeleteTest, OverlappingArtifactRootAcquiresAReader)
   EXPECT_TRUE(overlapping.HandleRequest(Delete()).has_delete_node_cache_copy_complete());
 }
 
+TEST_F(BrokerNodeCacheDeleteTest, FillProtectsAnOverlappingSourceUntilCopyingEnds)
+{
+  for (const std::string outcome : {"success", "size-limit", "cancel"}) {
+    SCOPED_TRACE(outcome);
+    auto fill = Fill(outcome);
+    const auto store = storage_ / "claim";
+    Broker overlapping(staging_ / outcome, storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, store);
+    const bool too_large = outcome == "size-limit";
+    const bool cancel = outcome == "cancel";
+    if (too_large)
+      fill.mutable_fill_node_cache()->set_free_bytes(1);
+    fs::create_directories(store / "artifacts/other");
+    bool prepared = false, copied = false;
+    Intercept(overlapping, [&](test::Boundary boundary, Cancellation cancellation) {
+      // Issue Delete while the fill is inside the engine, before and after the copy.
+      EXPECT_EQ(overlapping.HandleRequest(Delete("source-uid")).failure().code(), Failure::NODE_CACHE_COPY_IN_USE);
+      if (boundary == test::Boundary::PrepareRestore) {
+        prepared = true;
+        EXPECT_TRUE(overlapping.HandleRequest(Delete("other")).has_delete_node_cache_copy_complete());
+        EXPECT_FALSE(fs::exists(store / "artifacts/other"));
+      } else if (boundary == test::Boundary::StageRestore) {
+        copied = true;
+        if (cancel)
+          cancellation.Cancel();
+      }
+    });
+    const auto response = overlapping.HandleRequest(fill);
+    EXPECT_TRUE(prepared);
+    EXPECT_EQ(copied, !too_large);
+    if (too_large)
+      EXPECT_EQ(response.failure().code(), Failure::NODE_CACHE_SIZE_LIMIT);
+    else if (cancel)
+      EXPECT_EQ(response.failure().code(), Failure::UNAVAILABLE);
+    else
+      EXPECT_TRUE(response.has_fill_node_cache_complete()) << response.DebugString();
+    EXPECT_TRUE(overlapping.HandleRequest(Delete("source-uid")).has_delete_node_cache_copy_complete());
+    EXPECT_FALSE(fs::exists(store / "artifacts/source-uid"));
+  }
+}
+
 TEST_F(BrokerNodeCacheDeleteTest, OverlappingRootCannotReadPrivateWork)
 {
   const auto private_copy = cache_ / ".delete/content-uid/containers/main";
@@ -634,6 +675,49 @@ TEST_F(BrokerNodeCacheDeleteTest, FailedPublicationReleasesItsClaimForRetry)
   fs::remove(cache_ / "artifacts/fill-uid");
   EXPECT_TRUE(broker_.HandleRequest(fill).has_commit_complete());
   EXPECT_TRUE(broker_.HandleRequest(Delete("fill-uid")).has_delete_node_cache_copy_complete());
+}
+
+TEST_F(BrokerNodeCacheDeleteTest, RecoverySkipsACompletedDeletionWhileAReplacementIsInUse)
+{
+  using namespace std::chrono_literals;
+  // Recovery processes queued UIDs in order. Hold the first until an explicit
+  // delete finishes the middle entry, then wait for the last to be removed.
+  const auto first = cache_ / ".delete/a-first";
+  const auto last = cache_ / ".delete/z-last";
+  for (const auto& path : {first, cache_ / ".delete/content-uid", last})
+    fs::create_directories(path);
+  std::promise<void> entered, release, finished;
+  auto started = entered.get_future();
+  auto released = release.get_future();
+  auto done = finished.get_future();
+  test::ScopedProcessRemoveStagingHook hook([&](const Path& path) {
+    if (path == first) {
+      entered.set_value();
+      if (released.wait_for(5s) != std::future_status::ready)
+        ADD_FAILURE() << "timed out waiting for the replacement reader";
+    }
+  }, [&](const Path& path) {
+    if (path == last)
+      finished.set_value();
+  });
+  Broker managed(staging_, storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, cache_, {},
+      kDefaultS3ActiveTransactions, true);
+  EXPECT_EQ(started.wait_for(3s), std::future_status::ready);
+  EXPECT_TRUE(managed.HandleRequest(Delete()).has_delete_node_cache_copy_complete());
+  auto fill = Fill("replacement");
+  fill.mutable_fill_node_cache()->set_content_uid("content-uid");
+  EXPECT_TRUE(managed.HandleRequest(fill).has_fill_node_cache_complete());
+  fill.mutable_commit();
+  EXPECT_TRUE(managed.HandleRequest(fill).has_commit_complete());
+  EXPECT_TRUE(managed.HandleRequest(OpenCopy("reader")).has_direct_restore_ready());
+
+  ::testing::internal::CaptureStderr();
+  release.set_value();
+  const auto completed = done.wait_for(3s);
+  const auto errors = ::testing::internal::GetCapturedStderr();
+  EXPECT_EQ(completed, std::future_status::ready);
+  EXPECT_EQ(errors.find("node cache recovery:"), std::string::npos) << errors;
+  EXPECT_TRUE(fs::is_regular_file(container_ / "manifest.yaml"));
 }
 
 TEST_F(BrokerNodeCacheDeleteTest, FillRecoveryErrorsDoNotStarveDetachedCopies)

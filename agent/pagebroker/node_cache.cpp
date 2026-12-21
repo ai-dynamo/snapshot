@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <iostream>
 #include <condition_variable>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <system_error>
@@ -51,28 +52,36 @@ EnsureNodeCacheDirectory(const Path& directory)
     throw TransferError(Failure::STORAGE_ERROR, "node cache directory disappeared during creation");
 }
 
+struct FillSource {
+  std::unique_ptr<NodeCacheReader> reader;
+  PreparedRestore publication;
+};
+
 // Prepares every source and returns their total size. Fails with the size
 // limit when the total exceeds the room that the request allows.
 uintmax_t
-PrepareNodeCacheSources(const v1::FillNodeCacheRequest& fill, const TransferEngine& engine,
-    const Cancellation& cancellation, std::vector<PreparedRestore>& publications)
+PrepareNodeCacheSources(const NodeCache& cache, const v1::FillNodeCacheRequest& fill, const TransferEngine& engine,
+    const Cancellation& cancellation, std::vector<FillSource>& sources)
 {
   uintmax_t size_bytes = 0;
-  publications.reserve(fill.sources_size());
+  sources.reserve(fill.sources_size());
   for (const auto& source : fill.sources()) {
     cancellation.ThrowIfCancelled();
     const auto& artifact = source.artifact();
-    engine.ValidateArtifact(artifact, artifact.storage());
-    // An S3 engine reads the store of the artifact; a filesystem engine reads its directory.
     const auto& storage = artifact.storage();
-    auto prepared = engine.PrepareRestore(storage.has_s3() ? storage : filesystem_storage::ArtifactDirectory(artifact),
-        cancellation, &artifact, false, TransferMode::FullCopy);
+    const auto location = storage.has_s3() ? storage : filesystem_storage::ArtifactDirectory(artifact);
+    // Hold an overlapping cache copy before validation checks its manifest.
+    auto reader = cache.HoldReader(location);
+    cancellation.ThrowIfCancelled();
+    engine.ValidateArtifact(artifact, storage);
+    cancellation.ThrowIfCancelled();
+    auto prepared = engine.PrepareRestore(location, cancellation, &artifact, false, TransferMode::FullCopy);
     cancellation.ThrowIfCancelled();
     const auto publication_bytes = prepared.inventory.size_bytes();
     if (publication_bytes > fill.free_bytes() - size_bytes)
       throw TransferError(Failure::NODE_CACHE_SIZE_LIMIT, "node cache size limit exceeded");
     size_bytes += publication_bytes;
-    publications.push_back(std::move(prepared));
+    sources.push_back({std::move(reader), std::move(prepared)});
   }
   return size_bytes;
 }
@@ -160,8 +169,8 @@ NodeCache::StageFill(const v1::FillNodeCacheRequest& fill, const TransferEngine&
 {
   const auto cancellation = transaction.cancellation();
 
-  std::vector<PreparedRestore> publications;
-  const auto size_bytes = PrepareNodeCacheSources(fill, engine, cancellation, publications);
+  std::vector<FillSource> sources;
+  const auto size_bytes = PrepareNodeCacheSources(*this, fill, engine, cancellation, sources);
   if (filesystem_storage::AvailableBytes(root_) < size_bytes)
     throw TransferError(Failure::INSUFFICIENT_STORAGE, "insufficient node cache disk space");
 
@@ -172,8 +181,9 @@ NodeCache::StageFill(const v1::FillNodeCacheRequest& fill, const TransferEngine&
   fs::create_directory(container_root);
   for (int i = 0; i < fill.sources_size(); ++i) {
     cancellation.ThrowIfCancelled();
-    engine.StageRestore(std::move(publications[i]), container_root / fill.sources(i).container_name(), cancellation);
+    engine.StageRestore(std::move(sources[i].publication), container_root / fill.sources(i).container_name(), cancellation);
   }
+  sources.clear();  // Only the destination is needed while syncing the fill.
   cancellation.ThrowIfCancelled();
   filesystem_storage::SyncFilesystem(fill_directory);
   cancellation.ThrowIfCancelled();
@@ -259,6 +269,10 @@ NodeCache::RemoveDetached(const std::string& uid)
   if (!IsSafePathComponent(uid))
     throw TransferError(Failure::STORAGE_ERROR, "unsafe node cache cleanup entry");
   std::shared_lock maintenance_lock(maintenance_mutex_);
+  // An explicit delete can finish before this retry. Leave a replacement's
+  // readers alone, and recheck under the claim before removing anything.
+  if (!DeletionPending(uid))
+    return;
   NodeCacheReaders::Claim removal(*readers_, uid, NodeCacheReaders::Operation::Removing);
   if (DeletionPending(uid))
     filesystem_storage::RemoveStaging(DeleteDirectory(uid));
@@ -371,16 +385,14 @@ NodeCache::RemoveFillDirectories() const
 std::unique_ptr<NodeCacheReader>
 NodeCache::HoldReader(const StorageBackend& source) const
 {
-  if (root_.empty())
+  if (root_.empty() || !source.has_filesystem())
     return {};
   const Path artifacts_root = root_ / kArtifactsDirectory;
-  if (source.has_filesystem()) {
-    const Path source_path = Path(source.filesystem().directory()).lexically_normal();
-    const auto cache_relative = root_.lexically_relative(source_path);
-    if (source_path == artifacts_root || source_path == root_ / kNodeCacheFillDirectory ||
-        source_path == root_ / kNodeCacheDeleteDirectory || (!cache_relative.empty() && *cache_relative.begin() != ".."))
-      throw TransferError(Failure::ACCESS_DENIED, "restore source spans node cache work or multiple copies");
-  }
+  const Path source_path = Path(source.filesystem().directory()).lexically_normal();
+  const auto cache_relative = root_.lexically_relative(source_path);
+  if (source_path == artifacts_root || source_path == root_ / kNodeCacheFillDirectory ||
+      source_path == root_ / kNodeCacheDeleteDirectory || (!cache_relative.empty() && *cache_relative.begin() != ".."))
+    throw TransferError(Failure::ACCESS_DENIED, "source spans node cache work or multiple copies");
   if (filesystem_storage::IsWithinRoot(source, root_ / kNodeCacheFillDirectory) ||
       filesystem_storage::IsWithinRoot(source, root_ / kNodeCacheDeleteDirectory))
     throw TransferError(Failure::ACCESS_DENIED, "private node cache work directory");

@@ -276,7 +276,7 @@ func (c Client) FillNodeCache(ctx context.Context, transactionID, contentUID str
 }
 
 // DeleteNodeCacheCopy removes a published node cache copy. A copy in use by a
-// restore returns NODE_CACHE_COPY_IN_USE.
+// restore or fill returns NODE_CACHE_COPY_IN_USE.
 func (c Client) DeleteNodeCacheCopy(ctx context.Context, transactionID, contentUID string) error {
 	if contentUID == "" {
 		return fmt.Errorf("PageBroker node cache delete requires a content UID")
