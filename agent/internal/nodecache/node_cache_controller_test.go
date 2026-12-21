@@ -1021,6 +1021,115 @@ func TestNodeCacheIdleWaitDoesNotPollTheAPI(t *testing.T) {
 	})
 }
 
+func TestNodeCacheActiveFill(t *testing.T) {
+	for _, mode := range []string{"quiet", "watch withdrawal", "missed watch withdrawal"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheFixture(true)
+				var gets, stages atomic.Int64
+				var h *cacheHarness
+				h = newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+					if _, ok := result.(*snapshotv1alpha1.SnapshotNodeCache); ok && ctx != h.queryContext {
+						gets.Add(1)
+					}
+					return cl.Get(ctx, key, result, opts...)
+				}})
+				cancelled := make(chan struct{})
+				h.broker.stage = func(ctx context.Context, _ FillRequest) (uint64, error) {
+					stages.Add(1)
+					<-ctx.Done()
+					close(cancelled)
+					return 0, ctx.Err()
+				}
+				h.start()
+				h.call("stage")
+				synctest.Wait()
+				live := &snapshotv1alpha1.SnapshotNodeCache{}
+				require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))
+				require.NotNil(t, live.Status.UpdatedAt)
+				for len(h.patches) > 0 {
+					<-h.patches
+				}
+				before := gets.Load()
+				started := h.clock.Now()
+
+				if mode == "quiet" {
+					previous := live.Status.UpdatedAt
+					for heartbeat := 1; heartbeat <= 5; heartbeat++ {
+						for range 59 {
+							h.clock.Step(time.Second)
+							synctest.Wait()
+						}
+						require.Equal(t, before, gets.Load(), "quiet fill polled before heartbeat %d", heartbeat)
+						h.clock.Step(time.Second)
+						synctest.Wait()
+						require.Equal(t, before+1, gets.Load(), "heartbeat must reuse its accepted GET")
+						select {
+						case patch := <-h.patches:
+							require.NotNil(t, patch.Status.UpdatedAt)
+							require.True(t, patch.Status.UpdatedAt.After(previous.Time))
+							require.True(t, patch.Status.UpdatedAt.Time.Equal(h.clock.Now()))
+							previous = patch.Status.UpdatedAt
+						default:
+							t.Fatal("active fill heartbeat patch missing")
+						}
+						require.Empty(t, h.patches, "unexpected extra heartbeat patch")
+						require.EqualValues(t, 1, stages.Load())
+						select {
+						case <-cancelled:
+							t.Fatal("healthy fill was cancelled")
+						default:
+						}
+						before = gets.Load()
+					}
+					return
+				}
+
+				live.Spec.Snapshots[0].Source = nil
+				require.NoError(t, h.client.Update(h.queryContext, live))
+				if mode == "watch withdrawal" {
+					// The informer and live client have separate stores in this fixture.
+					updated, err := runtime.DefaultUnstructuredConverter.ToUnstructured(live)
+					require.NoError(t, err)
+					updated["apiVersion"] = snapshotv1alpha1.GroupVersion.String()
+					updated["kind"] = "SnapshotNodeCache"
+					_, err = h.dynamic.Resource(snapshotv1alpha1.GroupVersion.WithResource("snapshotnodecaches")).Update(t.Context(), &unstructured.Unstructured{Object: updated}, metav1.UpdateOptions{})
+					require.NoError(t, err)
+					synctest.Wait()
+				} else {
+					for range 59 {
+						h.clock.Step(time.Second)
+						synctest.Wait()
+					}
+					require.Equal(t, before, gets.Load(), "a missed watch must wait for the heartbeat")
+					select {
+					case <-cancelled:
+						t.Fatal("withdrawal was observed without a read")
+					default:
+					}
+					h.clock.Step(time.Second)
+					synctest.Wait()
+				}
+				select {
+				case <-cancelled:
+				case <-time.After(5 * time.Second):
+					t.Fatal("Stage did not observe withdrawal")
+				}
+				h.call("abort")
+				synctest.Wait()
+				expected := started
+				if mode == "missed watch withdrawal" {
+					expected = started.Add(time.Minute)
+				}
+				require.Equal(t, expected, h.clock.Now())
+				require.EqualValues(t, 1, stages.Load())
+				require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))
+				require.Nil(t, cacheRow(live, "content-uid"), "withdrawal must not charge a failed attempt")
+			})
+		})
+	}
+}
+
 func TestNodeCacheFailedFillLogsSafeReason(t *testing.T) {
 	obj, content := cacheFixture(true)
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
