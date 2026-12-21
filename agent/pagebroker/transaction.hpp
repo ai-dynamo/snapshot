@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -94,6 +95,14 @@ class Transaction {
       Admission admission = Admission::Staging);
   // Records exclusive ownership after the capture directory has been created.
   void OwnDirectory(const Path& directory);
+  // Renames an owned directory and drops ownership of its former name.
+  void RenameStaging(const Path& directory, const Path& destination);
+
+  // Mark the fill under the maintenance lock so cleanup can
+  // identify it before staging starts.
+  void MarkNodeCacheFill() { node_cache_fill_.store(true); }
+  bool is_node_cache_fill() const { return node_cache_fill_.load(); }
+
   // The caller holds mutex() and starts with no owned directory. Record
   // ownership without allocating after exclusive creation succeeds.
   void CreateFillDirectory(Path directory);
@@ -129,5 +138,6 @@ class Transaction {
   std::optional<CheckpointPublication> publication_;
   Path transfer_directory_;
   bool transfer_expired_ = false;
+  std::atomic<bool> node_cache_fill_{false};
 };
 }  // namespace snapshot::pagebroker

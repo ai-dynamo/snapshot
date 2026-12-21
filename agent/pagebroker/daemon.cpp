@@ -54,6 +54,9 @@ using snapshot::pagebroker::Response;
 namespace {
 constexpr char kStorageConfigOption[] = "--storage-config";
 constexpr char kModelStreamerConfigOption[] = "--model-streamer-config";
+constexpr char kManageNodeCacheOn[] = "on";
+constexpr char kManageNodeCacheOff[] = "off";
+constexpr char kManageNodeCacheOption[] = "--manage-node-cache";
 constexpr char kNodeCacheRootOption[] = "--node-cache-root";
 constexpr char kFilesystemStoreRootOption[] = "--filesystem-store-root";
 // Bounds the serialized request that follows the 4-byte length header.
@@ -342,6 +345,10 @@ CommandName(Request::CommandCase command)
       return "get_artifact_metadata";
     case Request::kFillNodeCache:
       return "fill_node_cache";
+    case Request::kDeleteNodeCacheCopy:
+      return "delete_node_cache_copy";
+    case Request::kCleanNodeCacheFills:
+      return "clean_node_cache_fills";
     default:
       return "invalid";
   }
@@ -373,6 +380,10 @@ ResultName(const Response& response)
       return "artifact_metadata";
     case Response::kFillNodeCacheComplete:
       return "node_cache_filled";
+    case Response::kDeleteNodeCacheCopyComplete:
+      return "node_cache_copy_deleted";
+    case Response::kCleanNodeCacheFillsComplete:
+      return "node_cache_fills_cleaned";
     case Response::kFailure:
       return "failed";
     default:
@@ -738,7 +749,7 @@ ParseDaemonOptions(std::span<const std::string_view> arguments)
     if (input.empty())
       throw std::invalid_argument("empty value for " + std::string(option));
     if (option == "--custom-storage-engine") {
-      if (input != "on" && input != "off") {
+      if (input != kManageNodeCacheOn && input != kManageNodeCacheOff) {
         throw std::invalid_argument("invalid value for --custom-storage-engine: " + std::string(input));
       }
       options.enable_gpu = input == "on";
@@ -755,6 +766,10 @@ ParseDaemonOptions(std::span<const std::string_view> arguments)
       options.storage_config = input;
     } else if (option == kModelStreamerConfigOption) {
       options.model_streamer_config = input;
+    } else if (option == kManageNodeCacheOption) {
+      if (input != kManageNodeCacheOn && input != kManageNodeCacheOff)
+        throw std::invalid_argument("invalid node cache management mode");
+      options.manage_node_cache = input == kManageNodeCacheOn;
     } else if (option == kNodeCacheRootOption || option == kFilesystemStoreRootOption) {
       // Paths are compared lexically against these roots, so a root must be
       // absolute and normalized for that comparison to mean containment.
@@ -766,6 +781,8 @@ ParseDaemonOptions(std::span<const std::string_view> arguments)
       throw std::invalid_argument("unknown option: " + std::string(option));
     }
   }
+  if (options.manage_node_cache && options.node_cache_root.empty())
+    throw std::invalid_argument("managed node cache requires --node-cache-root");
   return options;
 }
 
@@ -844,7 +861,7 @@ RunDaemon(const DaemonOptions& options)
   try {
     Broker broker(options.staging_directory, options.storage_root, std::move(gpu_engine), std::move(config),
         kDefaultTransactionLifetime, std::move(model_streamer), options.node_cache_root,
-        options.filesystem_store_root, request_store_transactions);
+        options.filesystem_store_root, request_store_transactions, options.manage_node_cache);
     Serve(listener, broker, options.max_concurrent_requests);
   } catch (const std::exception& failure) {
     std::cerr << "PageBroker: " << failure.what() << '\n';

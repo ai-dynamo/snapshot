@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "tests/broker_transfer_fixture.hpp"
+#include "transfer/engine/model_streamer/model_streamer_transfer_engine.hpp"
 #include "transfer/filesystem/filesystem_storage.hpp"
 
 #include <condition_variable>
@@ -471,6 +472,38 @@ TEST_F(BrokerNodeCacheFillTest, DiskSpaceQueryFailureIsAStorageError)
   EXPECT_FALSE(fs::exists(published_));
   EXPECT_FALSE(fs::exists(fills_));
 }
+class InterruptedNodeCacheS3Engine : public NodeCacheS3Engine {
+ public:
+  explicit InterruptedNodeCacheS3Engine(bool expired) : expired_(expired) {}
+  RestoreAccess StageRestore(PreparedRestore prepared, const Path& destination, Cancellation cancellation) const override
+  {
+    if (expired_)
+      cancellation = cancellation.WithDeadline(Cancellation::Clock::now());
+    else
+      cancellation.Cancel();
+    ModelStreamerTransferEngine engine(S3TransferOptions{}, {});
+    return engine.StageRestore(std::move(prepared), destination, cancellation);
+  }
+ private:
+  bool expired_;
+};
+TEST_F(BrokerNodeCacheFillTest, InterruptedS3FillPreservesTheBrokerFailureCodeAndCleansUp)
+{
+  for (const bool expired : {false, true}) {
+    SCOPED_TRACE(expired ? "deadline" : "cancelled");
+    UseEngine(broker_, std::make_unique<InterruptedNodeCacheS3Engine>(expired));
+    auto request = Fill({{"main", S3Publication()}});
+    request.set_transaction_id(expired ? "expired-s3-fill" : "cancelled-s3-fill");
+    const auto response = broker_.HandleRequest(request);
+    EXPECT_EQ(response.failure().code(), expired ? Failure::TRANSACTION_EXPIRED : Failure::UNAVAILABLE) << response.DebugString();
+    EXPECT_FALSE(fs::exists(published_));
+    EXPECT_TRUE(fs::is_empty(fills_));
+    request.mutable_commit();
+    EXPECT_TRUE(broker_.HandleRequest(request).has_failure());
+    EXPECT_FALSE(fs::exists(published_));
+  }
+}
+
 TEST_F(BrokerNodeCacheFillTest, RefusesAnExistingFillDirectoryWithoutRemovingIt)
 {
   auto request = Fill({{"main", Publish("main")}});
@@ -628,7 +661,7 @@ TEST_F(BrokerNodeCacheFillTest, AbortUnderS3LoadCancelsTheFillAndReleasesItsSlot
   const auto aborted = broker.HandleRequest(abort);
   const auto result = pending.get();
   EXPECT_TRUE(aborted.has_abort_complete()) << aborted.DebugString();
-  EXPECT_EQ(result.failure().code(), Failure::INTERNAL_ERROR);
+  EXPECT_EQ(result.failure().code(), Failure::UNAVAILABLE);
   UseEngine(broker, std::make_unique<NodeCacheS3Engine>());
   auto next = fill;
   next.set_transaction_id("after-cancellation");

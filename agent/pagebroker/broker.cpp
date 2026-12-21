@@ -3,11 +3,15 @@
 
 #include "broker.hpp"
 
+#include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <filesystem>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -297,7 +301,7 @@ class GpuCompletion {
 
 Broker::Broker(Path staging_root, Path storage_root, gpu::GpuEnginePtr gpu_engine,
     std::optional<S3Config> config, std::chrono::seconds lifetime, model_streamer::settings::Options model_streamer,
-    Path node_cache_root, Path filesystem_store_root, unsigned request_store_transactions)
+    Path node_cache_root, Path filesystem_store_root, unsigned request_store_transactions, bool manage_node_cache)
     : staging_root_(fs::weakly_canonical(std::move(staging_root))),
       node_cache_(node_cache_root.empty() ? Path{} : fs::weakly_canonical(node_cache_root)),
       gpu_engine_(std::move(gpu_engine))
@@ -326,6 +330,8 @@ Broker::Broker(Path staging_root, Path storage_root, gpu::GpuEnginePtr gpu_engin
   filesystem_storage::RemoveStaging(staging_root_ / kCheckpointStagingDirectory);
   fs::create_directories(staging_root_ / kRestoreStagingDirectory);
   fs::create_directories(staging_root_ / kCheckpointStagingDirectory);
+  if (manage_node_cache)
+    node_cache_.StartRecovery();
 }
 
 Broker::~Broker()
@@ -549,6 +555,12 @@ Broker::HandleRequest(const Request& request)
       case Request::kFillNodeCache:
         response = FillNodeCache(request);
         break;
+      case Request::kDeleteNodeCacheCopy:
+        response = DeleteNodeCacheCopy(request);
+        break;
+      case Request::kCleanNodeCacheFills:
+        response = CleanNodeCacheFills(request);
+        break;
       case Request::kPrepareStagedCheckpoint:
         response = PrepareCheckpoint(request);
         break;
@@ -670,6 +682,10 @@ Broker::FillNodeCache(const Request& request)
     return Fail(request, Failure::TRANSACTION_CONFLICT, "node cache fill transaction conflicts");
 
   try {
+    if (!node_cache_.TryAdmitFill(*transaction))
+      return RejectBeforeOwnership(request, transaction, Failure::UNAVAILABLE, "node cache cleanup is in progress");
+
+    node_cache_.CheckFillAvailable(fill.content_uid());
     if (node_cache_.CopyExists(fill.content_uid()))
       return RejectBeforeOwnership(request, transaction, Failure::TRANSACTION_CONFLICT, "node cache copy already exists");
 
@@ -698,9 +714,60 @@ Broker::FillNodeCache(const Request& request)
 }
 
 Response
+Broker::DeleteNodeCacheCopy(const Request& request)
+{
+  const auto& uid = request.delete_node_cache_copy().content_uid();
+  if (!IsSafePathComponent(uid))
+    throw std::invalid_argument("invalid node cache content UID");
+  if (!node_cache_.enabled())
+    throw std::invalid_argument("node cache root is required");
+
+  auto response = Reply(request);
+  response.mutable_delete_node_cache_copy_complete();
+  node_cache_.DeleteCopy(uid);
+  return response;
+}
+
+Response
+Broker::CleanNodeCacheFills(const Request& request)
+{
+  auto response = Reply(request);
+  response.mutable_clean_node_cache_fills_complete();
+  if (!node_cache_.enabled())
+    return response;
+
+  // No fill starts and no delete runs until the sweep ends.
+  const auto maintenance_lock = node_cache_.BlockFillsAndDeletes();
+  std::vector<std::pair<std::string, TransactionHandle>> fills;
+  for (auto& entry : TransactionSnapshot()) {
+    if (entry.second->is_node_cache_fill())
+      fills.push_back(std::move(entry));
+  }
+
+  // Signal every fill before waiting on any transaction lock.
+  for (const auto& [id, transaction] : fills)
+    transaction->CancelWork();
+  for (const auto& [id, transaction] : fills) {
+    std::unique_lock lock(transaction->mutex());
+    std::error_code error;
+    if (transaction->state() == Transaction::State::COMMITTED || transaction->state() == Transaction::State::ABORTED)
+      transaction->CleanupTransfer(error);
+    else
+      (void)TryAbortTransactionLocked(*transaction, lock, AbortWait::NoWait, error);
+    if (error)
+      return Fail(request, Failure::STORAGE_ERROR, "remove node cache fill: " + error.message());
+    EraseTransaction(id, transaction);
+  }
+
+  node_cache_.RemoveFillDirectories();
+  return response;
+}
+
+Response
 Broker::StageRestore(const Request& request, const StorageBackend& source, const TransferEngine& engine,
       const PublishedArtifact* artifact)
 {
+  auto node_cache_reader = node_cache_.HoldReader(source);
   const Path restore_root = staging_root_ / kRestoreStagingDirectory;
   const bool direct = request.has_direct_restore();
   const auto mode = direct ? TransferMode::Direct : TransferMode::Staged;
@@ -745,7 +812,8 @@ Broker::StageRestore(const Request& request, const StorageBackend& source, const
     if (staging_reserved)
       ReleaseStaging(bytes);
     staging_reserved = false;
-    transaction->set_descriptor(RestoreTransactionDescriptor(access.staging_directory, std::move(access.source)));
+    transaction->set_descriptor(RestoreTransactionDescriptor(access.staging_directory, std::move(access.source),
+        std::move(node_cache_reader)));
     transaction->set_state(Transaction::State::STAGED);
   }
   catch (const std::exception& error) {
@@ -912,9 +980,6 @@ Broker::Commit(const Request& request)
     catch (const std::exception& error) {
       return Fail(request, NodeCache::FailureCode(error), error.what());
     }
-    // Publication already succeeded. The reaper retries any ownership cleanup.
-    std::error_code cleanup_error;
-    transaction->RemoveStaging(fill->fill_directory, cleanup_error);
     (void)transaction->TryClearDescriptor();
     transaction->set_state(Transaction::State::COMMITTED);
     return CommitSucceeded(request);
