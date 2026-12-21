@@ -107,8 +107,8 @@ has landed there since.
    the new version.
 6. After a patch release, open a pull request to `main` that adds the new
    `X.Y.Z` section to `CHANGELOG.md`, in version order, and deletes the entry
-   files that the release used. If you do not, the next minor release shows the
-   same fixes again.
+   files that the release used. Merge it before the next minor release does
+   step 2. If you do not, the next minor release shows the same fixes again.
 
 Artifacts are always built and published by CI from the release commit. Never
 build and push release artifacts from a local machine. Signing happens in CI
