@@ -778,3 +778,70 @@ func TestCacheDetachedRemovalObjectReplacementPreservesNewCopy(t *testing.T) {
 		assert.NotEqual(t, "CopyRemoved", (<-h.events).Reason)
 	}
 }
+
+func TestCacheStatusReadStopsOldObjectReconciliation(t *testing.T) {
+	for _, deleting := range []bool{true, false} {
+		t.Run(fmt.Sprintf("deleting-%t", deleting), func(t *testing.T) {
+			obj, content := cacheFixture(true)
+			if deleting {
+				obj.Finalizers = []string{"test.example/hold"}
+			}
+			var arm, changed atomic.Bool
+			observed := make(chan struct{}, 1)
+			replacement := obj.DeepCopy()
+			replacement.UID = "replacement-cache"
+			replacement.ResourceVersion = ""
+			replacement.Finalizers = nil
+			h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+				err := cl.Get(ctx, key, result, opts...)
+				live, ok := result.(*snapshotv1alpha1.SnapshotNodeCache)
+				if err != nil || !ok {
+					return err
+				}
+				if !live.DeletionTimestamp.IsZero() {
+					select {
+					case observed <- struct{}{}:
+					default:
+					}
+				}
+				if arm.Load() && changed.CompareAndSwap(false, true) {
+					if err := cl.Delete(ctx, live.DeepCopy()); err != nil {
+						return err
+					}
+					if !deleting {
+						return cl.Create(ctx, replacement.DeepCopy())
+					}
+				}
+				return nil
+			}})
+			var stages atomic.Int32
+			h.broker.stage = func(context.Context, FillRequest) (uint64, error) {
+				if stages.Add(1) == 1 {
+					arm.Store(true)
+					return 0, errCacheUnavailable
+				}
+				return 10, nil
+			}
+			h.start()
+			if deleting {
+				select {
+				case <-observed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("controller did not observe the terminating cache")
+				}
+				live := &snapshotv1alpha1.SnapshotNodeCache{}
+				require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))
+				live.Finalizers = nil
+				require.NoError(t, h.client.Update(context.Background(), live))
+				require.NoError(t, h.client.Create(context.Background(), replacement.DeepCopy()))
+				h.controller.notify()
+			}
+			ready := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+				return o.UID == replacement.UID && cacheHasState(snapshotv1alpha1.NodeCacheCopyReady)(o)
+			})
+			require.Zero(t, cacheRow(ready, "content-uid").Attempts)
+			require.Equal(t, int32(2), stages.Load())
+			require.NotContains(t, cacheOperations(h.broker), "delete")
+		})
+	}
+}

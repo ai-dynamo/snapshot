@@ -113,7 +113,7 @@ func main() {
 	}
 	resolver := newStoreResolver(cfg, clients, stores)
 	// A nil Access keeps manual mode until the node cache controller is started.
-	nodeController := controller.NewNodeController(cfg, rt, clients, stores, resolver, nil, rootLog.WithName("controller"))
+	nodeController := controller.NewNodeController(cfg, rt, clients, resolver, nil, rootLog.WithName("controller"))
 	if podGroups.enabled {
 		discovery, err := podGroups.discovery(rootLog.WithName("podgroups"))
 		if err != nil {

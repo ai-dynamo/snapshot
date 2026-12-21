@@ -235,7 +235,7 @@ func (c *Controller) reconcileRemovals(ctx context.Context) {
 		live, err := c.liveObject(ctx)
 		if err == nil && live.UID == removal.cacheUID && live.DeletionTimestamp.IsZero() && cacheRowsEqual(cacheRow(live, removal.uid), removal.before) && (accepted || cacheSelection(live, removal.uid) == nil) {
 			result.removalAccepted = true
-			deleteCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
+			deleteCtx, cancel := context.WithTimeout(ctx, cacheBrokerCallTimeout)
 			shared := cacheDirectoryShared(live, removal.uid, cacheRowArtifactUID(removal.before))
 			if !shared {
 				err = c.broker.Delete(deleteCtx, uuid.NewString(), cacheRowArtifactUID(removal.before))

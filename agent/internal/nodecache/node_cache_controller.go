@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
@@ -95,9 +96,28 @@ type Config struct {
 
 // New constructs an idle controller. Run owns its workers and shutdown.
 func New(cfg Config, clk clock.WithTicker, live client.Client, dynamicClient dynamic.Interface, eventClient kubernetes.Interface, broker Broker) *Controller {
-	agent := &Controller{node: cfg.NodeName, basePath: cfg.BasePath, maxSize: cfg.MaxSize.DeepCopy(), attemptTimeout: cfg.AttemptTimeout, clock: clk, client: live, dynamic: dynamicClient, events: eventClient, broker: broker,
+	// Four slots cover the bounded fill, probe, clean and downstream removal
+	// workers, so completed workers can report while the owner drains shutdown.
+	agent := &Controller{
+		node:             cfg.NodeName,
+		basePath:         cfg.BasePath,
+		maxSize:          cfg.MaxSize.DeepCopy(),
+		attemptTimeout:   cfg.AttemptTimeout,
+		clock:            clk,
+		client:           live,
+		dynamic:          dynamicClient,
+		events:           eventClient,
+		broker:           broker,
 		capacityRequests: make(chan chan cacheCapacity),
-		statusSlot:       make(chan struct{}, 1), wake: make(chan struct{}, 1), results: make(chan cacheWorkResult, 4), reads: make(chan cacheReadResult, 1), probes: make(map[string]cacheProbeResult), changes: make(map[string]*cacheStatusChange), removals: make(map[string]*cacheRemoval), unselectedChecks: make(map[string]cacheProbeResult)}
+		statusSlot:       make(chan struct{}, 1),
+		wake:             make(chan struct{}, 1),
+		results:          make(chan cacheWorkResult, 4),
+		reads:            make(chan cacheReadResult, 1),
+		probes:           make(map[string]cacheProbeResult),
+		changes:          make(map[string]*cacheStatusChange),
+		removals:         make(map[string]*cacheRemoval),
+		unselectedChecks: make(map[string]cacheProbeResult),
+	}
 	agent.restore = &cacheRestoreState{entries: make(map[string]localcopy.Decision), misses: make(map[string]cacheMiss), notify: agent.notify}
 	return agent
 }
@@ -265,6 +285,7 @@ func (c *Controller) installObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
 }
 
 func (c *Controller) resetObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
+	c.retireFailures(true)
 	if c.fill != nil {
 		c.fill.cancel(errCacheWithdrawn)
 	}
@@ -294,6 +315,8 @@ func (c *Controller) resetObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
 
 func (c *Controller) reconcile(ctx context.Context) {
 	defer c.publishRestoreView()
+	c.retireFailures(false)
+	defer c.retireFailures(false)
 	obj := c.object
 	if obj == nil {
 		return
@@ -301,6 +324,10 @@ func (c *Controller) reconcile(ctx context.Context) {
 	now := c.clock.Now()
 	c.nextRead = now.Add(cacheHeartbeat)
 	defer func() {
+		if c.object == nil || c.object.UID != obj.UID {
+			c.nextRead = now
+			return
+		}
 		if next := c.nextReadTime(now); next.Before(c.nextRead) {
 			c.nextRead = next
 		}
@@ -309,6 +336,9 @@ func (c *Controller) reconcile(ctx context.Context) {
 	// replayed when its status patch conflicts or loses its response.
 	for uid, change := range c.changes {
 		done, accepted := c.persistChange(ctx, uid, change)
+		if c.object == nil || c.object.UID != obj.UID {
+			return
+		}
 		if !done {
 			return
 		}
@@ -330,6 +360,9 @@ func (c *Controller) reconcile(ctx context.Context) {
 	}
 	if err := c.refreshStatus(ctx); err != nil {
 		c.nextRead = now.Add(cacheRetryInterval)
+		return
+	}
+	if c.object == nil || c.object.UID != obj.UID {
 		return
 	}
 	if !c.cleaning && !c.cleaned && !now.Before(c.cleanRetry) {
@@ -645,4 +678,21 @@ func (c *Controller) logFailure(ctx context.Context, place string, err error, fi
 }
 func logCacheBackendFailure(ctx context.Context, message string, err error, fields ...any) {
 	log.FromContext(ctx).Error(cacheSafeFailure(err), message, append(fields, "errorType", fmt.Sprintf("%T", err))...)
+}
+
+// Retain UID errors only while their work belongs to the accepted object.
+// Shared operation errors survive selection and identity changes.
+func (c *Controller) retireFailures(reset bool) {
+	for key := range c.lastLogged {
+		kind, uid, keyed := strings.Cut(key, "/")
+		if !keyed || (kind != "probe" && kind != "patch" && kind != "delete") {
+			continue
+		}
+		current := c.object != nil && (cacheSelection(c.object, uid) != nil || cacheRow(c.object, uid) != nil)
+		_, pendingDelete := c.unresolvedDeletes[uid]
+		deletion := (kind == "delete" || kind == "probe") && (pendingDelete || c.activeRemoval != nil && c.activeRemoval.uid == uid)
+		if !deletion && (reset || !current && c.changes[uid] == nil && c.removals[uid] == nil) {
+			delete(c.lastLogged, key)
+		}
+	}
 }
