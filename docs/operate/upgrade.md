@@ -94,6 +94,19 @@ Review: Oz and Dan to confirm. These points come from the upgrade e2e tests
   and CRDs, while the rollout completes. Until the CRDs are updated, an agent
   that fails an interrupted checkpoint cannot stop its source container. If
   that container stays stopped, delete the source Pod.
+- An upgraded node agent does not restore again a Pod that an older node agent
+  restored. If a destination container of that Pod starts again,
+  `nvidia.com/Restored` becomes `False` with reason `RestoreFailed`, and the
+  message says to delete the Pod. The same occurs when an older node agent
+  restored a Pod built with this release's `podcontract.Build`. Delete the Pod.
+  Its owner creates a new Pod, which restores on an upgraded node agent.
+- An upgraded node agent refuses a restore Pod with a probe that reads
+  `/snapshot-control/restore-complete`, with reason `RestoreFailed`. Build the
+  Pod again with `podcontract.Build`.
+- A container that started before its node agent was upgraded can lose one
+  restore. If the upgraded node agent restores it, the container does not stop
+  when the restored process stops. A liveness probe or a failed restore stops
+  it, and its next container is restored.
 
 ## How the CRDs Are Updated
 
