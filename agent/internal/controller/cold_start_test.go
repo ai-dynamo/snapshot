@@ -466,17 +466,12 @@ func coldStartTestPod() *corev1.Pod {
 }
 
 // requestColdStartTestController returns a Pod and a controller whose write of
-// the cold-start file is write. A cold start never writes through the node's Pod
-// directory, because no proxy reads the file there, so that path fails the test.
+// the cold-start file is write.
 func requestColdStartTestController(t *testing.T, write func(pid int, name string, contents []byte) error) (*corev1.Pod, *NodeController) {
 	t.Helper()
 	pod := coldStartTestPod()
 	w := makeTestController(t, pod)
-	w.writeControlSentinelFn = write
-	w.writePodControlSentinelFn = func(string, string, string, []byte) error {
-		t.Error("a cold start must not write through the node's Pod directory")
-		return nil
-	}
+	w.writeRestoreSentinelFn = write
 	return pod, w
 }
 

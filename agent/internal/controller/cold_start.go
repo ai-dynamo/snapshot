@@ -180,7 +180,7 @@ func withFallbackFailedSentence(message string, failures []coldStartFailure, tot
 // no node-path fallback, because no proxy reads the file there. When the write
 // fails, the caller ends the destination the old way.
 func (w *NodeController) requestColdStart(ctx context.Context, pod *corev1.Pod, destination string, proxyPID int, failure string) error {
-	if err := w.writeControlSentinelFn(proxyPID, podcontract.ColdStartFile, nil); err != nil {
+	if err := w.writeRestoreSentinelFn(proxyPID, podcontract.ColdStartFile, nil); err != nil {
 		err = fmt.Errorf("write the cold-start request: %w", err)
 		w.log.Error(err, "Failed to request the cold start",
 			"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "destination", destination, "proxy_pid", proxyPID)
