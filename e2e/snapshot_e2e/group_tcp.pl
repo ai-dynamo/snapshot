@@ -10,6 +10,7 @@ use Socket qw(SOL_SOCKET SO_KEEPALIVE SO_RCVBUF SO_SNDBUF sockaddr_in inet_ntoa)
 
 my ($role, $host) = @ARGV;
 my $control = '/snapshot-control';
+my $status = '/tmp/snapshot-status';
 # Consecutive words make missing or duplicated blocks visible.
 my $payload = pack('N*', 0..65535);
 $SIG{PIPE} = 'IGNORE';
@@ -63,14 +64,16 @@ sub queue_data {
 }
 
 sub signal_ready {
-    my ($name) = @_;
-    open my $f, '>', "$control/$name" or die "$name: $!";
+    my ($name, $dir) = @_;
+    $dir //= $control;
+    open my $f, '>', "$dir/$name" or die "$name: $!";
     close $f or die "$name: $!";
 }
 
 sub wait_for_restore {
-    signal_ready('ready-for-snapshot');
-    select undef, undef, undef, 0.1 until -e "$control/restore-complete";
+    mkdir $status;
+    signal_ready('ready-for-snapshot', $status);
+    select undef, undef, undef, 0.1 until -e "$status/restore-complete";
     alarm 45;
 }
 

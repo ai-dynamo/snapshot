@@ -439,6 +439,19 @@ from the start of the first. Only a failure that left the container untouched
 is retried; see
 [Restore Retry](../design/restore-retry/README.md#recovery-after-a-failed-attempt).
 
+When a destination container starts again after the restore ended, the node
+agent sets the condition back to `RestoreInProgress` and emits a
+`RestoreRepeated` event. When the new container already has its
+`lifecycle.postRestore` file, the node agent does not restore it again and sets
+the condition to `False`. See
+[Restoring Again](restore-pod-contract.md#restoring-again).
+
+The node agent also writes this annotation. Callers do not set or change it:
+
+| Annotation                         | Description                                                                                                                                                                                        |
+|------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `nvidia.com/restore-container-ids` | Comma-separated `destination=containerID` pairs, written when the restore ends: the container that each destination was restored in. Empty when the restore ended before it reached a destination. |
+
 ## Labels
 
 Snapshot sets and consumes these labels itself; callers do not set them. They are
@@ -467,17 +480,19 @@ Sentinel files inside the volume:
 
 | File                  | Written by | Meaning                                                                        |
 |-----------------------|------------|--------------------------------------------------------------------------------|
-| `restore-complete`    | Node agent | The restore finished and the workload may resume.                              |
 | `refresh-environment` | Node agent | [Refreshing the Environment](workload-contract.md#refreshing-the-environment). |
 | `cuda-checkpoint-job` | Node agent | The persisted CUDA checkpoint job file.                                        |
 
-The workload writes `ready-for-snapshot` outside the volume, in
-`/tmp/snapshot-status` in the source container's own filesystem, so a container
-that starts again finds none:
+The other sentinel files are outside the volume, in `/tmp/snapshot-status` in
+the container's own filesystem, so a container that starts again finds none,
+unless `/tmp` is a volume:
 
-| File                               | Written by | Meaning                                                                                                                                                                                                           |
-|------------------------------------|------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| File                                      | Written by | Meaning                                                                                                                                                                                                           |
+|-------------------------------------------|------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `/tmp/snapshot-status/ready-for-snapshot` | Workload   | The model is loaded and it is safe to checkpoint. The source readiness probe gates on this. Until v0.7.0, the probe that a `SnapshotJob` adds also accepts the deprecated `/snapshot-control/ready-for-snapshot`. |
+| `/tmp/snapshot-status/restore-complete`   | Node agent | The restore finished and the workload may resume. Deprecated as a signal to the workload: use a `lifecycle.postRestore` action instead.                                                                           |
+| `/tmp/snapshot-status/restore-failed`     | Node agent | The restore failed. The agent writes it before it stops the destination container; the restore proxy then exits with code 112. See [Exit codes](restore-pod-contract.md#exit-codes).                              |
+| `/tmp/snapshot-status/cold-start`         | Node agent | Tells the restore proxy to give up on the restore and run the container's own command. See [Cold start](restore-pod-contract.md#cold-start).                                                                      |
 
 A checkpoint always terminates the source process, so there is no
 `snapshot-complete` sentinel. Checkpointing also requires a seccomp profile that
