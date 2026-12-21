@@ -112,7 +112,7 @@ func main() {
 		agentLog.Info("SnapshotStore objects are not read; bound operations wait for store availability", "waited", storeSyncTimeout)
 	}
 	resolver := newStoreResolver(cfg, clients, stores)
-	nodeController := controller.NewNodeController(cfg, rt, clients, stores, resolver, rootLog.WithName("controller"))
+	nodeController := controller.NewNodeController(cfg, rt, clients, resolver, rootLog.WithName("controller"))
 	if podGroups.enabled {
 		discovery, err := podGroups.discovery(rootLog.WithName("podgroups"))
 		if err != nil {
