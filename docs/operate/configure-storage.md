@@ -703,8 +703,8 @@ cap appears in the rendered manifest as a byte count, which is where to look if
 a checkpoint fails with less staging than expected. The chart also says so,
 because the byte count no longer shows the value that was set: `helm install`
 and `helm upgrade` print a warning in the release notes that names the value
-configured and the one rendered. Raising the cap to fit the limits instead warns
-about nothing.
+configured and the one rendered. Raising the memory limits so the configured
+cap fits warns about nothing.
 
 Configurations the chart lowers, all of which could otherwise OOM-kill a
 container:
