@@ -84,7 +84,9 @@ has landed there since.
    [changelog entries](changelog.d/README.md) into a new `X.Y.Z` section of
    `CHANGELOG.md`. Open a pull request with the result and merge it. Merge no
    other pull request into the release branch until it merges. If one merges
-   first, close the changelog pull request and do this step again.
+   first, close the changelog pull request and do this step again. Do not do
+   this step for a release candidate, so that the entries stay for the final
+   release.
 3. Publish a [GitHub Release](https://github.com/ai-dynamo/snapshot/releases/new)
    with a new tag `vX.Y.Z`, and write user-facing release notes (see below).
    Target the commit that merged the changelog pull request, not the tip of
@@ -102,6 +104,10 @@ has landed there since.
    - creates a sub-path tag for every Go module.
 5. Verify the workflow succeeded and that the images and chart are pullable at
    the new version.
+6. After a patch release, open a pull request to `main` that adds the new
+   `X.Y.Z` section to `CHANGELOG.md`, in version order, and deletes the entry
+   files that the release used. If you do not, the next minor release shows the
+   same fixes again.
 
 Artifacts are always built and published by CI from the release commit. Never
 build and push release artifacts from a local machine. Signing happens in CI
