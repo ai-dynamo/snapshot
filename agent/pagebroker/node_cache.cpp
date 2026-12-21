@@ -176,13 +176,13 @@ NodeCache::StageFill(const v1::FillNodeCacheRequest& fill, const TransferEngine&
 void
 NodeCache::PublishFill(Transaction& transaction, const NodeCacheFillDescriptor& fill)
 {
-  EnsureNodeCacheDirectory(fill.final_directory().parent_path());
+  EnsureNodeCacheDirectory(fill.final_directory.parent_path());
   transaction.cancellation().ThrowIfCancelled();
-  auto publication_lock = readers_->LockForPublication(fill.final_directory().filename().string());
-  if (DeletionPending(fill.final_directory().filename().string()))
+  auto publication_lock = readers_->LockForPublication(fill.final_directory.filename().string());
+  if (DeletionPending(fill.final_directory.filename().string()))
     throw TransferError(Failure::UNAVAILABLE, "node cache removal needs cleanup");
   transaction.cancellation().ThrowIfCancelled();
-  transaction.RenameStaging(fill.fill_directory(), fill.final_directory());
+  transaction.RenameStaging(fill.fill_directory, fill.final_directory);
   // RenameStaging relinquishes the old path. Cleanup now releases only the
   // transaction slot; the published tree is never transaction-owned.
   std::error_code error;
