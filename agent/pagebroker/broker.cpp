@@ -3,15 +3,11 @@
 
 #include "broker.hpp"
 
-#include <sys/stat.h>
-#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <algorithm>
-#include <cerrno>
 #include <filesystem>
 #include <memory>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -670,7 +666,7 @@ Broker::FillNodeCache(const Request& request)
   const auto& fill = request.fill_node_cache();
   if (!node_cache_.enabled())
     throw std::invalid_argument("node cache root is required");
-  const auto store_kind = NodeCache::ValidateFill(fill);
+  const bool is_s3 = NodeCache::ValidateFill(fill) == StorageBackend::kS3;
 
   const Path fill_directory = node_cache_.FillDirectory(fill.content_uid(), request.transaction_id());
   const Path final_directory = node_cache_.CopyDirectory(fill.content_uid());
@@ -686,15 +682,13 @@ Broker::FillNodeCache(const Request& request)
       return RejectBeforeOwnership(request, transaction, Failure::UNAVAILABLE, "node cache cleanup is in progress");
 
     node_cache_.CheckFillAvailable(fill.content_uid());
-    if (node_cache_.CopyExists(fill.content_uid()))
-      return RejectBeforeOwnership(request, transaction, Failure::TRANSACTION_CONFLICT, "node cache copy already exists");
 
     const auto lifetime = fill.lifetime_seconds() == 0 ? lifetime_ : std::chrono::seconds(fill.lifetime_seconds());
     transaction->PrepareTransfer(
-        store_kind == StorageBackend::kS3 ? ResourcesFor(fill.sources(0).artifact().storage(), false) : nullptr,
+        is_s3 ? ResourcesFor(fill.sources(0).artifact().storage(), false) : nullptr,
         0, nullptr, lifetime, {}, Transaction::Admission::SlotOnly);
     transaction->set_state(Transaction::State::PREPARING);
-    const auto& engine = store_kind == StorageBackend::kS3 ? ArtifactEngine() : FilesystemArtifactEngine();
+    const auto& engine = is_s3 ? ArtifactEngine() : FilesystemArtifactEngine();
     const auto size_bytes = node_cache_.StageFill(fill, engine, *transaction, fill_directory);
 
     auto response = Reply(request);
@@ -738,11 +732,8 @@ Broker::CleanNodeCacheFills(const Request& request)
 
   // No fill starts and no delete runs until the sweep ends.
   const auto maintenance_lock = node_cache_.BlockFillsAndDeletes();
-  std::vector<std::pair<std::string, TransactionHandle>> fills;
-  for (auto& entry : TransactionSnapshot()) {
-    if (entry.second->is_node_cache_fill())
-      fills.push_back(std::move(entry));
-  }
+  auto fills = TransactionSnapshot();
+  std::erase_if(fills, [](const auto& entry) { return !entry.second->is_node_cache_fill(); });
 
   // Signal every fill before waiting on any transaction lock.
   for (const auto& [id, transaction] : fills)

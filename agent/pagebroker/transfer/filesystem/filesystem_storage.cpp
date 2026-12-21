@@ -356,7 +356,7 @@ SyncFilesystem(const Path& directory)
 }
 
 void
-RenameNoReplace(const Path& from, const Path& to)
+RenameWithoutOverwrite(const Path& from, const Path& to)
 {
   if (renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0)
     return;
@@ -444,10 +444,11 @@ CopyTree(const CheckpointInventory& inventory, const Path& destination, const Ca
   }
   for (const auto& file : inventory.files) {
     cancellation.ThrowIfCancelled();
-    copy_file(file, destination / file.relative_path, cancellation);
+    const auto target = destination / file.relative_path;
+    copy_file(file, target, cancellation);
     cancellation.ThrowIfCancelled();
     if (file.permissions != fs::perms::unknown)
-      fs::permissions(destination / file.relative_path, file.permissions);
+      fs::permissions(target, file.permissions);
   }
   // Apply directory modes only after all children have been populated.
   for (auto directory = inventory.directories.rbegin(); directory != inventory.directories.rend(); ++directory) {

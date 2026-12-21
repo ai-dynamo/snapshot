@@ -66,7 +66,7 @@ void CopyPublication(const CheckpointInventory& inventory, const Path& destinati
 void SyncFilesystem(const Path& directory);
 
 // Renames an entry, reporting a transaction conflict if the destination exists.
-void RenameNoReplace(const Path& from, const Path& to);
+void RenameWithoutOverwrite(const Path& from, const Path& to);
 
 // Scans a checkpoint tree into an inventory, enforcing the entry limit.
 CheckpointInventory BuildCheckpointInventory(

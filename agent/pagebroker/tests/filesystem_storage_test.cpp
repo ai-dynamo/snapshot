@@ -185,7 +185,7 @@ TEST(FilesystemStorageTest, CopyCancelledBeforeStartCreatesNoFiles)
   EXPECT_FALSE(fs::exists(destination));
 }
 
-TEST(FilesystemStorageTest, RenameNoReplaceKeepsExistingDestination)
+TEST(FilesystemStorageTest, RenameWithoutOverwriteKeepsExistingDestination)
 {
   test::TemporaryDirectory root;
   const auto source = root.path() / "source";
@@ -196,7 +196,7 @@ TEST(FilesystemStorageTest, RenameNoReplaceKeepsExistingDestination)
 
   // A plain rename would replace the empty destination directory.
   try {
-    filesystem_storage::RenameNoReplace(source, destination);
+    filesystem_storage::RenameWithoutOverwrite(source, destination);
     FAIL() << "existing destination was replaced";
   }
   catch (const TransferError& error) {

@@ -454,6 +454,16 @@ TEST_F(BrokerNodeCacheDeleteTest, DetachedPathBlocksAdmissionAndSurvivesAConflic
   EXPECT_EQ(broker_.HandleRequest(Delete()).failure().code(), Failure::STORAGE_ERROR);
   EXPECT_TRUE(fs::exists(container_ / "image"));
   EXPECT_TRUE(fs::exists(detached / "remaining"));
+
+  fs::remove_all(detached);
+  EXPECT_EQ(broker_.HandleRequest(fill).failure().code(), Failure::TRANSACTION_CONFLICT);
+  EXPECT_TRUE(fs::exists(container_ / "image"));
+  ASSERT_TRUE(broker_.HandleRequest(Delete()).has_delete_node_cache_copy_complete());
+  fs::create_symlink(cache_ / "missing", copy_);
+  EXPECT_EQ(broker_.HandleRequest(fill).failure().code(), Failure::TRANSACTION_CONFLICT);
+  EXPECT_TRUE(fs::is_symlink(fs::symlink_status(copy_)));
+  fs::remove(copy_);
+  EXPECT_TRUE(broker_.HandleRequest(fill).has_fill_node_cache_complete());
 }
 
 TEST_F(BrokerNodeCacheDeleteTest, RejectsSymlinkedRemovalParentsAndCopies)
