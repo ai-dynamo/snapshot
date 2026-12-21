@@ -296,6 +296,12 @@ adds them here.
 
 ### Fixed
 
+- A checkpoint whose rootfs diff cannot be written now fails instead of
+  publishing a snapshot without the container's file changes. The agent also
+  checks that it can read the container's overlay upper directory before the
+  dump, so a wrong `runtime.storageDir` fails while the source is still
+  running. See
+  [Checkpoint troubleshooting](docs/troubleshooting/checkpoints.md#capturing-rootfs-diff).
 - Checkpoint errors now identify whether the agent failed to read security
   labels or update the manifest after a successful CRIU dump. See
   [Checkpoint troubleshooting](docs/troubleshooting/checkpoints.md#reading-security-labels-from-the-dump).

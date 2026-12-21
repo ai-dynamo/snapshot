@@ -84,17 +84,33 @@ func TestCaptureOverlayFailsWhenAReferencedFileMayBeMissing(t *testing.T) {
 	require.ErrorIs(t, err, snapshotruntime.ErrKeptFilesMissing)
 }
 
-// Other rootfs diff failures stay best-effort when the image provides every
-// referenced file.
-func TestCaptureOverlayLogsFailuresThatLoseNoReferencedFile(t *testing.T) {
-	upperDir := t.TempDir()
-	checkpointDir := t.TempDir()
-	writeOverlayTestFile(t, upperDir, "root/other.txt", "not referenced")
-	writeOverlayTestDump(t, checkpointDir,
-		newOverlayTestRegFile(1, "/usr/lib/x86_64-linux-gnu/libc.so.6", overlayTestRootMount))
-	writeOverlayTestFile(t, checkpointDir, "rootfs-diff.tar/occupied", "")
+// Every other rootfs diff failure fails the capture too, even when the image
+// provides every referenced file: a checkpoint published without the diff
+// restores with the container's own files missing.
+func TestCaptureOverlayFailsWhenTheRootfsDiffFails(t *testing.T) {
+	for name, breakCapture := range map[string]func(t *testing.T, upperDir, checkpointDir string) string{
+		"archive cannot be published": func(t *testing.T, upperDir, checkpointDir string) string {
+			// A non-empty directory at the archive's final path fails the publish.
+			writeOverlayTestFile(t, checkpointDir, "rootfs-diff.tar/occupied", "")
+			return upperDir
+		},
+		"upperdir gone after inspection": func(t *testing.T, upperDir, _ string) string {
+			return filepath.Join(upperDir, "missing")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			upperDir := t.TempDir()
+			checkpointDir := t.TempDir()
+			writeOverlayTestFile(t, upperDir, "root/other.txt", "not referenced")
+			writeOverlayTestDump(t, checkpointDir,
+				newOverlayTestRegFile(1, "/usr/lib/x86_64-linux-gnu/libc.so.6", overlayTestRootMount))
+			upperDir = breakCapture(t, upperDir, checkpointDir)
 
-	require.NoError(t, captureOverlay(upperDir, types.OverlayManifest{}, checkpointDir, logr.Discard()))
+			err := captureOverlay(upperDir, types.OverlayManifest{}, checkpointDir, logr.Discard())
+			require.ErrorContains(t, err, "capture rootfs diff")
+			assert.NotErrorIs(t, err, snapshotruntime.ErrKeptFilesMissing)
+		})
+	}
 }
 
 // A full volume during the rootfs diff write fails the capture and names the
