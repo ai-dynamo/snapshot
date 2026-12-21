@@ -388,25 +388,26 @@ func TestDropsArgs(t *testing.T) {
 		wantDrops   bool
 		wantUnknown bool
 	}{
-		"nri v0.8.0 drops args":                {nriVersion: "v0.8.0", runtime: "containerd", version: "v2.1.5", wantDrops: true},
-		"nri v0.9.1 drops args":                {nriVersion: "v0.9.1", runtime: "containerd", version: "v2.1.8", wantDrops: true},
-		"nri v0.10.0 applies args":             {nriVersion: "v0.10.0", runtime: "containerd", version: "v2.2.0", wantDrops: false},
-		"nri v0.11.0 applies args":             {nriVersion: "v0.11.0", runtime: "containerd", version: "v2.2.1", wantDrops: false},
-		"bottlerocket containerd 2.1.8 drops":  {runtime: "containerd", version: "2.1.8+bottlerocket", wantDrops: true},
-		"containerd v2.2.1 applies":            {runtime: "containerd", version: "v2.2.1", wantDrops: false},
-		"containerd 2.2.0 without v applies":   {runtime: "containerd", version: "2.2.0", wantDrops: false},
-		"containerd 2.1.5-k3s1 drops":          {runtime: "containerd", version: "v2.1.5-k3s1", wantDrops: true},
-		"containerd 2.2.0-k3s1 applies":        {runtime: "containerd", version: "2.2.0-k3s1", wantDrops: false},
-		"containerd ubuntu tilde 2.1 drops":    {runtime: "containerd", version: "2.1.4-0ubuntu1~24.04.1", wantDrops: true},
-		"containerd ubuntu tilde 2.2 applies":  {runtime: "containerd", version: "2.2.0~ubuntu1", wantDrops: false},
-		"cri-o 1.33 without v drops":           {runtime: "cri-o", version: "1.33.5", wantDrops: true},
-		"cri-o 1.34.0 without v applies":       {runtime: "cri-o", version: "1.34.0", wantDrops: false},
-		"cri-o v1.34.1 applies":                {runtime: "cri-o", version: "v1.34.1", wantDrops: false},
-		"cri-o 1.34.0~1 applies":               {runtime: "cri-o", version: "1.34.0~1", wantDrops: false},
-		"unknown runtime falls back":           {runtime: "other-runtime", version: "2.2.0", wantDrops: true, wantUnknown: true},
-		"unparseable version falls back":       {runtime: "containerd", version: "unknown", wantDrops: true, wantUnknown: true},
-		"empty runtime and version falls back": {wantDrops: true, wantUnknown: true},
-		"invalid nri and version falls back":   {nriVersion: "unknown", runtime: "containerd", version: "not-a-version", wantDrops: true, wantUnknown: true},
+		"nri v0.8.0 drops args":                   {nriVersion: "v0.8.0", runtime: "containerd", version: "v2.1.5", wantDrops: true},
+		"nri v0.9.1 overrides newer containerd":   {nriVersion: "v0.9.1", runtime: "containerd", version: "2.2.0", wantDrops: true},
+		"nri v0.10.0 overrides older containerd":  {nriVersion: "v0.10.0", runtime: "containerd", version: "2.1.8", wantDrops: false},
+		"nri v0.11.0 applies args":                {nriVersion: "v0.11.0", runtime: "containerd", version: "v2.2.1", wantDrops: false},
+		"invalid nri falls back to newer runtime": {nriVersion: "unknown", runtime: "containerd", version: "2.2.0", wantDrops: false},
+		"bottlerocket containerd 2.1.8 drops":     {runtime: "containerd", version: "2.1.8+bottlerocket", wantDrops: true},
+		"containerd v2.2.1 applies":               {runtime: "containerd", version: "v2.2.1", wantDrops: false},
+		"containerd 2.2.0 without v applies":      {runtime: "containerd", version: "2.2.0", wantDrops: false},
+		"containerd 2.1.5-k3s1 drops":             {runtime: "containerd", version: "v2.1.5-k3s1", wantDrops: true},
+		"containerd 2.2.0-k3s1 applies":           {runtime: "containerd", version: "2.2.0-k3s1", wantDrops: false},
+		"containerd ubuntu tilde 2.1 drops":       {runtime: "containerd", version: "2.1.4-0ubuntu1~24.04.1", wantDrops: true},
+		"containerd ubuntu tilde 2.2 applies":     {runtime: "containerd", version: "2.2.0~ubuntu1", wantDrops: false},
+		"cri-o 1.33 without v drops":              {runtime: "cri-o", version: "1.33.5", wantDrops: true},
+		"cri-o 1.34.0 without v applies":          {runtime: "cri-o", version: "1.34.0", wantDrops: false},
+		"cri-o v1.34.1 applies":                   {runtime: "cri-o", version: "v1.34.1", wantDrops: false},
+		"cri-o 1.34.0~1 applies":                  {runtime: "cri-o", version: "1.34.0~1", wantDrops: false},
+		"unknown runtime falls back":              {runtime: "other-runtime", version: "2.2.0", wantDrops: true, wantUnknown: true},
+		"unparseable version falls back":          {runtime: "containerd", version: "unknown", wantDrops: true, wantUnknown: true},
+		"empty runtime and version falls back":    {wantDrops: true, wantUnknown: true},
+		"invalid nri and version falls back":      {nriVersion: "unknown", runtime: "containerd", version: "not-a-version", wantDrops: true, wantUnknown: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			drops, unknown := dropsArgs(tc.nriVersion, tc.runtime, tc.version)
@@ -446,6 +447,17 @@ func TestConfigure(t *testing.T) {
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "containerd/2.1.8+bottlerocket")
+	})
+
+	t.Run("bottlerocket containerd 2.1.8 with invalid NRI sentinel uses runtime diagnostic", func(t *testing.T) {
+		p, _ := testPlugin(t, &fakeRestorer{})
+		p.runtimeNRIVersion = func() string { return "unknown" }
+
+		_, err := p.Configure(context.Background(), "", "containerd", "2.1.8+bottlerocket")
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "containerd/2.1.8+bottlerocket")
+		assert.NotContains(t, err.Error(), "has NRI unknown")
 	})
 
 	t.Run("cri-o 1.34.0 without NRI version is accepted", func(t *testing.T) {

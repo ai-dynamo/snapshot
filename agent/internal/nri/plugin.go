@@ -212,7 +212,7 @@ func (p *Plugin) Configure(_ context.Context, _, runtime, version string) (api.E
 				"falling back without the restore proxy (requires NRI %s or newer: containerd 2.2 or CRI-O 1.34 or newer)",
 				runtime, version, nriVersion, argsNRIVersion)
 		}
-		if nriVersion != "" {
+		if semver.IsValid(nriVersion) {
 			return 0, fmt.Errorf("container runtime %s/%s has NRI %s, which ignores the restore proxy command; "+
 				"the restore proxy needs NRI %s or newer (containerd 2.2 or CRI-O 1.34 or newer)", runtime, version, nriVersion, argsNRIVersion)
 		}
