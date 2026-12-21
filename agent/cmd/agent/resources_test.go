@@ -117,7 +117,7 @@ func TestNodeControllerConstructionModes(t *testing.T) {
 			defer func() { cancel(); shutdown() }()
 			require.True(t, snapshotstore.WaitSynced(ctx, stores, 5*time.Second))
 			resolver := newStoreResolver(cfg, clients, stores)
-			node, cache := newNodeControllers(cfg, nil, clients, stores, resolver, logr.Discard())
+			node, cache := newNodeControllers(cfg, nil, clients, resolver, logr.Discard())
 			if mode == "managed" {
 				require.NotNil(t, cache)
 				assert.False(t, cache.RestoreAccess().Lookup("uid").Synced)

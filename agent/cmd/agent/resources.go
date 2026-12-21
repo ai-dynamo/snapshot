@@ -70,7 +70,7 @@ func newStoreResolver(cfg *types.AgentConfig, clients controller.Clients, source
 
 // newNodeControllers installs the managed view before capture, restore or group
 // workers can copy the artifact resolver. A real nil Access keeps manual mode.
-func newNodeControllers(cfg *types.AgentConfig, rt snapshotruntime.Runtime, clients controller.Clients, stores snapshotstore.Source, resolver *snapshotstore.Resolver, logger logr.Logger) (*controller.NodeController, *nodecache.Controller) {
+func newNodeControllers(cfg *types.AgentConfig, rt snapshotruntime.Runtime, clients controller.Clients, resolver *snapshotstore.Resolver, logger logr.Logger) (*controller.NodeController, *nodecache.Controller) {
 	var cacheController *nodecache.Controller
 	var access localcopy.Access
 	if cfg.Storage.NodeCacheEnabled && cfg.Storage.NodeCacheSize != nil {
@@ -78,5 +78,5 @@ func newNodeControllers(cfg *types.AgentConfig, rt snapshotruntime.Runtime, clie
 		cacheController = nodecache.New(nodecache.Config{NodeName: cfg.NodeName, BasePath: types.NodeCacheBasePath, MaxSize: *cfg.Storage.NodeCacheSize, AttemptTimeout: cfg.Storage.NodeCacheTimeout}, clock.RealClock{}, clients.API, clients.Dynamic, clients.Kubernetes, broker)
 		access = cacheController.RestoreAccess()
 	}
-	return controller.NewNodeController(cfg, rt, clients, stores, resolver, access, logger.WithName("controller")), cacheController
+	return controller.NewNodeController(cfg, rt, clients, resolver, access, logger.WithName("controller")), cacheController
 }

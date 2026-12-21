@@ -16,7 +16,7 @@ func TestNodeCacheStartupLimits(t *testing.T) {
 		size  string
 		valid bool
 		bytes uint64
-	}{{"1Gi", true, 1073741824}, {"1.5Ki", true, 1536}, {"1e3", true, 1000}, {"9223372036854775807", true, 9223372036854775807}, {"8Ei", false, 0}, {"100Ei", false, 0}, {"0", false, 0}, {"-1", false, 0}, {"0.1", false, 0}, {"1m", false, 0}, {"9223372036854775808", false, 0}, {"", false, 0}} {
+	}{{"1Gi", true, 1073741824}, {"1.5Ki", true, 1536}, {"1.1Ki", false, 0}, {"1e3", true, 1000}, {"9223372036854775807", true, 9223372036854775807}, {"8Ei", false, 0}, {"100Ei", false, 0}, {"0", false, 0}, {"-1", false, 0}, {"0.1", false, 0}, {"1m", false, 0}, {"9223372036854775808", false, 0}, {"", false, 0}} {
 		t.Run(tc.size, func(t *testing.T) {
 			s := StorageSpec{NodeCacheMaxSize: &tc.size}
 			err := s.validateNodeCache()
@@ -38,7 +38,7 @@ func TestNodeCacheStartupLimits(t *testing.T) {
 	for _, tc := range []struct {
 		value string
 		valid bool
-	}{{"1ns", true}, {"2h", true}, {"4294967295s", true}, {"4294967295.000000001s", false}, {"0s", false}, {"-1s", false}, {"no", false}} {
+	}{{"1ns", true}, {"2h", true}, {"30m", true}, {"1h30m", true}, {"0.1ns", false}, {"4294967296s", false}, {"4294967295s", true}, {"4294967295.000000001s", false}, {"0s", false}, {"-1s", false}, {"no", false}} {
 		t.Run(tc.value, func(t *testing.T) {
 			s := StorageSpec{NodeCacheFillTimeout: tc.value}
 			err := s.validateNodeCache()

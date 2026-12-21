@@ -22,10 +22,12 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 	"github.com/ai-dynamo/snapshot/api/storage"
 	api "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // The adapter uses the real socket framing and concrete client on every path.
@@ -87,8 +89,27 @@ func cacheBrokerSocket(t *testing.T, handle func(*pb.Request) (*pb.Response, err
 			}
 		}
 	}()
-	t.Cleanup(func() { _ = listener.Close(); assert.NoError(t, <-done) })
+	t.Cleanup(func() {
+		_ = listener.Close()
+		select {
+		case err := <-done:
+			assert.NoError(t, err)
+		case <-time.After(7 * time.Second):
+			t.Error("socket server did not stop")
+		}
+	})
 	return pb.Client{ControlSocketPath: listener.Addr().String()}
+}
+
+func cacheBrokerRequest(t *testing.T, requests <-chan *pb.Request, operation string) *pb.Request {
+	t.Helper()
+	select {
+	case request := <-requests:
+		return request
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s request", operation)
+		return nil
+	}
 }
 
 type adapterStores struct {
@@ -154,7 +175,7 @@ func TestPageBrokerAdapterBoundRequests(t *testing.T) {
 			size, err := adapter.Stage(t.Context(), request)
 			require.NoError(t, err)
 			assert.EqualValues(t, 27, size)
-			sent := <-requests
+			sent := cacheBrokerRequest(t, requests, "fill")
 			assert.Equal(t, "fill-id", sent.GetTransactionId())
 			assert.Equal(t, "directory-uid", sent.GetFillNodeCache().ContentUid)
 			assert.EqualValues(t, 71, sent.GetFillNodeCache().FreeBytes)
@@ -169,13 +190,13 @@ func TestPageBrokerAdapterBoundRequests(t *testing.T) {
 				assert.Equal(t, "/checkpoints", source.Artifact.GetStorage().GetFilesystem().GetDirectory())
 			}
 			require.NoError(t, adapter.Commit(t.Context(), "fill-id"))
-			assert.Equal(t, "fill-id", (<-requests).GetTransactionId())
+			assert.Equal(t, "fill-id", cacheBrokerRequest(t, requests, "commit").GetTransactionId())
 			require.NoError(t, adapter.Abort(t.Context(), "not-staged"))
-			assert.Equal(t, "not-staged", (<-requests).GetTransactionId())
+			assert.Equal(t, "not-staged", cacheBrokerRequest(t, requests, "abort").GetTransactionId())
 			require.NoError(t, adapter.Clean(t.Context(), "clean-id"))
-			assert.Equal(t, "clean-id", (<-requests).GetTransactionId())
+			assert.Equal(t, "clean-id", cacheBrokerRequest(t, requests, "clean").GetTransactionId())
 			require.NoError(t, adapter.Delete(t.Context(), "delete-id", "directory-uid"))
-			sent = <-requests
+			sent = cacheBrokerRequest(t, requests, "delete")
 			assert.Equal(t, "delete-id", sent.GetTransactionId())
 			assert.Equal(t, "directory-uid", sent.GetDeleteNodeCacheCopy().ContentUid)
 		})
@@ -240,10 +261,10 @@ func TestPageBrokerAdapterCancellationDuringResolution(t *testing.T) {
 }
 
 func TestPageBrokerAdapterLegacyMetadataCleanup(t *testing.T) {
-	for _, outcome := range []string{"valid", "wrong UID", "wrong store", "missing handle", "lost reply"} {
+	for _, outcome := range []string{"valid", "wrong UID", "wrong store", "missing handle", "lost reply", "metadata failure", "metadata and abort failure", "abort failure", "invalid metadata and abort failure"} {
 		t.Run(outcome, func(t *testing.T) {
 			manifestUID := "local-uid"
-			if outcome == "wrong UID" {
+			if outcome == "wrong UID" || outcome == "invalid metadata and abort failure" {
 				manifestUID = "other"
 			}
 			directory := testutil.WriteNodeCacheCopy(t, t.TempDir(), "metadata", manifestUID, "main")
@@ -254,9 +275,15 @@ func TestPageBrokerAdapterLegacyMetadataCleanup(t *testing.T) {
 			client := cacheBrokerSocket(t, func(req *pb.Request) (*pb.Response, error) {
 				requests <- req
 				if req.GetAbort() != nil {
+					if strings.Contains(outcome, "abort failure") {
+						return &pb.Response{Result: &pb.Response_Failure{Failure: &pb.Failure{Code: pb.Failure_UNAVAILABLE.Enum(), Message: proto.String("fake-sensitive-cleanup")}}}, nil
+					}
 					return &pb.Response{Result: &pb.Response_AbortComplete{AbortComplete: &pb.AbortComplete{}}}, nil
 				}
 				if req.GetGetArtifactMetadata() != nil {
+					if outcome == "metadata failure" || outcome == "metadata and abort failure" {
+						return &pb.Response{Result: &pb.Response_Failure{Failure: &pb.Failure{Code: pb.Failure_ARTIFACT_NOT_FOUND.Enum(), Message: proto.String("fake-sensitive-lookup")}}}, nil
+					}
 					if outcome == "lost reply" {
 						return nil, nil
 					}
@@ -273,13 +300,25 @@ func TestPageBrokerAdapterLegacyMetadataCleanup(t *testing.T) {
 				return &pb.Response{Result: &pb.Response_FillNodeCacheComplete{FillNodeCacheComplete: &pb.FillNodeCacheComplete{SizeBytes: 12}}}, nil
 			})
 			adapter := &PageBroker{Client: client, Resolver: resolver, Namespace: "system"}
-			_, err = adapter.Stage(t.Context(), FillRequest{TransactionID: "fill-id", ArtifactUID: "local-uid", Containers: []string{"main"}, FreeBytes: 55, Lifetime: time.Minute})
+			var logs []string
+			ctx := log.IntoContext(t.Context(), funcr.New(func(_, message string) { logs = append(logs, message) }, funcr.Options{}))
+			_, err = adapter.Stage(ctx, FillRequest{TransactionID: "fill-id", ArtifactUID: "local-uid", Containers: []string{"main"}, FreeBytes: 55, Lifetime: time.Minute})
 			if outcome == "valid" {
 				require.NoError(t, err)
 			} else {
 				require.Error(t, err)
 			}
-			metadata, abort := <-requests, <-requests
+			assert.NotContains(t, strings.Join(logs, "\n"), "fake-sensitive")
+			if outcome == "metadata and abort failure" || outcome == "invalid metadata and abort failure" {
+				assert.NotEmpty(t, logs)
+			}
+			if outcome == "metadata failure" || outcome == "metadata and abort failure" || outcome == "invalid metadata and abort failure" {
+				assert.ErrorIs(t, err, errCacheStorageRead)
+			}
+			if outcome == "abort failure" {
+				assert.ErrorIs(t, err, errCacheUnavailable)
+			}
+			metadata, abort := cacheBrokerRequest(t, requests, "metadata"), cacheBrokerRequest(t, requests, "metadata abort")
 			require.NotNil(t, metadata.GetGetArtifactMetadata())
 			assert.NotEqual(t, "fill-id", metadata.GetTransactionId())
 			assert.Equal(t, metadata.GetTransactionId(), abort.GetTransactionId())
@@ -290,9 +329,15 @@ func TestPageBrokerAdapterLegacyMetadataCleanup(t *testing.T) {
 			assert.Equal(t, "main", target.Artifact.ContainerName)
 			assert.Equal(t, "/checkpoints", target.Storage.GetFilesystem().GetDirectory())
 			if outcome == "valid" {
-				fill := <-requests
+				fill := cacheBrokerRequest(t, requests, "fill")
 				assert.Equal(t, "fill-id", fill.GetTransactionId())
 				assert.Equal(t, "opaque-legacy-handle", fill.GetFillNodeCache().Sources[0].Artifact.ArtifactHandle)
+			} else {
+				select {
+				case request := <-requests:
+					t.Fatalf("unexpected request after metadata cleanup failure: %v", request)
+				default:
+				}
 			}
 		})
 	}

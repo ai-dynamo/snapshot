@@ -383,7 +383,15 @@ For current contents, this equals `contentUID`.
 `CopyReady`, `CopyFailed`, `CopyRemoved` and `CopyMissing` Events name the result.
 A transient fill failure retries after 1 minute, then 5 minutes, up to three
 attempts. `SizeLimit` spends no attempt and clears when space becomes available.
-`Missing` and exhausted retries need deselection and reselection to try again.
+For `Missing` or `RetriesExhausted`, delete the node's `SnapshotNodeCache` object:
+
+```bash
+kubectl delete snapshotnodecache <node-name>
+```
+
+This cancels a running fill and resets attempts for all copies on that node.
+If a policy still selects the node, the coordinator recreates the object.
+The agent then recovers complete managed copies without downloading them again.
 
 When the last policy stops selecting a copy, Snapshot removes it after
 readers finish. This also applies if PageBroker publishes the copy while

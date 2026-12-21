@@ -603,33 +603,89 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- end -}}
 {{- end -}}
 
-{{/* Managed mode requires an explicit positive size. Keep manual values files
-     valid, and never let a default turn an explicit zero into a limit. */}}
+{{/* Scale a decimal as digits. Intermediate digit products fit int64. This
+     avoids float rounding at the byte and duration limits. exact refuses
+     fractional bytes; durations truncate fractional nanoseconds as Go does. */}}
+{{- define "snapshot.nodeCacheScaledNumber" -}}
+{{- $parts := splitList "." .number -}}
+{{- $digits := first $parts -}}
+{{- $scale := 0 -}}
+{{- if eq (len $parts) 2 -}}
+{{- $scale = len (last $parts) -}}
+{{- $digits = printf "%s%s" $digits (last $parts) -}}
+{{- end -}}
+{{- $scale = sub $scale (.exponent | default 0) -}}
+{{- $factor := int64 (.factor | default 1) -}}
+{{- range until (int (.power | default 1)) -}}
+{{- $carry := int64 0 -}}
+{{- $product := "" -}}
+{{- range reverse (splitList "" $digits) -}}
+{{- $value := add (mul (int64 .) $factor) $carry -}}
+{{- $product = printf "%d%s" (mod $value 10) $product -}}
+{{- $carry = div $value 10 -}}
+{{- end -}}
+{{- if gt $carry 0 -}}{{- $product = printf "%d%s" $carry $product -}}{{- end -}}
+{{- $digits = regexReplaceAll "^0+" $product "" | default "0" -}}
+{{- end -}}
+{{- if gt $scale 0 -}}
+{{- $cut := max 0 (sub (len $digits) $scale) | int -}}
+{{- if and .exact (regexMatch "[1-9]" (substr $cut (len $digits) $digits)) -}}{{- fail .error -}}{{- end -}}
+{{- $digits = substr 0 $cut $digits | default "0" -}}
+{{- else if lt $scale 0 -}}
+{{- if gt (add (len $digits) (mul -1 $scale)) 19 -}}{{- fail .error -}}{{- end -}}
+{{- $digits = printf "%s%s" $digits (repeat (int (mul -1 $scale)) "0") -}}
+{{- end -}}
+{{- $digits = regexReplaceAll "^0+" $digits "" | default "0" -}}
+{{- $limit := .limit | default "9223372036854775807" -}}
+{{- if or (gt (len $digits) (len $limit)) (and (eq (len $digits) (len $limit)) (gt $digits $limit)) -}}{{- fail .error -}}{{- end -}}
+{{- $digits -}}
+{{- end -}}
+
+{{/* Managed mode requires an explicit positive size. Go startup validation
+     remains authoritative; reject invalid chart inputs before deployment. */}}
 {{- define "snapshot.nodeCacheManaged" -}}
 {{- $cache := .Values.storage.nodeCache | default dict -}}
 {{- if and $cache.enabled (hasKey $cache "maxSize") (ne $cache.maxSize nil) -}}
 {{- $size := $cache.maxSize | toString -}}
-{{- $bytes := include "snapshot.quantityBytes" $size -}}
-{{- $number := regexFind "^[0-9]+(\\.[0-9]+)?" $size | float64 -}}
-{{- $suffix := regexReplaceAll "^[0-9]+(\\.[0-9]+)?" $size "" -}}
-{{- $factors := dict "" 1 "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 "Pi" 1125899906842624 "Ei" 1152921504606846976 "k" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000 "P" 1000000000000000 "E" 1000000000000000000 -}}
-{{- $exact := $size | float64 -}}
-{{- if hasKey $factors $suffix -}}{{- $exact = mulf $number (get $factors $suffix) | float64 -}}{{- end -}}
-{{- if or (eq $bytes "") (le ($bytes | int64) 0) (lt $exact 1.0) (ne (floor $exact) $exact) -}}
-{{- fail "storage.nodeCache.maxSize must be positive whole bytes within int64" -}}
+{{- $sizeError := "storage.nodeCache.maxSize must be positive whole bytes within int64" -}}
+{{- $number := regexFind "^[0-9]+(\\.[0-9]+)?" $size -}}
+{{- $suffix := trimPrefix $number $size -}}
+{{- if eq $number "" -}}{{- fail $sizeError -}}{{- end -}}
+{{- $args := dict "number" $number "exact" true "error" $sizeError -}}
+{{- if regexMatch "^[eE][+-]?[0-9]+$" $suffix -}}
+{{- $exponent := trimPrefix "e" (lower $suffix) -}}
+{{- $magnitude := regexReplaceAll "^[+-]?0*" $exponent "" | default "0" -}}
+{{- $bound := toString (add (len $number) 19) -}}
+{{- if or (gt (len $magnitude) (len $bound)) (and (eq (len $magnitude) (len $bound)) (gt $magnitude $bound)) -}}{{- fail $sizeError -}}{{- end -}}
+{{- $_ := set $args "exponent" (int64 $exponent) -}}
+{{- else if has $suffix (list "Ki" "Mi" "Gi" "Ti" "Pi" "Ei") -}}
+{{- $_ := set $args "factor" (include "snapshot.quantityBytes" "1Ki" | int64) -}}
+{{- range $index, $unit := list "Ki" "Mi" "Gi" "Ti" "Pi" "Ei" -}}
+{{- if eq $suffix $unit -}}{{- $_ := set $args "power" (add1 $index) -}}{{- end -}}
 {{- end -}}
+{{- else if has $suffix (list "k" "M" "G" "T" "P" "E") -}}
+{{- range $index, $unit := list "k" "M" "G" "T" "P" "E" -}}
+{{- if eq $suffix $unit -}}{{- $_ := set $args "exponent" (mul 3 (add1 $index)) -}}{{- end -}}
+{{- end -}}
+{{- else if ne $suffix "" -}}{{- fail $sizeError -}}
+{{- end -}}
+{{- $bytes := include "snapshot.nodeCacheScaledNumber" $args -}}
+{{- if or (eq $bytes "0") (and (hasKey $args "factor") (eq $bytes "9223372036854775807")) -}}{{- fail $sizeError -}}{{- end -}}
 {{- $timeout := "2h" -}}
 {{- if hasKey $cache "fillTimeout" -}}{{- $timeout = $cache.fillTimeout -}}{{- end -}}
-{{- $seconds := 0.0 -}}
-{{- $units := dict "ns" 0.000000001 "us" 0.000001 "µs" 0.000001 "ms" 0.001 "s" 1 "m" 60 "h" 3600 -}}
+{{- $timeError := "storage.nodeCache.fillTimeout must be a positive duration within uint32 seconds" -}}
+{{- if not (regexMatch "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$" $timeout) -}}{{- fail $timeError -}}{{- end -}}
+{{- $total := int64 0 -}}
+{{- $maximum := int64 4294967295000000000 -}}
+{{- $units := dict "ns" 1 "us" 1000 "µs" 1000 "ms" 1000000 "s" 1000000000 "m" 60000000000 "h" 3600000000000 -}}
 {{- range regexFindAll "[0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h)" $timeout -1 -}}
 {{- $unit := regexFind "[a-zµ]+$" . -}}
-{{- $value := regexFind "^[0-9]+(\\.[0-9]+)?" . | float64 -}}
-{{- $seconds = addf $seconds (mulf $value (get $units $unit)) | float64 -}}
+{{- $number := trimSuffix $unit . -}}
+{{- $value := include "snapshot.nodeCacheScaledNumber" (dict "number" $number "factor" (get $units $unit) "limit" (toString $maximum) "error" $timeError) | int64 -}}
+{{- if gt $value (sub $maximum $total) -}}{{- fail $timeError -}}{{- end -}}
+{{- $total = add $total $value -}}
 {{- end -}}
-{{- if or (not (regexMatch "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$" $timeout)) (le $seconds 0.0) (gt $seconds 4294967295.0) -}}
-{{- fail "storage.nodeCache.fillTimeout must be a positive duration within uint32 seconds" -}}
-{{- end -}}
+{{- if eq $total (int64 0) -}}{{- fail $timeError -}}{{- end -}}
 {{- if and (hasKey $cache "maxStoreFills") (le (int64 $cache.maxStoreFills) 0) -}}
 {{- fail "storage.nodeCache.maxStoreFills must be a positive integer" -}}
 {{- end -}}

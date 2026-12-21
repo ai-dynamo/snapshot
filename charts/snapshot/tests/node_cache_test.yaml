@@ -431,3 +431,106 @@ tests:
       - contains:
           path: spec.template.spec.containers[1].volumeMounts
           content: {name: node-cache, mountPath: /node-cache, readOnly: false}
+
+  - it: accepts maxSize 1Gi
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1Gi"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheMaxSize: "1Gi"'
+
+  - it: accepts maxSize 1.5Ki
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1.5Ki"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheMaxSize: "1.5Ki"'
+
+  - it: accepts maxSize 1e3
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1e3"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheMaxSize: "1e3"'
+
+  - it: accepts maxSize 9223372036854775807
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "9223372036854775807"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheMaxSize: "9223372036854775807"'
+
+  - it: rejects maxSize 8Ei
+    template: templates/role.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "8Ei"
+    asserts:
+      - failedTemplate:
+          errorPattern: "maxSize"
+
+  - it: accepts fillTimeout 1ns
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1Gi"
+      storage.nodeCache.fillTimeout: "1ns"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheFillTimeout: "1ns"'
+
+  - it: accepts fillTimeout 30m
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1Gi"
+      storage.nodeCache.fillTimeout: "30m"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheFillTimeout: "30m"'
+
+  - it: accepts fillTimeout 1h30m
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1Gi"
+      storage.nodeCache.fillTimeout: "1h30m"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheFillTimeout: "1h30m"'
+
+  - it: accepts fillTimeout 4294967295s
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1Gi"
+      storage.nodeCache.fillTimeout: "4294967295s"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheFillTimeout: "4294967295s"'
+
+  - it: rejects fillTimeout 0.1ns
+    template: templates/role.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1Gi"
+      storage.nodeCache.fillTimeout: "0.1ns"
+    asserts:
+      - failedTemplate:
+          errorPattern: "fillTimeout"

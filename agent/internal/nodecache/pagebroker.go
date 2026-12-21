@@ -124,11 +124,15 @@ func (b *PageBroker) legacySources(ctx context.Context, request FillRequest) ([]
 func (b *PageBroker) legacyPublication(ctx context.Context, target *pagebroker.ArtifactTarget) (artifact *pagebroker.PublishedArtifact, err error) {
 	id := uuid.NewString()
 	defer func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cacheReadTimeout)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cacheBrokerCallTimeout)
 		defer cancel()
 		if abortErr := b.Client.Abort(cleanup, id); abortErr != nil {
 			artifact = nil
-			err = brokerFailure(abortErr)
+			if err == nil {
+				err = abortErr
+			} else {
+				logCacheBackendFailure(ctx, "Node cache metadata cleanup failed", abortErr, "transactionID", id)
+			}
 		}
 	}()
 	artifact, directory, err := b.Client.LookupArtifactMetadata(ctx, id, target)
