@@ -619,7 +619,11 @@ TEST_F(BrokerNodeCacheFillTest, AbortUnderS3LoadCancelsTheFillAndReleasesItsSlot
   const auto fill = Fill({{"main", S3Publication()}});
   auto pending = std::async(std::launch::async, [&] { return broker.HandleRequest(fill); });
   if (start.wait_for(std::chrono::seconds(1)) != std::future_status::ready) {
-    // The callback has its own deadline, so draining also bounds teardown.
+    if (pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+      auto cancel = RequestFor(fill.transaction_id());
+      cancel.mutable_abort();
+      broker.HandleRequest(cancel);
+    }
     const auto result = pending.get();
     FAIL() << "fill did not start: " << result.DebugString();
   }
