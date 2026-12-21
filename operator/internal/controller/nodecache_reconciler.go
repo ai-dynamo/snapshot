@@ -14,6 +14,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -102,8 +103,8 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 		preserveNodeCacheSource(spec.Snapshots, cache.Spec.Snapshots)
 		plans = append(plans, nodeCachePlan{cache: cache, spec: spec})
 	}
-	granted := queueNodeCacheFills(plans, readyNodes, r.Now(), available)
-	if err := r.applyNodeCachePlans(ctx, plans, selected); err != nil {
+	granted, err := r.applyNodeCachePlans(ctx, plans, selected, readyNodes, available)
+	if err != nil {
 		failures = append(failures, err)
 	}
 	if err := errors.Join(failures...); err != nil {
@@ -126,17 +127,27 @@ func countStoredSources(caches []snapshotv1alpha1.SnapshotNodeCache) int {
 	return stored
 }
 
-func (r *SnapshotNodeCacheReconciler) applyNodeCachePlans(ctx context.Context, plans []nodeCachePlan, remaining map[string]snapshotv1alpha1.SnapshotNodeCacheSpec) error {
+func (r *SnapshotNodeCacheReconciler) applyNodeCachePlans(ctx context.Context, plans []nodeCachePlan, remaining map[string]snapshotv1alpha1.SnapshotNodeCacheSpec, readyNodes map[string]bool, available int) (bool, error) {
 	var failures []error
+	granted := false
+	now := r.Now()
 	for i := range plans {
 		cache := plans[i].cache
+		newGrant := queueNodeCacheFill(&plans[i], readyNodes[cache.Name], now, available)
 		if apiequality.Semantic.DeepEqual(plans[i].spec, cache.Spec) {
 			continue
 		}
 		updated := cache.DeepCopy()
 		updated.Spec = plans[i].spec
 		// The live resource version refuses a write over a newer spec or status.
-		if err := r.Update(ctx, updated); err != nil {
+		err := r.Update(ctx, updated)
+		// Only a confirmed rejection of this new grant leaves the slot free.
+		// A lost reply may hide a persisted source. Releases never add capacity.
+		if newGrant && !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) {
+			available--
+			granted = true
+		}
+		if err != nil {
 			failures = append(failures, fmt.Errorf("update SnapshotNodeCache %s: %w", cache.Name, err))
 		}
 	}
@@ -150,7 +161,7 @@ func (r *SnapshotNodeCacheReconciler) applyNodeCachePlans(ctx context.Context, p
 			failures = append(failures, fmt.Errorf("create SnapshotNodeCache %s: %w", name, err))
 		}
 	}
-	return errors.Join(failures...)
+	return granted, errors.Join(failures...)
 }
 
 func nodeIsReady(node *corev1.Node) bool {

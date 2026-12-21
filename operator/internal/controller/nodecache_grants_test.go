@@ -6,13 +6,17 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -57,7 +61,9 @@ func TestSnapshotNodeCacheCountsLiveGrantsAfterStaleReadAndRestart(t *testing.T)
 	node := cacheNode("a", nil)
 	require.NoError(t, stale.Get(t.Context(), client.ObjectKey{Name: "a"}, &node))
 	node.Status.Conditions[0].Status = corev1.ConditionTrue
-	require.NoError(t, stale.Update(t.Context(), &node))
+	require.NoError(t, stale.Status().Update(t.Context(), &node))
+	require.NoError(t, stale.Get(t.Context(), client.ObjectKey{Name: "a"}, &node))
+	require.True(t, nodeIsReady(&node), "the cached Node must actually be eligible")
 	r = nodeCacheReconciler(stale, 1)
 	r.NonCacheReadClient = live
 	_, err = r.Reconcile(t.Context(), nodeCachePass)
@@ -264,6 +270,182 @@ func TestSnapshotNodeCacheFailureOfOneNodeDoesNotBlockTheOthers(t *testing.T) {
 			}
 			if operation == "delete" {
 				require.Equal(t, map[string]string{"n1": "uid-c1"}, storedGrants(t, cl), "a failed delete must keep consuming its slot")
+			}
+		})
+	}
+}
+
+func TestSnapshotNodeCacheRejectedGrantAllowsProgress(t *testing.T) {
+	for _, invalid := range []bool{false, true} {
+		for _, limit := range []int{1, 2} {
+			t.Run(fmt.Sprintf("invalid-%t/limit-%d", invalid, limit), func(t *testing.T) {
+				rejected := apierrors.NewForbidden(schema.GroupResource{Group: "nvidia.com", Resource: "snapshotnodecaches"}, "a", errors.New("grant refused"))
+				if invalid {
+					rejected = apierrors.NewInvalid(schema.GroupKind{Group: "nvidia.com", Kind: "SnapshotNodeCache"}, "a", field.ErrorList{field.Forbidden(field.NewPath("spec"), "grant refused")})
+				}
+				cl := nodeCacheClient(t, grantObjects(queuedNode{name: "d"}, queuedNode{name: "b"}, queuedNode{name: "a"}, queuedNode{name: "c"})...).WithInterceptorFuncs(interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if cache, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok && cache.Name == "a" && sourceIndex(cache.Spec.Snapshots) >= 0 {
+						return rejected
+					}
+					return cl.Update(ctx, obj, opts...)
+				}}).Build()
+				want := map[string]string{"b": "uid-c1"}
+				if limit == 2 {
+					want["c"] = "uid-c1"
+				}
+				for pass := 0; pass < 5; pass++ {
+					result, err := nodeCacheReconciler(cl, limit).Reconcile(t.Context(), nodeCachePass)
+					if pass == 0 {
+						require.ErrorIs(t, err, rejected)
+						require.ErrorContains(t, err, "update SnapshotNodeCache a")
+						require.Zero(t, result)
+					} else {
+						require.NoError(t, err)
+					}
+					require.Equal(t, want, storedGrants(t, cl))
+				}
+			})
+		}
+	}
+}
+
+func TestSnapshotNodeCacheUncertainGrantSpendsItsSlot(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		failure error
+		persist bool
+	}{
+		{"success", nil, true}, {"lost committed reply", apierrors.NewTimeoutError("reply lost", 1), true},
+		{"timeout without write", apierrors.NewTimeoutError("no reply", 1), false}, {"unknown without write", errors.New("unknown transport result"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objects := grantObjects(queuedNode{name: "a"}, queuedNode{name: "b"})
+			for _, obj := range objects {
+				if cache, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok && cache.Name == "b" {
+					cache.Spec.Snapshots = cache.Spec.Snapshots[:1]
+				}
+			}
+			cl := nodeCacheClient(t, objects...).WithInterceptorFuncs(interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if obj.GetName() == "a" {
+					if tc.persist {
+						if err := cl.Update(ctx, obj, opts...); err != nil {
+							return err
+						}
+					}
+					return tc.failure
+				}
+				return cl.Update(ctx, obj, opts...)
+			}}).Build()
+			result, err := nodeCacheReconciler(cl, 1).Reconcile(t.Context(), nodeCachePass)
+			if tc.failure != nil {
+				require.ErrorIs(t, err, tc.failure)
+				require.Zero(t, result)
+			} else {
+				require.NoError(t, err)
+			}
+			want := map[string]string{}
+			if tc.persist {
+				want["a"] = "uid-c1"
+			}
+			require.Equal(t, want, storedGrants(t, cl))
+			b, err := getNodeCache(t, cl, "b")
+			require.NoError(t, err)
+			require.Len(t, b.Spec.Snapshots, 2, "unrelated selection updates must continue")
+			if tc.persist {
+				_, err = nodeCacheReconciler(cl, 1).Reconcile(t.Context(), nodeCachePass)
+				require.NoError(t, err)
+				require.Equal(t, want, storedGrants(t, cl))
+			}
+		})
+	}
+}
+
+func occupiedCacheRows(count int) []snapshotv1alpha1.NodeCacheSnapshotStatus {
+	rows := make([]snapshotv1alpha1.NodeCacheSnapshotStatus, count)
+	for i := range rows {
+		uid := fmt.Sprintf("removed-%03d", i)
+		rows[i] = snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: uid, ArtifactUID: uid, Namespace: "team-a", Name: uid, State: snapshotv1alpha1.NodeCacheCopyReady, Size: resource.NewQuantity(1, resource.BinarySI)}
+	}
+	return rows
+}
+
+func TestSnapshotNodeCacheFullStatusDoesNotHoldTheQueue(t *testing.T) {
+	objects := grantObjects(queuedNode{name: "a"}, queuedNode{name: "b"})
+	for _, obj := range objects {
+		if cache, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok && cache.Name == "a" {
+			cache.Status.Snapshots = occupiedCacheRows(snapshotv1alpha1.NodeCacheMaxSnapshots)
+		}
+	}
+	cl := nodeCacheClient(t, objects...).Build()
+	r := nodeCacheReconciler(cl, 1)
+	now := nodeCacheNow
+	r.Now = func() time.Time { return now }
+	for minute := range 8 {
+		now = nodeCacheNow.Add(time.Duration(minute) * time.Minute)
+		for _, name := range []string{"a", "b"} {
+			cache, err := getNodeCache(t, cl, name)
+			require.NoError(t, err)
+			cache.Status.UpdatedAt = &metav1.Time{Time: now}
+			require.NoError(t, cl.Status().Update(t.Context(), cache))
+		}
+		_, err := r.Reconcile(t.Context(), nodeCachePass)
+		require.NoError(t, err)
+		require.Equal(t, map[string]string{"b": "uid-c1"}, storedGrants(t, cl))
+	}
+	b, err := getNodeCache(t, cl, "b")
+	require.NoError(t, err)
+	b.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", ArtifactUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyReady, Size: resource.NewQuantity(1, resource.BinarySI)}, {ContentUID: "uid-c2", State: snapshotv1alpha1.NodeCacheCopyFailed}}
+	require.NoError(t, cl.Status().Update(t.Context(), b))
+	_, err = r.Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	require.Empty(t, storedGrants(t, cl), "release cannot fund a grant in the same pass")
+	a, err := getNodeCache(t, cl, "a")
+	require.NoError(t, err)
+	a.Status.Snapshots = a.Status.Snapshots[1:]
+	require.NoError(t, cl.Status().Update(t.Context(), a))
+	_, err = r.Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"a": "uid-c1"}, storedGrants(t, cl))
+}
+
+func TestSnapshotNodeCacheStatusCapacityPreservesPending(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		rows                       int
+		pending, existing, release bool
+		want                       map[string]string
+	}{
+		{name: "one free row", rows: snapshotv1alpha1.NodeCacheMaxSnapshots - 1, want: map[string]string{"a": "uid-c1"}},
+		{name: "full but later Pending", rows: snapshotv1alpha1.NodeCacheMaxSnapshots, pending: true, want: map[string]string{"a": "uid-c2"}},
+		{name: "full retains Pending grant", rows: snapshotv1alpha1.NodeCacheMaxSnapshots, pending: true, existing: true, want: map[string]string{"a": "uid-c2"}},
+		{name: "full releases unusable grant", rows: snapshotv1alpha1.NodeCacheMaxSnapshots, existing: true, release: true, want: map[string]string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := queuedNode{name: "a"}
+			if tc.existing {
+				a.source = "c1"
+				if tc.pending {
+					a.source = "c2"
+				}
+			}
+			objects := grantObjects(a, queuedNode{name: "b"})
+			for _, obj := range objects {
+				if cache, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok && cache.Name == "a" {
+					cache.Status.Snapshots = occupiedCacheRows(tc.rows)
+					if tc.pending {
+						cache.Status.Snapshots[0] = snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: "uid-c2", State: snapshotv1alpha1.NodeCacheCopyPending, Attempts: 1, LastFailureTime: &metav1.Time{Time: nodeCacheNow}}
+					}
+				}
+			}
+			cl := nodeCacheClient(t, objects...).Build()
+			r := nodeCacheReconciler(cl, 1)
+			_, err := r.Reconcile(t.Context(), nodeCachePass)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, storedGrants(t, cl))
+			if tc.release {
+				_, err = r.Reconcile(t.Context(), nodeCachePass)
+				require.NoError(t, err)
+				require.Equal(t, map[string]string{"b": "uid-c1"}, storedGrants(t, cl))
 			}
 		})
 	}

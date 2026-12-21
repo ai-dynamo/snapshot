@@ -15,10 +15,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func reselectionReconciler(cl client.Client) *SnapshotNodeCacheReconciler {
-	return nodeCacheReconciler(cl, 2)
-}
-
 func TestSnapshotNodeCacheReselectionWaitsForPersistedReadyRemoval(t *testing.T) {
 	node := cacheNode("n1", nil)
 	policy := cachePolicy("p", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"})
@@ -26,7 +22,7 @@ func TestSnapshotNodeCacheReselectionWaitsForPersistedReadyRemoval(t *testing.T)
 	second := boundSnapshot("team-a", "second", "c2", nil)
 	c1, c2 := readyContent("c1"), readyContent("c2")
 	cl := nodeCacheClient(t, &node, &policy, &first, &second, &c1, &c2).Build()
-	r := reselectionReconciler(cl)
+	r := nodeCacheReconciler(cl, 2)
 	_, err := r.Reconcile(t.Context(), nodeCachePass)
 	require.NoError(t, err)
 	cache, err := getNodeCache(t, cl, "n1")
@@ -42,7 +38,7 @@ func TestSnapshotNodeCacheReselectionWaitsForPersistedReadyRemoval(t *testing.T)
 	require.Len(t, cache.Spec.Snapshots, 1)
 	replacementAlias := boundSnapshot("team-a", "reselected", "c1", nil)
 	require.NoError(t, cl.Create(t.Context(), &replacementAlias))
-	r = reselectionReconciler(cl)
+	r = nodeCacheReconciler(cl, 2)
 	_, err = r.Reconcile(t.Context(), nodeCachePass)
 	require.NoError(t, err)
 	held, err := getNodeCache(t, cl, "n1")
@@ -52,7 +48,7 @@ func TestSnapshotNodeCacheReselectionWaitsForPersistedReadyRemoval(t *testing.T)
 	assert.Equal(t, cache.Status, held.Status)
 	held.Status.Snapshots = nil
 	require.NoError(t, cl.Status().Update(t.Context(), held))
-	_, err = reselectionReconciler(cl).Reconcile(t.Context(), nodeCachePass)
+	_, err = nodeCacheReconciler(cl, 2).Reconcile(t.Context(), nodeCachePass)
 	require.NoError(t, err)
 	admitted, err := getNodeCache(t, cl, "n1")
 	require.NoError(t, err)
@@ -92,7 +88,7 @@ func TestSnapshotNodeCacheReselectionKeepsActiveAndBackoffCopies(t *testing.T) {
 				cache.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "previous-alias", "c1", "previous-policy")}
 			}
 			cl := nodeCacheClient(t, &node, &policy, &snapshot, &content, cache).Build()
-			_, err := reselectionReconciler(cl).Reconcile(t.Context(), nodeCachePass)
+			_, err := nodeCacheReconciler(cl, 2).Reconcile(t.Context(), nodeCachePass)
 			require.NoError(t, err)
 			stored, err := getNodeCache(t, cl, "n1")
 			require.NoError(t, err)
@@ -112,7 +108,7 @@ func TestSnapshotNodeCacheReselectionHoldsWithdrawnStartedPending(t *testing.T) 
 				content := readyContent("c1")
 				cache := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "n1", UID: "cache"}, Status: snapshotv1alpha1.SnapshotNodeCacheStatus{Snapshots: []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyPending, Attempts: attempts}}}}
 				cl := nodeCacheClient(t, &node, &policy, &snapshot, &content, cache).Build()
-				_, err := reselectionReconciler(cl).Reconcile(t.Context(), nodeCachePass)
+				_, err := nodeCacheReconciler(cl, 2).Reconcile(t.Context(), nodeCachePass)
 				require.NoError(t, err)
 				held, err := getNodeCache(t, cl, "n1")
 				require.NoError(t, err)
@@ -121,7 +117,7 @@ func TestSnapshotNodeCacheReselectionHoldsWithdrawnStartedPending(t *testing.T) 
 				require.NoError(t, cl.Delete(t.Context(), &snapshot))
 				alias := boundSnapshot("team-a", "current-alias", "c1", nil)
 				require.NoError(t, cl.Create(t.Context(), &alias))
-				_, err = reselectionReconciler(cl).Reconcile(t.Context(), nodeCachePass)
+				_, err = nodeCacheReconciler(cl, 2).Reconcile(t.Context(), nodeCachePass)
 				require.NoError(t, err)
 				held, err = getNodeCache(t, cl, "n1")
 				require.NoError(t, err)
@@ -131,7 +127,7 @@ func TestSnapshotNodeCacheReselectionHoldsWithdrawnStartedPending(t *testing.T) 
 				}
 				held.Status.Snapshots = nil
 				require.NoError(t, cl.Status().Update(t.Context(), held))
-				_, err = reselectionReconciler(cl).Reconcile(t.Context(), nodeCachePass)
+				_, err = nodeCacheReconciler(cl, 2).Reconcile(t.Context(), nodeCachePass)
 				require.NoError(t, err)
 				current, err := getNodeCache(t, cl, "n1")
 				require.NoError(t, err)
@@ -159,7 +155,7 @@ func TestSnapshotNodeCacheReselectionKeepsCapAndOverflow(t *testing.T) {
 	cache := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "n1", UID: "cache"}, Status: snapshotv1alpha1.SnapshotNodeCacheStatus{Snapshots: []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-copy-000", State: snapshotv1alpha1.NodeCacheCopyReady}}}}
 	objects = append(objects, cache)
 	cl := nodeCacheClient(t, objects...).Build()
-	_, err := reselectionReconciler(cl).Reconcile(t.Context(), nodeCachePass)
+	_, err := nodeCacheReconciler(cl, 2).Reconcile(t.Context(), nodeCachePass)
 	require.NoError(t, err)
 	held, err := getNodeCache(t, cl, "n1")
 	require.NoError(t, err)
@@ -172,7 +168,7 @@ func TestSnapshotNodeCacheReselectionKeepsCapAndOverflow(t *testing.T) {
 	require.NoError(t, cl.Delete(t.Context(), held))
 	recreated := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "n1", UID: "replacement"}}
 	require.NoError(t, cl.Create(t.Context(), recreated))
-	_, err = reselectionReconciler(cl).Reconcile(t.Context(), nodeCachePass)
+	_, err = nodeCacheReconciler(cl, 2).Reconcile(t.Context(), nodeCachePass)
 	require.NoError(t, err)
 	stored, err := getNodeCache(t, cl, "n1")
 	require.NoError(t, err)

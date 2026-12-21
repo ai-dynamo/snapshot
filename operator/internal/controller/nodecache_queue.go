@@ -25,56 +25,37 @@ type nodeCachePlan struct {
 	spec  snapshotv1alpha1.SnapshotNodeCacheSpec
 }
 
-// queueNodeCacheFills releases obsolete sources and spends only slots that
-// were free in the live list. Planned releases cannot fund grants until a
-// later pass observes them persisted. Plans are in node-name order.
-func queueNodeCacheFills(plans []nodeCachePlan, readyNodes map[string]bool, now time.Time, available int) bool {
-	granted := false
-	// Release only in the desired specs; persisted grants still consume capacity.
-	for i := range plans {
-		plan := &plans[i]
-		source := sourceIndex(plan.spec.Snapshots)
-		if source < 0 {
-			continue
+// queueNodeCacheFill releases an unusable source or proposes one new grant.
+// A persisted source prevents replacement in this pass, even after release.
+// The caller charges capacity next to the API write, in node-name order.
+func queueNodeCacheFill(plan *nodeCachePlan, ready bool, now time.Time, available int) bool {
+	states := make(map[string]snapshotv1alpha1.NodeCacheCopyState, len(plan.cache.Status.Snapshots))
+	for _, row := range plan.cache.Status.Snapshots {
+		states[row.ContentUID] = row.State
+	}
+	eligible := func(uid string) bool {
+		state, present := states[uid]
+		if present {
+			return state == snapshotv1alpha1.NodeCacheCopyPending
 		}
-		// The fill ended, or the node stopped reporting.
-		if !statusIsFresh(&plan.cache.Status, now) ||
-			copyIsDone(&plan.cache.Status, plan.spec.Snapshots[source].ContentUID) {
-			plan.spec.Snapshots[source].Source = nil
+		return len(plan.cache.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots
+	}
+	fresh := statusIsFresh(&plan.cache.Status, now)
+	if source := sourceIndex(plan.spec.Snapshots); source >= 0 && (!fresh || !eligible(plan.spec.Snapshots[source].ContentUID)) {
+		plan.spec.Snapshots[source].Source = nil
+	}
+	if sourceIndex(plan.cache.Spec.Snapshots) >= 0 || available == 0 || !ready || !fresh {
+		return false
+	}
+	for i := range plan.spec.Snapshots {
+		if eligible(plan.spec.Snapshots[i].ContentUID) {
+			plan.spec.Snapshots[i].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			return true
 		}
 	}
-	// Grant only to nodes without a persisted source, using already free slots.
-	for i := range plans {
-		if available == 0 {
-			break
-		}
-		plan := &plans[i]
-		if sourceIndex(plan.cache.Spec.Snapshots) >= 0 || !readyNodes[plan.cache.Name] || !statusIsFresh(&plan.cache.Status, now) {
-			continue
-		}
-		for j := range plan.spec.Snapshots {
-			if !copyIsDone(&plan.cache.Status, plan.spec.Snapshots[j].ContentUID) {
-				plan.spec.Snapshots[j].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
-				granted = true
-				available--
-				break
-			}
-		}
-	}
-	return granted
+	return false
 }
 
 func statusIsFresh(status *snapshotv1alpha1.SnapshotNodeCacheStatus, now time.Time) bool {
 	return status.UpdatedAt != nil && now.Sub(status.UpdatedAt.Time) <= nodeCacheStatusMaxAge
-}
-
-// copyIsDone reports whether the node reports the copy as Ready or Failed.
-func copyIsDone(status *snapshotv1alpha1.SnapshotNodeCacheStatus, contentUID string) bool {
-	for i := range status.Snapshots {
-		if status.Snapshots[i].ContentUID == contentUID {
-			state := status.Snapshots[i].State
-			return state == snapshotv1alpha1.NodeCacheCopyReady || state == snapshotv1alpha1.NodeCacheCopyFailed
-		}
-	}
-	return false
 }

@@ -127,14 +127,7 @@ func TestSnapshotNodeCacheReconcilerQueuesTheFills(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			policy := cachePolicy("p", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"})
-			first, second := boundSnapshot("team-a", "first", "c1", nil), boundSnapshot("team-a", "second", "c2", nil)
-			c1, c2 := readyContent("c1"), readyContent("c2")
-			objects := []client.Object{&policy, &first, &second, &c1, &c2}
-			for _, node := range tc.nodes {
-				objects = append(objects, node.objects()...)
-			}
-			cl := nodeCacheClient(t, objects...).Build()
+			cl := nodeCacheClient(t, grantObjects(tc.nodes...)...).Build()
 
 			result, err := nodeCacheReconciler(cl, tc.limit).Reconcile(t.Context(), nodeCachePass)
 			require.NoError(t, err)

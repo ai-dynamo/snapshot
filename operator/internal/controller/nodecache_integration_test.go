@@ -8,6 +8,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -171,18 +172,8 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 	})
 
 	t.Run("a Ready node that reports gets a source until its copy is Ready", func(t *testing.T) {
-		hasSource := func(name string) bool {
-			nodeCache := &snapshotv1alpha1.SnapshotNodeCache{}
-			err := cl.Get(ctx, types.NamespacedName{Name: name}, nodeCache)
-			require.NoError(t, err)
-			sources := 0
-			for _, entry := range nodeCache.Spec.Snapshots {
-				if entry.Source != nil {
-					sources++
-				}
-			}
-			require.LessOrEqual(t, sources, 1)
-			return sources == 1
+		hasSource := func(obj *snapshotv1alpha1.SnapshotNodeCache) bool {
+			return obj != nil && sourceIndex(obj.Spec.Snapshots) >= 0
 		}
 		ready := node("node-a", nil)
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-a"}, ready))
@@ -192,7 +183,7 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-a"}, nodeCache))
 		nodeCache.Status.UpdatedAt = &metav1.Time{Time: time.Now()}
 		require.NoError(t, cl.Status().Update(ctx, nodeCache))
-		require.Eventually(t, func() bool { return hasSource("node-a") }, storeEventually, storeTick)
+		awaitCache(t, "node-a", hasSource)
 
 		waiting := node("node-b", nil)
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-b"}, waiting))
@@ -202,14 +193,31 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-b"}, waitingCache))
 		waitingCache.Status.UpdatedAt = &metav1.Time{Time: time.Now()}
 		require.NoError(t, cl.Status().Update(ctx, waitingCache))
-		require.False(t, hasSource("node-b"))
+		// The label change proves a pass observed B after its readiness and
+		// heartbeat writes. That pass must publish the policy names with its grant.
+		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-b"}, waiting))
+		waiting.Labels = pool
+		require.NoError(t, cl.Update(ctx, waiting))
+		observed := awaitCache(t, "node-b", func(obj *snapshotv1alpha1.SnapshotNodeCache) bool {
+			return present(1)(obj) && slices.Equal(obj.Spec.Snapshots[0].Policies, []string{"gpu-pool-a", "probe"})
+		})
+		require.False(t, hasSource(observed), "B must wait while A holds the only slot")
+		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-a"}, nodeCache))
+		require.True(t, hasSource(nodeCache))
 
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-a"}, nodeCache))
 		nodeCache.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{
 			ContentUID: string(content.UID), State: snapshotv1alpha1.NodeCacheCopyReady,
 		}}
 		require.NoError(t, cl.Status().Update(ctx, nodeCache))
-		require.Eventually(t, func() bool { return !hasSource("node-a") && hasSource("node-b") && len(listed("node-a")) == 1 }, storeEventually, storeTick)
+		awaitCache(t, "node-a", func(obj *snapshotv1alpha1.SnapshotNodeCache) bool { return present(1)(obj) && !hasSource(obj) })
+		awaitCache(t, "node-b", hasSource)
+		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-b"}, waiting))
+		waiting.Labels = nil
+		require.NoError(t, cl.Update(ctx, waiting))
+		awaitCache(t, "node-b", func(obj *snapshotv1alpha1.SnapshotNodeCache) bool {
+			return present(1)(obj) && slices.Equal(obj.Spec.Snapshots[0].Policies, []string{"probe"})
+		})
 	})
 
 	t.Run("the list follows the policies", func(t *testing.T) {
