@@ -6,7 +6,6 @@
 #include "transfer/filesystem/filesystem_storage.hpp"
 
 #include <condition_variable>
-#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <future>
@@ -175,30 +174,27 @@ TEST_F(BrokerNodeCacheFillTest, RefusesAFifoAfterInventoryWithoutWaitingForAWrit
   const auto publication = Publish("main");
   const auto source = Path(filesystem_storage::ArtifactDirectory(publication).filesystem().directory()) / "pages.img";
   auto request = Fill({{"main", publication}});
-  std::promise<bool> replaced;
-  auto replacement = replaced.get_future();
-  auto pending = std::async(std::launch::async, [&] {
+  // Bound the entire request, even if the hook runs late and open waits for a writer.
+  const auto check_fill = [&] {
+    alarm(5);
+    bool changed = false;
     test::ScopedMkdirHook hook([&](const char* path) {
       if (Path(path) != fills_ / "content-uid.fill")
         return;
       fs::remove(source);
-      replaced.set_value(mkfifo(source.c_str(), 0600) == 0);
+      changed = mkfifo(source.c_str(), 0600) == 0;
     });
-    return broker_.HandleRequest(request);
-  });
-  const bool signaled = replacement.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
-  const bool changed = signaled && replacement.get();
-  const bool ready = pending.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
-  // Unblock the old blocking open before collecting the worker or asserting.
-  FileDescriptor writer(!ready && changed ? open(source.c_str(), O_RDWR | O_NONBLOCK) : -1);
-  const auto response = pending.get();
-  EXPECT_TRUE(changed);
-  EXPECT_TRUE(ready);
-  EXPECT_EQ(response.failure().code(), Failure::ARTIFACT_CORRUPT) << response.DebugString();
-  EXPECT_FALSE(fs::exists(fills_ / "content-uid.fill"));
+    const auto response = broker_.HandleRequest(request);
+    EXPECT_TRUE(changed);
+    EXPECT_EQ(response.failure().code(), Failure::ARTIFACT_CORRUPT) << response.DebugString();
+    EXPECT_FALSE(fs::exists(fills_ / "content-uid.fill"));
+    EXPECT_FALSE(fs::exists(published_));
+    request.mutable_commit();
+    EXPECT_TRUE(broker_.HandleRequest(request).has_failure());
+    _exit(HasFailure() ? 1 : 0);
+  };
+  ASSERT_EXIT(check_fill(), ::testing::ExitedWithCode(0), "");
   EXPECT_FALSE(fs::exists(published_));
-  request.mutable_commit();
-  EXPECT_TRUE(broker_.HandleRequest(request).has_failure());
 }
 
 TEST_F(BrokerNodeCacheFillTest, ChecksTheCompleteStagingFilenameBeforeS3Io)

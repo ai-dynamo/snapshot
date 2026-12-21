@@ -21,7 +21,7 @@ class NodeCacheReaders {
     std::lock_guard lock(mutex_);
     auto& entry = entries_[uid];
     if (entry.operation != Operation::Idle)
-      throw TransferError(Failure::UNAVAILABLE, "node cache copy removal has not finished");
+      throw TransferError(Failure::UNAVAILABLE, "node cache copy change is in progress");
     ++entry.readers;
   }
 
