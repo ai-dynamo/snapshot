@@ -247,14 +247,12 @@ func (c *Controller) liveObject(ctx context.Context) (*snapshotv1alpha1.Snapshot
 }
 
 func (c *Controller) refreshStatus(ctx context.Context) error {
-	live := c.object.DeepCopy()
-	if live.UID != c.identity || !live.DeletionTimestamp.IsZero() {
-		c.installObject(live)
+	before := c.object
+	if before.UID != c.identity || !before.DeletionTimestamp.IsZero() {
+		c.installObject(before)
 		return fmt.Errorf("node cache identity changed")
 	}
-	c.installObject(live)
-	before := live
-	live = live.DeepCopy()
+	live := before.DeepCopy()
 	if live.Status.MaxSize != nil && live.Status.MaxSize.Cmp(c.maxSize) != 0 {
 		cacheClearSizeLimits(live)
 	}
