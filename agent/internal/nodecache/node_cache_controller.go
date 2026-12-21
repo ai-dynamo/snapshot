@@ -588,7 +588,7 @@ func (c *Controller) nextReadTime(now time.Time) time.Time {
 			next = at
 		}
 	}
-	if c.fill != nil || c.probe != nil || !c.cleaned || len(c.changes) > 0 || c.unresolved != nil {
+	if c.probe != nil || !c.cleaned || len(c.changes) > 0 || c.unresolved != nil {
 		return now.Add(cacheRetryInterval)
 	}
 	for _, selected := range c.object.Spec.Snapshots {
