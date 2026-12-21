@@ -84,6 +84,12 @@ func TestSnapshotNodeCacheReconcilerQueuesTheFills(t *testing.T) {
 			want:  map[string]string{"n2": "c2"},
 		},
 		{
+			name:  "a node that is not Ready keeps its fresh Pending source",
+			limit: 1,
+			nodes: []queuedNode{{name: "n1", notReady: true, source: "c2", states: states{"c2": pending}}, {name: "n2"}},
+			want:  map[string]string{"n1": "c2"},
+		},
+		{
 			name:  "a node that is not Ready waits",
 			limit: 1,
 			nodes: []queuedNode{{name: "n1", notReady: true}, {name: "n2"}},

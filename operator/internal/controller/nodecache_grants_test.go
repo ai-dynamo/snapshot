@@ -123,14 +123,25 @@ func TestSnapshotNodeCacheLostGrantReplyIsCountedAfterRestart(t *testing.T) {
 }
 
 func TestSnapshotNodeCacheReleaseThenRestartGrantsNextNode(t *testing.T) {
-	cl := nodeCacheClient(t, grantObjects(queuedNode{name: "a", source: "c1", states: map[string]snapshotv1alpha1.NodeCacheCopyState{"c1": snapshotv1alpha1.NodeCacheCopyReady, "c2": snapshotv1alpha1.NodeCacheCopyFailed}}, queuedNode{name: "b"})...).Build()
-	result, err := nodeCacheReconciler(cl, 1).Reconcile(t.Context(), nodeCachePass)
-	require.NoError(t, err)
-	require.Equal(t, time.Minute, result.RequeueAfter)
-	require.Empty(t, storedGrants(t, cl))
-	_, err = nodeCacheReconciler(cl, 1).Reconcile(t.Context(), nodeCachePass)
-	require.NoError(t, err)
-	require.Equal(t, map[string]string{"b": "uid-c1"}, storedGrants(t, cl))
+	for _, tc := range []struct {
+		name   string
+		holder queuedNode
+	}{
+		{"completed", queuedNode{name: "a", source: "c1", states: map[string]snapshotv1alpha1.NodeCacheCopyState{"c1": snapshotv1alpha1.NodeCacheCopyReady, "c2": snapshotv1alpha1.NodeCacheCopyFailed}}},
+		{"completed while NotReady", queuedNode{name: "a", source: "c1", notReady: true, states: map[string]snapshotv1alpha1.NodeCacheCopyState{"c1": snapshotv1alpha1.NodeCacheCopyReady}}},
+		{"stale while NotReady", queuedNode{name: "a", source: "c1", notReady: true, statusAge: 6 * time.Minute}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cl := nodeCacheClient(t, grantObjects(tc.holder, queuedNode{name: "b"})...).Build()
+			result, err := nodeCacheReconciler(cl, 1).Reconcile(t.Context(), nodeCachePass)
+			require.NoError(t, err)
+			require.Equal(t, time.Minute, result.RequeueAfter)
+			require.Empty(t, storedGrants(t, cl))
+			_, err = nodeCacheReconciler(cl, 1).Reconcile(t.Context(), nodeCachePass)
+			require.NoError(t, err)
+			require.Equal(t, map[string]string{"b": "uid-c1"}, storedGrants(t, cl))
+		})
+	}
 }
 
 func TestSnapshotNodeCacheDirectListFailureDoesNotWrite(t *testing.T) {
@@ -449,4 +460,77 @@ func TestSnapshotNodeCacheStatusCapacityPreservesPending(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSnapshotNodeCacheWithdrawnSourceWaitsBeforeReplacement(t *testing.T) {
+	objects := grantObjects(queuedNode{name: "a", source: "c1", states: map[string]snapshotv1alpha1.NodeCacheCopyState{"c1": snapshotv1alpha1.NodeCacheCopyPending}})
+	objects[0].(*snapshotv1alpha1.SnapshotCachePolicy).Spec.Snapshots = []snapshotv1alpha1.CachePolicySnapshot{{Namespace: "team-a", Name: "second"}}
+	cl := nodeCacheClient(t, objects...).Build()
+	_, err := nodeCacheReconciler(cl, 2).Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	require.Empty(t, storedGrants(t, cl), "a spare slot cannot replace this node's persisted source in the same pass")
+	stored, err := getNodeCache(t, cl, "a")
+	require.NoError(t, err)
+	require.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "second", "c2", "p")}, stored.Spec.Snapshots)
+	require.Equal(t, []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyPending}}, stored.Status.Snapshots)
+	_, err = nodeCacheReconciler(cl, 2).Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"a": "uid-c2"}, storedGrants(t, cl))
+}
+
+func TestSnapshotNodeCacheNoPoliciesCleansUpLiveObjects(t *testing.T) {
+	objects := queuedNode{name: "a", source: "c1", states: map[string]snapshotv1alpha1.NodeCacheCopyState{"c1": snapshotv1alpha1.NodeCacheCopyPending}}.objects()
+	cache := objects[1].(*snapshotv1alpha1.SnapshotNodeCache)
+	cache.UID = "live-cache"
+	liveLists := 0
+	live := nodeCacheClient(t, objects...).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			liveLists++
+			require.IsType(t, &snapshotv1alpha1.SnapshotNodeCacheList{}, list)
+			return cl.List(ctx, list, opts...)
+		},
+	}).Build()
+	updates, deletes := 0, 0
+	// The informer has the Node but has not observed its cache object.
+	cached := nodeCacheClient(t, objects[0]).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*snapshotv1alpha1.SnapshotNodeCacheList); ok {
+				t.Error("cache objects must be read from the live reader")
+			}
+			return cl.List(ctx, list, opts...)
+		},
+		Update: func(ctx context.Context, _ client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			updates++
+			return live.Update(ctx, obj, opts...)
+		},
+		Delete: func(ctx context.Context, _ client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			deletes++
+			return live.Delete(ctx, obj, opts...)
+		},
+	}).Build()
+	before, err := getNodeCache(t, live, "a")
+	require.NoError(t, err)
+	r := nodeCacheReconciler(cached, 2)
+	r.NonCacheReadClient = live
+	_, err = r.Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	require.Equal(t, 1, liveLists)
+	require.Equal(t, 1, updates)
+	require.Zero(t, deletes)
+	stored, err := getNodeCache(t, live, "a")
+	require.NoError(t, err)
+	require.Empty(t, stored.Spec.Snapshots)
+	require.Equal(t, before.Status, stored.Status)
+	require.Equal(t, cache.UID, stored.UID)
+
+	stored.Status.Snapshots = nil
+	require.NoError(t, live.Status().Update(t.Context(), stored))
+	liveLists = 0
+	_, err = r.Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	require.Equal(t, 1, liveLists)
+	require.Equal(t, 1, updates)
+	require.Equal(t, 1, deletes)
+	_, err = getNodeCache(t, live, "a")
+	require.True(t, apierrors.IsNotFound(err))
 }

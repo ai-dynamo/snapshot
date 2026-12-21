@@ -29,6 +29,17 @@ type nodeCachePlan struct {
 // A persisted source prevents replacement in this pass, even after release.
 // The caller charges capacity next to the API write, in node-name order.
 func queueNodeCacheFill(plan *nodeCachePlan, ready bool, now time.Time, available int) bool {
+	source := sourceIndex(plan.spec.Snapshots)
+	fresh := statusIsFresh(&plan.cache.Status, now)
+	if source < 0 {
+		if len(plan.spec.Snapshots) == 0 || available == 0 || !ready || !fresh || sourceIndex(plan.cache.Spec.Snapshots) >= 0 {
+			return false
+		}
+	} else if !fresh {
+		plan.spec.Snapshots[source].Source = nil
+		return false
+	}
+
 	states := make(map[string]snapshotv1alpha1.NodeCacheCopyState, len(plan.cache.Status.Snapshots))
 	for _, row := range plan.cache.Status.Snapshots {
 		states[row.ContentUID] = row.State
@@ -40,11 +51,10 @@ func queueNodeCacheFill(plan *nodeCachePlan, ready bool, now time.Time, availabl
 		}
 		return len(plan.cache.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots
 	}
-	fresh := statusIsFresh(&plan.cache.Status, now)
-	if source := sourceIndex(plan.spec.Snapshots); source >= 0 && (!fresh || !eligible(plan.spec.Snapshots[source].ContentUID)) {
-		plan.spec.Snapshots[source].Source = nil
-	}
-	if sourceIndex(plan.cache.Spec.Snapshots) >= 0 || available == 0 || !ready || !fresh {
+	if source >= 0 {
+		if !eligible(plan.spec.Snapshots[source].ContentUID) {
+			plan.spec.Snapshots[source].Source = nil
+		}
 		return false
 	}
 	for i := range plan.spec.Snapshots {
