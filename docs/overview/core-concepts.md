@@ -26,8 +26,8 @@ loading and warm-up.
 Snapshot does not checkpoint an arbitrary pod. The workload must cooperate: it
 reaches a state that is safe to checkpoint, signals when it does, and resumes
 correctly after a restore. The [Workload Contract](../reference/workload-contract.md)
-defines this. The workload and Snapshot signal each other through files in a
-shared folder, such as `ready-for-snapshot` and `restore-complete`.
+defines this. The workload and Snapshot signal each other through files, such
+as `ready-for-snapshot`, and through lifecycle hooks.
 
 ## Resources
 
@@ -76,12 +76,11 @@ the `nvidia.com/snapshot-multi-gpu: enabled` annotation on the source pod.
 Multi-node workloads are not supported. See
 [Workload Contract](../reference/workload-contract.md#multi-gpu-workloads).
 
-## One Restore per Pod
+## Restoring Again
 
-A pod gets one restore. If the restored process exits, the pod does not restore
-again; create a new pod to restore again. This is why restore pods use
-`restartPolicy: Never`. See
-[Restore Pod Contract](../reference/restore-pod-contract.md).
+A restored container that starts again in the same pod is restored again from
+the same snapshot. To give a pod one restore only, use `restartPolicy: Never`.
+See [Restore Pod Contract](../reference/restore-pod-contract.md#restoring-again).
 
 ## Primitives, Not Orchestration
 
