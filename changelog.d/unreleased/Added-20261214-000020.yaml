@@ -1,5 +1,0 @@
-kind: Added
-body: |-
-  `config.checkpoint.timeoutSeconds` (default `3600`) fails a
-  checkpoint that outruns it.
-time: 2026-12-14T00:00:20Z
