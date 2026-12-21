@@ -1376,7 +1376,7 @@ func TestSkipRequestReopensOnlyAPodThatDidNotColdStart(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h, restoreCalls := skipRequestHarness(t, tc.reason, tc.skip, tc.coldStart)
 			// The proxy has its trigger, so the check after a restart does not end the container.
-			h.controller.controlSentinelExistsFn = func(_ int, name string) (bool, error) {
+			h.controller.restoreSentinelExistsFn = func(_ int, name string) (bool, error) {
 				return name == podcontract.ColdStartFile, nil
 			}
 
