@@ -657,7 +657,9 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- $magnitude := regexReplaceAll "^[+-]?0*" $exponent "" | default "0" -}}
 {{- $bound := toString (add (len $number) 19) -}}
 {{- if or (gt (len $magnitude) (len $bound)) (and (eq (len $magnitude) (len $bound)) (gt $magnitude $bound)) -}}{{- fail $sizeError -}}{{- end -}}
-{{- $_ := set $args "exponent" (int64 $exponent) -}}
+{{- $signed := int64 $magnitude -}}
+{{- if hasPrefix "-" $exponent -}}{{- $signed = mul -1 $signed -}}{{- end -}}
+{{- $_ := set $args "exponent" $signed -}}
 {{- else if has $suffix (list "Ki" "Mi" "Gi" "Ti" "Pi" "Ei") -}}
 {{- $_ := set $args "factor" (include "snapshot.quantityBytes" "1Ki" | int64) -}}
 {{- range $index, $unit := list "Ki" "Mi" "Gi" "Ti" "Pi" "Ei" -}}

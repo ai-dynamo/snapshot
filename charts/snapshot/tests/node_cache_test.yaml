@@ -534,3 +534,12 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "fillTimeout"
+
+  - it: rejects overflow with a zero-padded decimal exponent
+    template: templates/role.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1e019"
+    asserts:
+      - failedTemplate:
+          errorPattern: "maxSize"

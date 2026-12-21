@@ -16,7 +16,7 @@ func TestNodeCacheStartupLimits(t *testing.T) {
 		size  string
 		valid bool
 		bytes uint64
-	}{{"1Gi", true, 1073741824}, {"1.5Ki", true, 1536}, {"1.1Ki", false, 0}, {"1e3", true, 1000}, {"9223372036854775807", true, 9223372036854775807}, {"8Ei", false, 0}, {"100Ei", false, 0}, {"0", false, 0}, {"-1", false, 0}, {"0.1", false, 0}, {"1m", false, 0}, {"9223372036854775808", false, 0}, {"", false, 0}} {
+	}{{"1Gi", true, 1073741824}, {"1.5Ki", true, 1536}, {"1.1Ki", false, 0}, {"1e3", true, 1000}, {"1e019", false, 0}, {"9223372036854775807", true, 9223372036854775807}, {"8Ei", false, 0}, {"100Ei", false, 0}, {"0", false, 0}, {"-1", false, 0}, {"0.1", false, 0}, {"1m", false, 0}, {"9223372036854775808", false, 0}, {"", false, 0}} {
 		t.Run(tc.size, func(t *testing.T) {
 			s := StorageSpec{NodeCacheMaxSize: &tc.size}
 			err := s.validateNodeCache()
