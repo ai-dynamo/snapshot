@@ -1275,6 +1275,9 @@ SendFrame(int socket, uint32_t size, const std::string& body)
 std::optional<Response>
 ReadResponse(int socket)
 {
+  const timeval timeout{.tv_sec = 5, .tv_usec = 0};
+  if (setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0)
+    return std::nullopt;
   uint32_t header = 0;
   if (recv(socket, &header, sizeof(header), MSG_WAITALL) != sizeof(header))
     return std::nullopt;
@@ -1297,8 +1300,11 @@ Connect(const fs::path& path)
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
     std::strcpy(address.sun_path, path.c_str());
-    if (connect(socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0)
+    if (connect(socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0) {
+      const timeval timeout{.tv_sec = 5, .tv_usec = 0};
+      setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
       return socket;
+    }
     close(socket);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
@@ -1560,15 +1566,26 @@ TEST(DaemonNodeCacheTest, ManagedRestartFinishesTheRealDetachedCopy)
   // A published replacement must survive detached-only recovery.
   fs::create_directories(published / "containers/main");
   std::ofstream(published / "containers/main/replacement") << "new copy";
+  int releases[2];
+  ASSERT_EQ(pipe(releases), 0);
+  FileDescriptor release_read(releases[0]), release_write(releases[1]);
   {
     test::ScopedProcessRemoveStagingHook hook([&](const Path& path) {
       if (path == detached) {
         const char event = 'r';
-        if (write(event_write.get(), &event, 1) != 1)
+        close(event_read.get());
+        close(release_write.get());
+        if (write(event_write.get(), &event, 1) != 1 || !ReadCacheCleanupEvent(release_read.get()))
           _exit(100);
       }
+    }, [&](const Path& path) {
+      const char event = 'd';
+      if (path == detached && write(event_write.get(), &event, 1) != 1)
+        _exit(100);
     });
     CacheDaemonProcess restarted(options);
+    release_read = FileDescriptor(-1);
+    event_write = FileDescriptor(-1);
     ASSERT_TRUE(ReadCacheCleanupEvent(event_read.get()));
     // The public socket remains available during managed recovery.
     const int socket = Connect(options.socket_path);
@@ -1582,6 +1599,20 @@ TEST(DaemonNodeCacheTest, ManagedRestartFinishesTheRealDetachedCopy)
     const auto response = ReadResponse(socket);
     ASSERT_TRUE(response.has_value());
     EXPECT_TRUE(response->has_direct_restore_ready()) << response->DebugString();
+    auto commit = requests.RequestFor(request.transaction_id());
+    commit.mutable_commit();
+    const int commit_socket = Connect(options.socket_path);
+    ASSERT_GE(commit_socket, 0);
+    FileDescriptor commit_connection(commit_socket);
+    const auto commit_bytes = commit.SerializeAsString();
+    ASSERT_TRUE(SendFrame(commit_socket, commit_bytes.size(), commit_bytes));
+    const auto committed = ReadResponse(commit_socket);
+    ASSERT_TRUE(committed.has_value());
+    EXPECT_TRUE(committed->has_commit_complete()) << committed->DebugString();
+    EXPECT_TRUE(fs::exists(detached / "containers/main/image"));
+    const char release = 'r';
+    ASSERT_EQ(write(release_write.get(), &release, 1), 1);
+    ASSERT_TRUE(ReadCacheCleanupEvent(event_read.get()));
     connection = FileDescriptor(-1);
     const auto status = restarted.Stop();
     ASSERT_TRUE(WIFEXITED(status));
