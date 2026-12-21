@@ -729,8 +729,11 @@ func TestPassRecordsTheHeldDestinationsBeforeTheConditionAndTheTriggers(t *testi
 
 func TestPassEndsTheHeldDestinationsWhenTheRecordCannotBeWritten(t *testing.T) {
 	h := newHeldColdStartHarness(t)
+	// Only the cold-start record fails. The Pod's restore record and its condition
+	// are written as usual, so the condition tells why the cold start cannot start.
 	h.clientset(t).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
-		if action.GetSubresource() == "status" {
+		patch, ok := action.(clientgotesting.PatchAction)
+		if !ok || patch.GetSubresource() != "" || !strings.Contains(string(patch.GetPatch()), coldstartstatus.Annotation) {
 			return false, nil, nil
 		}
 		return true, nil, errors.New("the API server is down")
