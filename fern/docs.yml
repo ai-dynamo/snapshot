@@ -58,6 +58,9 @@ navigation:
       - page: Quickstart - Checkpoint and Restore One Pod
         path: ../docs/get-started/quickstart.md
         slug: quickstart
+      - page: Try Snapshot in a vCluster
+        path: ../docs/get-started/vcluster.md
+        slug: vcluster
   - section: Using Snapshot
     slug: using-snapshot
     contents:
