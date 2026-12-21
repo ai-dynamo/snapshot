@@ -74,6 +74,11 @@ func TestSharedSnapshotCreateAdmission(t *testing.T) {
 		{"import-without-containers", sharedFromStorage, func(s *snapshotv1.SharedSnapshotSpec) {
 			s.Containers = nil
 		}, ""},
+		{"import-with-post-restore", sharedFromStorage, func(s *snapshotv1.SharedSnapshotSpec) {
+			s.Containers[0].Lifecycle = &snapshotv1.SnapshotLifecycle{PostRestore: &snapshotv1.PostRestoreAction{
+				PostRestoreHandler: snapshotv1.PostRestoreHandler{File: &snapshotv1.ControlFileAction{Path: "/tmp/restored"}},
+			}}
+		}, ""},
 		{"all-namespaces", sharedFromPodSnapshot, func(s *snapshotv1.SharedSnapshotSpec) {
 			s.AllowedNamespaces = snapshotv1.AllowedNamespaces{From: snapshotv1.NamespacesFromAll}
 		}, ""},
@@ -104,6 +109,14 @@ func TestSharedSnapshotCreateAdmission(t *testing.T) {
 		{"containers-name-another-container", sharedFromStorage, func(s *snapshotv1.SharedSnapshotSpec) {
 			s.Containers[0].Name = "sidecar"
 		}, "containers must name containers in source.storage.artifacts"},
+		// A SharedSnapshot does not checkpoint a pod, so the probe has no use.
+		{"containers-with-checkpoint-readiness-probe", sharedFromStorage, func(s *snapshotv1.SharedSnapshotSpec) {
+			s.Containers[0].CheckpointReadinessProbe = &snapshotv1.CheckpointReadinessProbe{
+				CheckpointReadinessProbeHandler: snapshotv1.CheckpointReadinessProbeHandler{
+					File: &snapshotv1.ControlFileAction{Path: "/tmp/ready"},
+				},
+			}
+		}, "checkpointReadinessProbe is not allowed in containers"},
 		{"two-artifacts", sharedFromStorage, func(s *snapshotv1.SharedSnapshotSpec) {
 			s.Source.Storage.Artifacts = append(s.Source.Storage.Artifacts, snapshotv1.PublishedContainerArtifact{
 				ContainerName: "sidecar", ArtifactHandle: "artifacts/uid/containers/sidecar",

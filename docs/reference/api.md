@@ -165,7 +165,7 @@ restores from that `PodSnapshot` as from any other.
 | `source.podSnapshotRef.name` | string | with `podSnapshotRef` | Name of that `PodSnapshot`. |
 | `source.storage.snapshotStoreName` | string | no | The `SnapshotStore` of this cluster that points at the location of the snapshot. Empty means the default store. |
 | `source.storage.artifacts` | []PublishedContainerArtifact | with `storage` | The artifact handles of the snapshot, copied from `status.storage.artifacts` of the `PodSnapshotContent` in the cluster that took it. Exactly one entry in `v1alpha1`. |
-| `containers` | []ContainerSnapshotConfig | no | [Container settings](#container-settings) that a restore applies. Allowed only with `source.storage`. At most one entry, whose `name` appears in `source.storage.artifacts`. |
+| `containers` | []ContainerSnapshotConfig | no | [Container settings](#container-settings) that a restore applies. Allowed only with `source.storage`. At most one entry, whose `name` appears in `source.storage.artifacts`. `checkpointReadinessProbe` is not allowed. |
 
 `status`:
 

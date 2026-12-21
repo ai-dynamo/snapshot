@@ -11,6 +11,7 @@ import (
 // +kubebuilder:validation:XValidation:rule="has(self.containers) == has(oldSelf.containers) && (!has(self.containers) || self.containers == oldSelf.containers)",message="containers is immutable"
 // +kubebuilder:validation:XValidation:rule="!has(self.containers) || has(self.source.storage)",message="containers is allowed only with source.storage"
 // +kubebuilder:validation:XValidation:rule="!has(self.containers) || !has(self.source.storage) || self.containers.all(c, self.source.storage.artifacts.exists(a, a.containerName == c.name))",message="containers must name containers in source.storage.artifacts"
+// +kubebuilder:validation:XValidation:rule="!has(self.containers) || self.containers.all(c, !has(c.checkpointReadinessProbe))",message="checkpointReadinessProbe is not allowed in containers: a SharedSnapshot does not checkpoint a pod"
 type SharedSnapshotSpec struct {
 	// AllowedNamespaces says which namespaces can bind a PodSnapshot to this
 	// snapshot. A change applies to later bindings. A PodSnapshot that is
@@ -24,8 +25,9 @@ type SharedSnapshotSpec struct {
 	Source SharedSnapshotSource `json:"source"`
 
 	// Containers holds the settings that a restore applies, matched by name to
-	// source.storage.artifacts. A snapshot that is shared from a PodSnapshot
-	// keeps the settings saved with it.
+	// source.storage.artifacts. checkpointReadinessProbe is not allowed: a
+	// SharedSnapshot does not checkpoint a pod. A snapshot that is shared from
+	// a PodSnapshot keeps the settings saved with it.
 	// +optional
 	// +listType=map
 	// +listMapKey=name

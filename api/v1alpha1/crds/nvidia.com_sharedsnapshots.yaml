@@ -89,8 +89,9 @@ spec:
               containers:
                 description: |-
                   Containers holds the settings that a restore applies, matched by name to
-                  source.storage.artifacts. A snapshot that is shared from a PodSnapshot
-                  keeps the settings saved with it.
+                  source.storage.artifacts. checkpointReadinessProbe is not allowed: a
+                  SharedSnapshot does not checkpoint a pod. A snapshot that is shared from
+                  a PodSnapshot keeps the settings saved with it.
                 items:
                   description: |-
                     ContainerSnapshotConfig holds the settings for one checkpointed container,
@@ -387,6 +388,9 @@ spec:
             - message: containers must name containers in source.storage.artifacts
               rule: '!has(self.containers) || !has(self.source.storage) || self.containers.all(c,
                 self.source.storage.artifacts.exists(a, a.containerName == c.name))'
+            - message: 'checkpointReadinessProbe is not allowed in containers: a SharedSnapshot
+                does not checkpoint a pod'
+              rule: '!has(self.containers) || self.containers.all(c, !has(c.checkpointReadinessProbe))'
           status:
             description: SharedSnapshotStatus is the observed state of a SharedSnapshot.
             properties:

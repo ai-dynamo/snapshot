@@ -529,7 +529,7 @@ The following table lists the fields of `SharedSnapshot`.
 | `spec.source` | Required, immutable. Exactly one of `podSnapshotRef` and `storage`. |
 | `spec.source.podSnapshotRef` | The namespace and name of a `PodSnapshot` in this cluster. |
 | `spec.source.storage` | `snapshotStoreName` and `artifacts`. `snapshotStoreName` names a `SnapshotStore` of this cluster, and an empty value selects the default store, as in SNEP-248. `artifacts` has the same shape as `status.storage.artifacts` of a content. |
-| `spec.containers` | Optional, immutable, only with `source.storage`. The container settings a restore applies, with the same shape as `PodSnapshot.spec.containers`. |
+| `spec.containers` | Optional, immutable, only with `source.storage`. The container settings a restore applies, with the same shape as `PodSnapshot.spec.containers`. `checkpointReadinessProbe` is not allowed, because a `SharedSnapshot` does not checkpoint a pod. |
 | `status.contentName` | The content this object resolves to. Written by the operator. |
 | `status.conditions` | `Ready`. |
 
