@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/containerd/nri/pkg/api"
+	"github.com/go-logr/logr/funcr"
 	"github.com/go-logr/logr/testr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -380,15 +381,38 @@ func TestWithin(t *testing.T) {
 }
 
 func TestDropsArgs(t *testing.T) {
-	for version, want := range map[string]bool{
-		"v0.8.0":  true, // containerd 2.0 and 2.1
-		"v0.9.1":  true,
-		"v0.10.0": false, // containerd 2.2
-		"v0.11.0": false,
-		"":        false, // unknown: not reported
-		"unknown": false,
+	for name, tc := range map[string]struct {
+		nriVersion  string
+		runtime     string
+		version     string
+		wantDrops   bool
+		wantUnknown bool
+	}{
+		"nri v0.8.0 drops args":                {nriVersion: "v0.8.0", runtime: "containerd", version: "v2.1.5", wantDrops: true},
+		"nri v0.9.1 drops args":                {nriVersion: "v0.9.1", runtime: "containerd", version: "v2.1.8", wantDrops: true},
+		"nri v0.10.0 applies args":             {nriVersion: "v0.10.0", runtime: "containerd", version: "v2.2.0", wantDrops: false},
+		"nri v0.11.0 applies args":             {nriVersion: "v0.11.0", runtime: "containerd", version: "v2.2.1", wantDrops: false},
+		"bottlerocket containerd 2.1.8 drops":  {runtime: "containerd", version: "2.1.8+bottlerocket", wantDrops: true},
+		"containerd v2.2.1 applies":            {runtime: "containerd", version: "v2.2.1", wantDrops: false},
+		"containerd 2.2.0 without v applies":   {runtime: "containerd", version: "2.2.0", wantDrops: false},
+		"containerd 2.1.5-k3s1 drops":          {runtime: "containerd", version: "v2.1.5-k3s1", wantDrops: true},
+		"containerd 2.2.0-k3s1 applies":        {runtime: "containerd", version: "2.2.0-k3s1", wantDrops: false},
+		"containerd ubuntu tilde 2.1 drops":    {runtime: "containerd", version: "2.1.4-0ubuntu1~24.04.1", wantDrops: true},
+		"containerd ubuntu tilde 2.2 applies":  {runtime: "containerd", version: "2.2.0~ubuntu1", wantDrops: false},
+		"cri-o 1.33 without v drops":           {runtime: "cri-o", version: "1.33.5", wantDrops: true},
+		"cri-o 1.34.0 without v applies":       {runtime: "cri-o", version: "1.34.0", wantDrops: false},
+		"cri-o v1.34.1 applies":                {runtime: "cri-o", version: "v1.34.1", wantDrops: false},
+		"cri-o 1.34.0~1 applies":               {runtime: "cri-o", version: "1.34.0~1", wantDrops: false},
+		"unknown runtime falls back":           {runtime: "other-runtime", version: "2.2.0", wantDrops: true, wantUnknown: true},
+		"unparseable version falls back":       {runtime: "containerd", version: "unknown", wantDrops: true, wantUnknown: true},
+		"empty runtime and version falls back": {wantDrops: true, wantUnknown: true},
+		"invalid nri and version falls back":   {nriVersion: "unknown", runtime: "containerd", version: "not-a-version", wantDrops: true, wantUnknown: true},
 	} {
-		assert.Equal(t, want, dropsArgs(version), version)
+		t.Run(name, func(t *testing.T) {
+			drops, unknown := dropsArgs(tc.nriVersion, tc.runtime, tc.version)
+			assert.Equal(t, tc.wantDrops, drops)
+			assert.Equal(t, tc.wantUnknown, unknown)
+		})
 	}
 }
 
@@ -411,6 +435,43 @@ func TestConfigure(t *testing.T) {
 		_, err := p.Configure(context.Background(), "", "containerd", "v2.1.5")
 
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "containerd 2.2 or newer")
+		assert.Contains(t, err.Error(), "containerd 2.2 or CRI-O 1.34 or newer")
+	})
+
+	t.Run("bottlerocket containerd 2.1.8 without NRI version is refused", func(t *testing.T) {
+		p, _ := testPlugin(t, &fakeRestorer{})
+		p.runtimeNRIVersion = func() string { return "" }
+
+		_, err := p.Configure(context.Background(), "", "containerd", "2.1.8+bottlerocket")
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "containerd/2.1.8+bottlerocket")
+	})
+
+	t.Run("cri-o 1.34.0 without NRI version is accepted", func(t *testing.T) {
+		p, _ := testPlugin(t, &fakeRestorer{})
+		p.runtimeNRIVersion = func() string { return "" }
+
+		events, err := p.Configure(context.Background(), "", "cri-o", "1.34.0")
+
+		require.NoError(t, err)
+		assert.Zero(t, events)
+	})
+
+	t.Run("unknown runtime logs a warning and falls back without the proxy", func(t *testing.T) {
+		p, _ := testPlugin(t, &fakeRestorer{})
+		var logs []string
+		p.log = funcr.New(func(prefix, args string) {
+			logs = append(logs, prefix+" "+args)
+		}, funcr.Options{})
+		p.runtimeNRIVersion = func() string { return "" }
+
+		_, err := p.Configure(context.Background(), "", "custom-runtime", "1.0.0-custom")
+
+		require.Error(t, err)
+		require.Len(t, logs, 1)
+		assert.Contains(t, logs[0], "Warning")
+		assert.Contains(t, logs[0], "custom-runtime")
+		assert.Contains(t, logs[0], "1.0.0-custom")
 	})
 }
