@@ -152,6 +152,13 @@ func (r *SharedSnapshotReconciler) resolvePodSnapshot(
 	if !content.AdmitsPodSnapshot(snap) {
 		return wait(ReasonContentNotUsable, "PodSnapshotContent %q does not list PodSnapshot %q", contentName, key)
 	}
+	// The name is write-once, so content that is being deleted is not
+	// recorded. No event of that content reaches a SharedSnapshot that
+	// recorded no name, so the SharedSnapshot tries again after a delay.
+	if pending := contentCannotBeShared(content); pending != nil {
+		pending.retry = true
+		return "", pending, nil
+	}
 
 	if err := r.recordContentName(ctx, shared, contentName); err != nil {
 		return "", nil, err

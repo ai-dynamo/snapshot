@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -74,6 +75,9 @@ func TestSharedSnapshotOfAPodSnapshotWaitsUntilItCanUseTheContent(t *testing.T) 
 		objects []client.Object
 		reason  string
 		message string
+		// retry is the delay of the next attempt. Without it, a change of the
+		// PodSnapshot starts the next attempt.
+		retry time.Duration
 	}{
 		{
 			name:    "the PodSnapshot does not exist",
@@ -147,6 +151,7 @@ func TestSharedSnapshotOfAPodSnapshotWaitsUntilItCanUseTheContent(t *testing.T) 
 			}()},
 			reason:  ReasonContentNotReady,
 			message: `PodSnapshotContent "podsnapshotcontent-owner-uid" is being deleted`,
+			retry:   storeRetryBase,
 		},
 	}
 	for _, tc := range cases {
@@ -155,9 +160,11 @@ func TestSharedSnapshotOfAPodSnapshotWaitsUntilItCanUseTheContent(t *testing.T) 
 
 			result := f.reconcile(t, "llama")
 
-			assert.Zero(t, result, "a change of the PodSnapshot or the content starts the next attempt")
+			assert.Equal(t, tc.retry, result.RequeueAfter)
 			cond := assertSharedNotReady(t, f, "llama", tc.reason)
 			assert.Equal(t, tc.message, cond.Message)
+			assert.Empty(t, f.shared(t, "llama").Status.ContentName,
+				"the name is write-once, so content that cannot be used is not recorded")
 			for _, content := range f.contents(t) {
 				assert.Empty(t, content.Status.SharedSnapshots)
 			}
