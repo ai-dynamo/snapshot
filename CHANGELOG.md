@@ -296,8 +296,8 @@ adds them here.
 
 ### Fixed
 
-- A checkpoint whose rootfs diff cannot be written now fails instead of
-  publishing a snapshot without the container's file changes. The agent also
+- A checkpoint whose rootfs diff or deleted-files list cannot be written now
+  fails instead of publishing a snapshot without the container's file changes. The agent also
   checks that it can read the container's overlay upper directory before the
   dump, so a wrong `runtime.storageDir` fails while the source is still
   running. See

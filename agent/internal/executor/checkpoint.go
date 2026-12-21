@@ -987,8 +987,9 @@ func dumpCheckpoint(
 // when the dump references one of them, and nothing distinguishes it from a
 // complete checkpoint. A dump whose referenced files cannot be read is fatal
 // too, since restore decodes the same images, and a full volume is reported
-// as a DumpSpaceError naming the volume. A deleted-files failure other than a
-// full volume is still only logged.
+// as a DumpSpaceError naming the volume. A deleted-files failure fails the
+// capture as well, since restore would bring back the files the container
+// deleted.
 func captureOverlay(upperDir string, overlay types.OverlayManifest, checkpointDir string, log logr.Logger) error {
 	referenced, err := criu.ReadReferencedPaths(checkpointDir)
 	if err != nil {
@@ -1009,14 +1010,19 @@ func captureOverlay(upperDir string, overlay types.OverlayManifest, checkpointDi
 		log.Info("Kept referenced files matched by rootfs exclusions",
 			"count", len(diff.Kept), "bytes", diff.KeptBytes, "paths", diff.Kept[:min(len(diff.Kept), 20)])
 	}
-	if _, err := snapshotruntime.CaptureDeletedFiles(upperDir, checkpointDir); err != nil {
+	if _, err := captureDeletedFilesFunc(upperDir, checkpointDir); err != nil {
 		if IsOutOfSpace(err) {
 			return &DumpSpaceError{Dir: checkpointDir, Err: fmt.Errorf("capture deleted files: %w", err)}
 		}
-		log.Error(err, "Failed to capture deleted files")
+		return fmt.Errorf("capture deleted files: %w", err)
 	}
 	return nil
 }
+
+// captureDeletedFilesFunc is overridden in tests: CaptureDeletedFiles reports
+// no deletions until whiteout detection lands (#676), so a unit test cannot
+// make it fail.
+var captureDeletedFilesFunc = snapshotruntime.CaptureDeletedFiles
 
 // prepareCuInterposeFunc and checkpointProcessTreeFunc are overridden in tests:
 // cuda.PrepareCuInterpose runs the cuInterpose coordinator in the source's

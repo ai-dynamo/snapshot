@@ -113,6 +113,25 @@ func TestCaptureOverlayFailsWhenTheRootfsDiffFails(t *testing.T) {
 	}
 }
 
+// A deleted-files failure fails the capture after a good rootfs diff: restore
+// would otherwise bring back the files the container deleted.
+func TestCaptureOverlayFailsWhenTheDeletedFilesFail(t *testing.T) {
+	upperDir := t.TempDir()
+	checkpointDir := t.TempDir()
+	writeOverlayTestFile(t, upperDir, "root/other.txt", "not referenced")
+	writeOverlayTestDump(t, checkpointDir,
+		newOverlayTestRegFile(1, "/usr/lib/x86_64-linux-gnu/libc.so.6", overlayTestRootMount))
+	broken := errors.New("write deleted-files.json: permission denied")
+	original := captureDeletedFilesFunc
+	captureDeletedFilesFunc = func(string, string) (bool, error) { return false, broken }
+	t.Cleanup(func() { captureDeletedFilesFunc = original })
+
+	err := captureOverlay(upperDir, types.OverlayManifest{}, checkpointDir, logr.Discard())
+	require.ErrorIs(t, err, broken)
+	require.ErrorContains(t, err, "capture deleted files")
+	assert.FileExists(t, filepath.Join(checkpointDir, "rootfs-diff.tar"))
+}
+
 // A full volume during the rootfs diff write fails the capture and names the
 // volume, with or without a referenced upperdir file, so the checkpoint is not
 // published without its file changes.
