@@ -216,7 +216,9 @@ a status write from the agent's service account that changes
 `status.boundPodSnapshots` or `status.sharedSnapshots`. These two lists decide
 who can restore from the content, and only the operator writes them. With
 `rbac.create: false`, create an equal policy yourself, or the agent's service
-account can change the lists.
+account can change the lists. The agent and the operator must then have
+different service accounts. With one shared account, the policy also refuses
+the list writes of the operator.
 
 With pod groups enabled and no external TLS settings, the operator issues the
 coordinator's certificate under a private CA. It writes three resources in

@@ -54,9 +54,9 @@ commit-level history for each release is on its
   The policy refuses a status write from the agent's service account that
   changes this list or `status.sharedSnapshots`. With `rbac.create: false`,
   create an equal policy yourself. See
-  [Helm Values](docs/reference/helm-values.md). The chart does not render
-  when the agent and the operator have the same service account name, because
-  the policy would then refuse writes from the operator.
+  [Helm Values](docs/reference/helm-values.md). With `rbac.create`, the chart
+  does not render when the agent and the operator have the same service
+  account name, because the policy would then refuse writes from the operator.
 
 - The node agent emits a `LivenessProbeDuringCheckpoint` Warning event when
   the checkpointed container has a liveness probe. A probe that fails during
