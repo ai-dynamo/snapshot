@@ -699,7 +699,7 @@ Broker::FillNodeCache(const Request& request)
 
     auto response = Reply(request);
     response.mutable_fill_node_cache_complete()->set_size_bytes(size_bytes);
-    transaction->set_descriptor(NodeCacheFillDescriptor(fill_directory, final_directory));
+    transaction->set_descriptor(NodeCacheFillDescriptor{fill_directory, final_directory});
     transaction->set_state(Transaction::State::STAGED);
     return response;
   }
