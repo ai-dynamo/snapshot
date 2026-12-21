@@ -612,24 +612,31 @@ TEST(TransactionTest, SlotOnlyAdmissionIgnoresBytesAndReleasesExactlyOnce)
   auto resources = std::make_shared<TransactionResources>(4, 2);
   Transaction restore;
   restore.PrepareTransfer(resources, 4);
-  Transaction fill;
-  ASSERT_NO_THROW(fill.PrepareTransfer(resources, 0, nullptr, kDefaultTransactionLifetime, {}, Transaction::Admission::SlotOnly));
-  EXPECT_EQ(resources->active, 2u);
-  EXPECT_EQ(resources->reserved, 4u);
-  Transaction blocked;
-  try {
-    blocked.PrepareTransfer(resources, 0, nullptr, kDefaultTransactionLifetime, {}, Transaction::Admission::SlotOnly);
-    FAIL() << "fill bypassed shared slot limit";
+  auto expect_full = [&] {
+    Transaction blocked;
+    try {
+      blocked.PrepareTransfer(resources, 0, nullptr, kDefaultTransactionLifetime, {}, Transaction::Admission::SlotOnly);
+      ADD_FAILURE() << "fill bypassed shared slot limit";
+    } catch (const TransferError& error) {
+      EXPECT_EQ(error.code, Failure::UNAVAILABLE);
+    }
+  };
+  {
+    Transaction fill;
+    ASSERT_NO_THROW(fill.PrepareTransfer(resources, 0, nullptr, kDefaultTransactionLifetime, {}, Transaction::Admission::SlotOnly));
+    EXPECT_EQ(resources->active, 2u);
+    EXPECT_EQ(resources->reserved, 4u);
+    expect_full();
+    ExpectCleanup(fill);
+    ExpectCleanup(fill);
+    EXPECT_EQ(resources->active, 1u);
+    EXPECT_EQ(resources->reserved, 4u);
   }
-  catch (const TransferError& error) {
-    EXPECT_EQ(error.code, Failure::UNAVAILABLE);
-  }
-  ExpectCleanup(fill);
-  ExpectCleanup(fill);
   EXPECT_EQ(resources->active, 1u);
   EXPECT_EQ(resources->reserved, 4u);
   Transaction replacement;
   ASSERT_NO_THROW(replacement.PrepareTransfer(resources, 0, nullptr, kDefaultTransactionLifetime, {}, Transaction::Admission::SlotOnly));
+  expect_full();
 }
 
 
