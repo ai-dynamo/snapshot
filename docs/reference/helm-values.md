@@ -343,7 +343,7 @@ restarts the agent pod on each node.
 | `manageCgroupsMode` | `soft`                                 | CRIU cgroup mode: `ignore` / `soft` / `full` / `strict`.                                 |
 | `imageIoMode`       | `direct`                               | CRIU image I/O: `writeback` or `direct`.                                                 |
 | `rstSibling`        | `true`                                 | Restore as a sibling process (required for go-criu swrk mode).                           |
-| `mntnsCompatMode`   | `false`                                | Mount-namespace compatibility mode, applied during restore.                              |
+| `mntnsCompatMode`   | `false`                                | Mount-namespace compatibility mode for restore. A snapshot keeps the value set when it was checkpointed, so a change applies only to new snapshots. See [Troubleshoot Restores](../troubleshooting/restores.md#a-restore-fails-with-mnt-v2-failed-to-copy-sharing). |
 | `evasiveDevices`    | `true`                                 | Use any device path when the original is inaccessible.                                   |
 | `forceIrmap`        | `true`                                 | Force resolving inotify/fsnotify watch names.                                            |
 | `autoDedup`         | `false`                                | Auto-deduplicate memory pages.                                                           |
