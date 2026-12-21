@@ -385,23 +385,25 @@ func TestSharedSnapshotImportDoesNotWaitForAStoreThatDoesNotAnswer(t *testing.T)
 	result := f.reconcile(t, "llama")
 
 	assert.Equal(t, storeRetryBase, result.RequeueAfter)
-	cond := assertSharedNotReady(t, f, "llama", ReasonStoreUnreachable)
-	assert.Contains(t, cond.Message, context.DeadlineExceeded.Error())
+	assertSharedNotReady(t, f, "llama", ReasonStoreUnreachable)
 	assert.Len(t, f.inStore.calls, 1)
 }
 
 func TestSharedSnapshotImportReportsAStoreThatCannotBeChecked(t *testing.T) {
 	cases := map[string]struct {
-		err    error
-		reason string
-		retry  time.Duration
+		err     error
+		reason  string
+		message string
+		retry   time.Duration
 	}{
 		"the handle does not name an artifact": {
-			err:    fmt.Errorf("%w: want artifacts/<uid>/containers/<container>", maintenance.ErrInvalidHandle),
-			reason: ReasonArtifactHandleInvalid,
+			err:     fmt.Errorf("%w: want artifacts/<uid>/containers/<container>", maintenance.ErrInvalidHandle),
+			reason:  ReasonArtifactHandleInvalid,
+			message: "want artifacts/<uid>/containers/<container>",
 		},
 		"the store cannot be reached": {
-			err: errors.New("connection refused"), reason: ReasonStoreUnreachable, retry: storeRetryBase,
+			err: errors.New("connection refused"), reason: ReasonStoreUnreachable, message: "the operator log has the error",
+			retry: storeRetryBase,
 		},
 	}
 	for name, tc := range cases {
@@ -413,12 +415,27 @@ func TestSharedSnapshotImportReportsAStoreThatCannotBeChecked(t *testing.T) {
 
 			assert.Equal(t, tc.retry, result.RequeueAfter)
 			cond := assertSharedNotReady(t, f, "llama", tc.reason)
-			assert.Contains(t, cond.Message, tc.err.Error())
+			assert.Contains(t, cond.Message, tc.message)
 			contentReady := readyCondition(f.content(t, importedName()).Status.Conditions)
 			assert.Equal(t, metav1.ConditionFalse, contentReady.Status)
 			assert.Equal(t, tc.reason, contentReady.Reason)
 		})
 	}
+}
+
+// A store error can have other text with each attempt. A write of that text to
+// the content would start the next attempt at once, ahead of the retry delay.
+func TestSharedSnapshotImportDoesNotWriteTheContentAgainForANewStoreError(t *testing.T) {
+	f := newSharedFixture(t, importStore(importStoreName, importStoreID), importOf("llama"))
+	f.inStore.err = errors.New("service unavailable, request ID 1")
+	f.reconcile(t, "llama")
+	written := f.content(t, importedName()).ResourceVersion
+
+	f.inStore.err = errors.New("service unavailable, request ID 2")
+	f.reconcile(t, "llama")
+
+	assertSharedNotReady(t, f, "llama", ReasonStoreUnreachable)
+	assert.Equal(t, written, f.content(t, importedName()).ResourceVersion)
 }
 
 func TestSharedSnapshotImportsOfOneArtifactShareOneContent(t *testing.T) {

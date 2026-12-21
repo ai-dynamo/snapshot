@@ -490,12 +490,16 @@ func (r *SharedSnapshotReconciler) artifactsPending(
 				message: fmt.Sprintf("the artifact handle of container %q is not valid: %v", artifact.ContainerName, err),
 			}
 		case err != nil:
+			// The message does not have the error. The text of a store error
+			// can change with each attempt, for example with a request ID. A
+			// new message changes the content, and that change starts the
+			// next attempt at once, ahead of the retry delay.
 			log.FromContext(ctx).Error(err, "Unable to check an artifact handle in the store",
 				"store", store.Name, "content", content.Name, "container", artifact.ContainerName)
 			return &sharedSnapshotPending{
 				reason: ReasonStoreUnreachable,
-				message: fmt.Sprintf("the artifact handle of container %q could not be checked in store %q: %v",
-					artifact.ContainerName, store.Name, err),
+				message: fmt.Sprintf("the artifact handle of container %q could not be checked in store %q; "+
+					"the operator log has the error", artifact.ContainerName, store.Name),
 				retry: true,
 			}
 		case !found:
