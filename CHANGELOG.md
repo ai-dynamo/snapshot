@@ -321,9 +321,12 @@ commit-level history for each release is on its
   restored one. See
   [Restore troubleshooting](docs/troubleshooting/restores.md#restoring-with-criu).
 - Files that the workload deleted from the container image stay deleted after
-  restore. If an existing snapshot lacks the deletion list, take a new
-  checkpoint to preserve those deletions. See
-  [Restore a Pod](docs/using-snapshot/restore.md#how-the-restore-works).
+  restore. To preserve deletions missing from an older snapshot, take a new
+  checkpoint. If the agent cannot record deletions, the checkpoint now fails
+  after the dump stops the source. Correct the error and retry with a fresh
+  replica. See
+  [Restore a Pod](docs/using-snapshot/restore.md#how-the-restore-works) and
+  [Troubleshoot Checkpoints](docs/troubleshooting/checkpoints.md#capturing-rootfs-diff).
 - A node agent that restarts during a checkpoint no longer takes it again,
   which could publish a damaged snapshot. It fails the checkpoint with
   `CheckpointInterrupted` and stops only the source container, which the new
