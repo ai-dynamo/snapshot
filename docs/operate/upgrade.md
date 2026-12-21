@@ -108,6 +108,21 @@ Review: Oz and Dan to confirm. These points come from the upgrade e2e tests
   when the restored process stops. A liveness probe or a failed restore stops
   it, and its next container is restored.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:3cd0964083c86d1853ce2c165bd9ebd685cbcac1fe5adc0d8833b075d36368cd -->
+
+### Workloads That Wait on the Old Restore File
+
+The upgraded node agent writes `restore-complete` to
+`/tmp/snapshot-status`. A restored workload still waiting for
+`$SNAPSHOT_CONTROL_DIR/restore-complete` does not resume. Update the workload to
+use a `lifecycle.postRestore` action, then take a new snapshot. If the workload
+still needs to wait for a file, it can use the new path for the deprecated
+signal. See [Workload Contract](../reference/workload-contract.md#the-checkpoint-and-restore-steps).
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ## How the CRDs Are Updated
 
 Helm creates the CRDs on a fresh install, then never updates them. To close that

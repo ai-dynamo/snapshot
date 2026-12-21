@@ -136,6 +136,10 @@ support it, as described in
 The restore proxy binary in the volume, about 10 MB per destination container,
 counts against the agent's memory limit.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8a90ceeabb021f1ac97eb9a202d4bcb95665db8cd4b5f2f95b48cd46eba01263 -->
+
 The `restore-complete` startup probe shown above is optional workload lifecycle
 policy, except on a group target (see
 [Group Restore Targets](#group-restore-targets)), which always carries it. Set
@@ -146,9 +150,20 @@ canonical restore-completion gate while preserving workload liveness and
 readiness probes. Its failure threshold allows 1,800 consecutive one-second
 failures; if restoration exceeds that budget, kubelet kills the container, and
 the restore fails (see [Restoring Again](#restoring-again)). A group target's
-budget is longer: see [Group Restore Targets](#group-restore-targets). The node
-agent always writes the sentinel but does not require or inspect the optional
-probe.
+budget is longer: see [Group Restore Targets](#group-restore-targets).
+
+The node agent writes the sentinel whether or not the restore Pod uses the
+startup gate. The agent must be able to write to `/tmp/snapshot-status` in
+each destination container. If it cannot write `restore-complete`, the restore
+fails.
+
+During preflight, the agent rejects destination startup, readiness, and
+liveness exec probes that reference `/snapshot-control/restore-complete`.
+Update those probes to use `/tmp/snapshot-status/restore-complete`. To replace
+an old startup probe with the standard gate, build the Pod with
+`Options.EnableStartupGate`.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 `Options.SeccompProfile` controls the localhost profile on restore destination
 containers only. The standard Snapshot Helm installation deploys
