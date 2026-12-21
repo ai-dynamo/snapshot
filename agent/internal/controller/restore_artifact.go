@@ -19,10 +19,6 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// handleContainersDirectory is the third segment of an artifact handle, which
-// has the form artifacts/<uid>/containers/<container>.
-const handleContainersDirectory = "containers"
-
 // capturedContainer returns the name of the container that the checkpoint of
 // the content holds. Content that took the checkpoint names it in
 // spec.source. Imported content has no source: the container is the one that
@@ -73,9 +69,9 @@ func restoreArtifactUID(content *snapshotv1alpha1.PodSnapshotContent) (string, e
 	// The handle can be long, so the error does not repeat it.
 	segments := strings.Split(published.ArtifactHandle, "/")
 	if len(segments) != 4 || segments[0] != artifact.DirectoryName ||
-		segments[2] != handleContainersDirectory || segments[3] != published.ContainerName {
+		segments[2] != artifact.ContainersDirectoryName || segments[3] != published.ContainerName {
 		return "", fmt.Errorf("the artifact handle of imported PodSnapshotContent %s does not have the form %s/<uid>/%s/%s",
-			content.Name, artifact.DirectoryName, handleContainersDirectory, published.ContainerName)
+			content.Name, artifact.DirectoryName, artifact.ContainersDirectoryName, published.ContainerName)
 	}
 	if err := artifact.ValidatePathElement("artifact owner UID", segments[1]); err != nil {
 		return "", fmt.Errorf("the artifact handle of imported PodSnapshotContent %s: %w", content.Name, err)
