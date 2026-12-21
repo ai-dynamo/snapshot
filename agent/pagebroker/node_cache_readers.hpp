@@ -20,7 +20,7 @@ class NodeCacheReaders {
   {
     std::lock_guard lock(mutex_);
     auto& entry = entries_[uid];
-    if (entry.removal != Removal::None)
+    if (entry.operation != Operation::Idle)
       throw TransferError(Failure::UNAVAILABLE, "node cache copy removal has not finished");
     ++entry.readers;
   }
@@ -29,42 +29,56 @@ class NodeCacheReaders {
   {
     std::lock_guard lock(mutex_);
     const auto entry = entries_.find(uid);
-    if (--entry->second.readers == 0 && entry->second.removal == Removal::None)
+    if (--entry->second.readers == 0 && entry->second.operation == Operation::Idle)
       entries_.erase(entry);
   }
 
-  void BeginRemoval(const std::string& uid)
+  enum class Operation { Idle, Publishing, Removing };
+
+  // Owns one UID claim. The UID is copied before the registry is changed.
+  class Claim {
+   public:
+    Claim(NodeCacheReaders& owner, std::string uid, Operation operation)
+        : owner_(owner), uid_(std::move(uid))
+    {
+      std::lock_guard lock(owner_.mutex_);
+      const auto found = owner_.entries_.find(uid_);
+      if (found != owner_.entries_.end()) {
+        if (found->second.operation != Operation::Idle)
+          throw TransferError(Failure::UNAVAILABLE, "node cache copy change is in progress");
+        if (operation == Operation::Removing && found->second.readers > 0)
+          throw TransferError(Failure::NODE_CACHE_COPY_IN_USE, "a restore is using the node cache copy");
+      }
+      owner_.entries_[uid_].operation = operation;
+    }
+    ~Claim()
+    {
+      std::lock_guard lock(owner_.mutex_);
+      const auto entry = owner_.entries_.find(uid_);
+      entry->second.operation = Operation::Idle;
+      if (entry->second.readers == 0)
+        owner_.entries_.erase(entry);
+    }
+    Claim(const Claim&) = delete;
+    Claim& operator=(const Claim&) = delete;
+
+   private:
+    NodeCacheReaders& owner_;
+    const std::string uid_;
+  };
+
+  void CheckAvailable(const std::string& uid)
   {
     std::lock_guard lock(mutex_);
-    auto& entry = entries_[uid];
-    if (entry.readers > 0)
-      throw TransferError(Failure::NODE_CACHE_COPY_IN_USE, "a restore is using the node cache copy");
-    if (entry.removal == Removal::Active)
-      throw TransferError(Failure::UNAVAILABLE, "node cache copy removal is in progress");
-    entry.removal = Removal::Active;
-  }
-
-  // The caller owns the active removal claim. Neither transition allocates.
-  void RemovalComplete(const std::string& uid) noexcept
-  {
-    std::lock_guard lock(mutex_);
-    entries_.erase(uid);
-  }
-
-  [[nodiscard]] std::unique_lock<std::mutex> LockForPublication(const std::string& uid)
-  {
-    std::unique_lock lock(mutex_);
     const auto entry = entries_.find(uid);
-    if (entry != entries_.end() && entry->second.removal != Removal::None)
-      throw TransferError(Failure::UNAVAILABLE, "node cache copy removal has not finished");
-    return lock;
+    if (entry != entries_.end() && entry->second.operation != Operation::Idle)
+      throw TransferError(Failure::UNAVAILABLE, "node cache copy change is in progress");
   }
 
  private:
-  enum class Removal { None, Active };
   struct Entry {
     unsigned readers = 0;
-    Removal removal = Removal::None;
+    Operation operation = Operation::Idle;
   };
   std::mutex mutex_;
   std::unordered_map<std::string, Entry> entries_;

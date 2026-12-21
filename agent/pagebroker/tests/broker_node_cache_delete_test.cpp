@@ -541,3 +541,134 @@ TEST_F(BrokerNodeCacheDeleteTest, RenameFailurePreservesBothOriginalAndConflicti
 }
 
 }
+
+namespace snapshot::pagebroker {
+TEST_F(BrokerNodeCacheDeleteTest, UnrelatedCopiesRemainUsableDuringFillFilesystemWork)
+{
+  using namespace std::chrono_literals;
+  for (int boundary = 0; boundary < 4; ++boundary) {
+    SCOPED_TRACE(boundary);
+    CreateCopy();
+    fs::create_directories(cache_ / ".delete");
+    fs::create_directories(cache_ / "artifacts/other/containers/main");
+    std::ofstream(cache_ / "artifacts/other/containers/main/image") << "other";
+    auto fill = Fill("held-fill-" + std::to_string(boundary));
+    if (boundary == 1 || boundary == 2) {
+      ASSERT_TRUE(broker_.HandleRequest(fill).has_fill_node_cache_complete());
+      fill.mutable_commit();
+    }
+    auto active = OpenCopy("active-" + std::to_string(boundary));
+    ASSERT_TRUE(broker_.HandleRequest(active).has_direct_restore_ready());
+    active.mutable_commit();
+    auto direct = OpenCopy("direct-" + std::to_string(boundary));
+    auto staged = OpenCopy("staged-" + std::to_string(boundary), false);
+    auto remove = Delete("other");
+    auto same = Delete("fill-uid");
+    auto pvc = OpenCopy("pvc-" + std::to_string(boundary));
+    pvc.mutable_direct_restore()->mutable_source()->mutable_filesystem()->set_directory((storage_ / "claim/artifacts/source-uid/containers/main").string());
+    std::promise<void> entered, release;
+    auto entry = entered.get_future();
+    auto released = release.get_future().share();
+    auto held = std::async(std::launch::async, [&] {
+      bool paused = false;
+      test::ScopedCacheIoHook hook([&](test::CacheIo operation, const Path& path) {
+        const bool match = boundary < 2 ? operation == test::CacheIo::Status && path == cache_ / ".delete" :
+            boundary == 2 ? operation == test::CacheIo::Rename && path == cache_ / "artifacts/fill-uid" :
+            operation == test::CacheIo::Sync;
+        if (!paused && match) {
+          paused = true;
+          entered.set_value();
+          released.wait_for(5s);
+        }
+      });
+      return broker_.HandleRequest(fill);
+    });
+    const bool reached = entry.wait_for(2s) == std::future_status::ready;
+    std::vector<std::future<Response>> pending;
+    for (const auto& request : {direct, staged, active, remove, pvc})
+      pending.push_back(std::async(std::launch::async, [&, request] { return broker_.HandleRequest(request); }));
+    auto same_pending = std::async(std::launch::async, [&] { return broker_.HandleRequest(same); });
+    std::vector<bool> ready;
+    for (auto& future : pending)
+      ready.push_back(future.wait_for(1s) == std::future_status::ready);
+    const bool same_ready = same_pending.wait_for(1s) == std::future_status::ready;
+    release.set_value();
+    const auto result = held.get();
+    const auto same_result = same_pending.get();
+    EXPECT_TRUE(reached);
+    for (size_t i = 0; i < pending.size(); ++i) {
+      EXPECT_TRUE(ready[i]) << i;
+      const auto response = pending[i].get();
+      EXPECT_FALSE(response.has_failure()) << response.DebugString();
+    }
+    EXPECT_TRUE(same_ready);
+    if (boundary == 1 || boundary == 2) {
+      EXPECT_EQ(same_result.failure().code(), Failure::UNAVAILABLE) << same_result.DebugString();
+    }
+    EXPECT_FALSE(result.has_failure()) << result.DebugString();
+    for (auto request : {direct, staged, pvc}) {
+      request.mutable_abort();
+      EXPECT_TRUE(broker_.HandleRequest(request).has_abort_complete());
+    }
+    if (boundary == 0 || boundary == 3) {
+      fill.mutable_abort();
+      EXPECT_TRUE(broker_.HandleRequest(fill).has_abort_complete());
+    } else {
+      EXPECT_TRUE(broker_.HandleRequest(Delete("fill-uid")).has_delete_node_cache_copy_complete());
+    }
+  }
+}
+
+TEST_F(BrokerNodeCacheDeleteTest, FailedPublicationReleasesItsClaimForRetry)
+{
+  auto fill = Fill("failed-rename");
+  ASSERT_TRUE(broker_.HandleRequest(fill).has_fill_node_cache_complete());
+  fill.mutable_commit();
+  {
+    test::ScopedCacheIoHook hook([&](test::CacheIo operation, const Path& path) {
+      if (operation == test::CacheIo::Rename && path == cache_ / "artifacts/fill-uid")
+        fs::create_directory(path);
+    });
+    EXPECT_TRUE(broker_.HandleRequest(fill).has_failure());
+  }
+  fs::remove(cache_ / "artifacts/fill-uid");
+  EXPECT_TRUE(broker_.HandleRequest(fill).has_commit_complete());
+  EXPECT_TRUE(broker_.HandleRequest(Delete("fill-uid")).has_delete_node_cache_copy_complete());
+}
+
+TEST_F(BrokerNodeCacheDeleteTest, FillRecoveryErrorsDoNotStarveDetachedCopies)
+{
+  using namespace std::chrono_literals;
+  const auto old_fill = fills_ / "interrupted";
+  const auto failing = cache_ / ".delete/a-failing";
+  const auto healthy = cache_ / ".delete/z-healthy";
+  for (const auto& path : {old_fill, failing, healthy}) {
+    fs::create_directories(path);
+    std::ofstream(path / "remaining") << "bytes";
+  }
+  auto fill = Fill("recovered-fill");
+  std::atomic<bool> fault{true};
+  std::promise<void> independent, recovered;
+  auto removal = independent.get_future();
+  auto recovery = recovered.get_future();
+  test::ScopedProcessRemoveStagingHook hook([&](const Path& path) {
+    if (fault && (path == old_fill || path == failing))
+      throw std::system_error(EIO, std::generic_category(), "injected cleanup failure");
+  }, [&](const Path& path) {
+    if (path == healthy)
+      independent.set_value();
+    if (path == failing)
+      recovered.set_value();
+  });
+  Broker managed(staging_, storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, cache_, {},
+      kDefaultS3ActiveTransactions, true);
+  EXPECT_EQ(removal.wait_for(3s), std::future_status::ready);
+  EXPECT_FALSE(fs::exists(healthy));
+  EXPECT_TRUE(fs::exists(old_fill));
+  EXPECT_EQ(managed.HandleRequest(fill).failure().code(), Failure::UNAVAILABLE);
+  fault = false;
+  EXPECT_EQ(recovery.wait_for(3s), std::future_status::ready);
+  EXPECT_FALSE(fs::exists(old_fill));
+  EXPECT_TRUE(managed.HandleRequest(fill).has_fill_node_cache_complete());
+}
+}  // namespace snapshot::pagebroker

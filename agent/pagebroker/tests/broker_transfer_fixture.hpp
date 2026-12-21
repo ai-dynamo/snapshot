@@ -105,11 +105,19 @@ class ScopedRemoveStagingHook {
 // before destroying the hook or the objects captured by its callback.
 class ScopedProcessRemoveStagingHook {
  public:
-  explicit ScopedProcessRemoveStagingHook(std::function<void(const Path&)> hook);
+  explicit ScopedProcessRemoveStagingHook(std::function<void(const Path&)> hook,
+      std::function<void(const Path&)> completed = {});
   ~ScopedProcessRemoveStagingHook();
 };
 
 // Installs the current thread's directory-creation callback for this scope.
+enum class CacheIo { Status, Rename, Sync };
+class ScopedCacheIoHook {
+ public:
+  explicit ScopedCacheIoHook(std::function<void(CacheIo, const Path&)> hook);
+  ~ScopedCacheIoHook();
+};
+
 class ScopedMkdirHook {
  public:
   explicit ScopedMkdirHook(std::function<void(const char*)> hook);

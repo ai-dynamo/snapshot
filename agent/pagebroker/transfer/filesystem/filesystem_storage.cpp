@@ -380,7 +380,7 @@ CheckCopySource(const CheckpointFile& file, int descriptor)
 void
 CopyAndVerifyFile(const CheckpointFile& file, const Path& destination, const Cancellation& cancellation)
 {
-  const FileDescriptor source_fd(open(file.source_locator.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+  const FileDescriptor source_fd(open(file.source_locator.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
   if (source_fd.get() < 0)
     throw std::system_error(errno, std::generic_category(), "open publication file");
   CheckCopySource(file, source_fd.get());

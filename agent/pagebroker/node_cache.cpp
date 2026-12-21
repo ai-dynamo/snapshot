@@ -4,6 +4,7 @@
 #include "node_cache.hpp"
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <filesystem>
@@ -83,7 +84,14 @@ NodeCache::NodeCache(Path root) : root_(std::move(root)) {}
 Path
 NodeCache::FillDirectory(const std::string& content_uid, const std::string& transaction_id) const
 {
-  return root_ / kNodeCacheFillDirectory / (content_uid + "." + transaction_id);
+  const auto component = content_uid + "." + transaction_id;
+  errno = 0;
+  const auto limit = pathconf(root_.c_str(), _PC_NAME_MAX);
+  if (limit == -1 && errno != 0)
+    throw std::system_error(errno, std::generic_category(), "query node cache filename limit");
+  if (limit >= 0 && component.size() > static_cast<size_t>(limit))
+    throw std::invalid_argument("node cache staging filename is too long");
+  return root_ / kNodeCacheFillDirectory / component;
 }
 
 Path
@@ -178,11 +186,13 @@ NodeCache::PublishFill(Transaction& transaction, const NodeCacheFillDescriptor& 
 {
   EnsureNodeCacheDirectory(fill.final_directory.parent_path());
   transaction.cancellation().ThrowIfCancelled();
-  auto publication_lock = readers_->LockForPublication(fill.final_directory.filename().string());
-  if (DeletionPending(fill.final_directory.filename().string()))
-    throw TransferError(Failure::UNAVAILABLE, "node cache removal needs cleanup");
-  transaction.cancellation().ThrowIfCancelled();
-  transaction.RenameStaging(fill.fill_directory, fill.final_directory);
+  {
+    NodeCacheReaders::Claim publication(*readers_, fill.final_directory.filename().string(), NodeCacheReaders::Operation::Publishing);
+    if (DeletionPending(fill.final_directory.filename().string()))
+      throw TransferError(Failure::UNAVAILABLE, "node cache removal needs cleanup");
+    transaction.cancellation().ThrowIfCancelled();
+    transaction.RenameStaging(fill.fill_directory, fill.final_directory);
+  }
   // RenameStaging relinquishes the old path. Cleanup now releases only the
   // transaction slot; the published tree is never transaction-owned.
   std::error_code error;
@@ -206,7 +216,7 @@ NodeCache::DeletionPending(const std::string& uid) const
 void
 NodeCache::CheckFillAvailable(const std::string& uid) const
 {
-  auto lock = readers_->LockForPublication(uid);
+  readers_->CheckAvailable(uid);
   if (DeletionPending(uid))
     throw TransferError(Failure::UNAVAILABLE, "node cache removal needs cleanup");
 }
@@ -217,7 +227,7 @@ NodeCache::DeleteCopy(const std::string& content_uid)
   if (!IsSafePathComponent(content_uid))
     throw std::invalid_argument("invalid node cache content UID");
   std::shared_lock maintenance_lock(maintenance_mutex_);
-  readers_->BeginRemoval(content_uid);
+  NodeCacheReaders::Claim removal(*readers_, content_uid, NodeCacheReaders::Operation::Removing);
   bool cleanup_started = false;
   try {
     const auto copy = CopyDirectory(content_uid);
@@ -237,10 +247,8 @@ NodeCache::DeleteCopy(const std::string& content_uid)
     if (cleanup_started) {
       try { QueueDetached(content_uid); } catch (...) {}
     }
-    readers_->RemovalComplete(content_uid);
     throw;
   }
-  readers_->RemovalComplete(content_uid);
 }
 
 // Recovery never renames a published copy. The detached path is the durable
@@ -251,15 +259,9 @@ NodeCache::RemoveDetached(const std::string& uid)
   if (!IsSafePathComponent(uid))
     throw TransferError(Failure::STORAGE_ERROR, "unsafe node cache cleanup entry");
   std::shared_lock maintenance_lock(maintenance_mutex_);
-  readers_->BeginRemoval(uid);
-  try {
-    if (DeletionPending(uid))
-      filesystem_storage::RemoveStaging(DeleteDirectory(uid));
-  } catch (...) {
-    readers_->RemovalComplete(uid);
-    throw;
-  }
-  readers_->RemovalComplete(uid);
+  NodeCacheReaders::Claim removal(*readers_, uid, NodeCacheReaders::Operation::Removing);
+  if (DeletionPending(uid))
+    filesystem_storage::RemoveStaging(DeleteDirectory(uid));
 }
 
 void
@@ -300,34 +302,33 @@ NodeCache::Recover(std::stop_token stop)
     std::unique_lock lock(retry_mutex);
     retry.wait_for(lock, stop, kRecoveryRetryInterval, [] { return false; });
   };
-  while (!stop.stop_requested() && recovering_fills_) {
-    try {
-      const auto lock = BlockFillsAndDeletes();
-      RemoveFillDirectories();
-      recovering_fills_ = false;
-    } catch (const std::exception& error) {
-      std::cerr << "PageBroker: node cache fill recovery: " << error.what() << '\n';
-      wait();
-    }
-  }
   bool listed = false;
-  while (!stop.stop_requested() && !listed) {
-    try {
-      const auto parent = root_ / kNodeCacheDeleteDirectory;
-      if (NodeCacheDirectoryExists(parent))
-        for (const auto& entry : fs::directory_iterator(parent))
-          QueueDetached(entry.path().filename().string());
-      listed = true;
-    } catch (const std::exception& error) {
-      std::cerr << "PageBroker: node cache recovery: " << error.what() << '\n';
-      wait();
-    }
-  }
   while (!stop.stop_requested()) {
+    if (recovering_fills_) {
+      try {
+        const auto lock = BlockFillsAndDeletes();
+        RemoveFillDirectories();
+        recovering_fills_ = false;
+      } catch (const std::exception& error) {
+        std::cerr << "PageBroker: node cache fill recovery: " << error.what() << '\n';
+      }
+    }
+    if (!listed) {
+      try {
+        const auto parent = root_ / kNodeCacheDeleteDirectory;
+        if (NodeCacheDirectoryExists(parent))
+          for (const auto& entry : fs::directory_iterator(parent))
+            QueueDetached(entry.path().filename().string());
+        listed = true;
+      } catch (const std::exception& error) {
+        std::cerr << "PageBroker: node cache recovery: " << error.what() << '\n';
+      }
+    }
     std::set<std::string> pending;
     {
       std::unique_lock lock(recovery_mutex_);
-      recovery_ready_.wait(lock, stop, [this] { return !pending_deletions_.empty(); });
+      if (!recovering_fills_ && listed && pending_deletions_.empty())
+        recovery_ready_.wait(lock, stop, [this] { return !pending_deletions_.empty(); });
       pending.swap(pending_deletions_);
     }
     bool failed = false;
@@ -342,7 +343,7 @@ NodeCache::Recover(std::stop_token stop)
         failed = true;
       }
     }
-    if (failed)
+    if (recovering_fills_ || !listed || failed)
       wait();
   }
 }
