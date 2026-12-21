@@ -499,6 +499,9 @@ func inspectContainer(ctx context.Context, rt snapshotruntime.Runtime, log logr.
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to get overlay upperdir: %w", err)
 	}
+	if err := snapshotruntime.CheckUpperDirReadable(upperDir); err != nil {
+		return nil, 0, err
+	}
 
 	mountInfo, err := snapshotruntime.ReadMountInfo(pid)
 	if err != nil {
@@ -979,13 +982,13 @@ func dumpCheckpoint(
 // captureOverlay records the upperdir's rootfs diff and deleted files for a
 // dump in checkpointDir.
 //
-// Overlay rootfs diff capture is best-effort. Failures are logged but not
-// propagated — a checkpoint without overlay diffs is still valid for restore
-// (the base container image provides the filesystem). Two failures are fatal
-// instead, because restore would then fail: a dump whose referenced files
-// cannot be read, since restore decodes the same images, and a rootfs diff
-// that may lack a referenced upperdir file, which restore reopens. A full
-// volume is fatal too: it would publish a checkpoint without its file changes.
+// A rootfs diff failure fails the capture. A checkpoint without the diff
+// restores with every file the container wrote missing, or fails to restore
+// when the dump references one of them, and nothing distinguishes it from a
+// complete checkpoint. A dump whose referenced files cannot be read is fatal
+// too, since restore decodes the same images, and a full volume is reported
+// as a DumpSpaceError naming the volume. A deleted-files failure other than a
+// full volume is still only logged.
 func captureOverlay(upperDir string, overlay types.OverlayManifest, checkpointDir string, log logr.Logger) error {
 	referenced, err := criu.ReadReferencedPaths(checkpointDir)
 	if err != nil {
@@ -999,12 +1002,10 @@ func captureOverlay(upperDir string, overlay types.OverlayManifest, checkpointDi
 	if err != nil && IsOutOfSpace(err) {
 		return &DumpSpaceError{Dir: checkpointDir, Err: fmt.Errorf("capture rootfs diff: %w", err)}
 	}
-	if errors.Is(err, snapshotruntime.ErrKeptFilesMissing) {
+	if err != nil {
 		return fmt.Errorf("capture rootfs diff: %w", err)
 	}
-	if err != nil {
-		log.Error(err, "Failed to capture rootfs diff")
-	} else if len(diff.Kept) > 0 {
+	if len(diff.Kept) > 0 {
 		log.Info("Kept referenced files matched by rootfs exclusions",
 			"count", len(diff.Kept), "bytes", diff.KeptBytes, "paths", diff.Kept[:min(len(diff.Kept), 20)])
 	}
