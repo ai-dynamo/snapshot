@@ -14,9 +14,6 @@ import (
 )
 
 const (
-	// containersDirectory holds the artifacts of a content, one for each
-	// container. PageBroker defines the layout; do not change it here alone.
-	containersDirectory = "containers"
 	// pvcCompleteMark is the file at the root of an artifact in a
 	// filesystem store. PageBroker treats an artifact as complete when it
 	// exists.
@@ -46,7 +43,7 @@ var ErrInvalidHandle = errors.New("artifact handle does not name a snapshot")
 // artifact that is not complete, such as "main.pagebroker-partial".
 func parseArtifactHandle(handle string) (uid, container string, err error) {
 	segments := strings.Split(handle, "/")
-	if len(segments) != 4 || segments[0] != artifact.DirectoryName || segments[2] != containersDirectory {
+	if len(segments) != 4 || segments[0] != artifact.DirectoryName || segments[2] != artifact.ContainersDirectoryName {
 		return "", "", fmt.Errorf("%w: want artifacts/<uid>/containers/<container>", ErrInvalidHandle)
 	}
 	uid, container = segments[1], segments[3]

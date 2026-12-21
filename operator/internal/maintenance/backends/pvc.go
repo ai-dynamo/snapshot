@@ -278,7 +278,7 @@ func (b *PVCBackend) ArtifactExists(_ context.Context, handle string) (bool, err
 	if err != nil {
 		return false, err
 	}
-	containers := filepath.Join(root, containersDirectory)
+	containers := filepath.Join(root, artifact.ContainersDirectoryName)
 	containerDir := filepath.Join(containers, container)
 	for _, dir := range []string{artifactsRoot, root, containers, containerDir} {
 		if err := artifact.ValidateDirectory(dir); err != nil {

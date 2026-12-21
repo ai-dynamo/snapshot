@@ -370,7 +370,7 @@ func (b *S3Backend) ArtifactExists(ctx context.Context, handle string) (bool, er
 	if err != nil {
 		return false, err
 	}
-	key := b.artifactsPrefix + uid + "/" + containersDirectory + "/" + container + "/" + s3CompleteMark
+	key := b.artifactsPrefix + uid + "/" + artifact.ContainersDirectoryName + "/" + container + "/" + s3CompleteMark
 	_, err = b.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(key)})
 	if err != nil {
 		var apiErr smithy.APIError
