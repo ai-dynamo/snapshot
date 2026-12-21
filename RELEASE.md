@@ -91,7 +91,8 @@ has landed there since.
    with a new tag `vX.Y.Z`, and write user-facing release notes (see below).
    Target the commit that merged the changelog pull request, not the tip of
    the release branch. A pull request merged after it then goes into the next
-   release, together with its entry.
+   release, together with its entry. A release candidate has no changelog pull
+   request: target the commit that step 1 confirmed.
 4. The `Release` workflow triggers on `release: published` and:
    - runs the full validation gate against the release commit,
    - builds and pushes the operator and agent images to
