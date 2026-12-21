@@ -51,7 +51,7 @@ class NodeCache {
   // Renames the staged fill to its copy directory. Caller holds transaction.mutex().
   void PublishFill(Transaction& transaction, const NodeCacheFillDescriptor& fill);
 
-  // Removes a copy. Refuses while a restore reads it.
+  // Removes a copy. Refuses while a restore or fill reads it.
   void DeleteCopy(const std::string& content_uid);
 
   // No fill starts and no delete runs while the returned lock is held.
@@ -59,7 +59,7 @@ class NodeCache {
   // Removes what interrupted fills left. Caller holds the lock above.
   void RemoveFillDirectories() const;
 
-  // Returns a reader when the restore source is a copy in this cache, else null.
+  // Returns a reader when the source is a copy in this cache, else null.
   std::unique_ptr<NodeCacheReader> HoldReader(const StorageBackend& source) const;
 
  private:

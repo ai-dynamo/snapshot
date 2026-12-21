@@ -57,7 +57,7 @@ const (
 	// start. Unknown or reaped transactions return TRANSACTION_NOT_FOUND.
 	Failure_TRANSACTION_EXPIRED    Failure_Code = 27
 	Failure_NODE_CACHE_SIZE_LIMIT  Failure_Code = 28 // The copy does not fit under the policy cache size limit.
-	Failure_NODE_CACHE_COPY_IN_USE Failure_Code = 29 // A live restore reads the copy.
+	Failure_NODE_CACHE_COPY_IN_USE Failure_Code = 29 // A restore or fill is reading the copy.
 )
 
 // Enum value maps for Failure_Code.

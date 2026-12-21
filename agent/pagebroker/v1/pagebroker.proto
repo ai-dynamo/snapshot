@@ -322,7 +322,7 @@ message Failure
     // start. Unknown or reaped transactions return TRANSACTION_NOT_FOUND.
     TRANSACTION_EXPIRED = 27;
     NODE_CACHE_SIZE_LIMIT = 28; // The copy does not fit under the policy cache size limit.
-    NODE_CACHE_COPY_IN_USE = 29; // A live restore reads the copy.
+    NODE_CACHE_COPY_IN_USE = 29; // A restore or fill is reading the copy.
   }
   optional Code code = 1;
   optional string message = 2; // Storage-extension codes: at most 1024 UTF-8 bytes, no credentials or SDK bodies.
