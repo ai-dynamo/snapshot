@@ -117,8 +117,13 @@ def test_sync_server_closes_cold_listener_before_return(tmp_path, framework, sce
     assert bool(list(tmp_path.glob("*-restore-ready"))) == (not cold)
 
 
-@pytest.mark.parametrize("client_delay", [0, .11, None])
-def test_async_cold_server_awaits_shutdown(tmp_path, client_delay):
+@pytest.mark.parametrize(
+    ("client_delay", "shutdown_delay", "response_timeout"),
+    [(0, 0, 2), (0.11, 0, 2), (None, 0, 0.01), (0, 0.25, 0.02)],
+)
+def test_async_cold_server_awaits_shutdown(
+    tmp_path, client_delay, shutdown_delay, response_timeout
+):
     events = []
 
     class App:
@@ -128,6 +133,17 @@ def test_async_cold_server_awaits_shutdown(tmp_path, client_delay):
                 return handler
 
             return install
+
+    class BackgroundTasks:
+        def __init__(self):
+            self.tasks = []
+
+        def add_task(self, task):
+            self.tasks.append(task)
+
+        async def __call__(self):
+            for task in self.tasks:
+                await task()
 
     class Server:
         def __init__(self, app):
@@ -139,9 +155,13 @@ def test_async_cold_server_awaits_shutdown(tmp_path, client_delay):
                 await asyncio.Event().wait()
             # Exercise requests before and after the startup polling loop.
             await asyncio.sleep(client_delay)
-            answer = await self.app.handler(NS(prompt="capital?"))
+            background_tasks = BackgroundTasks()
+            answer = await self.app.handler(NS(prompt="capital?"), background_tasks)
             assert answer["text"] == "Paris"
+            assert not self.should_exit
+            await background_tasks()
             assert self.should_exit
+            await asyncio.sleep(shutdown_delay)
             events.append("shutdown")
 
     async def generate(*args):
@@ -151,6 +171,7 @@ def test_async_cold_server_awaits_shutdown(tmp_path, client_delay):
         "vllm", "serve_api",
         dict(
             FastAPI=App,
+            BackgroundTasks=BackgroundTasks,
             RESTORE_READY=tmp_path / "test-restore-ready",
             uvicorn=NS(Server=Server, Config=lambda app, **kwargs: app),
             asyncio=asyncio,
@@ -163,10 +184,10 @@ def test_async_cold_server_awaits_shutdown(tmp_path, client_delay):
     )
     if client_delay is None:
         with pytest.raises(TimeoutError, match="cold listener"):
-            asyncio.run(serve(object(), "warmup", cold_timeout=0.01))
+            asyncio.run(serve(object(), "warmup", cold_timeout=response_timeout))
         assert events == ["application_ready"]
     else:
-        asyncio.run(serve(object(), "warmup", cold_timeout=2))
+        asyncio.run(serve(object(), "warmup", cold_timeout=response_timeout))
         assert events == ["application_ready", "shutdown"]
     assert not list(tmp_path.glob("*-restore-ready"))
 
