@@ -118,6 +118,27 @@ func TestSelectNodeCacheCopies(t *testing.T) {
 				cacheEntry("team-c", "labeled", "c4", "p"),
 			}},
 		},
+
+		{
+			name:     "snapshot labels require every pair and permit extra labels",
+			policies: []snapshotv1alpha1.SnapshotCachePolicy{cachePolicy("p", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a", Selector: map[string]string{"first": "yes", "second": "yes"}})},
+			nodes:    []corev1.Node{cacheNode("n1", nil)},
+			snapshots: []snapshotv1alpha1.PodSnapshot{
+				boundSnapshot("team-a", "full", "c1", map[string]string{"first": "yes", "second": "yes", "extra": "yes"}),
+				boundSnapshot("team-a", "partial", "c2", map[string]string{"first": "yes"}),
+				boundSnapshot("team-a", "wrong", "c3", map[string]string{"first": "yes", "second": "no"}),
+			},
+			contents: []snapshotv1alpha1.PodSnapshotContent{readyContent("c1"), readyContent("c2"), readyContent("c3")},
+			want:     map[string][]snapshotv1alpha1.NodeCacheSnapshot{"n1": {cacheEntry("team-a", "full", "c1", "p")}},
+		},
+		{
+			name:      "an empty label value still requires the key",
+			policies:  []snapshotv1alpha1.SnapshotCachePolicy{cachePolicy("p", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a", Selector: map[string]string{"empty": ""}})},
+			nodes:     []corev1.Node{cacheNode("n1", nil)},
+			snapshots: []snapshotv1alpha1.PodSnapshot{boundSnapshot("team-a", "present", "c1", map[string]string{"empty": ""}), boundSnapshot("team-a", "absent", "c2", nil)},
+			contents:  []snapshotv1alpha1.PodSnapshotContent{readyContent("c1"), readyContent("c2")},
+			want:      map[string][]snapshotv1alpha1.NodeCacheSnapshot{"n1": {cacheEntry("team-a", "present", "c1", "p")}},
+		},
 		{
 			name:     "a copy needs a bound content that is Ready and not being deleted",
 			policies: []snapshotv1alpha1.SnapshotCachePolicy{cachePolicy("p", nil, inTeamA)},
@@ -212,4 +233,30 @@ func TestSelectNodeCacheCopiesCountsWhatItDoesNotList(t *testing.T) {
 	assert.Equal(t, "snapshot-0499", selection.Snapshots[len(selection.Snapshots)-1].Name)
 	assert.Equal(t, []string{"policy-0", "policy-1", "policy-2", "policy-3"}, selection.Snapshots[0].Policies)
 	assert.EqualValues(t, 2, selection.Snapshots[0].UnlistedPolicyCount)
+}
+
+func TestSelectNodeCacheCopiesKeepsAliasAfterPolicyCap(t *testing.T) {
+	for _, count := range []int{snapshotv1alpha1.NodeCacheMaxPolicies, snapshotv1alpha1.NodeCacheMaxPolicies + 2} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			var policies []snapshotv1alpha1.SnapshotCachePolicy
+			for i := count - 1; i >= 0; i-- {
+				namespace := "team-b"
+				if i == count-1 {
+					namespace = "team-a"
+				}
+				entry := snapshotv1alpha1.CachePolicySnapshot{Namespace: namespace}
+				policies = append(policies, cachePolicy(fmt.Sprintf("policy-%d", i), nil, entry, entry))
+			}
+			got := selectNodeCacheCopies(policies, []corev1.Node{cacheNode("node", nil)}, []snapshotv1alpha1.PodSnapshot{
+				boundSnapshot("team-b", "late", "content", nil), boundSnapshot("team-a", "early", "content", nil),
+			}, []snapshotv1alpha1.PodSnapshotContent{readyContent("content")})["node"]
+			require.Len(t, got.Snapshots, 1)
+			row := got.Snapshots[0]
+			assert.Equal(t, []string{"policy-0", "policy-1", "policy-2", "policy-3"}, row.Policies)
+			assert.EqualValues(t, count-snapshotv1alpha1.NodeCacheMaxPolicies, row.UnlistedPolicyCount)
+			assert.Zero(t, got.UnlistedSnapshotCount)
+			assert.Equal(t, "team-a", row.Namespace)
+			assert.Equal(t, "early", row.Name)
+		})
+	}
 }
