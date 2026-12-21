@@ -1,20 +1,20 @@
 keeps the agent configuration when only the global fill limit changes:
   1: |
-    checksum/agent-config: 78f02acab96e5952632a1b75bd722919e69d0587b23e7edbb46e67d9a76b9689
+    checksum/agent-config: 577d4a7241377f37d53ab9146fe26440714b3c7bfbb6469751a17eb7ca3df738
     checksum/config: 9c5d58a2c16c0b172f75f7f32aaf2bdd68f7ec9b0972a946e20d0e7e4cb4047c
     kubectl.kubernetes.io/default-container: agent
 records the effective managed cache configuration:
   1: |
-    checksum/agent-config: 78f02acab96e5952632a1b75bd722919e69d0587b23e7edbb46e67d9a76b9689
+    checksum/agent-config: 577d4a7241377f37d53ab9146fe26440714b3c7bfbb6469751a17eb7ca3df738
     checksum/config: 9c5d58a2c16c0b172f75f7f32aaf2bdd68f7ec9b0972a946e20d0e7e4cb4047c
     kubectl.kubernetes.io/default-container: agent
 rolls the agent when the cache size changes:
   1: |
-    checksum/agent-config: 6e5c44e0db70f5cc223325166779d11fd2fdd06f36a755eff4c5c3f9d67c9334
+    checksum/agent-config: f23fa50559ff48c52b37f0eb760f776f3f99bd19daac401c354cc14dd8a777b5
     checksum/config: 29b5feea0b4b64a7703a22e2cbc2de676417303e6ce89c1bfa8b85570e7a40d3
     kubectl.kubernetes.io/default-container: agent
 rolls the agent when the fill timeout changes:
   1: |
-    checksum/agent-config: c0d099e58d3eeb0d53d3ec1e1546d88460caaf87886697e117888f786af84308
+    checksum/agent-config: 7898655900805a2bf230249524e6c83667af8e6402f06fb0a885ae6d3d97c9b1
     checksum/config: 146fd2c757b12b154e4827a64c946820672814202cf74126b82bd247615cbb31
     kubectl.kubernetes.io/default-container: agent
