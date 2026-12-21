@@ -31,12 +31,9 @@ import (
 )
 
 const (
-	// podSnapshotFinalizer is set on the PodSnapshot so its bound PodSnapshotContent is
-	// deleted before the PodSnapshot is removed.
+	// podSnapshotFinalizer is set on the PodSnapshot so that the delete of its bound
+	// PodSnapshotContent starts before the PodSnapshot is removed.
 	podSnapshotFinalizer = "nvidia.com/podsnapshotcontent-cleanup"
-
-	// snapshotContentDeleteRequeue is the delay between cascade-delete progress checks.
-	snapshotContentDeleteRequeue = time.Second
 
 	// testCaptureFailureReadyRequeue keeps the test-only failure hook from racing
 	// workload-defined readiness.
@@ -737,9 +734,9 @@ func (sr *PodSnapshotReconciler) failPodSnapshot(ctx context.Context, snap *snap
 }
 
 // handleDelete removes the PodSnapshot from its PodSnapshotContent and deletes the content when
-// no other object uses it. For the last user it blocks (requeues) until the content is gone
-// before dropping the PodSnapshot finalizer. While the content has another user, it stays, and
-// the PodSnapshot is released at once.
+// no other object uses it. It then drops the PodSnapshot finalizer. It does not wait until the
+// content is gone: content that is being deleted takes no new user, and the artifact cleanup
+// finalizer of the content removes the stored data without the PodSnapshot.
 func (sr *PodSnapshotReconciler) handleDelete(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(snap, podSnapshotFinalizer) {
 		return ctrl.Result{}, nil
@@ -768,10 +765,10 @@ func (sr *PodSnapshotReconciler) handleDelete(ctx context.Context, snap *snapsho
 	} else if err != nil {
 		return ctrl.Result{}, fmt.Errorf("get PodSnapshotContent %q: %w", contentName, err)
 	}
-	// Block until content that is being deleted is confirmed gone before releasing the
-	// PodSnapshot. The artifact cleanup finalizer of the content can hold it for a while.
+	// Content that is being deleted takes no new user, and nothing is written to it. Its
+	// artifact cleanup finalizer can hold it for a while. The PodSnapshot does not wait for it.
 	if !content.DeletionTimestamp.IsZero() {
-		return ctrl.Result{RequeueAfter: snapshotContentDeleteRequeue}, nil
+		return ctrl.Result{}, sr.removeSnapshotFinalizer(ctx, snap)
 	}
 
 	if err := sr.removeBoundPodSnapshot(ctx, snap, content); err != nil {
@@ -786,19 +783,15 @@ func (sr *PodSnapshotReconciler) handleDelete(ctx context.Context, snap *snapsho
 		return ctrl.Result{}, sr.removeSnapshotFinalizer(ctx, snap)
 	}
 
-	// The precondition on the resource version makes the delete fail when the content changed
-	// after it was read, for example because a new user was added. The next pass reads it again.
+	// The precondition on the resource version makes the delete fail with a conflict when the
+	// content changed after it was read, for example because a new user was added. The
+	// PodSnapshot is then not released: the error runs the reconcile again, and the next pass
+	// reads the content again.
 	err = sr.Delete(ctx, content, client.Preconditions{UID: &content.UID, ResourceVersion: &content.ResourceVersion})
-	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+	if err != nil && !apierrors.IsNotFound(err) {
 		return ctrl.Result{}, fmt.Errorf("delete PodSnapshotContent %q: %w", contentName, err)
 	}
-	// Block until the content is confirmed gone before releasing the PodSnapshot. The requeue
-	// does not rely on a content event: this PodSnapshot is no longer in the list.
-	if err := sr.NonCacheReadClient.Get(ctx, client.ObjectKey{Name: contentName}, &snapshotv1alpha1.PodSnapshotContent{}); err == nil {
-		return ctrl.Result{RequeueAfter: snapshotContentDeleteRequeue}, nil
-	} else if !apierrors.IsNotFound(err) {
-		return ctrl.Result{}, fmt.Errorf("confirm PodSnapshotContent %q deleted: %w", contentName, err)
-	}
+	// The API server accepted the delete, so the content takes no new user.
 	return ctrl.Result{}, sr.removeSnapshotFinalizer(ctx, snap)
 }
 

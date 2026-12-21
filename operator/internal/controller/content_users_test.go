@@ -235,11 +235,11 @@ func TestSnapshotReconciler_AUserThatIsAddedDuringTheDeleteKeepsContent(t *testi
 		},
 	}, deleting(owner), user, content)
 
-	result := reconcileDelete(t, r, owner)
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(owner)})
 
-	assert.Equal(t, snapshotContentDeleteRequeue, result.RequeueAfter)
+	require.True(t, apierrors.IsConflict(err), "the delete with a stale resource version is refused: %v", err)
 	assertNotReleased(t, r, owner)
-	require.NotNil(t, storedContent(t, r), "the delete with a stale resource version is refused")
+	require.NotNil(t, storedContent(t, r))
 
 	reconcileDelete(t, r, owner)
 
@@ -273,18 +273,17 @@ func TestSnapshotReconciler_DeleteWaitsWhenTheListWriteFails(t *testing.T) {
 }
 
 // Content that is being deleted can wait for its artifact cleanup. The
-// PodSnapshot waits with it and writes nothing to it.
-func TestSnapshotReconciler_DeleteWaitsForContentThatIsBeingDeleted(t *testing.T) {
+// PodSnapshot does not wait with it and writes nothing to it.
+func TestSnapshotReconciler_DeleteDoesNotWaitForContentThatIsBeingDeleted(t *testing.T) {
 	owner, content := boundOwner()
 	content.Status.BoundPodSnapshots = []snapshotv1alpha1.BoundPodSnapshot{boundEntry(owner)}
 	content.Finalizers = []string{"example.com/hold"}
 	content.DeletionTimestamp = ptr.To(metav1.Now())
 	r := makeSnapshotReconciler(snapshotReconcilerScheme(), deleting(owner), content)
 
-	result := reconcileDelete(t, r, owner)
+	reconcileDelete(t, r, owner)
 
-	assert.Equal(t, snapshotContentDeleteRequeue, result.RequeueAfter)
-	assertNotReleased(t, r, owner)
+	assertReleased(t, r, owner)
 	kept := storedContent(t, r)
 	require.NotNil(t, kept)
 	assert.Equal(t, []snapshotv1alpha1.BoundPodSnapshot{boundEntry(owner)}, kept.Status.BoundPodSnapshots)

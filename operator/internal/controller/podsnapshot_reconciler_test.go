@@ -1853,47 +1853,30 @@ func TestSnapshotReconciler_ContentCreateErrorEmitsEventAndRequeues(t *testing.T
 	assert.EqualError(t, failure.cause, missing+": source Job exceeded activeDeadlineSeconds: deadline expired")
 }
 
-func TestSnapshotReconciler_CascadeDeleteRequeuesUntilContentGone(t *testing.T) {
+// The cleanup finalizer of the content can hold it after the delete. The
+// PodSnapshot is released in the same pass and does not wait for the content.
+func TestSnapshotReconciler_CascadeDeleteDoesNotWaitUntilContentGone(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	now := metav1.Now()
 	snap := makeSnapshotForReconcile()
 	snap.DeletionTimestamp = &now
 	snap.Status.BoundPodSnapshotContentName = ptr.To("podsnapshotcontent-snap-uid")
 	content := &snapshotv1alpha1.PodSnapshotContent{
-		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-snap-uid"},
+		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-snap-uid", Finalizers: []string{"example.com/hold"}},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
 			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name},
 		},
 	}
-	// No-op the FIRST Delete only, so the content survives one pass and the requeue-while-present arm
-	// fires; subsequent Deletes pass through. handleDelete calls Delete exactly once per pass — adjust
-	// the threshold if that ever changes.
-	deleteCalls := 0
-	funcs := interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-		if _, ok := obj.(*snapshotv1alpha1.PodSnapshotContent); ok {
-			deleteCalls++
-			if deleteCalls == 1 {
-				return nil // swallow the first delete: content remains present
-			}
-		}
-		return c.Delete(ctx, obj, opts...)
-	}}
-	r := makeSnapshotReconcilerWithInterceptor(s, funcs, snap, content)
+	r := makeSnapshotReconciler(s, snap, content)
 
-	// Pass 1: content still present → requeue, finalizer retained.
 	res, err := r.Reconcile(context.Background(),
 		ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "inference", Name: snap.Name}})
 	require.NoError(t, err)
-	assert.Equal(t, 1, deleteCalls)
-	assert.Equal(t, snapshotContentDeleteRequeue, res.RequeueAfter)
-	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: "podsnapshotcontent-snap-uid"}, &snapshotv1alpha1.PodSnapshotContent{}))
-	stillDeleting := &snapshotv1alpha1.PodSnapshot{}
-	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "inference", Name: snap.Name}, stillDeleting))
-	assert.True(t, controllerutil.ContainsFinalizer(stillDeleting, podSnapshotFinalizer))
+	assert.Zero(t, res.RequeueAfter)
 
-	// Pass 2: real delete removes the content → finalizer dropped (snapshot gone).
-	reconcileSnapshot(t, r, snap.Name)
-	assert.True(t, apierrors.IsNotFound(r.Get(context.Background(), types.NamespacedName{Name: "podsnapshotcontent-snap-uid"}, &snapshotv1alpha1.PodSnapshotContent{})))
+	held := &snapshotv1alpha1.PodSnapshotContent{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: "podsnapshotcontent-snap-uid"}, held))
+	assert.False(t, held.DeletionTimestamp.IsZero(), "the content is being deleted")
 	gone := &snapshotv1alpha1.PodSnapshot{}
 	err = r.Get(context.Background(), types.NamespacedName{Namespace: "inference", Name: snap.Name}, gone)
 	if err == nil {

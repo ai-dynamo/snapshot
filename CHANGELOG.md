@@ -258,6 +258,11 @@ commit-level history for each release is on its
   longer fails the restore. The next agent on the node runs the attempt again.
   With a retry limit above 0, the attempt keeps its deadline. See
   [Restore Retry](docs/design/restore-retry/README.md#agent-restarts).
+- A deleted `PodSnapshot` no longer stays `Terminating` until its
+  `PodSnapshotContent` is gone. The operator starts the delete of the content
+  and removes the `PodSnapshot`. The content then removes the snapshot from
+  the store as before. A cleanup that cannot finish shows on the
+  `PodSnapshotContent` (#740).
 - `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` now limits
   the S3 restore batches of PageBroker as a whole, not of each restore. Restores
   that run at the same time share the slots, so raise the value if they slow
