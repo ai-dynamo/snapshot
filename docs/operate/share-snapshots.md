@@ -43,9 +43,17 @@ Check these requirements before you start:
   [Share a Store Between Clusters](configure-storage.md#share-a-store-between-clusters).
 - **Cluster B runs the same Snapshot release as cluster A, or a newer one.**
 
-You can also import a snapshot in the cluster that took it, for example after
-its `PodSnapshot` was deleted. The same rule applies: the data must be
-retained. Use the store that holds the snapshot.
+You can also import a snapshot in the cluster that took it. Use the store that
+holds the snapshot. There are two cases:
+
+- **The content of the snapshot was deleted.** The data must be retained, as
+  for an import in cluster B.
+- **The content of the snapshot exists.** List all containers of that content
+  with their artifact handles. The `SharedSnapshot` then uses that content,
+  and the content stays while the `SharedSnapshot` exists. If you list only
+  some of the containers, the `SharedSnapshot` gets its own content. That
+  content does not keep the data: with `Delete`, the operator removes the data
+  when it deletes the content that took the snapshot.
 
 ## Read the Snapshot in Cluster A
 
@@ -250,11 +258,17 @@ The following table shows the result of each deletion in cluster B.
 | The `SharedSnapshot` | No new `PodSnapshot` can bind through it. A `PodSnapshot` that is bound stays `Ready` and can restore |
 | The last `PodSnapshot` and the last `SharedSnapshot` of the snapshot | The operator deletes the `PodSnapshotContent` of the snapshot |
 
-The data always stays in the store. Imported content records
-`reclaimPolicy: Retain`, whatever the policy of the store in cluster B is.
-The operator in cluster B removes no data and writes nothing to the store when
-it deletes that content. To remove the data, see
+The operator removes no data of imported content. Imported content records
+`reclaimPolicy: Retain`, whatever the policy of the store in cluster B is, and
+the operator in cluster B writes nothing to the store when it deletes that
+content. To remove the data, see
 [The Data of a Deleted Snapshot Stays in the Store](../troubleshooting/checkpoints.md#the-data-of-a-deleted-snapshot-stays-in-the-store).
+
+There is one exception. A `SharedSnapshot` that imports a snapshot of this
+cluster can use the content that took the snapshot; see
+[Requirements for an Import](#requirements-for-an-import). When the operator
+deletes that content, its reclaim policy applies. With `Delete`, the operator
+removes the data.
 
 ## Use One Snapshot in More Than One SharedSnapshot
 
@@ -298,7 +312,7 @@ The following table lists the reasons on a `SharedSnapshot`.
 | `StoreNotFound` | The named store does not exist, or the name is empty and the cluster has no default store | Create the store |
 | `StoreNotReady` | The store is not `Ready`, or `operator.bindNewContents` is off. The message says which | Repair the store, see [Create a Store](configure-storage.md#create-a-store), or turn on `operator.bindNewContents` |
 | `StoreTerminating` | The store is being deleted | Wait until the store is gone, then create it again |
-| `StoreUnreachable` | The operator could not check the artifact handle in the store. The message has the error. The operator tries again | Check the credentials of the store and the network path to it |
+| `StoreUnreachable` | The operator could not check the artifact handle in the store. The operator log has the error. The operator tries again | Check the credentials of the store and the network path to it |
 | `ArtifactNotFound` | The store has no complete snapshot at the artifact handle. The operator tries again | Compare the handle with the one in cluster A. Check that the store points at the same location, and that cluster A retained the data |
 | `ArtifactHandleInvalid` | The artifact handle does not have the form `artifacts/<uid>/containers/<container>` | Delete the `SharedSnapshot`, and create it again with the handle from cluster A |
 | `ContentNotReady` | The `PodSnapshotContent` of the snapshot is being deleted, or it is not `Ready` | Wait. The operator tries again when the content changes |
