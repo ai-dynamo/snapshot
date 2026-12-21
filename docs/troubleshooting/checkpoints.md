@@ -485,9 +485,10 @@ from a fresh replica after you correct the problem.
 
 After the dump, the agent records the container's upper directory as a rootfs
 diff, keeping every file the dump references even when an exclusion pattern
-matches it, and the list of files the container deleted. If the agent cannot
-write either, the checkpoint fails rather than publishing a snapshot without
-the container's file changes. The dump has
+matches it. It also writes the list of files the container deleted, which stays
+empty until whiteout detection lands (#676). If the agent cannot write either
+file, the checkpoint fails rather than publishing a snapshot without the
+container's file changes. The dump has
 already stopped the source, so a failure here means re-taking the checkpoint
 from a fresh replica.
 
