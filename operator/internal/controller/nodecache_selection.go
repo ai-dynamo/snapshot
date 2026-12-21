@@ -17,9 +17,10 @@ import (
 // selectedCopy is one copy that a policy selects, under the first PodSnapshot
 // of its content by namespace and name.
 type selectedCopy struct {
-	snapshot    types.NamespacedName
-	contentName string
-	policies    []string
+	snapshot         types.NamespacedName
+	contentName      string
+	policies         []string
+	unlistedPolicies int32
 }
 
 // selectNodeCacheCopies returns the copies of every node that at least one
@@ -80,7 +81,11 @@ func mergePolicyCopies(selected map[types.UID]*selectedCopy, copies map[types.UI
 			entry.snapshot = found.snapshot
 		}
 		// Policies are visited in name order, so the names stay sorted.
-		entry.policies = append(entry.policies, policyName)
+		if len(entry.policies) < snapshotv1alpha1.NodeCacheMaxPolicies {
+			entry.policies = append(entry.policies, policyName)
+		} else {
+			entry.unlistedPolicies++
+		}
 	}
 }
 
@@ -119,7 +124,15 @@ func policySelectsSnapshot(policy *snapshotv1alpha1.SnapshotCachePolicy, snapsho
 		if entry.Name != "" && entry.Name != snapshot.Name {
 			continue
 		}
-		if labels.SelectorFromSet(entry.Selector).Matches(labels.Set(snapshot.Labels)) {
+		matches := true
+		for key, value := range entry.Selector {
+			actual, present := snapshot.Labels[key]
+			if !present || actual != value {
+				matches = false
+				break
+			}
+		}
+		if matches {
 			return true
 		}
 	}
@@ -130,15 +143,12 @@ func buildNodeCacheSelection(selected map[types.UID]*selectedCopy) snapshotv1alp
 	var entries []snapshotv1alpha1.NodeCacheSnapshot
 	for uid, found := range selected {
 		entry := snapshotv1alpha1.NodeCacheSnapshot{
-			Namespace:   found.snapshot.Namespace,
-			Name:        found.snapshot.Name,
-			ContentUID:  string(uid),
-			ContentName: found.contentName,
-			Policies:    found.policies,
-		}
-		if extra := len(found.policies) - snapshotv1alpha1.NodeCacheMaxPolicies; extra > 0 {
-			entry.Policies = found.policies[:snapshotv1alpha1.NodeCacheMaxPolicies]
-			entry.UnlistedPolicyCount = int32(extra)
+			Namespace:           found.snapshot.Namespace,
+			Name:                found.snapshot.Name,
+			ContentUID:          string(uid),
+			ContentName:         found.contentName,
+			Policies:            found.policies,
+			UnlistedPolicyCount: found.unlistedPolicies,
 		}
 		entries = append(entries, entry)
 	}

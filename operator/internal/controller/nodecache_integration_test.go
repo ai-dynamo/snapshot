@@ -7,6 +7,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -62,8 +64,17 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, (&SnapshotNodeCacheReconciler{Client: mgr.GetClient(), NonCacheReadClient: mgr.GetAPIReader(), MaxStoreFills: 1, Now: time.Now}).SetupWithManager(mgr))
 	managerCtx, stop := context.WithCancel(ctx)
-	t.Cleanup(stop)
-	go func() { _ = mgr.Start(managerCtx) }()
+	managerDone := make(chan error, 1)
+	t.Cleanup(func() {
+		stop()
+		select {
+		case err := <-managerDone:
+			assert.NoError(t, err, "manager stopped with an error")
+		case <-time.After(storeEventually):
+			t.Error("manager did not stop before envtest cleanup")
+		}
+	})
+	go func() { managerDone <- mgr.Start(managerCtx) }()
 
 	node := func(name string, labels map[string]string) *corev1.Node {
 		return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}
@@ -97,42 +108,43 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 	}
 	require.NoError(t, cl.Create(ctx, policy))
 
-	// listed returns the content UIDs in the object of a node, or nil when
-	// the node has no object.
-	listed := func(name string) []string {
-		nodeCache := &snapshotv1alpha1.SnapshotNodeCache{}
-		if err := cl.Get(ctx, types.NamespacedName{Name: name}, nodeCache); err != nil {
-			require.True(t, apierrors.IsNotFound(err), "get cache: %v", err)
-			return nil
-		}
-		uids := []string{}
-		for _, entry := range nodeCache.Spec.Snapshots {
-			uids = append(uids, entry.ContentUID)
-		}
-		return uids
+	// Poll synchronously so all assertions and accepted objects belong to the
+	// calling test goroutine. Only NotFound is absence; an empty cache is present.
+	awaitCache := func(t *testing.T, name string, matches func(*snapshotv1alpha1.SnapshotNodeCache) bool) *snapshotv1alpha1.SnapshotNodeCache {
+		t.Helper()
+		var accepted *snapshotv1alpha1.SnapshotNodeCache
+		err := wait.PollUntilContextTimeout(ctx, storeTick, storeEventually, true, func(ctx context.Context) (bool, error) {
+			select {
+			case err := <-managerDone:
+				managerDone <- err
+				return false, fmt.Errorf("manager exited before cache %s converged: %v", name, err)
+			default:
+			}
+			current := &snapshotv1alpha1.SnapshotNodeCache{}
+			err := cl.Get(ctx, types.NamespacedName{Name: name}, current)
+			if apierrors.IsNotFound(err) {
+				current = nil
+			} else if err != nil {
+				return false, err
+			}
+			if !matches(current) {
+				return false, nil
+			}
+			accepted = current
+			return true, nil
+		})
+		require.NoError(t, err, "cache %s did not converge", name)
+		return accepted
 	}
-	missing := func(name string) bool {
-		err := cl.Get(ctx, types.NamespacedName{Name: name}, &snapshotv1alpha1.SnapshotNodeCache{})
-		if apierrors.IsNotFound(err) {
-			return true
+	present := func(count int) func(*snapshotv1alpha1.SnapshotNodeCache) bool {
+		return func(obj *snapshotv1alpha1.SnapshotNodeCache) bool {
+			return obj != nil && len(obj.Spec.Snapshots) == count
 		}
-		require.NoError(t, err)
-		return false
 	}
+	missing := func(obj *snapshotv1alpha1.SnapshotNodeCache) bool { return obj == nil }
+	selectedUID := awaitCache(t, "node-a", present(0)).UID
+	awaitCache(t, "node-b", missing)
 
-	var selectedUID types.UID
-	require.Eventually(t, func() bool {
-		cache := &snapshotv1alpha1.SnapshotNodeCache{}
-		err := cl.Get(ctx, types.NamespacedName{Name: "node-a"}, cache)
-		if apierrors.IsNotFound(err) {
-			return false
-		}
-		require.NoError(t, err)
-		require.Empty(t, cache.Spec.Snapshots)
-		selectedUID = cache.UID
-		return true
-	}, storeEventually, storeTick)
-	require.True(t, missing("node-b"))
 	t.Run("a copy is listed when its content becomes Ready", func(t *testing.T) {
 		require.NoError(t, cl.Create(ctx, &snapshotv1alpha1.SnapshotCachePolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: "probe"},
@@ -144,11 +156,11 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 			Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue, Reason: "Ready",
 		})
 		require.NoError(t, cl.Status().Update(ctx, content))
-		require.Eventually(t, func() bool { return len(listed("node-b")) == 1 }, storeEventually, storeTick)
+		awaitCache(t, "node-b", present(1))
 	})
 
 	t.Run("a selected node gets its object", func(t *testing.T) {
-		require.Eventually(t, func() bool { return len(listed("node-a")) == 1 }, storeEventually, storeTick)
+		awaitCache(t, "node-a", present(1))
 		nodeCache := &snapshotv1alpha1.SnapshotNodeCache{}
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-a"}, nodeCache))
 		assert.Equal(t, selectedUID, nodeCache.UID)
@@ -202,12 +214,10 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 
 	t.Run("the list follows the policies", func(t *testing.T) {
 		require.NoError(t, cl.Delete(ctx, &snapshotv1alpha1.SnapshotCachePolicy{ObjectMeta: metav1.ObjectMeta{Name: "probe"}}))
-		require.Eventually(t, func() bool { return missing("node-b") }, storeEventually, storeTick)
-		require.Eventually(t, func() bool {
-			nodeCache := &snapshotv1alpha1.SnapshotNodeCache{}
-			return cl.Get(ctx, types.NamespacedName{Name: "node-a"}, nodeCache) == nil &&
-				len(nodeCache.Spec.Snapshots) == 1 && len(nodeCache.Spec.Snapshots[0].Policies) == 1
-		}, storeEventually, storeTick)
+		awaitCache(t, "node-b", missing)
+		awaitCache(t, "node-a", func(obj *snapshotv1alpha1.SnapshotNodeCache) bool {
+			return present(1)(obj) && len(obj.Spec.Snapshots[0].Policies) == 1
+		})
 	})
 
 	t.Run("an unselected node keeps its object until it reports no copy", func(t *testing.T) {
@@ -219,23 +229,20 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 		require.NoError(t, cl.Status().Update(ctx, nodeCache))
 
 		require.NoError(t, cl.Delete(ctx, policy))
-		require.Eventually(t, func() bool {
-			uids := listed("node-a")
-			return uids != nil && len(uids) == 0
-		}, storeEventually, storeTick)
+		awaitCache(t, "node-a", present(0))
 
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-a"}, nodeCache))
 		nodeCache.Status.Snapshots = nil
 		require.NoError(t, cl.Status().Update(ctx, nodeCache))
-		require.Eventually(t, func() bool { return missing("node-a") }, storeEventually, storeTick)
+		awaitCache(t, "node-a", missing)
 	})
 
 	t.Run("the object goes with its Node", func(t *testing.T) {
 		policy.ResourceVersion = ""
 		require.NoError(t, cl.Create(ctx, policy))
-		require.Eventually(t, func() bool { return len(listed("node-a")) == 1 }, storeEventually, storeTick)
+		awaitCache(t, "node-a", present(1))
 
 		require.NoError(t, cl.Delete(ctx, node("node-a", nil)))
-		require.Eventually(t, func() bool { return missing("node-a") }, storeEventually, storeTick)
+		awaitCache(t, "node-a", missing)
 	})
 }
