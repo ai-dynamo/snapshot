@@ -16,9 +16,8 @@ import (
 	api "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// A nil scope denotes a complete view. Only a complete view can identify
-// orphaned caches by comparing the entire cache and Node lists.
-type nodeCacheSelectionView struct {
+// A nil scope means a full scan. Only a full scan can find all orphaned caches.
+type nodeCacheInputs struct {
 	policies   api.SnapshotCachePolicyList
 	nodes      corev1.NodeList
 	snapshots  api.PodSnapshotList
@@ -28,9 +27,8 @@ type nodeCacheSelectionView struct {
 	nodeErrors map[string]error
 }
 
-// Use both sides of a snapshot change and every alias of changed content
-// to discover affected policies. Selection itself uses current objects.
-func (b *nodeCacheChanges) affectedPolicies(v *nodeCacheSelectionView) {
+// Include old snapshot labels and every snapshot bound to changed content.
+func (b *nodeCacheChanges) findAffectedSelectors(v *nodeCacheInputs) {
 	matches := slices.Collect(maps.Values(b.snapshots))
 	for i := range v.snapshots.Items {
 		s := &v.snapshots.Items[i]
@@ -49,8 +47,8 @@ func (b *nodeCacheChanges) affectedPolicies(v *nodeCacheSelectionView) {
 	}
 }
 
-func (r *SnapshotNodeCacheReconciler) readAffectedNodes(ctx context.Context, b *nodeCacheChanges, v *nodeCacheSelectionView) error {
-	v.scope = b.nodes.Clone()
+func (r *SnapshotNodeCacheReconciler) findAffectedNodes(ctx context.Context, b *nodeCacheChanges, v *nodeCacheInputs) error {
+	v.scope = b.nodes
 	if len(b.selectors) > 0 {
 		var nodes corev1.NodeList
 		if err := r.List(ctx, &nodes); err != nil {
@@ -86,12 +84,50 @@ func (r *SnapshotNodeCacheReconciler) readAffectedNodes(ctx context.Context, b *
 	return nil
 }
 
-// Share the informer lists only within this decision. A change in the
-// next batch must see fresh bindings, content identities and policy rules.
-func (r *SnapshotNodeCacheReconciler) readNodeCacheBatch(ctx context.Context, b *nodeCacheChanges) (nodeCacheSelectionView, error) {
-	var v nodeCacheSelectionView
+// Include deleted nodes by name. A full scan also has a cache list to reuse.
+func (v *nodeCacheInputs) indexNodes() (map[string]*corev1.Node, map[string]*api.SnapshotNodeCache) {
+	nodes := make(map[string]*corev1.Node, len(v.nodes.Items))
+	for name := range v.scope {
+		nodes[name] = nil
+	}
+	for i := range v.nodes.Items {
+		node := &v.nodes.Items[i]
+		nodes[node.Name] = node
+	}
+	if v.scope != nil {
+		return nodes, nil
+	}
+	caches := make(map[string]*api.SnapshotNodeCache, len(v.caches.Items))
+	for i := range v.caches.Items {
+		cache := &v.caches.Items[i]
+		caches[cache.Name] = cache
+		if _, found := nodes[cache.Name]; !found {
+			nodes[cache.Name] = nil
+		}
+	}
+	return nodes, caches
+}
+
+// Read each shared input once. A nil batch requests a full cluster scan.
+func (r *SnapshotNodeCacheReconciler) loadInputs(ctx context.Context, b *nodeCacheChanges) (nodeCacheInputs, error) {
+	var v nodeCacheInputs
 	if err := r.List(ctx, &v.policies); err != nil {
 		return v, err
+	}
+	if b == nil {
+		if len(v.policies.Items) == 0 {
+			if err := r.List(ctx, &v.caches); err != nil || len(v.caches.Items) == 0 {
+				return v, err
+			}
+			err := r.List(ctx, &v.nodes)
+			return v, err
+		}
+		for _, list := range []client.ObjectList{&v.nodes, &v.snapshots, &v.contents, &v.caches} {
+			if err := r.List(ctx, list); err != nil {
+				return v, err
+			}
+		}
+		return v, nil
 	}
 	readBindings := len(b.contents) > 0 && len(v.policies.Items) > 0
 	if readBindings {
@@ -99,23 +135,21 @@ func (r *SnapshotNodeCacheReconciler) readNodeCacheBatch(ctx context.Context, b 
 			return v, err
 		}
 	}
-	b.affectedPolicies(&v)
-	if err := r.readAffectedNodes(ctx, b, &v); err != nil {
+	b.findAffectedSelectors(&v)
+	if err := r.findAffectedNodes(ctx, b, &v); err != nil {
 		return v, err
 	}
 	for i := range v.policies.Items {
-		selector := labels.SelectorFromSet(v.policies.Items[i].Spec.NodeSelector)
-		for j := range v.nodes.Items {
-			if selector.Matches(labels.Set(v.nodes.Items[j].Labels)) {
-				if !readBindings {
-					if err := r.List(ctx, &v.snapshots); err != nil {
-						return v, err
-					}
-				}
-				err := r.List(ctx, &v.contents)
+		if !matchesAnyNode(labels.SelectorFromSet(v.policies.Items[i].Spec.NodeSelector), v.nodes.Items) {
+			continue
+		}
+		if !readBindings {
+			if err := r.List(ctx, &v.snapshots); err != nil {
 				return v, err
 			}
 		}
+		err := r.List(ctx, &v.contents)
+		return v, err
 	}
 	return v, nil
 }

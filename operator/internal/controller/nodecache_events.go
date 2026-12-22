@@ -28,8 +28,7 @@ import (
 
 var nodeCacheBatch = reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "changes"}}
 
-// The queue coalesces wakeups. Keep the old matches too, since a later
-// informer read cannot reconstruct a deleted policy or a previous label.
+// Keep old selectors and labels so we can find nodes that lost a match.
 type nodeCacheChanges struct {
 	nodes     sets.Set[string]
 	selectors map[string]labels.Selector
@@ -51,9 +50,8 @@ type pendingNodeCacheChanges struct {
 	changes *nodeCacheChanges
 }
 
-// Only the handlers and the handoff share this lock. The worker owns the
-// detached batch while it reads the informers and writes cache objects.
-func (p *pendingNodeCacheChanges) take() *nodeCacheChanges {
+// Changes that arrive while the worker runs go into the next batch.
+func (p *pendingNodeCacheChanges) takeBatch() *nodeCacheChanges {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	changes := p.changes
@@ -61,7 +59,8 @@ func (p *pendingNodeCacheChanges) take() *nodeCacheChanges {
 	return changes
 }
 
-func (p *pendingNodeCacheChanges) restore(changes *nodeCacheChanges) {
+// Merge a failed batch with changes that arrived during the read.
+func (p *pendingNodeCacheChanges) restoreBatch(changes *nodeCacheChanges) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if next := p.changes; next != nil {
@@ -77,23 +76,24 @@ func (b *nodeCacheChanges) addSelector(selector map[string]string) {
 	b.selectors[labels.Set(selector).String()] = labels.SelectorFromSet(maps.Clone(selector))
 }
 
-func (p *pendingNodeCacheChanges) recordNode(name string) reconcile.Request {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+// Call with the pending changes locked.
+func (p *pendingNodeCacheChanges) batch() *nodeCacheChanges {
 	if p.changes == nil {
 		p.changes = newNodeCacheChanges()
 	}
-	p.changes.nodes.Insert(name)
-	return nodeCacheBatch
+	return p.changes
 }
 
-func (p *pendingNodeCacheChanges) record(objects ...client.Object) reconcile.Request {
+func (p *pendingNodeCacheChanges) recordNode(name string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.changes == nil {
-		p.changes = newNodeCacheChanges()
-	}
-	b := p.changes
+	p.batch().nodes.Insert(name)
+}
+
+func (p *pendingNodeCacheChanges) recordChange(objects ...client.Object) reconcile.Request {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.batch()
 	for _, obj := range objects {
 		switch o := obj.(type) {
 		case *corev1.Node, *api.SnapshotNodeCache:
@@ -107,7 +107,7 @@ func (p *pendingNodeCacheChanges) record(objects ...client.Object) reconcile.Req
 			if o == nil {
 				return nodeCachePass
 			}
-			// Only these fields participate in policy matching, even on a rebind.
+			// Save only the fields that policies match.
 			key := client.ObjectKeyFromObject(o).String() + "?" + labels.Set(o.Labels).String()
 			b.snapshots[key] = &api.PodSnapshot{ObjectMeta: metav1.ObjectMeta{Namespace: o.Namespace, Name: o.Name, Labels: maps.Clone(o.Labels)}}
 		case *api.PodSnapshotContent:
@@ -129,21 +129,16 @@ func (r *SnapshotNodeCacheReconciler) nodeCacheEvents() handler.EventHandler {
 				q.Add(nodeCachePass)
 				return
 			}
-			q.Add(r.pending.record(e.Object))
+			q.Add(r.pending.recordChange(e.Object))
 		},
 		DeleteFunc: func(_ context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			q.Add(r.pending.record(e.Object))
+			q.Add(r.pending.recordChange(e.Object))
 		},
 		GenericFunc: func(_ context.Context, e event.GenericEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			q.Add(nodeCachePass)
 		},
 		UpdateFunc: func(_ context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			switch e.ObjectNew.(type) {
-			case *corev1.Node, *api.SnapshotNodeCache:
-				q.Add(r.pending.recordNode(e.ObjectNew.GetName()))
-			default:
-				q.Add(r.pending.record(e.ObjectOld, e.ObjectNew))
-			}
+			q.Add(r.pending.recordChange(e.ObjectOld, e.ObjectNew))
 		},
 	}
 }

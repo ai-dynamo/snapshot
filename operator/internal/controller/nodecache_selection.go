@@ -14,28 +14,26 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// selectedCopy is one copy that a policy selects, under the first PodSnapshot
-// of its content by namespace and name.
+// Several snapshot names can refer to the same content. Keep the first name.
 type selectedCopy struct {
-	snapshot         types.NamespacedName
-	contentName      string
-	policies         []string
-	unlistedPolicies int32
+	snapshot    types.NamespacedName
+	contentName string
 }
 
-// selectNodeCacheCopies returns the copies of every node that at least one
-// policy selects. A node that no policy selects has no entry. It reads the
-// cluster only through its arguments.
-func selectNodeCacheCopies(
-	policies []snapshotv1alpha1.SnapshotCachePolicy,
-	nodes []corev1.Node,
-	snapshots []snapshotv1alpha1.PodSnapshot,
-	contents []snapshotv1alpha1.PodSnapshotContent,
-) map[string]snapshotv1alpha1.SnapshotNodeCacheSpec {
-	if len(policies) == 0 {
-		return map[string]snapshotv1alpha1.SnapshotNodeCacheSpec{}
+type preparedPolicy struct {
+	name     string
+	selector labels.Selector
+	copies   map[types.UID]selectedCopy
+}
+
+// Match snapshots once for each policy that selects a node in this batch.
+func preparePolicies(
+	policies []snapshotv1alpha1.SnapshotCachePolicy, nodes []corev1.Node,
+	snapshots []snapshotv1alpha1.PodSnapshot, contents []snapshotv1alpha1.PodSnapshotContent,
+) []preparedPolicy {
+	if len(policies) == 0 || len(nodes) == 0 {
+		return nil
 	}
-	// A copy is listed only for a content that is Ready and not being deleted.
 	usable := make(map[string]types.UID, len(contents))
 	for i := range contents {
 		content := &contents[i]
@@ -44,59 +42,72 @@ func selectNodeCacheCopies(
 		}
 	}
 
-	policies = slices.Clone(policies)
-	slices.SortFunc(policies, func(a, b snapshotv1alpha1.SnapshotCachePolicy) int { return cmp.Compare(a.Name, b.Name) })
-
-	byNode := map[string]map[types.UID]*selectedCopy{}
+	var prepared []preparedPolicy
 	for i := range policies {
 		policy := &policies[i]
-		var copies map[types.UID]selectedCopy
-		nodeSelector := labels.SelectorFromSet(policy.Spec.NodeSelector)
-		for j := range nodes {
-			node := &nodes[j]
-			if !nodeSelector.Matches(labels.Set(node.Labels)) {
-				continue
-			}
-			if copies == nil {
-				copies = policyCopies(policy, snapshots, usable)
-			}
-			selected := byNode[node.Name]
-			if selected == nil {
-				selected = map[types.UID]*selectedCopy{}
-				byNode[node.Name] = selected
-			}
-			mergePolicyCopies(selected, copies, policy.Name)
+		selector := labels.SelectorFromSet(policy.Spec.NodeSelector)
+		if matchesAnyNode(selector, nodes) {
+			copies := selectPolicyCopies(policy, snapshots, usable)
+			prepared = append(prepared, preparedPolicy{name: policy.Name, selector: selector, copies: copies})
 		}
 	}
-
-	result := make(map[string]snapshotv1alpha1.SnapshotNodeCacheSpec, len(byNode))
-	for node, selected := range byNode {
-		result[node] = buildNodeCacheSelection(selected)
-	}
-	return result
+	// Record policy names in order, even when the list is capped.
+	slices.SortFunc(prepared, func(a, b preparedPolicy) int { return cmp.Compare(a.name, b.name) })
+	return prepared
 }
 
-// mergePolicyCopies adds one policy's deduplicated copies to one node.
-func mergePolicyCopies(selected map[types.UID]*selectedCopy, copies map[types.UID]selectedCopy, policyName string) {
-	for uid, found := range copies {
-		entry := selected[uid]
-		if entry == nil {
-			entry = &selectedCopy{snapshot: found.snapshot, contentName: found.contentName}
-			selected[uid] = entry
-		} else if compareNamespacedName(found.snapshot, entry.snapshot) < 0 {
-			entry.snapshot = found.snapshot
-		}
-		// Policies are visited in name order, so the names stay sorted.
-		if len(entry.policies) < snapshotv1alpha1.NodeCacheMaxPolicies {
-			entry.policies = append(entry.policies, policyName)
-		} else {
-			entry.unlistedPolicies++
+func matchesAnyNode(selector labels.Selector, nodes []corev1.Node) bool {
+	for i := range nodes {
+		if selector.Matches(labels.Set(nodes[i].Labels)) {
+			return true
 		}
 	}
+	return false
 }
 
-// policyCopies returns the copies that one policy selects, by content UID.
-func policyCopies(
+// A nil spec means no policy selects the node. An empty spec still needs a cache.
+func selectNodeCopies(node *corev1.Node, policies []preparedPolicy) *snapshotv1alpha1.SnapshotNodeCacheSpec {
+	if node == nil {
+		return nil
+	}
+	var spec *snapshotv1alpha1.SnapshotNodeCacheSpec
+	var indices map[types.UID]int
+	for _, policy := range policies {
+		if !policy.selector.Matches(labels.Set(node.Labels)) {
+			continue
+		}
+		if spec == nil {
+			spec = &snapshotv1alpha1.SnapshotNodeCacheSpec{}
+			indices = make(map[types.UID]int, len(policy.copies))
+			if len(policy.copies) > 0 {
+				spec.Snapshots = make([]snapshotv1alpha1.NodeCacheSnapshot, 0, len(policy.copies))
+			}
+		}
+		for uid, found := range policy.copies {
+			index, exists := indices[uid]
+			if !exists {
+				index = len(spec.Snapshots)
+				indices[uid] = index
+				spec.Snapshots = append(spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{ContentUID: string(uid)})
+			}
+			entry := &spec.Snapshots[index]
+			if !exists || compareNamespacedName(found.snapshot, types.NamespacedName{Namespace: entry.Namespace, Name: entry.Name}) < 0 {
+				entry.Namespace, entry.Name, entry.ContentName = found.snapshot.Namespace, found.snapshot.Name, found.contentName
+			}
+			if len(entry.Policies) < snapshotv1alpha1.NodeCacheMaxPolicies {
+				entry.Policies = append(entry.Policies, policy.name)
+			} else {
+				entry.UnlistedPolicyCount++
+			}
+		}
+	}
+	if spec != nil {
+		sortAndLimitCopies(spec)
+	}
+	return spec
+}
+
+func selectPolicyCopies(
 	policy *snapshotv1alpha1.SnapshotCachePolicy,
 	snapshots []snapshotv1alpha1.PodSnapshot,
 	usable map[string]types.UID,
@@ -145,28 +156,16 @@ func policySelectsSnapshot(policy *snapshotv1alpha1.SnapshotCachePolicy, snapsho
 	return false
 }
 
-func buildNodeCacheSelection(selected map[types.UID]*selectedCopy) snapshotv1alpha1.SnapshotNodeCacheSpec {
-	var entries []snapshotv1alpha1.NodeCacheSnapshot
-	for uid, found := range selected {
-		entry := snapshotv1alpha1.NodeCacheSnapshot{
-			Namespace:           found.snapshot.Namespace,
-			Name:                found.snapshot.Name,
-			ContentUID:          string(uid),
-			ContentName:         found.contentName,
-			Policies:            found.policies,
-			UnlistedPolicyCount: found.unlistedPolicies,
-		}
-		entries = append(entries, entry)
-	}
+func sortAndLimitCopies(spec *snapshotv1alpha1.SnapshotNodeCacheSpec) {
+	entries := spec.Snapshots
 	slices.SortFunc(entries, func(a, b snapshotv1alpha1.NodeCacheSnapshot) int {
 		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name), cmp.Compare(a.ContentUID, b.ContentUID))
 	})
-	selection := snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: entries}
+
 	if extra := len(entries) - snapshotv1alpha1.NodeCacheMaxSnapshots; extra > 0 {
-		selection.Snapshots = entries[:snapshotv1alpha1.NodeCacheMaxSnapshots]
-		selection.UnlistedSnapshotCount = int32(extra)
+		spec.Snapshots = entries[:snapshotv1alpha1.NodeCacheMaxSnapshots]
+		spec.UnlistedSnapshotCount = int32(extra)
 	}
-	return selection
 }
 
 func compareNamespacedName(a, b types.NamespacedName) int {
