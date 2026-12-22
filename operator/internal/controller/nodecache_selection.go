@@ -15,15 +15,15 @@ import (
 )
 
 // Several snapshot names can refer to the same content. Keep the first name.
-type selectedCopy struct {
+type selectedSnapshot struct {
 	snapshot    types.NamespacedName
 	contentName string
 }
 
 type preparedPolicy struct {
-	name     string
-	selector labels.Selector
-	copies   map[types.UID]selectedCopy
+	name      string
+	selector  labels.Selector
+	snapshots map[types.UID]selectedSnapshot
 }
 
 // Match snapshots once for each policy that selects a node in this batch.
@@ -47,8 +47,8 @@ func preparePolicies(
 		policy := &policies[i]
 		selector := labels.SelectorFromSet(policy.Spec.NodeSelector)
 		if matchesAnyNode(selector, nodes) {
-			copies := selectPolicyCopies(policy, snapshots, usable)
-			prepared = append(prepared, preparedPolicy{name: policy.Name, selector: selector, copies: copies})
+			selected := selectPolicySnapshots(policy, snapshots, usable)
+			prepared = append(prepared, preparedPolicy{name: policy.Name, selector: selector, snapshots: selected})
 		}
 	}
 	// Record policy names in order, even when the list is capped.
@@ -66,7 +66,7 @@ func matchesAnyNode(selector labels.Selector, nodes []corev1.Node) bool {
 }
 
 // A nil spec means no policy selects the node. An empty spec still needs a cache.
-func selectNodeCopies(node *corev1.Node, policies []preparedPolicy) *snapshotv1alpha1.SnapshotNodeCacheSpec {
+func selectNodeSnapshots(node *corev1.Node, policies []preparedPolicy) *snapshotv1alpha1.SnapshotNodeCacheSpec {
 	if node == nil {
 		return nil
 	}
@@ -78,12 +78,12 @@ func selectNodeCopies(node *corev1.Node, policies []preparedPolicy) *snapshotv1a
 		}
 		if spec == nil {
 			spec = &snapshotv1alpha1.SnapshotNodeCacheSpec{}
-			indices = make(map[types.UID]int, len(policy.copies))
-			if len(policy.copies) > 0 {
-				spec.Snapshots = make([]snapshotv1alpha1.NodeCacheSnapshot, 0, len(policy.copies))
+			indices = make(map[types.UID]int, len(policy.snapshots))
+			if len(policy.snapshots) > 0 {
+				spec.Snapshots = make([]snapshotv1alpha1.NodeCacheSnapshot, 0, len(policy.snapshots))
 			}
 		}
-		for uid, found := range policy.copies {
+		for uid, found := range policy.snapshots {
 			index, exists := indices[uid]
 			if !exists {
 				index = len(spec.Snapshots)
@@ -102,17 +102,17 @@ func selectNodeCopies(node *corev1.Node, policies []preparedPolicy) *snapshotv1a
 		}
 	}
 	if spec != nil {
-		sortAndLimitCopies(spec)
+		sortAndLimitSnapshots(spec)
 	}
 	return spec
 }
 
-func selectPolicyCopies(
+func selectPolicySnapshots(
 	policy *snapshotv1alpha1.SnapshotCachePolicy,
 	snapshots []snapshotv1alpha1.PodSnapshot,
 	usable map[string]types.UID,
-) map[types.UID]selectedCopy {
-	copies := map[types.UID]selectedCopy{}
+) map[types.UID]selectedSnapshot {
+	selected := map[types.UID]selectedSnapshot{}
 	for i := range snapshots {
 		snapshot := &snapshots[i]
 		if snapshot.Status.BoundPodSnapshotContentName == nil {
@@ -124,12 +124,12 @@ func selectPolicyCopies(
 			continue
 		}
 		key := types.NamespacedName{Namespace: snapshot.Namespace, Name: snapshot.Name}
-		if found, ok := copies[uid]; ok && compareNamespacedName(found.snapshot, key) <= 0 {
+		if found, ok := selected[uid]; ok && compareNamespacedName(found.snapshot, key) <= 0 {
 			continue
 		}
-		copies[uid] = selectedCopy{snapshot: key, contentName: contentName}
+		selected[uid] = selectedSnapshot{snapshot: key, contentName: contentName}
 	}
-	return copies
+	return selected
 }
 
 func policySelectsSnapshot(policy *snapshotv1alpha1.SnapshotCachePolicy, snapshot *snapshotv1alpha1.PodSnapshot) bool {
@@ -156,7 +156,7 @@ func policySelectsSnapshot(policy *snapshotv1alpha1.SnapshotCachePolicy, snapsho
 	return false
 }
 
-func sortAndLimitCopies(spec *snapshotv1alpha1.SnapshotNodeCacheSpec) {
+func sortAndLimitSnapshots(spec *snapshotv1alpha1.SnapshotNodeCacheSpec) {
 	entries := spec.Snapshots
 	slices.SortFunc(entries, func(a, b snapshotv1alpha1.NodeCacheSnapshot) int {
 		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name), cmp.Compare(a.ContentUID, b.ContentUID))

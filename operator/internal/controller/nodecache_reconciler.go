@@ -26,8 +26,7 @@ const snapshotNodeCacheControllerName = "snapshotnodecache"
 // Startup and recovery require a full comparison, including orphaned caches.
 var nodeCachePass = reconcile.Request{NamespacedName: types.NamespacedName{Name: "all-nodes"}}
 
-// SnapshotNodeCacheReconciler writes into the SnapshotNodeCache of each node
-// the copies that SnapshotCachePolicy selects for it.
+// SnapshotNodeCacheReconciler selects the snapshots each node should cache.
 type SnapshotNodeCacheReconciler struct {
 	client.Client
 	pending pendingNodeCacheChanges
@@ -89,7 +88,7 @@ func (r *SnapshotNodeCacheReconciler) reconcileNode(ctx context.Context, name st
 			cache = nil
 		}
 	}
-	desired := selectNodeCopies(node, policies)
+	desired := selectNodeSnapshots(node, policies)
 	if cache == nil {
 		if desired == nil {
 			return nil
@@ -103,7 +102,7 @@ func (r *SnapshotNodeCacheReconciler) reconcileNode(ctx context.Context, name st
 	if desired == nil {
 		desired = &snapshotv1alpha1.SnapshotNodeCacheSpec{}
 	}
-	preserveNodeCacheSource(desired.Snapshots, cache.Spec.Snapshots)
+	keepExistingFillGrant(desired.Snapshots, cache.Spec.Snapshots)
 	if apiequality.Semantic.DeepEqual(*desired, cache.Spec) {
 		return nil
 	}
@@ -112,8 +111,8 @@ func (r *SnapshotNodeCacheReconciler) reconcileNode(ctx context.Context, name st
 	return r.Update(ctx, updated)
 }
 
-// preserveNodeCacheSource keeps the one grant only while its content UID stays selected.
-func preserveNodeCacheSource(desired, current []snapshotv1alpha1.NodeCacheSnapshot) {
+// Keep a grant only if the node still needs the same content.
+func keepExistingFillGrant(desired, current []snapshotv1alpha1.NodeCacheSnapshot) {
 	i := sourceIndex(current)
 	if i < 0 {
 		return
