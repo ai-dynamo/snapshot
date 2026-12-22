@@ -322,6 +322,30 @@ func TestSnapshotNodeCacheFailedDeleteRetainsGrant(t *testing.T) {
 	require.Equal(t, map[string]string{"a": "uid-c1"}, storedGrants(t, cl))
 }
 
+func TestNodeCacheDeleteChecksForAReplacementGrant(t *testing.T) {
+	ctx := t.Context()
+	// Only the cache remains for A. The worker tries to remove it before granting B.
+	old := queuedNode{name: "a"}.objects()[1].(*snapshotv1alpha1.SnapshotNodeCache)
+	old.UID = "old"
+	backing := nodeCacheClient(t, append(grantObjects(queuedNode{name: "b"}), old)...).Build()
+	cl := interceptor.NewClient(backing, interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+		preconditions := (&client.DeleteOptions{}).ApplyOptions(opts).Preconditions
+		require.NotNil(t, preconditions)
+		require.Equal(t, obj.GetUID(), *preconditions.UID)
+		require.Equal(t, obj.GetResourceVersion(), *preconditions.ResourceVersion)
+		if err := c.Delete(ctx, obj, opts...); err != nil {
+			return err
+		}
+		replacement := queuedNode{name: "a", source: "c1"}.objects()[1].(*snapshotv1alpha1.SnapshotNodeCache)
+		replacement.UID = "new"
+		return c.Create(ctx, replacement)
+	}})
+	r := nodeCacheReconciler(cl, 1)
+	_, err := r.Reconcile(ctx, nodeCachePass)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"a": "uid-c1"}, storedGrants(t, backing))
+}
+
 func TestSnapshotNodeCacheTerminatingGrantCountsAndPreventsRecreation(t *testing.T) {
 	objects := grantObjects(queuedNode{name: "a", source: "c1"}, queuedNode{name: "b"})
 	for _, obj := range objects {

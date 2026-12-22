@@ -303,7 +303,7 @@ func selectionUnchanged(cached *snapshotv1alpha1.SnapshotNodeCache, desired *sna
 	return apiequality.Semantic.DeepEqual(*desired, cached.Spec)
 }
 
-// Recheck the live cache before writing. Only a live source can survive an update.
+// Recheck the live cache before writing. A nil result ends scheduling for this node.
 func (r *SnapshotNodeCacheReconciler) updateNodeCache(ctx context.Context, name string, hasNode bool, desired *snapshotv1alpha1.SnapshotNodeCacheSpec) (*snapshotv1alpha1.SnapshotNodeCache, error) {
 	var spec snapshotv1alpha1.SnapshotNodeCacheSpec
 	if desired != nil {
@@ -333,22 +333,7 @@ func (r *SnapshotNodeCacheReconciler) updateNodeCache(ctx context.Context, name 
 		return current, nil
 	}
 	if !hasNode || (desired == nil && len(current.Status.Snapshots) == 0) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if err := r.Delete(ctx, current, client.Preconditions{UID: &current.UID, ResourceVersion: &current.ResourceVersion}); client.IgnoreNotFound(err) != nil {
-			return nil, fmt.Errorf("delete SnapshotNodeCache %s: %w", current.Name, err)
-		}
-		latest := &snapshotv1alpha1.SnapshotNodeCache{}
-		if err := r.NonCacheReadClient.Get(ctx, client.ObjectKeyFromObject(current), latest); err != nil {
-			if apierrors.IsNotFound(err) {
-				r.clearNodeSchedulingState(current.Name)
-				return nil, nil
-			}
-			return nil, err
-		}
-		r.observeGrant(latest)
-		return latest, nil
+		return r.deleteNodeCache(ctx, current)
 	}
 	keepExistingFillGrant(spec.Snapshots, current.Spec.Snapshots)
 	if !apiequality.Semantic.DeepEqual(spec, current.Spec) {
@@ -365,6 +350,26 @@ func (r *SnapshotNodeCacheReconciler) updateNodeCache(ctx context.Context, name 
 		return nil, nil
 	}
 	return current, nil
+}
+
+// A finalizer can delay deletion, or a new cache can reuse the name.
+func (r *SnapshotNodeCacheReconciler) deleteNodeCache(ctx context.Context, current *snapshotv1alpha1.SnapshotNodeCache) (*snapshotv1alpha1.SnapshotNodeCache, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := r.Delete(ctx, current, client.Preconditions{UID: &current.UID, ResourceVersion: &current.ResourceVersion}); client.IgnoreNotFound(err) != nil {
+		return nil, fmt.Errorf("delete SnapshotNodeCache %s: %w", current.Name, err)
+	}
+	latest := &snapshotv1alpha1.SnapshotNodeCache{}
+	if err := r.NonCacheReadClient.Get(ctx, client.ObjectKeyFromObject(current), latest); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.clearNodeSchedulingState(current.Name)
+			return nil, nil
+		}
+		return nil, err
+	}
+	r.observeGrant(latest)
+	return latest, nil
 }
 
 func nodeIsReady(node *corev1.Node) bool {
