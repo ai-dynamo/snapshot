@@ -214,7 +214,7 @@ func (p *pendingNodeCacheChanges) restoreBatch(changes *nodeCacheChanges) {
 }
 
 func (b *nodeCacheChanges) addSelector(selector map[string]string) {
-	b.selectors[labels.Set(selector).String()] = labels.ValidatedSetSelector(maps.Clone(selector))
+	b.selectors[labels.Set(selector).String()] = labels.SelectorFromSet(maps.Clone(selector))
 }
 
 // Call with the pending changes locked.
