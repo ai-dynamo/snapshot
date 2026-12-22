@@ -322,10 +322,9 @@ operator, and creates no role for users. A `SharedSnapshot` gives the allowed
 namespaces the process memory of the snapshot. That memory can hold model
 weights, request data, and credentials. Grant the permission to create or
 change a `SharedSnapshot` as you grant cluster-admin. A user in an allowed
-namespace needs no permission on the `SharedSnapshot`. The permission to
-create a `PodSnapshot` in that namespace gives access to the snapshot. To
-restore, the user also needs the permission to create the Pod, as for a
-restore from any other `PodSnapshot`.
+namespace needs no permission on the `SharedSnapshot`. To restore, the user
+needs only the permissions to create a `PodSnapshot` and the restore Pod in
+that namespace.
 
 ## What a Deletion Removes
 
