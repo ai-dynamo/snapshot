@@ -1253,10 +1253,11 @@ def create_artifact_staging_file(
             }
         )
         command += f" && printf %s {shlex.quote(record)} > {root}/.origin"
-    k8s.exec_command(
+    # exec_argv raises when the command fails, so a missing directory fails here.
+    k8s.exec_argv(
         config.namespace,
         checkpoint_agent_pod(config, node),
-        command,
+        ["/bin/bash", "-lc", command],
         container=AGENT_CONTAINER,
     )
 
