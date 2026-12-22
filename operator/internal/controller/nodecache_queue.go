@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -73,6 +74,25 @@ func (r *SnapshotNodeCacheReconciler) scheduleGrantCheck() {
 		r.nextHolderCheck = r.Now().Add(nodeCacheQueueInterval)
 		r.enqueueNodeCache(nodeCacheDispatch)
 	}
+}
+
+func (r *SnapshotNodeCacheReconciler) checkSlotHolders(ctx context.Context) error {
+	now := r.Now()
+	if r.nextHolderCheck.IsZero() || now.Before(r.nextHolderCheck) {
+		return nil
+	}
+	r.nextHolderCheck = now.Add(nodeCacheQueueInterval)
+	var failures []error
+	for _, name := range slices.Sorted(maps.Keys(r.activeGrants)) {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
+		if err := r.refreshNodeScheduling(ctx, name); err != nil {
+			r.retryNodeCache(nodeCacheSchedulingWork, name)
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
 }
 
 func (r *SnapshotNodeCacheReconciler) updateWaitingNodes(name string, eligible bool) {
@@ -369,9 +389,13 @@ func (r *SnapshotNodeCacheReconciler) popWaitingNode() string {
 	return name
 }
 
+func (r *SnapshotNodeCacheReconciler) freeSlots() int {
+	return max(0, r.MaxStoreFills-len(r.activeGrants))
+}
+
 func (r *SnapshotNodeCacheReconciler) grantFreeSlots(ctx context.Context, remaining int, request reconcile.Request) error {
 	var failures []error
-	for remaining > 0 && !r.rebuildNeeded && len(r.activeGrants) < r.MaxStoreFills && len(r.waitingNodes) > 0 {
+	for remaining > 0 && !r.rebuildNeeded && r.freeSlots() > 0 && len(r.waitingNodes) > 0 {
 		if ctx.Err() != nil {
 			break
 		}

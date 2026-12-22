@@ -64,7 +64,7 @@ type SnapshotNodeCacheReconciler struct {
 // +kubebuilder:rbac:groups=nvidia.com,resources=snapshotnodecaches,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 
-// Reconcile rebuilds the queue at startup. Later passes handle only affected nodes.
+// Reconcile selects copies at startup and routes later requests by work kind.
 func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return ctrl.Result{}, err
@@ -78,11 +78,15 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 			return ctrl.Result{}, err
 		}
 	}
-	budget := max(0, r.MaxStoreFills-len(r.activeGrants))
+	// Full selection takes its budget after loading the startup grants.
+	var startingFree int
+	if kind != nodeCacheSelectionWork {
+		startingFree = r.freeSlots()
+	}
 	var err error
 	switch kind {
 	case nodeCacheSelectionWork:
-		budget, err = r.reconcileAllNodes(ctx, request)
+		startingFree, err = r.reconcileAllNodes(ctx, request)
 	case nodeCacheNodeWork:
 		err = r.reconcileNamedNode(ctx, request.Name)
 		if apierrors.IsAlreadyExists(err) {
@@ -91,15 +95,7 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 	case nodeCacheSchedulingWork:
 		err = r.refreshNodeScheduling(ctx, request.Name)
 	case nodeCacheDispatchWork:
-		if !r.nextHolderCheck.IsZero() && !r.Now().Before(r.nextHolderCheck) {
-			r.nextHolderCheck = r.Now().Add(nodeCacheQueueInterval)
-			for _, name := range slices.Sorted(maps.Keys(r.activeGrants)) {
-				if failure := r.refreshNodeScheduling(ctx, name); failure != nil {
-					r.retryNodeCache(nodeCacheSchedulingWork, name)
-					err = errors.Join(err, failure)
-				}
-			}
-		}
+		err = r.checkSlotHolders(ctx)
 	default:
 		r.rebuildNeeded = true
 		r.enqueueNodeCache(nodeCachePass)
@@ -107,7 +103,7 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 	}
 
 	// Limit writes to the slots free at entry. Releases fund the next request.
-	err = errors.Join(err, r.grantFreeSlots(ctx, budget, request))
+	err = errors.Join(err, r.grantFreeSlots(ctx, startingFree, request))
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -254,7 +250,7 @@ func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context, req
 		// Selection below adds eligible nodes in name order.
 		r.resetFillQueue(r.countGrants(caches), nil)
 	}
-	budget := max(0, r.MaxStoreFills-len(r.activeGrants))
+	startingFree := r.freeSlots()
 
 	// Keep orphaned names so the worker can delete their caches.
 	nodes := make(map[string]*corev1.Node, len(list.Items))
@@ -283,7 +279,7 @@ func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context, req
 			failures = append(failures, fmt.Errorf("reconcile SnapshotNodeCache %s: %w", name, err))
 		}
 	}
-	return budget, errors.Join(failures...)
+	return startingFree, errors.Join(failures...)
 }
 
 func (r *SnapshotNodeCacheReconciler) reconcileNode(
