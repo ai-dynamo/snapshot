@@ -33,7 +33,13 @@ func nodeCacheClient(t *testing.T, objects ...client.Object) *ctrlfake.ClientBui
 	require.NoError(t, snapshotv1alpha1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
 	return ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
-		WithStatusSubresource(&snapshotv1alpha1.SnapshotNodeCache{})
+		WithStatusSubresource(&snapshotv1alpha1.SnapshotNodeCache{}).
+		WithIndex(&snapshotv1alpha1.SnapshotNodeCache{}, nodeCacheSourceField, func(o client.Object) []string {
+			if grant := o.(*snapshotv1alpha1.SnapshotNodeCache).Spec.Source; grant != nil {
+				return []string{string(grant.From)}
+			}
+			return nil
+		})
 }
 
 // nodeCacheNow is the time of every pass in these tests.
@@ -443,10 +449,10 @@ func TestSnapshotNodeCacheIdleNeedsOnlyPolicyAndCacheLists(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, lists, 5)
 	require.IsType(t, &snapshotv1alpha1.SnapshotCachePolicyList{}, lists[0])
-	require.IsType(t, &corev1.NodeList{}, lists[1])
-	require.IsType(t, &snapshotv1alpha1.PodSnapshotList{}, lists[2])
-	require.IsType(t, &snapshotv1alpha1.PodSnapshotContentList{}, lists[3])
-	require.IsType(t, &snapshotv1alpha1.SnapshotNodeCacheList{}, lists[4])
+	require.IsType(t, &corev1.NodeList{}, lists[2])
+	require.IsType(t, &snapshotv1alpha1.PodSnapshotList{}, lists[3])
+	require.IsType(t, &snapshotv1alpha1.PodSnapshotContentList{}, lists[4])
+	require.IsType(t, &snapshotv1alpha1.SnapshotNodeCacheList{}, lists[1])
 	require.Equal(t, 1, writes)
 	stored, err := getNodeCache(t, cl, "n1")
 	require.NoError(t, err)
@@ -512,7 +518,7 @@ func TestSnapshotNodeCacheRequiredListFailureNeverWrites(t *testing.T) {
 			writes := 0
 			cl := nodeCacheClient(t, objects...).WithInterceptorFuncs(interceptor.Funcs{
 				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-					if reflect.TypeOf(list) == reflect.TypeOf(failed) {
+					if failure != nil && reflect.TypeOf(list) == reflect.TypeOf(failed) {
 						return failure
 					}
 					return cl.List(ctx, list, opts...)
@@ -530,13 +536,18 @@ func TestSnapshotNodeCacheRequiredListFailureNeverWrites(t *testing.T) {
 					return nil
 				},
 			}).Build()
-			_, err := nodeCacheReconciler(cl, 2).Reconcile(t.Context(), nodeCachePass)
+			r := nodeCacheReconciler(cl, 2)
+			_, err := r.Reconcile(t.Context(), nodeCachePass)
 			require.ErrorIs(t, err, failure)
 			require.Zero(t, writes)
 			stored, err := getNodeCache(t, cl, "n1")
 			require.NoError(t, err)
 			require.Equal(t, cache.Spec, stored.Spec)
 			require.Equal(t, cache.Status, stored.Status)
+			failure = nil
+			_, err = r.Reconcile(t.Context(), nodeCachePass)
+			require.NoError(t, err)
+			require.Equal(t, 1, writes, "retry must apply the missed selection")
 		})
 	}
 }

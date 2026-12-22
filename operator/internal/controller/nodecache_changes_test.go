@@ -401,7 +401,7 @@ func TestNodeCacheScansNodesOncePerRelevantEvent(t *testing.T) {
 	require.Equal(t, []api.NodeCacheSnapshot{cacheEntry("team-a", "model", "c", "other", "p")}, cache.Spec.Snapshots)
 }
 
-func TestNodeCacheLiveReadPreventsDuplicateCreate(t *testing.T) {
+func TestNodeCacheStaleCreateRetriesAfterInformerCatchesUp(t *testing.T) {
 	ctx := t.Context()
 	n := cacheNode("n", nil)
 	p := cachePolicy("p", nil, api.CachePolicySnapshot{Namespace: "team-a"})
@@ -431,11 +431,11 @@ func TestNodeCacheLiveReadPreventsDuplicateCreate(t *testing.T) {
 	})
 	result, err := r.Reconcile(ctx, request)
 	require.NoError(t, err)
-	require.Zero(t, result)
+	require.Equal(t, time.Second, result.RequeueAfter)
 	result, err = r.Reconcile(ctx, request)
 	require.NoError(t, err)
 	require.Zero(t, result)
-	require.Zero(t, attempts)
+	require.Equal(t, 1, attempts)
 	after, err := getNodeCache(t, cl, n.Name)
 	require.NoError(t, err)
 	require.Equal(t, cache, after)

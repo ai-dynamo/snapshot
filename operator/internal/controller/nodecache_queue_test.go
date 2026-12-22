@@ -112,7 +112,7 @@ func TestSnapshotNodeCacheReconcilerQueuesTheFills(t *testing.T) {
 			name:  "a Ready copy releases its source before replacement",
 			limit: 1,
 			nodes: []queuedNode{{name: "n1", source: "c1", states: states{"c1": ready}}, {name: "n2"}},
-			want:  map[string]string{"n2": "c1"},
+			want:  map[string]string{"n1": "c2"},
 		},
 		{
 			name:  "a Failed copy frees the place for another node",

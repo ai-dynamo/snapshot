@@ -45,8 +45,7 @@ func (r *SnapshotNodeCacheReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		})).Complete(r)
 }
 
-// nodeCacheEvents maps a change of a watched object to the nodes it affects. Handlers read
-// only the informer cache. The reconciler does a live read before every write.
+// Handlers use the informer cache to queue affected nodes. Only the worker changes state.
 func (r *SnapshotNodeCacheReconciler) nodeCacheEvents() handler.EventHandler {
 	handle := func(ctx context.Context, before, after client.Object, created bool, q nodeCacheQueue) {
 		if ctx.Err() != nil {
@@ -129,32 +128,25 @@ func onNodeChange(before, after *corev1.Node, q nodeCacheQueue) {
 	}
 }
 
-// onNodeCacheChange queues selection or a scheduling check for the node, by what changed
-// in its cache.
+// A slot change can wake dispatch independently of work for the node.
 func (r *SnapshotNodeCacheReconciler) onNodeCacheChange(before, after *api.SnapshotNodeCache, created bool, q nodeCacheQueue) {
 	cache := cmp.Or(after, before)
 	if cache == nil {
 		q.Add(nodeCachePass)
 		return
 	}
-	// A new cache already has a selection.
-	if created {
-		q.Add(nodeCacheRequest(nodeCacheSchedulingWork, cache.Name))
-		return
-	}
-	if cacheNeedsSelection(before, after) {
-		q.Add(nodeCacheRequest(nodeCacheNodeWork, cache.Name))
-		return
-	}
-	if !r.schedulingChanged(before, after) {
-		return
-	}
 
-	if fillFinished(before, after) {
+	lostGrant := before != nil && before.Spec.Source != nil && (after == nil || after.Spec.Source == nil || before.UID != after.UID)
+	if lostGrant || fillFinished(before, after) {
 		queueUrgentDispatch(q)
-		return
+	} else if after != nil && after.Spec.Source != nil && (before == nil || before.Spec.Source == nil) {
+		q.Add(nodeCacheDispatch)
 	}
-	q.Add(nodeCacheRequest(nodeCacheSchedulingWork, cache.Name))
+	if !created && cacheNeedsSelection(before, after) {
+		q.Add(nodeCacheRequest(nodeCacheNodeWork, cache.Name))
+	} else if created || r.schedulingChanged(before, after) {
+		q.Add(nodeCacheRequest(nodeCacheSchedulingWork, cache.Name))
+	}
 }
 
 // A completed fill should release its slot ahead of queued policy changes.
@@ -187,7 +179,7 @@ func cacheNeedsSelection(before, after *api.SnapshotNodeCache) bool {
 
 // fillFinished reports whether the granted copy became Ready or Failed in this update.
 func fillFinished(before, after *api.SnapshotNodeCache) bool {
-	if after.Spec.Source == nil {
+	if before == nil || after == nil || after.Spec.Source == nil {
 		return false
 	}
 	uid := after.Spec.Source.ContentUID

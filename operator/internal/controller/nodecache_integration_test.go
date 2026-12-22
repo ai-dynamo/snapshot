@@ -30,6 +30,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -72,6 +73,10 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 	ctx := t.Context()
 	require.NoError(t, cl.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a"}}))
 
+	t.Run("grant delivery after timeout", func(t *testing.T) { testDelayedGrant(t, cl) })
+	orphan := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "startup-orphan"}}
+	require.NoError(t, cl.Create(ctx, orphan))
+
 	var managerDone chan error
 	var managed *nodeCacheAdmissionClient
 	startManager := func() func() {
@@ -83,13 +88,6 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 			Metrics:    metricsserver.Options{BindAddress: "0"},
 			Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
 				&corev1.Node{}: {Transform: TrimNodeForCache},
-				// Hide source-only watch echoes. Internal dispatch must make progress
-				// even when the informer has not observed our grant or release yet.
-				&snapshotv1alpha1.SnapshotNodeCache{}: {Transform: func(obj any) (any, error) {
-					cache := obj.(*snapshotv1alpha1.SnapshotNodeCache)
-					cache.Spec.Source = nil
-					return cache, nil
-				}},
 			}},
 		})
 		require.NoError(t, err)
@@ -181,6 +179,7 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 	selectedUID := awaitCache(t, "node-a", present(0)).UID
 	awaitCache(t, "node-b", missing)
 
+	awaitCache(t, orphan.Name, missing)
 	t.Run("a copy is listed when its content becomes Ready", func(t *testing.T) {
 		require.NoError(t, cl.Create(ctx, &snapshotv1alpha1.SnapshotCachePolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: "probe"},
@@ -285,7 +284,7 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-a"}, nodeCache))
 		nodeCache.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: string(content.UID), State: snapshotv1alpha1.NodeCacheCopyFilling}}
 		require.NoError(t, cl.Status().Update(ctx, nodeCache))
-		// Publishing a changed selection forces a live decision after Filling.
+		// Change the selection while the grant is in use.
 		// Its persisted policy list is the barrier for that manager pass.
 		fillingPolicy := &snapshotv1alpha1.SnapshotCachePolicy{ObjectMeta: metav1.ObjectMeta{Name: "filling-probe"}, Spec: snapshotv1alpha1.SnapshotCachePolicySpec{Snapshots: []snapshotv1alpha1.CachePolicySnapshot{{Namespace: "team-a"}}}}
 		require.NoError(t, cl.Create(ctx, fillingPolicy))
@@ -306,8 +305,7 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-b"}, waitingCache))
 		waitingCache.Status.UpdatedAt = &metav1.Time{Time: time.Now()}
 		require.NoError(t, cl.Status().Update(ctx, waitingCache))
-		// The label change proves a pass observed B after its readiness and
-		// heartbeat writes. That pass must publish the policy names with its grant.
+		// Wait for selection to observe B while A still holds the slot.
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-b"}, waiting))
 		waiting.Labels = pool
 		require.NoError(t, cl.Update(ctx, waiting))
@@ -383,4 +381,71 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 		require.NoError(t, cl.Delete(ctx, node("node-a", nil)))
 		awaitCache(t, "node-a", missing)
 	})
+}
+
+// The test controls delivery of the conditional update. Kubernetes stores the
+// grants and enforces the field selector and resource versions.
+func testDelayedGrant(t *testing.T, live client.Client) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	objects := grantObjects(queuedNode{name: "a"}, queuedNode{name: "b"}, queuedNode{name: "c"})
+	for _, o := range objects {
+		cache, ok := o.(*snapshotv1alpha1.SnapshotNodeCache)
+		if !ok {
+			continue
+		}
+		copy := cache.DeepCopy()
+		require.NoError(t, live.Create(ctx, copy))
+		t.Cleanup(func() {
+			cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			assert.NoError(t, client.IgnoreNotFound(live.Delete(cleanup, copy)))
+		})
+		copy.Status = cache.Status
+		require.NoError(t, live.Status().Update(ctx, copy))
+	}
+	var delayed *snapshotv1alpha1.SnapshotNodeCache
+	timeout := apierrors.NewTimeoutError("delayed grant", 1)
+	cached := nodeCacheClient(t, objects...).WithInterceptorFuncs(interceptor.Funcs{
+		Update: func(ctx context.Context, _ client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if delayed == nil {
+				delayed = obj.(*snapshotv1alpha1.SnapshotNodeCache).DeepCopy()
+				return timeout
+			}
+			return live.Update(ctx, obj, opts...)
+		}}).Build()
+	r := nodeCacheReconciler(cached, 1)
+	r.NonCacheReadClient = live
+	holders := func() map[string]string {
+		var list snapshotv1alpha1.SnapshotNodeCacheList
+		require.NoError(t, live.List(ctx, &list, client.MatchingFields{"spec.source.from": "Store"}))
+		grants := map[string]string{}
+		for _, cache := range list.Items {
+			grants[cache.Name] = cache.Spec.Source.ContentUID
+		}
+		return grants
+	}
+	dispatch := func() { _, err := r.Reconcile(ctx, nodeCacheDispatch); require.NoError(t, err) }
+	_, err := selectAndDispatch(ctx, r)
+	require.ErrorIs(t, err, timeout)
+	require.NotNil(t, delayed)
+	require.Equal(t, "a", delayed.Name)
+	require.Empty(t, holders())
+	var node corev1.Node
+	require.NoError(t, cached.Get(ctx, client.ObjectKey{Name: "a"}, &node))
+	node.Status.Conditions[0].Status = corev1.ConditionFalse
+	require.NoError(t, cached.Status().Update(ctx, &node))
+	dispatch()
+	require.Equal(t, map[string]string{"b": "uid-c1"}, holders())
+	stale := delayed.DeepCopy()
+	require.NoError(t, live.Update(ctx, delayed))
+	require.True(t, apierrors.IsConflict(live.Update(ctx, stale)))
+	dispatch()
+	require.Equal(t, map[string]string{"a": "uid-c1", "b": "uid-c1"}, holders())
+	completeNodeCacheCopy(t, live, "a", "uid-c1")
+	dispatch()
+	require.Equal(t, map[string]string{"b": "uid-c1"}, holders())
+	completeNodeCacheCopy(t, live, "b", "uid-c1")
+	dispatch()
+	require.Equal(t, map[string]string{"c": "uid-c1"}, holders())
 }
