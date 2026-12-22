@@ -31,6 +31,7 @@ const (
 
 type cacheStatusChange struct {
 	selectedContentName string
+	refusalFree         *uint64
 	cacheUID            ktypes.UID
 	before, after       *snapshotv1alpha1.NodeCacheSnapshotStatus
 	start               *cacheFill
@@ -49,9 +50,36 @@ func cachePending(s snapshotv1alpha1.NodeCacheSnapshot, previous *snapshotv1alph
 	row := &snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: s.ContentUID, Namespace: s.Namespace, Name: s.Name, State: snapshotv1alpha1.NodeCacheCopyPending}
 	if previous != nil {
 		row.Attempts = previous.Attempts
+		row.LastFailureTime = previous.LastFailureTime.DeepCopy()
+		row.LastTransitionTime = previous.LastTransitionTime.DeepCopy()
+		row.Message = previous.Message
 	}
 	return row
 }
+
+// queueChange fixes the transition timestamp once, before any conditional retry.
+func (c *Controller) queueChange(uid string, change *cacheStatusChange) {
+	if change.after != nil {
+		change.after = c.transitionRow(change.before, change.after)
+	}
+	c.changes[uid] = change
+	c.nextRead = c.clock.Now()
+}
+
+func (c *Controller) transitionRow(before, after *snapshotv1alpha1.NodeCacheSnapshotStatus) *snapshotv1alpha1.NodeCacheSnapshotStatus {
+	after = after.DeepCopy()
+	if before == nil || before.State != after.State {
+		now := metav1.NewTime(c.clock.Now()).Rfc3339Copy()
+		after.LastTransitionTime = &now
+	} else {
+		after.LastTransitionTime = before.LastTransitionTime.DeepCopy()
+	}
+	if after.State != snapshotv1alpha1.NodeCacheCopyFailed {
+		after.Reason = ""
+	}
+	return after
+}
+
 func cacheRetryAt(row *snapshotv1alpha1.NodeCacheSnapshotStatus) time.Time {
 	if row.LastFailureTime == nil {
 		return time.Time{}
@@ -128,7 +156,7 @@ func cacheNormalize(obj *snapshotv1alpha1.SnapshotNodeCache, limit resource.Quan
 	obj.Status.MaxSize = &maxSize
 	for i := range obj.Status.Snapshots {
 		row := &obj.Status.Snapshots[i]
-		if row.State != snapshotv1alpha1.NodeCacheCopyReady {
+		if row.State != snapshotv1alpha1.NodeCacheCopyReady && row.State != snapshotv1alpha1.NodeCacheCopyFilling {
 			row.ArtifactUID = ""
 		}
 		if selected := cacheSelection(obj, row.ContentUID); selected != nil {
@@ -157,11 +185,26 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 		}
 		actual := cacheRow(live, uid)
 		confirmed := cacheRowsEqual(actual, change.after)
+		if change.refusalFree != nil {
+			free, err := cacheFreeBytes(live, c.maxSize)
+			if err != nil {
+				return false, false
+			}
+			if free > *change.refusalFree {
+				if !confirmed {
+					c.object = live
+					return true, false
+				}
+				change.before, change.after, change.event = change.after, nil, ""
+				change.refusalFree = nil
+				continue
+			}
+		}
 		if change.start != nil && confirmed && !cacheGrantMatches(live, change.start.snapshot) {
 			// A confirmed start without permission to launch is undone through the
 			// same conditional writer. Keep the saved backoff row and its timestamp.
 			change.before = change.after
-			change.after = change.start.previous
+			change.after = c.transitionRow(change.after, cachePending(change.start.snapshot, change.after))
 			change.start = nil
 			continue
 		}
@@ -231,10 +274,10 @@ func (c *Controller) refreshStatus(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	pending := false
+	pending := c.fill != nil || c.unresolved != nil
 	for _, s := range live.Spec.Snapshots {
 		row := cacheRow(live, s.ContentUID)
-		if row == nil || row.State == snapshotv1alpha1.NodeCacheCopyPending {
+		if row == nil || row.State == snapshotv1alpha1.NodeCacheCopyPending || row.State == snapshotv1alpha1.NodeCacheCopyFilling {
 			pending = true
 			break
 		}
@@ -259,7 +302,7 @@ func (c *Controller) refreshStatus(ctx context.Context) error {
 
 func (c *Controller) queueFailure(s snapshotv1alpha1.NodeCacheSnapshot, before *snapshotv1alpha1.NodeCacheSnapshotStatus, cause error, sizeLimit bool) {
 	after := cachePending(s, before)
-	after.Message = cause.Error()
+	after.Message = cacheSafeFailure(cause).Error()
 	if sizeLimit {
 		after.State = snapshotv1alpha1.NodeCacheCopyFailed
 		after.Reason = snapshotv1alpha1.NodeCacheCopySizeLimit
@@ -273,7 +316,13 @@ func (c *Controller) queueFailure(s snapshotv1alpha1.NodeCacheSnapshot, before *
 			after.Reason = snapshotv1alpha1.NodeCacheCopyRetriesExhausted
 		}
 	}
-	c.changes[s.ContentUID] = &cacheStatusChange{cacheUID: c.identity, before: before.DeepCopy(), after: after, event: eventCopyFailed}
+	change := &cacheStatusChange{cacheUID: c.identity, before: before.DeepCopy(), after: after, event: eventCopyFailed}
+	if sizeLimit {
+		if free, err := cacheFreeBytes(c.object, c.maxSize); err == nil {
+			change.refusalFree = &free
+		}
+	}
+	c.queueChange(s.ContentUID, change)
 	c.nextRead = c.clock.Now()
 }
 

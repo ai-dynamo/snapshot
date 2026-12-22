@@ -272,7 +272,6 @@ func (c *Controller) resetObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
 	}
 	c.probes = make(map[string]cacheProbeResult)
 	c.changes = make(map[string]*cacheStatusChange)
-	c.unresolved = nil
 }
 
 func (c *Controller) reconcile(ctx context.Context) {
@@ -298,6 +297,7 @@ func (c *Controller) reconcile(ctx context.Context) {
 		}
 		delete(c.changes, uid)
 		if accepted && change.start != nil && c.fill == nil && cacheGrantMatches(c.object, change.start.snapshot) {
+			change.start.started = cacheRow(c.object, uid).DeepCopy()
 			c.startFill(ctx, change.start)
 		}
 	}
@@ -339,6 +339,11 @@ func (c *Controller) prepareCacheFill(ctx context.Context, now time.Time) bool {
 	if c.fill != nil {
 		return false
 	}
+	for _, row := range c.object.Status.Snapshots {
+		if row.State == snapshotv1alpha1.NodeCacheCopyFilling {
+			return false
+		}
+	}
 	granted := cacheGrant(c.object)
 	if granted == nil {
 		return false
@@ -351,16 +356,15 @@ func (c *Controller) prepareCacheFill(ctx context.Context, now time.Time) bool {
 		return false
 	}
 	probe, ok := c.probes[granted.ContentUID]
-	ordinaryAttempt := row == nil || row.LastFailureTime != nil
 	// Only a fresh inspection for this eligible attempt may turn local access
 	// denial into a failed fill. Optional/backoff probes cannot spend an attempt,
 	// and a started attempt must retain its possible publication ownership.
-	deniedAttempt := ordinaryAttempt && probe.permissionDenied && probe.attemptChecked && now.Sub(probe.at) < cacheProbeMaxAge && (row == nil || !probe.at.Before(cacheRetryAt(row)))
+	deniedAttempt := probe.permissionDenied && probe.attemptChecked && now.Sub(probe.at) < cacheProbeMaxAge && (row == nil || !probe.at.Before(cacheRetryAt(row)))
 	var needsProbe bool
 	switch {
 	case !ok:
 		needsProbe = true
-	case ordinaryAttempt && probe.permissionDenied:
+	case probe.permissionDenied:
 		needsProbe = !deniedAttempt
 	case cacheProbeInconclusive(probe):
 		needsProbe = !now.Before(probe.retryAt)
@@ -369,17 +373,13 @@ func (c *Controller) prepareCacheFill(ctx context.Context, now time.Time) bool {
 	}
 	if needsProbe {
 		if c.probe == nil {
-			c.startProbe(ctx, *granted, row, ordinaryAttempt)
+			c.startProbe(ctx, *granted, row, true)
 			return true
 		}
 		return false
 	}
 	if cacheProbeInconclusive(probe) && !deniedAttempt {
 		return false
-	}
-	if !ordinaryAttempt {
-		c.queueFailure(*granted, row, errCacheInterrupted, false)
-		return true
 	}
 	free, err := cacheFreeBytes(c.object, c.maxSize)
 	c.logFailure(ctx, "accounting", err)
@@ -396,8 +396,10 @@ func (c *Controller) prepareCacheFill(ctx context.Context, now time.Time) bool {
 		return true
 	}
 	started := cachePending(*granted, row)
-	fill := &cacheFill{cacheUID: c.identity, snapshot: *granted.DeepCopy(), previous: row.DeepCopy(), started: started, transactionID: uuid.NewString(), freeBytes: free, invalid: probe.err != nil}
-	c.changes[granted.ContentUID] = &cacheStatusChange{cacheUID: c.identity, before: row.DeepCopy(), after: started, start: fill}
+	started.State = snapshotv1alpha1.NodeCacheCopyFilling
+	started.ArtifactUID = probe.artifactUID
+	fill := &cacheFill{cacheUID: c.identity, snapshot: *granted.DeepCopy(), transactionID: uuid.NewString(), freeBytes: free, invalid: probe.err != nil, artifactUID: probe.artifactUID}
+	c.queueChange(granted.ContentUID, &cacheStatusChange{cacheUID: c.identity, before: row.DeepCopy(), after: started, start: fill})
 	c.nextRead = now
 	return true
 }
@@ -407,6 +409,22 @@ func (c *Controller) prepareCacheFill(ctx context.Context, now time.Time) bool {
 func (c *Controller) inspectSelectedCopy(ctx context.Context, now time.Time) {
 	if c.probe != nil {
 		return
+	}
+	if c.fill == nil && c.unresolved == nil {
+		for i := range c.object.Status.Snapshots {
+			row := &c.object.Status.Snapshots[i]
+			if row.State != snapshotv1alpha1.NodeCacheCopyFilling || c.changes[row.ContentUID] != nil {
+				continue
+			}
+			snapshot := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: row.ContentUID, Namespace: row.Namespace, Name: row.Name}
+			if selected := cacheSelection(c.object, row.ContentUID); selected != nil {
+				snapshot = *selected.DeepCopy()
+			}
+			fill := &cacheFill{cacheUID: c.identity, snapshot: snapshot, started: row.DeepCopy(), artifactUID: row.ArtifactUID}
+			c.unresolved = &cacheWorkResult{fill: fill, err: errCacheInterrupted}
+			c.startRecoveryProbe(ctx, c.unresolved)
+			return
+		}
 	}
 	var retry *snapshotv1alpha1.NodeCacheSnapshot
 	var retryAt time.Time
@@ -499,7 +517,7 @@ func (c *Controller) drainShutdown(ctx context.Context) {
 	for uid, change := range c.changes {
 		if change.start != nil {
 			change.before = change.after
-			change.after = change.start.previous
+			change.after = c.transitionRow(change.after, cachePending(change.start.snapshot, change.after))
 			change.start = nil
 		}
 		if done, _ := c.persistChange(cleanup, uid, change); done {
@@ -521,7 +539,7 @@ func (c *Controller) nextReadTime(now time.Time) time.Time {
 	}
 	for _, selected := range c.object.Spec.Snapshots {
 		row := cacheRow(c.object, selected.ContentUID)
-		if row == nil || row.State == snapshotv1alpha1.NodeCacheCopyPending {
+		if row == nil || row.State == snapshotv1alpha1.NodeCacheCopyPending || row.State == snapshotv1alpha1.NodeCacheCopyFilling {
 			if c.object.Status.UpdatedAt != nil {
 				earlier(c.object.Status.UpdatedAt.Add(cacheHeartbeat))
 			}

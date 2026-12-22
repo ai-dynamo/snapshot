@@ -14,6 +14,8 @@ import (
 	"k8s.io/client-go/tools/cache"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy/testutil"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -107,7 +109,7 @@ func TestRestoreArtifactUID(t *testing.T) {
 	t.Run("content that took the checkpoint uses its own UID", func(t *testing.T) {
 		_, checkpointed := readySnapshotObjects()
 
-		got, err := restoreArtifactUID(checkpointed)
+		got, err := localcopy.ArtifactUID(checkpointed)
 
 		require.NoError(t, err)
 		assert.Equal(t, string(checkpointed.UID), got)
@@ -116,7 +118,7 @@ func TestRestoreArtifactUID(t *testing.T) {
 	t.Run("imported content uses the UID in its artifact handle", func(t *testing.T) {
 		content := importedContent("imported")
 
-		got, err := restoreArtifactUID(content)
+		got, err := localcopy.ArtifactUID(content)
 
 		require.NoError(t, err)
 		assert.Equal(t, importedOriginUID, got)
@@ -139,7 +141,7 @@ func TestRestoreArtifactUID(t *testing.T) {
 			content := importedContent("imported")
 			content.Status.Storage.Artifacts[0].ArtifactHandle = handle
 
-			_, err := restoreArtifactUID(content)
+			_, err := localcopy.ArtifactUID(content)
 
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "artifact handle of imported PodSnapshotContent imported")
@@ -150,7 +152,7 @@ func TestRestoreArtifactUID(t *testing.T) {
 		content := importedContent("imported")
 		content.Status.Storage = nil
 
-		_, err := restoreArtifactUID(content)
+		_, err := localcopy.ArtifactUID(content)
 
 		require.ErrorContains(t, err, "exactly one published artifact")
 	})
@@ -208,7 +210,7 @@ func TestResolveRestoreArtifactOfImportedContentUsesTheNodeCache(t *testing.T) {
 	content := importedContent("imported")
 	target, _, err := validateRestoreTarget(pod, sharedSnapshotUser(content.Name), content)
 	require.NoError(t, err)
-	path := writeNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, importedOriginUID, importedOriginUID)
+	path := testutil.WriteNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, importedOriginUID, importedOriginUID, "main")
 
 	artifact, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod-key", target, content)
 

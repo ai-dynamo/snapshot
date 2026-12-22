@@ -128,7 +128,7 @@ func cacheFixture(grant bool) (*snapshotv1alpha1.SnapshotNodeCache, *snapshotv1a
 	}
 	obj := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "cache-uid"}, Spec: snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: []snapshotv1alpha1.NodeCacheSnapshot{s}}}
 	content := &snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: "content", UID: "content-uid"}}
-	content.Spec.Source.PodRef.Containers = []string{"main"}
+	content.Spec.Source = &snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Containers: []string{"main"}}}
 	content.Spec.Storage = &snapshotv1alpha1.CheckpointStorageBinding{StoreID: "store-v1-" + strings.Repeat("a", 64), SnapshotStoreName: "pvc"}
 	content.Status.Storage = &snapshotv1alpha1.CheckpointStorageStatus{Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "opaque://publication"}}}
 	content.Status.Conditions = []metav1.Condition{{Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue, Reason: "Ready", LastTransitionTime: metav1.Now()}}
@@ -453,15 +453,16 @@ func TestNodeCacheWithdrawalAbortsWithoutCharging(t *testing.T) {
 		t.Fatal("withdrawal did not cancel stage")
 	}
 	h.call("abort")
-	status := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return len(o.Status.Snapshots) == 0 })
-	assert.Empty(t, status.Status.Snapshots)
+	status := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyPending))
+	assert.Zero(t, cacheRow(status, "content-uid").Attempts)
 }
 
 func TestNodeCacheLostStartAndReadyResponses(t *testing.T) {
 	obj, content := cacheFixture(true)
 	var mu sync.Mutex
 	lost := make(map[snapshotv1alpha1.NodeCacheCopyState]bool)
-	h := newCacheHarness(t, obj, content, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	var h *cacheHarness
+	h = newCacheHarness(t, obj, content, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 		err := cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
 		if err != nil {
 			return err
@@ -475,6 +476,7 @@ func TestNodeCacheLostStartAndReadyResponses(t *testing.T) {
 		defer mu.Unlock()
 		if !lost[state] {
 			lost[state] = true
+			h.clock.Step(time.Second)
 			return errors.New("reply lost")
 		}
 		return nil
@@ -482,7 +484,11 @@ func TestNodeCacheLostStartAndReadyResponses(t *testing.T) {
 	h.start()
 	h.call("stage")
 	h.call("commit")
-	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	row := cacheRow(ready, "content-uid")
+	require.NotNil(t, row.LastTransitionTime)
+	assert.True(t, row.LastTransitionTime.Time.Equal(h.clock.Now().Add(-time.Second)), "readback retained the proposed timestamp")
+	assert.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
 }
 
 func TestNodeCacheSafeFailuresFitMessageBudget(t *testing.T) {
@@ -559,6 +565,8 @@ func TestNodeCacheRestartInterruptedAttempt(t *testing.T) {
 		t.Run(map[bool]string{false: "absent", true: "already published"}[complete], func(t *testing.T) {
 			obj, content := cacheFixture(true)
 			row := cachePending(obj.Spec.Snapshots[0], nil)
+			row.State = snapshotv1alpha1.NodeCacheCopyFilling
+			row.ArtifactUID = "content-uid"
 			row.Attempts = 2
 			obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
 			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
@@ -782,7 +790,7 @@ func TestNodeCacheContactLossCancelsHangingRead(t *testing.T) {
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots[0].Source = nil })
 	once.Do(func() { close(release) })
 	h.call("abort")
-	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
+	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyPending))
 }
 
 func TestNodeCacheCommitDoesNotDependOnAnotherAPIRead(t *testing.T) {
@@ -1074,7 +1082,8 @@ func TestNodeCacheActiveFill(t *testing.T) {
 				require.Equal(t, expected, h.clock.Now())
 				require.EqualValues(t, 1, stages.Load())
 				require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))
-				require.Nil(t, cacheRow(live, "content-uid"), "withdrawal must not charge a failed attempt")
+				require.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, cacheRow(live, "content-uid").State)
+				require.Zero(t, cacheRow(live, "content-uid").Attempts, "withdrawing a source preserves a selected Pending row without charging")
 			})
 		})
 	}
