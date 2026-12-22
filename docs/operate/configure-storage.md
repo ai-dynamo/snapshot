@@ -1020,10 +1020,12 @@ rules, the stores fail after the upgrade. Create them yourself:
   `kube-system`, whose UID is the cluster ID.
 - **Operator, cluster-wide, for `SharedSnapshot`:** `sharedsnapshots` with
   `get`, `list`, `watch`, `update` and `patch`; `sharedsnapshots/status` with
-  `get`, `update` and `patch`; `sharedsnapshots/finalizers` with `update`; and
-  `get` and `patch` on the CRD `sharedsnapshots.nvidia.com`. The operator
-  watches `SharedSnapshot` objects in every installation. Without these rules,
-  it does not start. See
+  `get`, `update` and `patch`; and `sharedsnapshots/finalizers` with `update`.
+  When `crdUpgrade.enabled` is `true`, which is the default, also grant `get`
+  and `patch` on the CRD `sharedsnapshots.nvidia.com`. The `crd-installer`
+  init container uses them to apply the CRD. The operator watches
+  `SharedSnapshot` objects in every installation. Without these rules, it does
+  not start. See
   [Share Snapshots Across Namespaces and Clusters](share-snapshots.md).
 - **Operator, in the Snapshot namespace:** `get`, `list` and `watch` on Secrets
   and ConfigMaps.
