@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -20,7 +21,6 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
-	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
 // RestoreOptions holds configuration for an in-namespace restore.
@@ -34,6 +34,17 @@ type RestoreOptions struct {
 	LSMProfile             string
 	LSMMountContext        string
 	TargetPodIP            string
+	// PeerIPs maps the IP each other member of the Pod's group had at capture to
+	// its IP now. Empty for a Pod restored on its own.
+	PeerIPs criu.IPMap
+	// Keep is what the restore takes from the other members of the Pod's
+	// group: the connections to them that it keeps. Empty for a Pod restored
+	// on its own.
+	Keep criu.KeepPlan
+	// PeerSync, for a group member, is the socket on which the restore tells the
+	// agent that CRIU has restored every process and socket, and waits, before
+	// any of them runs, until the agent lets it continue.
+	PeerSync *os.File
 	// BundleDir is the path where the agent's binary bundle is mounted inside this namespace.
 	BundleDir string
 	// Relay, for a member of a pod group, runs the cuInterpose coordinator as
@@ -95,6 +106,7 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 		"lsm_profile", opts.LSMProfile,
 		"lsm_mount_context", opts.LSMMountContext,
 		"target_pod_ip_present", opts.TargetPodIP != "",
+		"peers", len(opts.PeerIPs),
 	)
 	m, err := types.ReadManifest(opts.CheckpointPath)
 	if err != nil {
@@ -128,7 +140,19 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 		}
 	}
 
-	if err := criu.ConfigureInetRemap(m, opts.TargetPodIP, log); err != nil {
+	// Keeping a peer's connections strips their keepalive, which only the
+	// agent turns back on, once every member has restored its sockets.
+	if (len(opts.PeerIPs) > 0 || len(opts.Keep.Connections) > 0 || opts.Keep.LocalCount > 0) && opts.PeerSync == nil {
+		return nil, failStep(StepPrepareCRIURestore, errors.New("peer IPs and kept connections need the peer sync socket"))
+	}
+	if opts.Keep.LocalCount > 0 {
+		opts.Keep.RegisterLocal = registerLocalEndpoints(opts.PeerSync)
+	}
+	ipMap, err := criu.RestoreIPMap(m, opts.TargetPodIP, opts.PeerIPs)
+	if err != nil {
+		return nil, failStep(StepPrepareCRIURestore, err)
+	}
+	if err := criu.ConfigureInetRemap(m, ipMap, log); err != nil {
 		return nil, failStep(StepPrepareCRIURestore, err)
 	}
 	criuOpts, err := criu.BuildRestoreOpts(m, opts.CgroupRoot, opts.LSMProfile, opts.LSMMountContext, log)
@@ -249,18 +273,6 @@ func executeRestore(
 		coordinatorFdPath = fmt.Sprintf("/proc/self/fd/%d", coordinator.Fd())
 	}
 
-	// The restore-complete and restore-failed sentinels live on the pod
-	// emptyDir mounted at SnapshotControlMountPath. Clear them here, in that
-	// mount namespace, so each attempt writes them at most once: a leftover
-	// restore-complete from an earlier incarnation cannot release the restored
-	// process before this CRIU/CUDA attempt finishes. A missing file is already
-	// gone; a missing mount is a hard error.
-	for _, name := range []string{podcontract.RestoreCompleteFile, podcontract.RestoreFailedFile} {
-		if err := snapshotruntime.RemoveControlSentinel(podcontract.SnapshotControlMountPath, name); err != nil {
-			return nil, 0, nil, failStep(StepRestoreCRIU, fmt.Errorf("remove stale %s sentinel: %w", name, err))
-		}
-	}
-
 	if err := criu.RemoveKdatCache("/"); err != nil {
 		return nil, 0, nil, failStep(StepRestoreCRIU, fmt.Errorf("remove CRIU's kernel cache from the restore target: %w", err))
 	}
@@ -331,8 +343,9 @@ var (
 )
 
 // runCRIURestore runs the CRIU restore with the restore target's LSM visible to
-// CRIU. The LSM undo is CRIU's pre-restore hook, and runs again on return in
-// case CRIU stopped before the hook.
+// CRIU, and keeps the TCP connections of opts.Keep. The LSM undo is CRIU's
+// pre-restore hook, and runs again on return in case CRIU stopped before the
+// hook.
 func runCRIURestore(
 	criuOpts *criurpc.CriuOpts,
 	m *types.CheckpointManifest,
@@ -348,7 +361,7 @@ func runCRIURestore(
 			log.Error(err, "failed to remove the LSM mounts for CRIU")
 		}
 	}()
-	pid, cleanup, prepare, restore, err := executeCRIURestoreFunc(criuOpts, m, opts.CheckpointPath, opts.BundleDir, hideLSM, log)
+	pid, cleanup, prepare, restore, err := executeCRIURestoreFunc(criuOpts, m, opts.CheckpointPath, opts.BundleDir, opts.Keep, hideLSM, opts.postRestore(), log)
 	if err != nil {
 		return 0, nil, 0, 0, failStep(StepRestoreCRIU, err)
 	}
@@ -432,4 +445,28 @@ func restoreCustomStorage(ctx context.Context, opts RestoreOptions, capturedPIDs
 	}
 	logGPUResult(log, result)
 	return nil
+}
+
+// postRestore returns what runs at CRIU's post-restore: for a group member, the
+// wait for the agent, and nothing for a Pod restored on its own.
+func (o RestoreOptions) postRestore() func() error {
+	if o.PeerSync == nil {
+		return nil
+	}
+	return awaitPeers(o.PeerSync)
+}
+
+// registerLocalEndpoints waits until the agent has armed every final tuple.
+func registerLocalEndpoints(sync io.ReadWriter) func([]criu.TCPConnection) error {
+	return func(connections []criu.TCPConnection) error {
+		enc := json.NewEncoder(sync)
+		for _, c := range connections {
+			if err := enc.Encode(c); err != nil {
+				return err
+			}
+		}
+		var ack [1]byte
+		_, err := io.ReadFull(sync, ack[:])
+		return err
+	}
 }

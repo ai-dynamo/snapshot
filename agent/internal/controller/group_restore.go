@@ -324,7 +324,7 @@ func (w *groupRestorer) Reconcile(ctx context.Context, cached *corev1.Pod) bool 
 func (w *groupRestorer) reconcile(ctx context.Context, cached *corev1.Pod, claim ktypes.UID) error {
 	if isRestoreTerminal(cached) && !hasFinalizer(cached, restorePodFinalizer) {
 		w.forgetGroupTarget(cached.UID)
-		return nil
+		return w.targets.endRestartedDestination(ctx, cached)
 	}
 	synced := w.synced()
 	if waiting, err := w.cachedRestoreWait(ctx, cached, claim, synced); waiting {
@@ -348,7 +348,10 @@ func (w *groupRestorer) reconcile(ctx context.Context, cached *corev1.Pod, claim
 	// Deletion and a durable terminal result need only finalizer cleanup.
 	if pod.DeletionTimestamp != nil || isRestoreTerminal(pod) {
 		w.forgetGroupTarget(pod.UID)
-		return w.removeGroupRestoreFinalizer(ctx, pod)
+		if err := w.removeGroupRestoreFinalizer(ctx, pod); err != nil {
+			return err
+		}
+		return w.targets.endRestartedDestination(ctx, pod)
 	}
 	if outcome := w.pendingRestoreOutcome(pod); outcome != nil &&
 		(outcome.status != corev1.ConditionTrue || !hasPostRestoreCleanup(pod)) {
@@ -689,7 +692,7 @@ func (w *groupRestorer) readRestoreMemberContent(ctx context.Context, m *restore
 	if m.mapping.Source != source {
 		return nil, nil, fmt.Errorf("the target maps container %q, but member %q checkpointed %q", m.mapping.Source, m.id, source)
 	}
-	return content, &restoreTarget{SnapshotName: content.Spec.PodSnapshotRef.Name, ContentUID: string(content.UID), SourceContainerName: source}, nil
+	return content, &restoreTarget{SnapshotName: content.Spec.PodSnapshotRef.Name, LocalContentUID: string(content.UID), ContentUID: string(content.UID), SourceContainerName: source}, nil
 }
 
 // outcomeFor gives restore failures one mapping to the Pod's reported outcome.
@@ -756,6 +759,7 @@ func (w *groupRestorer) runGroupRestore(ctx context.Context, target destination,
 		PodName:                     pod.Name,
 		PodNamespace:                pod.Namespace,
 		TargetPodIP:                 m.pin.TargetPodIP,
+		HostNetwork:                 pod.Spec.HostNetwork,
 		ArtifactContainerName:       artifact.SourceContainerName,
 		DestinationContainerName:    m.mapping.Destination,
 		SkipCompatCheck:             plan.skipCompatCheck,

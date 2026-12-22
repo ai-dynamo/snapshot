@@ -45,7 +45,7 @@ func (h *cacheHarness) restoreMiss(want string) {
 	deadline := time.NewTimer(10 * time.Second)
 	defer deadline.Stop()
 	for {
-		_, miss := localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "main", h.controller.RestoreAccess())
+		_, miss := localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 		if miss == want {
 			return
 		}
@@ -218,7 +218,7 @@ func TestCacheRemovalMissingReadyCopyReportsOnce(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
-			_, _ = localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "main", h.controller.RestoreAccess())
+			_, _ = localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 		})
 	}
 	wg.Wait()
@@ -249,7 +249,7 @@ func TestCacheRemovalManifestAndUnsafeLinkAreNotMissing(t *testing.T) {
 			}
 			h.start()
 			h.call("clean")
-			_, _ = localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "main", h.controller.RestoreAccess())
+			_, _ = localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 			h.tick(time.Minute)
 			current := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return o.Status.UpdatedAt != nil })
 			row := cacheRow(current, "content-uid")
@@ -297,11 +297,11 @@ func TestCacheRemovalUnsyncedHookSelectsStoreAndNilHookKeepsManualHit(t *testing
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	access := h.controller.RestoreAccess()
-	cached, miss := localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "main", access)
+	cached, miss := localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", access)
 	assert.Nil(t, cached)
 	assert.Equal(t, "node cache state is not available", miss)
 	access = nil
-	cached, miss = localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "main", access)
+	cached, miss = localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", access)
 	require.NotNil(t, cached)
 	assert.Empty(t, miss)
 }
@@ -328,6 +328,7 @@ func TestCacheRemovalRetriesOtherUIDWhileReaderIsBusy(t *testing.T) {
 	obj.Spec.Snapshots = nil
 	other := obj.Status.Snapshots[0]
 	other.ContentUID = "other"
+	other.ArtifactUID = "other"
 	obj.Status.Snapshots = append(obj.Status.Snapshots, other)
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 	h.broker.delete = func(_ context.Context, _, uid string) error {
@@ -355,7 +356,7 @@ func TestCacheRemovalKeepsSelectedReadyCopyAfterHistoryIsLost(t *testing.T) {
 	h.start()
 	h.call("clean")
 	h.restoreMiss("")
-	hit, miss := localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "main", h.controller.RestoreAccess())
+	hit, miss := localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 	require.NotNil(t, hit)
 	assert.Empty(t, miss)
 	for _, call := range h.broker.recorded() {
@@ -388,7 +389,7 @@ func TestCacheRemovalRechecksMissAfterCopyReappears(t *testing.T) {
 	h.start()
 	h.call("clean")
 	block.Store(true)
-	_, _ = localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "main", h.controller.RestoreAccess())
+	_, _ = localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 	select {
 	case <-entered:
 	case <-time.After(10 * time.Second):
@@ -416,9 +417,12 @@ func TestCacheRemovalRechecksMissAfterCopyReappears(t *testing.T) {
 func TestCacheRemovalRetainsUnverifiableInterruptedTree(t *testing.T) {
 	obj, content := cacheFixture(false)
 	pending := cachePending(obj.Spec.Snapshots[0], nil)
+	pending.State = snapshotv1alpha1.NodeCacheCopyFilling
+	pending.ArtifactUID = pending.ContentUID
 	obj.Spec.Snapshots = nil
 	other := *pending.DeepCopy()
 	other.ContentUID = "other"
+	other.ArtifactUID = "other"
 	other.State = snapshotv1alpha1.NodeCacheCopyReady
 	other.Size = resource.NewQuantity(10, resource.BinarySI)
 	obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*pending, other}
@@ -437,8 +441,13 @@ func TestCacheRemovalRetainsUnverifiableInterruptedTree(t *testing.T) {
 	h.start()
 	call := h.call("delete")
 	assert.Equal(t, "other", call.uid)
-	status := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "other") == nil })
-	require.NotNil(t, cacheRow(status, "content-uid"))
+	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "other") == nil })
+	h.stop()
+	for _, call := range h.broker.recorded() {
+		if call.operation == "delete" {
+			assert.Equal(t, "other", call.uid)
+		}
+	}
 	require.FileExists(t, sentinel)
 }
 
@@ -534,6 +543,7 @@ func TestCacheRemovalWorkerRefusesIncompleteLiveState(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			obj, content := cacheReadyFixture()
 			obj.Spec.Snapshots = nil
+			obj.Status.Snapshots[0].State = snapshotv1alpha1.NodeCacheCopyRemoving
 			var armed atomic.Bool
 			var reads atomic.Int32
 			settled := make(chan struct{})
@@ -696,7 +706,7 @@ func TestCacheRemovalDuringObjectReplacement(t *testing.T) {
 						h.controller.notify()
 						decision := waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.Synced && d.CacheUID == "" })
 						assert.True(t, decision.Removing, "the absent-object gap must retain physical exclusion")
-						copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "main", h.controller.RestoreAccess())
+						copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 						assert.Nil(t, copy)
 						assert.Equal(t, "the copy on this node is being removed", miss)
 					}
@@ -732,7 +742,7 @@ func TestCacheRemovalDuringObjectReplacement(t *testing.T) {
 						assert.True(t, decision.Removing)
 						assert.False(t, decision.Tracked)
 						assert.False(t, decision.Ready)
-						copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "main", h.controller.RestoreAccess())
+						copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 						assert.Nil(t, copy)
 						assert.Equal(t, "the copy on this node is being removed", miss)
 						stored := &snapshotv1alpha1.SnapshotNodeCache{}
@@ -827,6 +837,9 @@ func TestCacheRemovalPublishesWithdrawalBeforeDelete(t *testing.T) {
 			return cl.SubResource(sub).Patch(ctx, object, patch, opts...)
 		},
 	})
+	otherContent := content.DeepCopy()
+	otherContent.Name, otherContent.UID, otherContent.ResourceVersion = "other", "other", ""
+	require.NoError(t, h.client.Create(context.Background(), otherContent))
 	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
 	require.NoError(t, err)
@@ -834,7 +847,7 @@ func TestCacheRemovalPublishesWithdrawalBeforeDelete(t *testing.T) {
 	h.broker.delete = func(ctx context.Context, _, _ string) error {
 		access := h.controller.RestoreAccess()
 		decision := access.Lookup("content-uid")
-		copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "main", access)
+		copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "content-uid", "main", access)
 		deletion <- observation{decision: decision, copy: copy, miss: miss}
 		select {
 		case <-deleteRelease:
@@ -854,7 +867,7 @@ func TestCacheRemovalPublishesWithdrawalBeforeDelete(t *testing.T) {
 		t.Fatal("refresh heartbeat patch was not reached")
 	}
 	patchDecision := h.controller.RestoreAccess().Lookup("content-uid")
-	patchCopy, patchMiss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "main", h.controller.RestoreAccess())
+	patchCopy, patchMiss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 	before := &snapshotv1alpha1.SnapshotNodeCache{}
 	beforeErr := h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, before)
 	initialHistory := cacheOperations(h.broker)
@@ -881,7 +894,7 @@ func TestCacheRemovalPublishesWithdrawalBeforeDelete(t *testing.T) {
 	assert.Nil(t, observed.copy)
 	assert.Equal(t, "the copy on this node is being removed", observed.miss)
 	assert.Equal(t, int64(10), during.Status.Used.Value())
-	assert.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, cacheRow(during, "content-uid").State)
+	assert.Equal(t, snapshotv1alpha1.NodeCacheCopyRemoving, cacheRow(during, "content-uid").State)
 	cleared := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
 	assert.True(t, cleared.Status.Used.IsZero())
 	h.event("CopyRemoved")
@@ -941,7 +954,7 @@ func TestCacheDeferredMissDoesNotBlockDueMiss(t *testing.T) {
 				unblock()
 				t.Fatal("owner read did not block")
 			}
-			_, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "main", h.controller.RestoreAccess())
+			_, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 			assert.Equal(t, "this node holds no copy", miss)
 			root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
 			require.NoError(t, err)
@@ -963,7 +976,7 @@ func TestCacheDeferredMissDoesNotBlockDueMiss(t *testing.T) {
 				h.controller.notify()
 				waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.CacheUID == "replacement" })
 			}
-			_, miss = localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "second", "main", h.controller.RestoreAccess())
+			_, miss = localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "second", "second", "main", h.controller.RestoreAccess())
 			assert.Equal(t, "this node holds no copy", miss)
 			changed := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
 				r := cacheRow(o, "second")
@@ -1033,7 +1046,7 @@ func TestCacheUncertainDeleteBeforeRenameAllowsReplacementAdoption(t *testing.T)
 		row := cacheRow(o, "content-uid")
 		return row != nil && row.State == snapshotv1alpha1.NodeCacheCopyReady
 	})
-	copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "main", h.controller.RestoreAccess())
+	copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 	assert.NotNil(t, copy)
 	assert.Empty(t, miss)
 
@@ -1125,7 +1138,7 @@ func TestCacheRemovalPublishesWithdrawalSeenByStatusWrite(t *testing.T) {
 		t.Fatal("adoption status patch was not reached")
 	}
 	decision := h.controller.RestoreAccess().Lookup("content-uid")
-	copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "main", h.controller.RestoreAccess())
+	copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 	require.True(t, decision.Removing, "persistChange must publish the withdrawal before its patch finishes")
 	assert.Nil(t, copy)
 	assert.Equal(t, "the copy on this node is being removed", miss)
@@ -1221,7 +1234,9 @@ func TestCacheRemovalUsesSelectedContentUIDFallback(t *testing.T) {
 		for _, missingRow := range []bool{false, true} {
 			for _, shared := range []bool{false, true} {
 				t.Run(fmt.Sprintf("restart=%t/missing-row=%t/shared=%t", restart, missingRow, shared), func(t *testing.T) {
-					obj, _ := cacheReadyFixture()
+					obj, otherContent := cacheReadyFixture()
+					otherContent.Name = "other"
+					otherContent.UID = "other-uid"
 					other := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: "other-uid", ContentName: "other", Namespace: "work", Name: "other", Policies: []string{"policy"}}
 					obj.Spec.Snapshots = append(obj.Spec.Snapshots, other)
 					directoryUID := "directory-uid"
@@ -1233,13 +1248,13 @@ func TestCacheRemovalUsesSelectedContentUIDFallback(t *testing.T) {
 						obj.Status.Snapshots = append(obj.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: other.ContentUID, State: snapshotv1alpha1.NodeCacheCopyPending})
 					}
 					if restart {
-						first := newCacheHarness(t, obj, nil, interceptor.Funcs{})
+						first := newCacheHarness(t, obj, otherContent, interceptor.Funcs{})
 						first.start()
 						obj = first.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return o.Status.UpdatedAt != nil })
 						first.stop()
 					}
 					obj.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{other}
-					h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
+					h := newCacheHarness(t, obj, otherContent, interceptor.Funcs{})
 					h.broker.delete = func(context.Context, string, string) error { return nil }
 					h.start()
 					if !shared {

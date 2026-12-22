@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
@@ -27,6 +28,9 @@ func (w storeAccess) originRecord(ctx context.Context, content *snapshotv1alpha1
 	clusterID, err := w.clusterIDFn(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if content.Spec.PodSnapshotRef == nil {
+		return nil, fmt.Errorf("PodSnapshotContent %s has no backlink to a PodSnapshot", content.Name)
 	}
 	return snapshotstore.BuildOrigin(clusterID, content.CreationTimestamp.Time,
 		content.Spec.PodSnapshotRef.Namespace, content.Spec.PodSnapshotRef.Name)

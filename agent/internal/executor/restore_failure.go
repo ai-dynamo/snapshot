@@ -27,7 +27,7 @@ func (f *RestoreFailure) Error() string { return errors.Join(f.Unwrap()...).Erro
 
 func (f *RestoreFailure) Unwrap() []error {
 	attempt := f.Cause
-	if f.Step != "" {
+	if f.Step != "" && StepOf(attempt) != f.Step {
 		attempt = failStep(f.Step, f.Cause)
 	}
 	if f.NonRetryable {
@@ -72,9 +72,13 @@ func newRestoreFailure(err, cleanup error) *RestoreFailure {
 		NonRetryable:     isNonRetryable(err),
 		ContainerChanged: containerChanged(err),
 	}
-	var stepErr *StepError
-	if errors.As(err, &stepErr) {
-		failure.Cause = stepErr.Err
+	// Follow single-error wrappers only. A join can carry both the TCP hold
+	// failure and the nsrestore failure, so keep the whole cause in that case.
+	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+		if stepErr, ok := cause.(*StepError); ok {
+			failure.Cause = stepErr.Err
+			break
+		}
 	}
 	if cleanup != nil {
 		failure.Cleanup = CleanupFailure(cleanup)

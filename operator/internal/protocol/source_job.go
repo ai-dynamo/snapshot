@@ -5,7 +5,6 @@ package protocol
 
 import (
 	"fmt"
-	"path/filepath"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -76,7 +75,7 @@ func NewSourceJob(podTemplate *corev1.PodTemplateSpec, opts SourceJobOptions) (*
 	// Snapshot contract: control volume + ready-file readiness probe. The
 	// agent reads the pod's Ready condition before starting CRIU dump, so
 	// the workload signals "model loaded, safe to checkpoint" by writing
-	// $SNAPSHOT_CONTROL_DIR/ready-for-snapshot. Any per-container
+	// /tmp/snapshot-status/ready-for-snapshot. Any per-container
 	// liveness/startup probes are cleared — a source job runs to a
 	// quiesce-and-sit state, not a long-lived serving state.
 	EnsureControlVolume(&podTemplate.Spec, targetContainer)
@@ -84,7 +83,9 @@ func NewSourceJob(podTemplate *corev1.PodTemplateSpec, opts SourceJobOptions) (*
 		targetContainer.ReadinessProbe = &corev1.Probe{
 			ProbeHandler: corev1.ProbeHandler{
 				Exec: &corev1.ExecAction{
-					Command: []string{"cat", filepath.Join(podcontract.SnapshotControlMountPath, podcontract.ReadyForSnapshotFile)},
+					// Until v0.7.0, workloads can still write the file on the control volume.
+					Command: []string{"test", "-e", podcontract.ReadyForSnapshotPath,
+						"-o", "-e", podcontract.LegacyReadyForSnapshotPath},
 				},
 			},
 			PeriodSeconds: 1,

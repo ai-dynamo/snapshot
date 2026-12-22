@@ -51,6 +51,7 @@ type s3API interface {
 	DeleteObjects(ctx context.Context, params *s3.DeleteObjectsInput, optFns ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error)
 	GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error)
 	PutObject(ctx context.Context, params *s3.PutObjectInput, optFns ...func(*s3.Options)) (*s3.PutObjectOutput, error)
+	HeadObject(ctx context.Context, params *s3.HeadObjectInput, optFns ...func(*s3.Options)) (*s3.HeadObjectOutput, error)
 }
 
 // S3Config carries what S3Backend needs to reach one bucket/prefix.
@@ -356,6 +357,29 @@ func (b *S3Backend) ReadMarker(ctx context.Context, contentUID, name string) ([]
 		return nil, false, fmt.Errorf("marker %q is larger than %d bytes", key, maxMarkerSize)
 	}
 	return data, true, nil
+}
+
+// ArtifactExists reports whether the store holds a complete artifact at
+// the handle: its index object exists. It reads no data. A store that
+// answers "access denied" for an absent object, because the credentials cannot
+// list the bucket, gives an error and not false. A bucket that does not exist
+// gives false: the answer to this request does not tell it from an absent
+// object. The caller checks first that the store is Ready.
+func (b *S3Backend) ArtifactExists(ctx context.Context, handle string) (bool, error) {
+	uid, container, err := parseArtifactHandle(handle)
+	if err != nil {
+		return false, err
+	}
+	key := b.artifactsPrefix + uid + "/" + artifact.ContainersDirectoryName + "/" + container + "/" + s3CompleteMark
+	_, err = b.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(key)})
+	if err != nil {
+		var apiErr smithy.APIError
+		if errors.As(err, &apiErr) && (apiErr.ErrorCode() == "NotFound" || apiErr.ErrorCode() == "NoSuchKey") {
+			return false, nil
+		}
+		return false, fmt.Errorf("inspect snapshot index %q: %w", key, err)
+	}
+	return true, nil
 }
 
 // WriteMarker creates the marker of one content directory. It never changes

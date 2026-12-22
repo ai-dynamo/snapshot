@@ -65,7 +65,7 @@ func TestLocalCopyReadAndRestore(t *testing.T) {
 				}
 			}
 			copy, readErr := localcopy.Read(base, "uid", "main")
-			restored, miss := localcopy.ForRestore(logr.Discard(), "pod", base, "uid", "main", nil)
+			restored, miss := localcopy.ForRestore(logr.Discard(), "pod", base, "uid", "uid", "main", nil)
 			assert.Equal(t, wantMiss, miss)
 			if mode == "hit" {
 				require.NoError(t, readErr)
@@ -95,7 +95,7 @@ func TestLocalCopyReadAndRestore(t *testing.T) {
 			}
 		})
 	}
-	copy, miss := localcopy.ForRestore(logr.Discard(), "pod", "", "uid", "main", nil)
+	copy, miss := localcopy.ForRestore(logr.Discard(), "pod", "", "uid", "uid", "main", nil)
 	assert.Nil(t, copy)
 	assert.Empty(t, miss)
 }
@@ -159,7 +159,7 @@ func TestManagedLocalCopyReportsOnlyConfirmedReadyMiss(t *testing.T) {
 	for _, mode := range []string{"disabled", "unsynced", "removing", "ready missing", "unselected missing", "untracked missing", "pending missing", "manifest missing", "identity mismatch", "dangling link"} {
 		t.Run(mode, func(t *testing.T) {
 			base := t.TempDir()
-			access := &observedAccess{decision: localcopy.Decision{Synced: true, CacheUID: "cache", ContentUID: "uid", ContentName: "content", Selected: true, Tracked: true, Ready: true, Version: 7}}
+			access := &observedAccess{decision: localcopy.Decision{Synced: true, CacheUID: "cache", ContentUID: "uid", ArtifactUID: "uid", ContentName: "content", Selected: true, Tracked: true, Ready: true, Version: 7}}
 			switch mode {
 			case "disabled":
 				base = ""
@@ -186,7 +186,7 @@ func TestManagedLocalCopyReportsOnlyConfirmedReadyMiss(t *testing.T) {
 				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
 				require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "absent"), path))
 			}
-			copy, miss := localcopy.ForRestore(logr.Discard(), "pod", base, "uid", "main", access)
+			copy, miss := localcopy.ForRestore(logr.Discard(), "pod", base, "uid", "uid", "main", access)
 			assert.Nil(t, copy)
 			if mode == "disabled" {
 				assert.Empty(t, miss)

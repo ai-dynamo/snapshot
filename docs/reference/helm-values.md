@@ -202,7 +202,7 @@ The chart also deploys these resources:
   your own. With `rbac.create`, its Role and RoleBinding,
   `<fullname>-operator-coordinator-tls`, for the operator's ServiceAccount.
 - The agent's part: its pod group flags, and the
-  `nvidia.com/snapshot-podgroup-protocols: v1` annotation on the agent pod,
+  `nvidia.com/snapshot-podgroup-protocols: v3` annotation on the agent pod,
   which the operator reads to place groups. `daemonset.podAnnotations` cannot
   override it. With `rbac.create`, the agent's ClusterRole gains
   `get` on `PodGroupSnapshot` and `PodGroupSnapshotContent`, and
@@ -211,6 +211,17 @@ The chart also deploys these resources:
 With `rbac.create`, the agent has `patch` on `PodSnapshotContent` for the
 source-cleanup finalizer. The grant stays when pod groups are off so the agent
 can finish recovery for a member that already started.
+
+With `rbac.create`, the chart also creates a ValidatingAdmissionPolicy and its
+binding, both named `<fullname>-agent-content-users`. The agent writes the
+checkpoint result to the status of a `PodSnapshotContent`. The policy refuses
+a status write from the agent's service account that changes
+`status.boundPodSnapshots` or `status.sharedSnapshots`. These two lists decide
+who can restore from the content, and only the operator writes them. With
+`rbac.create: false`, create an equal policy yourself, or the agent's service
+account can change the lists. The agent and the operator must then have
+different service accounts. With one shared account, the policy also refuses
+the list writes of the operator.
 
 With pod groups enabled and no external TLS settings, the operator issues the
 coordinator's certificate under a private CA. It writes three resources in
@@ -324,7 +335,8 @@ restarts the agent pod on each node.
 - `config.overlay.exclusions` - Rootfs-diff tar exclusions. Default: `/proc`, `/sys`, `/dev`, `*/.cache/huggingface`, `*/__pycache__`, `*.pyc`. A file the checkpointed processes hold open or mapped at dump time is archived even when an exclusion matches it, so CRIU can reopen it. Other excluded files are not restored; the workload must recreate them if needed.
 - `config.checkpoint.timeoutSeconds` - Maximum seconds for a checkpoint before the agent marks it failed. Default `3600`. For a `PodGroupSnapshot` member, the group deadline set by `deadlineSeconds` ends the session and prevents a new dump from starting. If a dump is in progress, the agent records the failure after the dump returns.
 - `config.checkpoint.defaultRetryLimit` - Times a failed checkpoint may be retried, beyond the first attempt. The agent makes one dump attempt for each pod group member. Default `0`, which keeps retry off. It applies to a request that asks for no particular number; a `PodSnapshot` sets its own with `spec.checkpointRetryLimit`. It is a default, not a ceiling: a request may ask for more, including when this is `0`. Both are capped at 10, since each fresh attempt suspends the workload again. The agent refuses to start on a value outside 0 to 10, and the chart's schema rejects one at install. `config.checkpoint.timeoutSeconds` above covers every attempt together, and a fresh attempt waits 5 seconds, doubling to at most 60, before it starts, so a large limit ends at that deadline, as `CheckpointTimeout`, rather than with `RetriesExhausted`. See [A Checkpoint Fails with `RetriesExhausted`](../troubleshooting/checkpoints.md#a-checkpoint-fails-with-retriesexhausted).
-- `config.restore.timeoutSeconds` - Maximum seconds for a restore before the agent marks it failed. Default `7200`. A target of a `PodGroupRestore` is bounded by the group's `deadlineSeconds` instead.
+- `config.restore.timeoutSeconds` - Maximum seconds for a restore, across all of its attempts, before the agent marks it failed. Default `7200`. A target of a `PodGroupRestore` is bounded by the group's `deadlineSeconds` instead.
+- `config.restore.defaultRetryLimit` - How many more restore attempts each destination container gets after its first attempt fails. A restore Pod overrides it with `nvidia.com/restore-retry-limit`. Default `0`. The agent refuses to start on a negative value, and the chart's schema rejects one at install.
 
 `config.criu.*` - CRIU options:
 
@@ -345,7 +357,7 @@ restarts the agent pod on each node.
 | `manageCgroupsMode` | `soft`                                 | CRIU cgroup mode: `ignore` / `soft` / `full` / `strict`.                                 |
 | `imageIoMode`       | `direct`                               | CRIU image I/O: `writeback` or `direct`.                                                 |
 | `rstSibling`        | `true`                                 | Restore as a sibling process (required for go-criu swrk mode).                           |
-| `mntnsCompatMode`   | `false`                                | Mount-namespace compatibility mode, applied during restore.                              |
+| `mntnsCompatMode`   | `false`                                | Mount-namespace compatibility mode for restore. A snapshot keeps the value set when it was checkpointed, so a change applies only to new snapshots. See [Troubleshoot Restores](../troubleshooting/restores.md#a-restore-fails-with-mnt-v2-failed-to-copy-sharing). |
 | `evasiveDevices`    | `true`                                 | Use any device path when the original is inaccessible.                                   |
 | `forceIrmap`        | `true`                                 | Force resolving inotify/fsnotify watch names.                                            |
 | `autoDedup`         | `false`                                | Auto-deduplicate memory pages.                                                           |
