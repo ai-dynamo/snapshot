@@ -80,6 +80,23 @@ coordinator Pods.
 The coordinator listens on its Pod's IP, so other services on the node can
 use the same port numbers.
 
+### Shared Snapshots
+
+The `SharedSnapshot` kind has its own CRD, `sharedsnapshots.nvidia.com`. The
+operator watches the kind in every installation. When you upgrade from a
+release that does not have the kind:
+
+- With `crdUpgrade.enabled=false`, apply the CRDs of the new chart before the
+  upgrade. See [Manage the CRDs Yourself](#manage-the-crds-yourself).
+- With `rbac.create: false`, add the `sharedsnapshots` rules to the role of
+  the operator. See
+  [Install with `rbac.create: false`](configure-storage.md#install-with-rbaccreate-false).
+- Create a `SharedSnapshot` only after the operator and every node agent run
+  the new release. A node agent of an older release refuses a restore from a
+  `PodSnapshot` that names a `SharedSnapshot`.
+
+See [Share Snapshots Across Namespaces and Clusters](share-snapshots.md).
+
 ## Supported Upgrades
 
 <!--
@@ -127,9 +144,10 @@ Applied CRD  {"name": "podgroupsnapshotcontents.nvidia.com", "action": "unchange
 Applied CRD  {"name": "podgroupsnapshots.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podsnapshotcontents.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podsnapshots.nvidia.com", "action": "unchanged"}
+Applied CRD  {"name": "sharedsnapshots.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "snapshotjobs.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "snapshotstores.nvidia.com", "action": "unchanged"}
-CRDs already up to date, no changes applied  {"count": 7}
+CRDs already up to date, no changes applied  {"count": 8}
 ```
 
 The installer runs whenever the operator pod is recreated. A `helm upgrade`

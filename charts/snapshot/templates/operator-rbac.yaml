@@ -48,6 +48,15 @@ rules:
   - apiGroups: ["nvidia.com"]
     resources: ["snapshotstores/finalizers"]
     verbs: ["update"]
+  - apiGroups: ["nvidia.com"]
+    resources: ["sharedsnapshots"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["nvidia.com"]
+    resources: ["sharedsnapshots/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["nvidia.com"]
+    resources: ["sharedsnapshots/finalizers"]
+    verbs: ["update"]
   - apiGroups: [""]
     resources: ["namespaces"]
     resourceNames: ["kube-system"]
@@ -114,6 +123,7 @@ rules:
       - podgroupsnapshotcontents.nvidia.com
       - podgrouprestores.nvidia.com
       - snapshotstores.nvidia.com
+      - sharedsnapshots.nvidia.com
     verbs: ["get", "patch"]
   {{- end }}
 ---

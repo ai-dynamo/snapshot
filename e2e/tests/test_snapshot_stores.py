@@ -97,6 +97,7 @@ class StoreScope:
         secret: str | None = None,
         ca_bundle_config_map: str | None = None,
         bucket: str | None = None,
+        reclaim_policy: str | None = None,
         wait: bool = True,
     ) -> Store:
         """Creates a store in its own prefix of the bucket of the default S3 store, or of `bucket`."""
@@ -114,6 +115,7 @@ class StoreScope:
             secret_key=None if secret else reference.get("key"),
             addressing=base.get("addressing", "path"),
             ca_bundle_config_map=ca_bundle_config_map,
+            reclaim_policy=reclaim_policy,
         )
         stores.create_store(body)
         self.created.append(name)

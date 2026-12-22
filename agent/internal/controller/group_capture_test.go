@@ -79,7 +79,7 @@ func newCaptureGroup() *captureGroup {
 		podName := fmt.Sprintf("worker-%d", rank)
 		podUID := types.UID(podName + "-uid")
 		g.group.Spec.Members = append(g.group.Spec.Members, snapshotv1alpha1.PodGroupSnapshotMember{
-			ID: id, Source: snapshotv1alpha1.PodSnapshotSource{PodRef: snapshotv1alpha1.PodReference{Name: podName, UID: podUID, Containers: []string{"main"}}},
+			ID: id, Source: snapshotv1alpha1.PodSnapshotSource{PodRef: &snapshotv1alpha1.PodReference{Name: podName, UID: podUID, Containers: []string{"main"}}},
 		})
 		g.group.Status.Members = append(g.group.Status.Members, snapshotv1alpha1.PodGroupSnapshotMemberStatus{
 			ID: id, Rank: int32(rank),
@@ -100,7 +100,7 @@ func newCaptureGroup() *captureGroup {
 		g.group.Status.Members[rank].PodSnapshot = &snapshotv1alpha1.ObjectIdentity{Name: snap.Name, UID: snap.UID}
 		g.snaps = append(g.snaps, snap)
 		content := makeWorkOrder("content-"+id, "node-a", id)
-		content.Spec.PodSnapshotRef = snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: snap.UID}
+		content.Spec.PodSnapshotRef = &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: snap.UID}
 		content.Spec.Source.PodRef = snapshotv1alpha1.PodReference{Name: podName, UID: podUID, Containers: []string{"main"}}
 		content.Spec.PodGroup = snap.Spec.PodGroup.DeepCopy()
 		snap.Status.BoundPodSnapshotContentName = ptr.To(content.Name)
