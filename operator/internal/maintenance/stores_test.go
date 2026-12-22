@@ -53,18 +53,17 @@ func readyStore(name, storeID string) *snapshotv1alpha1.SnapshotStore {
 
 func storeContent(name, uid, store, storeID string, policy snapshotv1alpha1.ReclaimPolicy) *snapshotv1alpha1.PodSnapshotContent {
 	now := metav1.Now()
-	return &snapshotv1alpha1.PodSnapshotContent{
+	return tookCheckpoint(&snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name, UID: types.UID(uid), ResourceVersion: "1", DeletionTimestamp: &now,
 			Finalizers: []string{PodSnapshotContentArtifactCleanupFinalizer},
 		},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "team", Name: "snap"},
 			Storage: &snapshotv1alpha1.CheckpointStorageBinding{
 				StoreID: storeID, SnapshotStoreName: store, ReclaimPolicy: policy,
 			},
 		},
-	}
+	})
 }
 
 func origin(t *testing.T, cluster string) []byte {
