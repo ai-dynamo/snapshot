@@ -82,7 +82,7 @@ type PodSnapshotReconciler struct {
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshotcontents,verbs=create;get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshotcontents/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=nvidia.com,resources=snapshotstores,verbs=create;get;list;watch
-// +kubebuilder:rbac:groups=nvidia.com,resources=sharedsnapshots,verbs=list
+// +kubebuilder:rbac:groups=nvidia.com,resources=sharedsnapshots,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 
@@ -104,8 +104,12 @@ func (sr *PodSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, nil
 	}
 
-	// The paths below checkpoint a source Pod. A PodSnapshot that names a
-	// SharedSnapshot has no source Pod, so it has no work here.
+	// A PodSnapshot that names a SharedSnapshot checkpoints no pod. It binds
+	// to the content of the SharedSnapshot. The paths below it checkpoint a
+	// source Pod.
+	if snap.Spec.Source.SharedSnapshotRef != nil {
+		return sr.reconcileSharedSnapshotSource(ctx, snap)
+	}
 	if snap.Spec.Source.PodRef == nil {
 		return ctrl.Result{}, nil
 	}
@@ -155,7 +159,7 @@ func (sr *PodSnapshotReconciler) mirrorBoundContent(ctx context.Context, snap *s
 	// list still admits this PodSnapshot.
 	retryFill := false
 	if content.IsCheckpointOf(snap) && !content.ListsPodSnapshot(snap) {
-		if err := sr.addBoundPodSnapshot(ctx, snap, content); err != nil {
+		if err := sr.addPodSnapshotToContent(ctx, snap, content); err != nil {
 			// A list with other entries does not admit this PodSnapshot until
 			// the write succeeds. Return the error and try again: the check
 			// below would fail the PodSnapshot for good.
@@ -645,7 +649,7 @@ func (sr *PodSnapshotReconciler) buildPodSnapshotContent(snap *snapshotv1alpha1.
 // reverse order could leave a bound PodSnapshot that the content does not list. Mirroring the content's status is the bound path's
 // job (mirrorBoundContent), driven by the content watch.
 func (sr *PodSnapshotReconciler) bindContent(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) (ctrl.Result, error) {
-	if err := sr.addBoundPodSnapshot(ctx, snap, content); err != nil {
+	if err := sr.addPodSnapshotToContent(ctx, snap, content); err != nil {
 		return ctrl.Result{}, err
 	}
 	snap.Status.BoundPodSnapshotContentName = ptr.To(content.Name)
@@ -748,12 +752,21 @@ func (sr *PodSnapshotReconciler) handleDelete(ctx context.Context, snap *snapsho
 	// status.BoundPodSnapshotContentName is the authoritative record of the content we created;
 	// cascade-delete keys off it (we do NOT reconstruct the name from the PodSnapshot UID, because
 	// a future bring-your-own-content mode will let the content name diverge from podsnapshotcontent-
-	// <uid>). If it is unset, nothing was bound, so drop the finalizer.
+	// <uid>). If it is unset, a PodSnapshot with a source pod is not bound, so drop the finalizer.
+	// A PodSnapshot that names a SharedSnapshot is looked up in the lists of the contents first.
 	//
 	// Accepted orphan risk (deemed acceptable, not guarded here): a content created via Create whose
 	// status write did not land before the process crashed AND the PodSnapshot was deleted during
 	// that downtime would leak. A future GC/cleanup policy will reclaim unbound content.
 	contentName := ptr.Deref(snap.Status.BoundPodSnapshotContentName, "")
+	if contentName == "" {
+		// A PodSnapshot that names a SharedSnapshot can be in the list of a
+		// content before its status names that content.
+		var err error
+		if contentName, err = sr.contentOfUnboundSharedPodSnapshot(ctx, snap); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	if contentName == "" {
 		return ctrl.Result{}, sr.removeSnapshotFinalizer(ctx, snap)
 	}
@@ -829,12 +842,28 @@ func (sr *PodSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	); err != nil {
 		return fmt.Errorf("index PodSnapshots by bound content: %w", err)
 	}
+	if err := mgr.GetFieldIndexer().IndexField(
+		context.Background(),
+		&snapshotv1alpha1.PodSnapshot{},
+		podSnapshotSharedSnapshotField,
+		podSnapshotSharedSnapshotIndexValues,
+	); err != nil {
+		return fmt.Errorf("index PodSnapshots by SharedSnapshot: %w", err)
+	}
+	if err := mgr.GetFieldIndexer().IndexField(
+		context.Background(),
+		&snapshotv1alpha1.PodSnapshotContent{},
+		contentBoundPodSnapshotField,
+		contentBoundPodSnapshotIndexValues,
+	); err != nil {
+		return fmt.Errorf("index PodSnapshotContents by bound PodSnapshot: %w", err)
+	}
 
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&snapshotv1alpha1.PodSnapshot{}).
 		Watches(
 			&snapshotv1alpha1.PodSnapshotContent{},
-			handler.EnqueueRequestsFromMapFunc(podSnapshotContentToPodSnapshot),
+			handler.EnqueueRequestsFromMapFunc(sr.contentToPodSnapshots),
 		).
 		Watches(
 			&corev1.Pod{},
@@ -844,6 +873,10 @@ func (sr *PodSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(
 			&snapshotv1alpha1.SnapshotStore{},
 			handler.EnqueueRequestsFromMapFunc(sr.storeToWaitingPodSnapshots),
+		).
+		Watches(
+			&snapshotv1alpha1.SharedSnapshot{},
+			handler.EnqueueRequestsFromMapFunc(sr.sharedSnapshotToPodSnapshots),
 		).
 		Complete(sr)
 }
@@ -863,7 +896,9 @@ func (sr *PodSnapshotReconciler) storeToWaitingPodSnapshots(ctx context.Context,
 	var requests []reconcile.Request
 	for i := range snaps.Items {
 		snap := &snaps.Items[i]
-		if ptr.Deref(snap.Status.BoundPodSnapshotContentName, "") != "" || isPodSnapshotTerminal(snap) {
+		// A PodSnapshot that names a SharedSnapshot names no store.
+		if ptr.Deref(snap.Status.BoundPodSnapshotContentName, "") != "" || isPodSnapshotTerminal(snap) ||
+			snap.Spec.Source.PodRef == nil {
 			continue
 		}
 		name := snap.Spec.SnapshotStoreName

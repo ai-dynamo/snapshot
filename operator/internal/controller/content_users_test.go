@@ -390,13 +390,13 @@ func TestSnapshotReconciler_DeleteWaitsWhenTheUsersCannotBeRead(t *testing.T) {
 }
 
 // Content that lost its last user does not get a new one.
-func TestAddBoundPodSnapshotRefusesContentThatIsBeingDeleted(t *testing.T) {
+func TestAddPodSnapshotToContentRefusesContentThatIsBeingDeleted(t *testing.T) {
 	owner, content := boundOwner()
 	content.Finalizers = []string{"example.com/hold"}
 	content.DeletionTimestamp = ptr.To(metav1.Now())
 	r := makeSnapshotReconciler(snapshotReconcilerScheme(), owner, content)
 
-	err := r.addBoundPodSnapshot(context.Background(), owner, content)
+	err := r.addPodSnapshotToContent(context.Background(), owner, content)
 
 	require.ErrorContains(t, err, "is being deleted")
 	assert.Empty(t, storedContent(t, r).Status.BoundPodSnapshots)

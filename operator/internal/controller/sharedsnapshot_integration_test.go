@@ -194,6 +194,50 @@ func TestSharedSnapshotImportAgainstAnAPIServer(t *testing.T) {
 	first.Status.ContentName = "podsnapshotcontent-other"
 	require.ErrorContains(t, cl.Status().Update(ctx, first), "write-once")
 
+	// A PodSnapshot in an allowed namespace binds to the content through the
+	// SharedSnapshot. One in another namespace waits.
+	user := func(namespace string) *snapshotv1alpha1.PodSnapshot {
+		t.Helper()
+		require.NoError(t, cl.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}))
+		snap := &snapshotv1alpha1.PodSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "llama"},
+			Spec: snapshotv1alpha1.PodSnapshotSpec{Source: snapshotv1alpha1.PodSnapshotSource{
+				SharedSnapshotRef: &snapshotv1alpha1.SharedSnapshotReference{Name: "first"},
+			}},
+		}
+		require.NoError(t, cl.Create(ctx, snap))
+		return snap
+	}
+	userReady := func(snap *snapshotv1alpha1.PodSnapshot) *metav1.Condition {
+		stored := &snapshotv1alpha1.PodSnapshot{}
+		if cl.Get(ctx, client.ObjectKeyFromObject(snap), stored) != nil {
+			return nil
+		}
+		*snap = *stored
+		return meta.FindStatusCondition(stored.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady)
+	}
+	allowed, refused := user("team-a"), user("team-b")
+	require.Eventually(t, func() bool {
+		ready := userReady(allowed)
+		return ready != nil && ready.Status == metav1.ConditionTrue
+	}, storeEventually, storeTick)
+	assert.Equal(t, contentName, ptr.Deref(allowed.Status.BoundPodSnapshotContentName, ""))
+	assert.True(t, content().ListsPodSnapshot(allowed))
+	require.Eventually(t, func() bool {
+		ready := userReady(refused)
+		return ready != nil && ready.Reason == ReasonNamespaceNotAllowed
+	}, storeEventually, storeTick)
+	assert.False(t, content().ListsPodSnapshot(refused))
+
+	// A change of allowedNamespaces wakes the PodSnapshot that waits.
+	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(first), first))
+	first.Spec.AllowedNamespaces.Names = []string{"team-a", "team-b"}
+	require.NoError(t, cl.Update(ctx, first))
+	require.Eventually(t, func() bool {
+		ready := userReady(refused)
+		return ready != nil && ready.Status == metav1.ConditionTrue
+	}, storeEventually, storeTick)
+
 	// A second import of the artifact uses the same content. One with other
 	// container settings does not.
 	second := create("second", 30)
@@ -206,6 +250,19 @@ func TestSharedSnapshotImportAgainstAnAPIServer(t *testing.T) {
 	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(first), first))
 	remove(first)
 	require.Eventually(t, func() bool { return assert.ObjectsAreEqual([]string{"second"}, listed()) }, storeEventually, storeTick)
+
+	// A binding stays when its SharedSnapshot is deleted. A PodSnapshot that
+	// is deleted leaves the list, and the content stays for its other users.
+	for _, snap := range []*snapshotv1alpha1.PodSnapshot{allowed, refused} {
+		ready := userReady(snap)
+		require.NotNil(t, ready)
+		assert.Equal(t, metav1.ConditionTrue, ready.Status)
+		require.NoError(t, cl.Delete(ctx, snap))
+		require.Eventually(t, func() bool {
+			return apierrors.IsNotFound(cl.Get(ctx, client.ObjectKeyFromObject(snap), &snapshotv1alpha1.PodSnapshot{}))
+		}, storeEventually, storeTick)
+	}
+	require.Eventually(t, func() bool { return len(content().Status.BoundPodSnapshots) == 0 }, storeEventually, storeTick)
 
 	// The content goes with its last user. The delete wakes the third
 	// SharedSnapshot, which then creates content with its own settings.
