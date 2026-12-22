@@ -28,7 +28,9 @@ const (
 	nodeCacheQueueInterval = time.Minute
 )
 
-// A node can keep its grant during a fill or retry even if it loses readiness.
+// shouldKeepGrant reports whether a node keeps its fill slot. It keeps the slot while the
+// heartbeat is fresh and the copy is pending, filling, or not yet reported and has room.
+// Node readiness does not matter.
 func shouldKeepGrant(cache *snapshotv1alpha1.SnapshotNodeCache, source int, now time.Time) bool {
 	if !statusIsFresh(&cache.Status, now) {
 		return false
@@ -42,14 +44,17 @@ func shouldKeepGrant(cache *snapshotv1alpha1.SnapshotNodeCache, source int, now 
 	return len(cache.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots
 }
 
+// statusIsFresh reports whether the last heartbeat is at most nodeCacheStatusMaxAge old.
 func statusIsFresh(status *snapshotv1alpha1.SnapshotNodeCacheStatus, now time.Time) bool {
 	return status.UpdatedAt != nil && now.Sub(status.UpdatedAt.Time) <= nodeCacheStatusMaxAge
 }
 
-// Keep the resource version while Kubernetes may still accept the grant.
+// nodeCacheGrant is one fill slot held by a node.
 type nodeCacheGrant struct {
-	cacheUID        types.UID
-	contentUID      string
+	cacheUID   types.UID
+	contentUID string
+	// resourceVersion is set until a live read confirms the grant write. Kubernetes may
+	// still accept that write while the cache stays at this version.
 	resourceVersion string
 }
 
@@ -65,6 +70,8 @@ func (r *SnapshotNodeCacheReconciler) retryNodeCache(kind, name string) {
 	}
 }
 
+// scheduleGrantCheck starts the timed check of slot holders when the first grant appears,
+// and stops it when no grant remains.
 func (r *SnapshotNodeCacheReconciler) scheduleGrantCheck() {
 	if len(r.activeGrants) == 0 {
 		r.nextHolderCheck = time.Time{}
@@ -76,6 +83,8 @@ func (r *SnapshotNodeCacheReconciler) scheduleGrantCheck() {
 	}
 }
 
+// checkSlotHolders reads every slot holder once the check interval has passed. This releases
+// the slot of a node that stopped sending heartbeats.
 func (r *SnapshotNodeCacheReconciler) checkSlotHolders(ctx context.Context) error {
 	now := r.Now()
 	if r.nextHolderCheck.IsZero() || now.Before(r.nextHolderCheck) {
@@ -95,6 +104,8 @@ func (r *SnapshotNodeCacheReconciler) checkSlotHolders(ctx context.Context) erro
 	return errors.Join(failures...)
 }
 
+// updateWaitingNodes adds the node to the sorted waiting list or removes it. A new waiter
+// queues a grant pass.
 func (r *SnapshotNodeCacheReconciler) updateWaitingNodes(name string, eligible bool) {
 	i, found := slices.BinarySearch(r.waitingNodes, name)
 	if eligible && !found {
@@ -105,6 +116,8 @@ func (r *SnapshotNodeCacheReconciler) updateWaitingNodes(name string, eligible b
 	}
 }
 
+// countGrants returns the slots in use: every cache with a source, and every grant write
+// that Kubernetes may still accept.
 func (r *SnapshotNodeCacheReconciler) countGrants(caches map[string]*snapshotv1alpha1.SnapshotNodeCache) map[string]nodeCacheGrant {
 	grants := make(map[string]nodeCacheGrant)
 	for _, cache := range caches {
@@ -117,7 +130,7 @@ func (r *SnapshotNodeCacheReconciler) countGrants(caches map[string]*snapshotv1a
 	return grants
 }
 
-// Install both collections together after all reads succeed.
+// resetFillQueue replaces the grants and the waiting list together, after all reads succeed.
 func (r *SnapshotNodeCacheReconciler) resetFillQueue(grants map[string]nodeCacheGrant, waiting []string) {
 	r.activeGrants = grants
 	r.waitingNodes = waiting
@@ -126,7 +139,8 @@ func (r *SnapshotNodeCacheReconciler) resetFillQueue(grants map[string]nodeCache
 	r.scheduleGrantCheck()
 }
 
-// Recount from live sources without changing any node's selection.
+// recountSlots rebuilds the grants and the waiting list from a live list of caches. It
+// writes nothing and does not change the selection of any node.
 func (r *SnapshotNodeCacheReconciler) recountSlots(ctx context.Context) error {
 	caches, err := r.loadLiveNodeCaches(ctx)
 	if err != nil {
@@ -159,7 +173,8 @@ func (r *SnapshotNodeCacheReconciler) recountSlots(ctx context.Context) error {
 	return nil
 }
 
-// Only a live read or write can release a slot.
+// observeGrant updates the slot state from a live cache: it records the grant, or releases
+// the slot if the grant is gone. Never pass an informer copy, which can be stale.
 func (r *SnapshotNodeCacheReconciler) observeGrant(cache *snapshotv1alpha1.SnapshotNodeCache) (released bool) {
 	if source := sourceIndex(cache.Spec.Snapshots); source >= 0 {
 		r.recordGrant(cache, source)
@@ -168,6 +183,8 @@ func (r *SnapshotNodeCacheReconciler) observeGrant(cache *snapshotv1alpha1.Snaps
 	return r.releaseSlot(cache)
 }
 
+// recordGrant stores the grant that a live cache shows and removes the node from the
+// waiting list.
 func (r *SnapshotNodeCacheReconciler) recordGrant(cache *snapshotv1alpha1.SnapshotNodeCache, source int) {
 	previous, held := r.activeGrants[cache.Name]
 	uid := cache.Spec.Snapshots[source].ContentUID
@@ -176,7 +193,8 @@ func (r *SnapshotNodeCacheReconciler) recordGrant(cache *snapshotv1alpha1.Snapsh
 		r.rebuildNeeded = true
 		r.enqueueNodeCache(nodeCacheDispatch)
 	} else if previous.resourceVersion != "" {
-		// Only a confirmed local grant advances the turn, including a lost reply.
+		// Advance the round-robin position only for a grant this controller wrote, also when
+		// the reply was lost and a later read found the grant.
 		r.lastServed = cache.Name
 	}
 	r.activeGrants[cache.Name] = nodeCacheGrant{cacheUID: cache.UID, contentUID: uid}
@@ -184,6 +202,8 @@ func (r *SnapshotNodeCacheReconciler) recordGrant(cache *snapshotv1alpha1.Snapsh
 	r.scheduleGrantCheck()
 }
 
+// releaseSlot frees the slot of a node whose live cache has no grant. It keeps the slot
+// while Kubernetes may still accept the grant write.
 func (r *SnapshotNodeCacheReconciler) releaseSlot(cache *snapshotv1alpha1.SnapshotNodeCache) bool {
 	previous, held := r.activeGrants[cache.Name]
 	if !held || previous.canStillApply(cache) {
@@ -198,6 +218,7 @@ func (g nodeCacheGrant) canStillApply(cache *snapshotv1alpha1.SnapshotNodeCache)
 	return g.resourceVersion != "" && g.cacheUID == cache.UID && g.resourceVersion == cache.ResourceVersion
 }
 
+// clearNodeSchedulingState removes the node from the waiting list and frees its slot.
 func (r *SnapshotNodeCacheReconciler) clearNodeSchedulingState(name string) {
 	r.updateWaitingNodes(name, false)
 	if _, held := r.activeGrants[name]; held {
@@ -208,7 +229,8 @@ func (r *SnapshotNodeCacheReconciler) clearNodeSchedulingState(name string) {
 	}
 }
 
-// Return -1 if no copy can start. A running fill blocks the whole node.
+// nextFillIndex returns the index of the next snapshot the node can fill, or -1 if no copy
+// can start. A running fill blocks the whole node.
 func nextFillIndex(cache *snapshotv1alpha1.SnapshotNodeCache, ready bool, now time.Time) int {
 	if !ready || !cache.DeletionTimestamp.IsZero() || !statusIsFresh(&cache.Status, now) || sourceIndex(cache.Spec.Snapshots) >= 0 {
 		return -1
@@ -230,6 +252,8 @@ func nextFillIndex(cache *snapshotv1alpha1.SnapshotNodeCache, ready bool, now ti
 	return -1
 }
 
+// refreshNodeScheduling reads the live cache of one node and updates its fill grant. It
+// does not run selection.
 func (r *SnapshotNodeCacheReconciler) refreshNodeScheduling(ctx context.Context, name string) error {
 	node, err := r.getNode(ctx, name)
 	if err != nil {
@@ -248,6 +272,9 @@ func (r *SnapshotNodeCacheReconciler) refreshNodeScheduling(ctx context.Context,
 	return r.reconcileFillGrant(ctx, node, cache)
 }
 
+// reconcileFillGrant brings the slot state of one node in line with its live cache. It
+// records or releases the slot, retries a grant write that is not confirmed, withdraws a
+// grant the node can no longer use, and updates the waiting list.
 func (r *SnapshotNodeCacheReconciler) reconcileFillGrant(ctx context.Context, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache) error {
 	if previous, held := r.activeGrants[cache.Name]; held && previous.cacheUID != cache.UID {
 		r.enqueueNodeCache(nodeCacheRequest(nodeCacheNodeWork, cache.Name))
@@ -287,6 +314,8 @@ func (r *SnapshotNodeCacheReconciler) reconcileFillGrant(ctx context.Context, no
 	return nil
 }
 
+// validateFillCandidate reports whether the snapshot is still bound to the same usable
+// content and a policy still selects it for this node. It reads the informer cache.
 func (r *SnapshotNodeCacheReconciler) validateFillCandidate(ctx context.Context, node *corev1.Node, entry *snapshotv1alpha1.NodeCacheSnapshot) (bool, error) {
 	var snapshot snapshotv1alpha1.PodSnapshot
 	if err := r.Get(ctx, client.ObjectKey{Namespace: entry.Namespace, Name: entry.Name}, &snapshot); err != nil {
@@ -333,7 +362,8 @@ func (r *SnapshotNodeCacheReconciler) validateFillCandidate(ctx context.Context,
 	return false, nil
 }
 
-// Check the binding and policy again before granting the fill.
+// prepareFillGrant checks the binding and policy again and returns a copy of the cache with
+// the grant set. It returns nil if the fill is no longer valid or the heartbeat expired.
 func (r *SnapshotNodeCacheReconciler) prepareFillGrant(ctx context.Context, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache, index int) (*snapshotv1alpha1.SnapshotNodeCache, error) {
 	valid, err := r.validateFillCandidate(ctx, node, &cache.Spec.Snapshots[index])
 	if err != nil {
@@ -352,6 +382,8 @@ func (r *SnapshotNodeCacheReconciler) prepareFillGrant(ctx context.Context, node
 	return updated, nil
 }
 
+// retryFillGrant writes the grant again if the cache is still at the version of the
+// unconfirmed write and the same content is next.
 func (r *SnapshotNodeCacheReconciler) retryFillGrant(ctx context.Context, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache, reservation nodeCacheGrant) error {
 	if cache.UID != reservation.cacheUID || cache.ResourceVersion != reservation.resourceVersion {
 		return nil
@@ -375,7 +407,8 @@ func (r *SnapshotNodeCacheReconciler) retryFillGrant(ctx context.Context, node *
 	return nil
 }
 
-// Start after the last confirmed grant and wrap around the sorted waiting list.
+// popWaitingNode removes and returns the next waiting node. It starts after the last
+// confirmed grant and wraps around the sorted waiting list, which must not be empty.
 func (r *SnapshotNodeCacheReconciler) popWaitingNode() string {
 	i, found := slices.BinarySearch(r.waitingNodes, r.lastServed)
 	if found {
@@ -389,10 +422,13 @@ func (r *SnapshotNodeCacheReconciler) popWaitingNode() string {
 	return name
 }
 
+// freeSlots returns how many more fills can start.
 func (r *SnapshotNodeCacheReconciler) freeSlots() int {
 	return max(0, r.MaxStoreFills-len(r.activeGrants))
 }
 
+// grantFreeSlots gives free slots to waiting nodes in turn. It writes at most remaining
+// grants, and stops if the slots need a recount.
 func (r *SnapshotNodeCacheReconciler) grantFreeSlots(ctx context.Context, remaining int, request reconcile.Request) error {
 	var failures []error
 	for remaining > 0 && !r.rebuildNeeded && r.freeSlots() > 0 && len(r.waitingNodes) > 0 {
@@ -422,12 +458,14 @@ func (r *SnapshotNodeCacheReconciler) grantFreeSlots(ctx context.Context, remain
 	return errors.Join(append(failures, ctx.Err())...)
 }
 
-// A nil cache skips this node. The returned index belongs to this live cache version.
+// readCandidate reads the live cache of a waiting node and returns the index of its next
+// fill. A nil cache means skip this node. The index is valid only for this cache version.
 func (r *SnapshotNodeCacheReconciler) readCandidate(ctx context.Context, name string) (*corev1.Node, *snapshotv1alpha1.SnapshotNodeCache, int, error) {
 	key := client.ObjectKey{Name: name}
 	var cached snapshotv1alpha1.SnapshotNodeCache
 	err := r.Get(ctx, key, &cached)
-	// A cached source may still need counting. A fresh heartbeat wakes a skipped waiter.
+	// Skip a node with a stale heartbeat without a live read. A new heartbeat queues it
+	// again. A node that shows a grant always gets the live read.
 	if err == nil && sourceIndex(cached.Spec.Snapshots) < 0 && !statusIsFresh(&cached.Status, r.Now()) {
 		return nil, nil, -1, nil
 	}
@@ -457,7 +495,9 @@ func (r *SnapshotNodeCacheReconciler) readCandidate(ctx context.Context, name st
 	return node, cache, index, nil
 }
 
-// A write spends this request's budget even if its reply is lost.
+// grantSlot reserves a slot in memory, then writes the grant. spent reports whether the
+// write counts against the budget. It counts even if the reply is lost, but not if
+// Kubernetes rejects the write as forbidden or invalid.
 func (r *SnapshotNodeCacheReconciler) grantSlot(ctx context.Context, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache, index int) (spent bool, err error) {
 	updated, err := r.prepareFillGrant(ctx, node, cache, index)
 	if ctx.Err() != nil || err != nil || updated == nil {
@@ -486,6 +526,8 @@ func (r *SnapshotNodeCacheReconciler) grantSlot(ctx context.Context, node *corev
 	return !rejected, fmt.Errorf("update SnapshotNodeCache %s: %w", name, err)
 }
 
+// confirmFillGrant reads the live cache after a failed grant write, to learn whether
+// Kubernetes applied the write.
 func (r *SnapshotNodeCacheReconciler) confirmFillGrant(ctx context.Context, name string) error {
 	var latest snapshotv1alpha1.SnapshotNodeCache
 	if err := r.NonCacheReadClient.Get(ctx, client.ObjectKey{Name: name}, &latest); err != nil {
