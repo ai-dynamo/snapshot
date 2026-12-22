@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -156,12 +157,19 @@ func TestSnapshotNodeCacheStatusAdmission(t *testing.T) {
 	cl := startNodeCacheEnvironment(t)
 	cache := &snapshotv1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "node-17"}}
 	require.NoError(t, cl.Create(t.Context(), cache))
+	transition := metav1.NewTime(time.Date(2026, 11, 29, 13, 59, 0, 0, time.UTC))
 
 	for _, tc := range []struct {
 		name   string
 		status snapshotv1.NodeCacheSnapshotStatus
 		valid  bool
 	}{
+		{"filling", snapshotv1.NodeCacheSnapshotStatus{
+			State: snapshotv1.NodeCacheCopyFilling, LastTransitionTime: &transition, Attempts: 1,
+		}, true},
+		{"removing", snapshotv1.NodeCacheSnapshotStatus{
+			State: snapshotv1.NodeCacheCopyRemoving, LastTransitionTime: &transition, ArtifactUID: "imported-uid",
+		}, true},
 		{"ready", snapshotv1.NodeCacheSnapshotStatus{State: snapshotv1.NodeCacheCopyReady}, true},
 		{"ready-artifact-uid", snapshotv1.NodeCacheSnapshotStatus{
 			State: snapshotv1.NodeCacheCopyReady, ArtifactUID: "a95eaf76-79b4-43d3-9edb-461de0f13407",
@@ -178,7 +186,7 @@ func TestSnapshotNodeCacheStatusAdmission(t *testing.T) {
 			Message:  strings.Repeat("m", snapshotv1.NodeCacheMaxMessageLength),
 		}, true},
 		{"no-state", snapshotv1.NodeCacheSnapshotStatus{}, false},
-		{"unknown-state", snapshotv1.NodeCacheSnapshotStatus{State: "Filling"}, false},
+		{"unknown-state", snapshotv1.NodeCacheSnapshotStatus{State: "Paused"}, false},
 		{"reason-without-failed", snapshotv1.NodeCacheSnapshotStatus{
 			State: snapshotv1.NodeCacheCopyReady, Reason: snapshotv1.NodeCacheCopyMissing,
 		}, false},
@@ -199,6 +207,12 @@ func TestSnapshotNodeCacheStatusAdmission(t *testing.T) {
 			err := cl.Status().Update(t.Context(), cache)
 			if tc.valid {
 				require.NoError(t, err)
+				stored := &snapshotv1.SnapshotNodeCache{}
+				require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(cache), stored))
+				require.Len(t, stored.Status.Snapshots, 1)
+				got := stored.Status.Snapshots[0]
+				require.Equal(t, tc.status.State, got.State)
+				require.True(t, tc.status.LastTransitionTime.Equal(got.LastTransitionTime))
 			} else {
 				require.True(t, apierrors.IsInvalid(err), "got %v", err)
 			}
@@ -257,15 +271,17 @@ func TestSnapshotNodeCacheFullObjectWithinWriterBudgetIsStored(t *testing.T) {
 			cache.Status.MaxSize = &size
 			for _, entry := range cache.Spec.Snapshots {
 				cache.Status.Snapshots = append(cache.Status.Snapshots, snapshotv1.NodeCacheSnapshotStatus{
-					Namespace:       entry.Namespace,
-					Name:            entry.Name,
-					ContentUID:      entry.ContentUID,
-					State:           snapshotv1.NodeCacheCopyFailed,
-					Reason:          snapshotv1.NodeCacheCopyRetriesExhausted,
-					Message:         message,
-					Attempts:        snapshotv1.NodeCacheMaxAttempts,
-					LastFailureTime: &now,
-					Size:            &size,
+					Namespace:          entry.Namespace,
+					Name:               entry.Name,
+					ContentUID:         entry.ContentUID,
+					ArtifactUID:        entry.ContentUID,
+					State:              snapshotv1.NodeCacheCopyFailed,
+					LastTransitionTime: &now,
+					Reason:             snapshotv1.NodeCacheCopyRetriesExhausted,
+					Message:            message,
+					Attempts:           snapshotv1.NodeCacheMaxAttempts,
+					LastFailureTime:    &now,
+					Size:               &size,
 				})
 			}
 			require.NoError(t, cl.Status().Update(t.Context(), cache))

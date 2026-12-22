@@ -34,6 +34,46 @@ commit-level history for each release is on its
 
 ### Added
 
+- Warmed-serving benchmarks compare io_uring restrictions and restored serving
+  across three model sizes. See [Serving Performance With io_uring Restrictions
+  and Restore](benchmarks/io-uring/REPORT.md).
+
+- vLLM with ModelExpress recipes, for one GPU and for eight GPUs: checkpoint
+  vLLM without its model weights. A restored replica reloads them through
+  ModelExpress, from a running replica over RDMA or from the model cache. See
+  [Prepare a vLLM Workload with ModelExpress](docs/using-snapshot/supported-frameworks/vllm-modelexpress.md).
+
+- Restore More Replicas: a section of Restore a Pod that scales the restored
+  Deployment, so each new pod restores from the same snapshot. See
+  [Restore More Replicas](docs/using-snapshot/restore.md#restore-more-replicas).
+
+- `SharedSnapshot` (short name `sharedsnap`) is a new cluster-scoped kind. With
+  it, a namespace or a cluster restores a snapshot that it did not take, with
+  no new checkpoint and no copy of the data. For a snapshot of the cluster, an
+  administrator names its `PodSnapshot` and the namespaces that can use it.
+  For a snapshot of another cluster, the administrator names a `SnapshotStore`
+  at the location of the snapshot, its artifact handle, and the namespaces
+  that can use it. A `PodSnapshot` in one of those namespaces names the
+  `SharedSnapshot` in `source.sharedSnapshotRef`, and a Pod restores from it
+  as from any other `PodSnapshot`. For a snapshot of another cluster, both
+  clusters need `operator.bindNewContents`, and the store of the cluster that
+  took the snapshot needs `reclaimPolicy: Retain`. **CRD change:** with
+  `crdUpgrade.enabled=false`, apply the new CRDs before the upgrade. With
+  `rbac.create: false`, add the `sharedsnapshots` rules to the role of the
+  operator, or the operator does not start. See
+  [Share Snapshots Across Namespaces and Clusters](docs/operate/share-snapshots.md).
+
+- With `rbac.create`, the chart creates a ValidatingAdmissionPolicy and its
+  binding, `<fullname>-agent-content-users`. The new
+  `status.boundPodSnapshots` of a `PodSnapshotContent` records which
+  `PodSnapshot` objects can restore from it, and only the operator writes it.
+  The policy refuses a status write from the agent's service account that
+  changes this list or `status.sharedSnapshots`. With `rbac.create: false`,
+  create an equal policy yourself. See
+  [Helm Values](docs/reference/helm-values.md). With `rbac.create`, the chart
+  does not render when the agent and the operator have the same service
+  account name, because the policy would then refuse writes from the operator.
+
 - The node agent emits a `LivenessProbeDuringCheckpoint` Warning event when
   the checkpointed container has a liveness probe. A probe that fails during
   the dump restarts the container and fails the checkpoint. See
@@ -164,6 +204,10 @@ commit-level history for each release is on its
   and shared admission bytes. The default remains 10 GB; restart PageBroker
   after changing it.
 
+- [Deploy Model Revisions With Argo CD](docs/operate/argocd.md): checkpoint each
+  revision once and restore replicas from its snapshot using the existing
+  recipe manifests.
+
 - `SnapshotJob.spec.nonTargetArtifacts` lets callers declare shared-PVC writers
   and opt into cleanup after failure; omission or `Retain` preserves output.
   CRD change: deploy the matching CRD and operator together.
@@ -215,9 +259,26 @@ commit-level history for each release is on its
   `snapshotctl restore --apply-seccomp-profile=false` leave the manifest's
   seccomp settings unchanged. The default, `true`, is unchanged (#1002). See
   [`snapshotctl` CLI](docs/reference/cli.md#checkpoint).
+- Restore retry: `config.restore.defaultRetryLimit` (default `0`), or the
+  restore Pod's `nvidia.com/restore-retry-limit`, gives each destination
+  container more restore attempts after the first fails. All attempts share
+  `config.restore.timeoutSeconds`. Each failed attempt gets a
+  `RestoreAttemptFailed` event, and `nvidia.com/restore-retry-status` holds the
+  last failure. Only a failure that left the container untouched is retried,
+  in the same container. See
+  [Restore Retry](docs/design/restore-retry/README.md).
 
 ### Changed
 
+- A node agent that stops during a restore attempt, as in a DaemonSet roll, no
+  longer fails the restore. The next agent on the node runs the attempt again.
+  With a retry limit above 0, the attempt keeps its deadline. See
+  [Restore Retry](docs/design/restore-retry/README.md#agent-restarts).
+- A deleted `PodSnapshot` no longer stays `Terminating` until its
+  `PodSnapshotContent` is gone. The operator starts the delete of the content
+  and removes the `PodSnapshot`. The content then removes the snapshot from
+  the store as before. A cleanup that cannot finish shows on the
+  `PodSnapshotContent` (#740).
 - `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` now limits
   the S3 restore batches of PageBroker as a whole, not of each restore. Restores
   that run at the same time share the slots, so raise the value if they slow
@@ -292,8 +353,7 @@ commit-level history for each release is on its
   containerd 2.2 or newer. On a node without it, the agent restores without the
   proxy, as before, and restore Pods need an inert command there. Restore Pods
   on nodes with the proxy keep the source's command, which never
-  runs, and are expected to use `restartPolicy: Never`: a restored container
-  that starts again ends in `CrashLoopBackOff`. The agent mounts the runtime's
+  runs. The agent mounts the runtime's
   NRI socket directory, `/var/run/nri`, and the new chart value
   `daemonset.nriHostNamespace` limits it to one host namespace, for clusters
   that share nodes, such as vCluster tenants: each installation sets its own.
@@ -301,9 +361,56 @@ commit-level history for each release is on its
   namespace rather than the restore container's (#593), so lookups by PID,
   such as UCX shared-memory endpoints (#802), work after a restore. Only
   checkpoints taken after the upgrade get it; take older ones again.
+- **Breaking:** restore sentinels live in each destination container's own
+  filesystem. The node agent writes `restore-complete` and `restore-failed` in
+  `/tmp/snapshot-status`, not in the `snapshot-control` volume. A restore Pod
+  with a probe that reads `/snapshot-control/restore-complete` fails with
+  reason `RestoreFailed`; build it again with `podcontract.Build`. An image that
+  waits on `$SNAPSHOT_CONTROL_DIR/restore-complete` does not resume: move it to
+  a `lifecycle.postRestore` action or the new path, and take its snapshots
+  again. See
+  [Workload Contract](docs/reference/workload-contract.md#restore-restored-workload).
+- The workload writes `ready-for-snapshot` in `/tmp/snapshot-status`, in the
+  source container's own filesystem, next to the restore sentinels. A source
+  container that starts again finds no `ready-for-snapshot` from its earlier
+  run. Until v0.7.0, the readiness probe that a `SnapshotJob` adds accepts the
+  file at either path. See
+  [Workload Contract](docs/reference/workload-contract.md#coordinating-with-the-agent).
+- Restore semantics: a destination container that starts again after the Pod's
+  restore ended is restored again from the same `PodSnapshot`, in the same Pod,
+  with or without the restore proxy. The `nvidia.com/Restored` condition goes
+  back to `RestoreInProgress` with a `RestoreRepeated` event, and the agent
+  records each destination's container in the new
+  `nvidia.com/restore-container-ids` annotation. Restore Pods no longer need
+  `restartPolicy: Never`. A file `postRestore` action must write in the
+  container's own filesystem, or the workload deletes the file after it reads
+  it. A container that starts again and finds the file, or whose `/tmp` is a
+  volume, is not restored again. With the restore proxy, it exits with code
+  112. See
+  [Restoring Again](docs/reference/restore-pod-contract.md#restoring-again).
+  When a container of a Pod restored before the upgrade starts again, the
+  restore fails with a message that says to delete the Pod. See
+  [Supported Upgrades](docs/operate/upgrade.md#supported-upgrades).
+- **Breaking for Go code that imports the `api` module:** three fields are
+  now pointers: `PodSnapshotSource.PodRef`,
+  `PodSnapshotContentSpec.PodSnapshotRef` and `PodSnapshotContentSpec.Source`.
+  A `PodSnapshot` can now name a `SharedSnapshot` and not a pod, and a
+  `PodSnapshotContent` for an imported snapshot has no source (#740). Check
+  each pointer for `nil` before you read it. The YAML of these objects does
+  not change, so objects in a cluster need no action on upgrade.
 
 ### Fixed
 
+- Checkpoint errors now identify whether the agent failed to read security
+  labels or update the manifest after a successful CRIU dump. See
+  [Checkpoint troubleshooting](docs/troubleshooting/checkpoints.md#reading-security-labels-from-the-dump).
+- A restore failure caused by a busy `/dev/shm` is now actionable: the error
+  lists possible holders found through file descriptors, working or root
+  directories, and memory mappings. On nodes without the restore proxy, it also
+  points to the requirement for an inert destination command. Restore still
+  fails rather than leaving a cold-started workload running beside the
+  restored one. See
+  [Restore troubleshooting](docs/troubleshooting/restores.md#restoring-with-criu).
 - A node agent that restarts during a checkpoint no longer takes it again,
   which could publish a damaged snapshot. It fails the checkpoint with
   `CheckpointInterrupted` and stops only the source container, which the new
@@ -362,6 +469,14 @@ commit-level history for each release is on its
   containers no longer run their own command, so nothing needs to stay inert.
   Snapshot never injected it. The `DYN_SNAPSHOT_RESTORE_STANDBY` alias is still
   removed in the next release.
+- Waiting on `restore-complete` (`podcontract.RestoreCompleteFile`): use a
+  `lifecycle.postRestore` action to learn that the restore ended. The file
+  stays at `/tmp/snapshot-status/restore-complete`.
+- `ready-for-snapshot` in the `snapshot-control` volume
+  (`podcontract.LegacyReadyForSnapshotPath`): write
+  `/tmp/snapshot-status/ready-for-snapshot` (`podcontract.ReadyForSnapshotPath`)
+  instead. The readiness probe that a `SnapshotJob` adds stops accepting the
+  old path in v0.7.0.
 
 ## [0.1.0] - 2026-09-06
 

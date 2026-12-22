@@ -427,9 +427,15 @@ config:
     defaultRetryLimit: 0
 
   restore:
-    # Maximum seconds to allow a restore attempt before the agent marks it failed.
+    # Maximum seconds for a container's restore, across all of its attempts,
+    # before the agent marks it failed.
     # A pod group target is bounded by its group's deadlineSeconds instead.
     timeoutSeconds: 7200
+    # Attempts a destination container gets after its first restore attempt
+    # fails. 0 keeps retry opt-in, so upgrading changes no existing restore. A
+    # restore pod can override it with the nvidia.com/restore-retry-limit
+    # annotation.
+    defaultRetryLimit: 0
     # Skip the restore compatibility check on every restore this agent handles.
     # The gate refuses a restore whose snapshot was taken somewhere the
     # target node cannot reproduce; turning it off means those restores are
@@ -463,9 +469,11 @@ config:
     manageCgroupsMode: soft # CRIU cgroup management mode (ignore/soft/full/strict)
     imageIoMode: direct     # CRIU image I/O mode (writeback/direct); direct uses O_DIRECT to avoid page-cache double-buffering
 
-    # Restore-specific options (only apply during CRIU restore, not dump)
+    # Restore-side options. They take effect during CRIU restore, but the values
+    # in force at checkpoint time are saved in the snapshot and the restore uses
+    # those: a change applies only to snapshots taken after it.
     rstSibling: true         # Restore as sibling process (required for go-criu swrk mode)
-    mntnsCompatMode: false   # Mount namespace compatibility mode
+    mntnsCompatMode: false   # Mount namespace compatibility mode; see docs/troubleshooting/restores.md
     evasiveDevices: true     # Use any device path if original is inaccessible
     forceIrmap: true         # Force resolving inotify/fsnotify watch names
 

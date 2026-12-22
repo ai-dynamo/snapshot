@@ -6,6 +6,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -193,63 +194,6 @@ func TestInspectCompatibilityManagedCuInterposeMount(t *testing.T) {
 	}
 }
 
-// testMountPoint satisfies nsmount.MountPoint for executor unit tests.
-type testMountPoint struct {
-	t          *testing.T
-	name       string
-	calls      *[]string
-	releaseErr error
-}
-
-func (m testMountPoint) Unmount(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		m.t.Errorf("cleanup context canceled: %v", err)
-	}
-	*m.calls = append(*m.calls, "unmount "+m.name)
-	return nil
-}
-
-func (m testMountPoint) Release() error {
-	*m.calls = append(*m.calls, "release "+m.name)
-	return m.releaseErr
-}
-
-func (m testMountPoint) NsFd() *os.File { return nil }
-
-var _ nsmount.MountPoint = testMountPoint{}
-
-func TestCleanupRestoreMountsRetainsLibrariesOnlyAfterSuccess(t *testing.T) {
-	closeErr := errors.New("close namespace fd")
-	for _, tc := range []struct {
-		name       string
-		restored   bool
-		releaseErr error
-		want       []string
-	}{
-		{"restore failed", false, nil, []string{"unmount artifact", "unmount shim", "unmount bundle"}},
-		{"restored", true, nil, []string{"unmount artifact", "release shim", "unmount bundle"}},
-		{"release failed", true, closeErr, []string{"unmount artifact", "release shim", "unmount bundle"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var calls []string
-			mounts := []restoreMount{
-				{point: testMountPoint{t: t, name: "bundle", calls: &calls}},
-				{point: testMountPoint{t: t, name: "shim", calls: &calls, releaseErr: tc.releaseErr}, keepOnSuccess: true},
-				{point: testMountPoint{t: t, name: "artifact", calls: &calls}},
-			}
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-			err := cleanupRestoreMounts(ctx, mounts, tc.restored)
-			if !errors.Is(err, tc.releaseErr) {
-				t.Fatalf("cleanup error = %v, want %v", err, tc.releaseErr)
-			}
-			if !reflect.DeepEqual(calls, tc.want) {
-				t.Fatalf("cleanup calls = %v, want %v", calls, tc.want)
-			}
-		})
-	}
-}
-
 // TestMain reports the restore proxy as every container's PID 1, and drops
 // the refresh environment: the fake runtimes return PIDs that do not exist on
 // the test machine.
@@ -320,6 +264,10 @@ func (r *restoreFakeRuntime) ResolveContainerPodUID(ctx context.Context, id stri
 		return r.podUIDFn(ctx, id)
 	}
 	return "", errors.New("not implemented")
+}
+
+func (r *restoreFakeRuntime) ContainerRunning(context.Context, string) (bool, error) {
+	return false, errors.New("not implemented")
 }
 
 func (r *restoreFakeRuntime) ContainerState(context.Context, string) (runtimeapi.ContainerState, error) {
@@ -1647,7 +1595,7 @@ func TestRestoreCommitFailureAfterSuccessfulUnmountReturnsCleanupError(t *testin
 
 func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 	const gpuUUID = "GPU-11111111-1111-1111-1111-111111111111"
-	for _, mode := range []string{"cpu", "invalid-context", "custom-storage", "shutdown", "group", "group replaced during staging", "group container absent during staging", "group runtime temporarily unavailable"} {
+	for _, mode := range []string{"cpu", "invalid-context", "custom-storage", "custom-storage-changed", "shutdown", "group", "group replaced during staging", "group container absent during staging", "group runtime temporarily unavailable"} {
 		t.Run(mode, func(t *testing.T) {
 			customStorage := mode != "cpu" && mode != "invalid-context"
 			replacedDuringStaging := mode == "group replaced during staging"
@@ -1694,7 +1642,11 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 				peerResult = make(chan error, 1)
 				go func() {
 					peerManifest := &types.CheckpointManifest{PodGroup: capturedAs("member-1", "member-0", "member-1")}
-					peerResult <- admitRestore(ctx, peer, "10.0.0.2", peerManifest, nil, func() error { return nil })
+					err := admitRestore(ctx, peer, "10.0.0.2", peerManifest, nil, func() error { return nil })
+					if err == nil {
+						publishConnections(ctx, peer, criu.MemberSockets{})
+					}
+					peerResult <- err
 				}()
 			}
 			directory := writeRestoreArtifact(t, base, manifest)
@@ -1713,7 +1665,7 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 				}
 				originalExec := execNSRestoreFunc
 				t.Cleanup(func() { execNSRestoreFunc = originalExec })
-				execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+				execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution, *keptConnections) (*RestoreInNamespaceResult, error) {
 					executed = true
 					if replacedDuringStaging || absentDuringStaging {
 						t.Error("nsrestore ran after the staged destination was replaced or removed")
@@ -1723,7 +1675,10 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 						return nil, fmt.Errorf("while running nsrestore: %w", ctx.Err())
 					}
 					liveContainer = "replacement"
-					return nil, errors.New("while running nsrestore: original container disappeared")
+					if mode == "custom-storage-changed" {
+						return nil, &changedContainerError{err: errors.New("nsrestore was killed (signal: killed)")}
+					}
+					return nil, failStep(StepRunNSRestore, errors.New("original container disappeared"))
 				}
 			}
 			exchanges := []pageBrokerExchange{stageExchange(directory), abortExchange().onRequest(func() { events <- "abort" })}
@@ -1789,6 +1744,10 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 			} else if customStorage && !strings.Contains(err.Error(), "while running nsrestore") {
 				t.Fatalf("expected failure after staging mount: %v", err)
 			}
+			var failure *RestoreFailure
+			if !errors.As(err, &failure) || failure.ContainerChanged != (mode == "custom-storage-changed") {
+				t.Fatalf("restore failure = %+v, want ContainerChanged only for a changed container", failure)
+			}
 			if mounts.mounted != 2*wantCleanup || mounts.bundle != wantCleanup || mounts.staging != wantCleanup {
 				t.Fatalf("mount cleanup: %+v; restore: %v", mounts, err)
 			}
@@ -1806,10 +1765,15 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 			case "cpu":
 				want = []string{"unmount staging", "unmount bundle", "abort"}
 			case "shutdown":
-				want = []string{"abort", "stop placeholder", "unmount staging", "unmount bundle"}
+				want = []string{"abort", "unmount staging", "unmount bundle"}
 			case "group", "group replaced during staging", "group container absent during staging", "group runtime temporarily unavailable":
 				want = []string{"verified-host-pod/engine/restore-failed", "abort", "unmount staging", "unmount bundle"}
 			case "custom-storage":
+				if liveContainer != "replacement" {
+					t.Fatalf("live container = %q", liveContainer)
+				}
+				want = []string{"abort", "unmount staging", "unmount bundle"}
+			case "custom-storage-changed":
 				if liveContainer != "replacement" {
 					t.Fatalf("live container = %q", liveContainer)
 				}
@@ -1862,111 +1826,6 @@ func (missingContainerd) Get(context.Context, *containerdapi.GetContainerRequest
 
 func (missingContainerd) Version(context.Context, *runtimeapi.VersionRequest) (*runtimeapi.VersionResponse, error) {
 	return &runtimeapi.VersionResponse{RuntimeApiVersion: "v1"}, nil
-}
-
-func TestFailedRestoreWaitsForAbortBeforeTermination(t *testing.T) {
-	for _, outcome := range []string{"drained", "termination-error"} {
-		t.Run(outcome, func(t *testing.T) {
-			listener := listenPageBroker(t)
-			socketFD, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			directory, err := os.Open(filepath.Dir(listener.Addr().String()))
-			if err != nil {
-				t.Fatal(err)
-			}
-			brokerFD, err := unix.PidfdOpen(os.Getpid(), 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			gpu := &pagebroker.CustomStorageExecution{
-				Socket: os.NewFile(uintptr(socketFD), "execution"), SocketDirectory: directory,
-				BrokerProcess: os.NewFile(uintptr(brokerFD), "broker"),
-				SocketName:    filepath.Base(listener.Addr().String()), TransactionID: "failed-restore", GPUContext: &pagebroker.GpuContext{},
-			}
-			defer gpu.Close()
-			// The parent's endpoint was connected by nsrestore before it exited.
-			if err := unix.Connect(int(gpu.Socket.Fd()), &unix.SockaddrUnix{Name: listener.Addr().String()}); err != nil {
-				t.Fatal(err)
-			}
-			peer, err := listener.Accept()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer peer.Close()
-			abortReceived, replyAllowed := make(chan struct{}), make(chan struct{})
-			server := make(chan error, 1)
-			go func() {
-				connection, err := listener.Accept()
-				if err != nil {
-					server <- err
-					return
-				}
-				defer connection.Close()
-				request, err := readPageBrokerTestRequest(connection)
-				if err != nil || request.GetAbort() == nil || request.GetTransactionId() != "failed-restore" {
-					server <- fmt.Errorf("restore Abort: %v, %v", request, err)
-					return
-				}
-				close(abortReceived)
-				select {
-				case <-replyAllowed:
-				case <-time.After(pageBrokerTestTimeout):
-					server <- errors.New("test did not release Abort reply")
-					return
-				}
-				server <- replyPageBrokerTest(connection, request, &pagebroker.Response{
-					Result: &pagebroker.Response_AbortComplete{AbortComplete: &pagebroker.AbortComplete{}},
-				})
-			}()
-			terminated := make(chan struct{}, 1)
-			finished := make(chan error, 1)
-			stopError := errors.New("container termination failed")
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-			go func() {
-				finished <- abortRestoreTransaction(ctx, gpu, func(context.Context) error {
-					terminated <- struct{}{}
-					if outcome == "termination-error" {
-						return stopError
-					}
-					return nil
-				})
-			}()
-			select {
-			case <-abortReceived:
-			case err := <-server:
-				t.Fatalf("Abort request failed: %v", err)
-			case <-time.After(pageBrokerTestTimeout):
-				t.Fatal("Abort did not arrive")
-			}
-			select {
-			case <-terminated:
-				t.Fatal("terminated before broker confirmed drain")
-			case err := <-finished:
-				t.Fatalf("cleanup returned before drain: %v", err)
-			default:
-			}
-			close(replyAllowed)
-			select {
-			case err := <-finished:
-				if outcome == "termination-error" {
-					if !errors.Is(err, stopError) {
-						t.Fatalf("termination error was lost: %v", err)
-					}
-				} else if err != nil {
-					t.Fatal(err)
-				}
-			case <-time.After(pageBrokerTestTimeout):
-				t.Fatal("cleanup did not finish after drain")
-			}
-			if len(terminated) != 1 {
-				t.Fatal("failed container was not terminated exactly once")
-			}
-			waitPageBrokerTest(t, server)
-		})
-	}
 }
 
 func TestCustomStorageFilesReachChild(t *testing.T) {
@@ -2082,7 +1941,7 @@ func TestCustomStorageFilesReachChild(t *testing.T) {
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCustomStorageFilesReachChild$", "--")
 	cmd.Env = append(os.Environ(), "SNAPSHOT_TEST_CUSTOM_STORAGE_CHILD=1")
 	cmd.ExtraFiles = []*os.File{openDirectory("mount-namespace"), openDirectory("nsrestore-binary")}
-	closeFiles, err := addCustomStorageFiles(ctx, cmd, execution, hostProc)
+	closeFiles, err := addNSRestoreFiles(ctx, cmd, nil, nil, execution, hostProc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2252,6 +2111,271 @@ func TestRestoreBoundFetchesMetadataAndStagesPublishedArtifact(t *testing.T) {
 		t.Fatalf("bound restore must mount via MountPageBroker, not MountArtifact: %+v", mounts)
 	}
 }
+
+func TestRestoreAbortsARefusedGPUCommitWithoutTheGPUExecution(t *testing.T) {
+	const gpuUUID = "GPU-11111111-1111-1111-1111-111111111111"
+	base := t.TempDir()
+	manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
+		types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
+	manifest.CUDA.CustomStorage = true
+	manifest.CUDA.PIDs = []int{12}
+	manifest.CUDA.SourceGPUUUIDs = []string{gpuUUID}
+	directory := writeTestRestoreArtifact(t, base, manifest)
+	useFakeRestoreGPU(t, gpuUUID)
+	stubRestoredProcess(t, nil)
+	events := make(chan string, 8)
+	socket := serveStagedRestore(t, directory, events, "stage", "refuse commit", "abort")
+
+	ctx, cancel := context.WithTimeout(context.Background(), pageBrokerTestTimeout)
+	defer cancel()
+	restored, err := Restore(ctx, &restoreFakeRuntime{env: []string{"NVIDIA_VISIBLE_DEVICES=" + gpuUUID}}, testr.New(t), RestoreRequest{
+		BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
+		PageBrokerControlSocketPath: socket, PageBrokerRestoreMode: "staged",
+		CustomStorageAvailable: true, SkipCompatCheck: true,
+	}, &cleanupMounter{events: events})
+
+	var cleanupErr *RestoreCleanupError
+	if !errors.As(err, &cleanupErr) || restored.RestoredPID != 4242 {
+		t.Fatalf("Restore() = %+v, %v; want the restored PID with the refused commit as a cleanup error", restored, err)
+	}
+	want := []string{"stage", "unmount staging", "refuse commit", "abort", "unmount bundle"}
+	if got := receivedEvents(events); !reflect.DeepEqual(got, want) {
+		t.Fatalf("restore steps = %v, want %v", got, want)
+	}
+}
+
+func TestRestoreKeepsTheCuInterposeLibrariesOnlyAfterASuccessfulRestore(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		validateErr error
+		want        []string
+	}{
+		{
+			name: "a restored process keeps them",
+			want: []string{"stage", "unmount staging", "commit", "release cuinterpose", "unmount bundle"},
+		},
+		{
+			name:        "a failed validation unmounts them",
+			validateErr: errors.New("the restored process exited"),
+			want:        []string{"stage", "unmount staging", "commit", "unmount cuinterpose", "unmount bundle"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
+				types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
+			manifest.CuInterpose = useTestCuInterposeBundle(t)
+			directory := writeTestRestoreArtifact(t, base, manifest)
+			stubRestoredProcess(t, tc.validateErr)
+			events := make(chan string, 8)
+			socket := serveStagedRestore(t, directory, events, "stage", "commit")
+
+			ctx, cancel := context.WithTimeout(context.Background(), pageBrokerTestTimeout)
+			defer cancel()
+			_, err := Restore(ctx, &restoreFakeRuntime{}, testr.New(t), RestoreRequest{
+				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
+				PageBrokerControlSocketPath: socket, PageBrokerRestoreMode: "staged", SkipCompatCheck: true,
+			}, eventMounter{events: events})
+
+			if (err != nil) != (tc.validateErr != nil) {
+				t.Fatalf("Restore() error = %v, want %v", err, tc.validateErr)
+			}
+			if got := receivedEvents(events); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("restore steps = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func writeTestRestoreArtifact(t *testing.T, base string, manifest *types.CheckpointManifest) string {
+	t.Helper()
+	directory, err := nsmount.ResolveArtifactPath(base, "content", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := types.WriteManifest(directory, manifest); err != nil {
+		t.Fatal(err)
+	}
+	return directory
+}
+
+func useFakeRestoreGPU(t *testing.T, gpuUUID string) {
+	t.Helper()
+	tools := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tools, "nvidia-smi"), []byte("#!/bin/sh\necho '"+gpuUUID+", Test GPU, 590.00'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tools, "nsenter"), []byte("#!/bin/sh\necho 'GPU 0: Test GPU (UUID: "+gpuUUID+")'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	hostProc := t.TempDir()
+	card := filepath.Join(hostProc, "driver", "nvidia", "gpus", "0000:10:00.0")
+	if err := os.MkdirAll(card, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(card, "information"), []byte("GPU UUID: \t "+gpuUUID+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	originalHostProc := hostProcPath
+	t.Cleanup(func() { hostProcPath = originalHostProc })
+	hostProcPath = hostProc
+	t.Setenv("PATH", tools)
+}
+
+func useTestCuInterposeBundle(t *testing.T) *types.CuInterposeManifest {
+	t.Helper()
+	bundle := t.TempDir()
+	identity := &types.CuInterposeManifest{Libraries: map[string]types.CuInterposeLibraryIdentity{}, PIDs: []int{}}
+	for _, library := range types.CuInterposeLibraries {
+		if err := os.WriteFile(filepath.Join(bundle, library), []byte(library), 0600); err != nil {
+			t.Fatal(err)
+		}
+		identity.Libraries[library] = types.CuInterposeLibraryIdentity{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(library)))}
+	}
+	original := cuInterposeBundlePath
+	t.Cleanup(func() { cuInterposeBundlePath = original })
+	cuInterposeBundlePath = bundle
+	return identity
+}
+
+func stubRestoredProcess(t *testing.T, validateErr error) {
+	t.Helper()
+	originalExec, originalValidate := execNSRestoreFunc, validateRestoredProcessFunc
+	t.Cleanup(func() { execNSRestoreFunc, validateRestoredProcessFunc = originalExec, originalValidate })
+	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution, *keptConnections) (*RestoreInNamespaceResult, error) {
+		return &RestoreInNamespaceResult{RestoredPID: 4242}, nil
+	}
+	validateRestoredProcessFunc = func(string, int, logr.Logger) error { return validateErr }
+}
+
+// serveStagedRestore answers one request per step: "stage", "commit",
+// "refuse commit" or "abort". An abort that carries the broker's pidfd went
+// through the GPU execution and is recorded as such.
+func serveStagedRestore(t *testing.T, directory string, events chan<- string, steps ...string) string {
+	t.Helper()
+	listener := listenPageBroker(t)
+	server := make(chan error, 1)
+	go func() {
+		for _, step := range steps {
+			if err := answerStagedRestore(listener, directory, events, step); err != nil {
+				server <- err
+				return
+			}
+		}
+		server <- nil
+	}()
+	t.Cleanup(func() { waitPageBrokerTest(t, server) })
+	return listener.Addr().String()
+}
+
+func answerStagedRestore(listener *net.UnixListener, directory string, events chan<- string, step string) error {
+	connection, err := listener.AcceptUnix()
+	if err != nil {
+		return err
+	}
+	defer connection.Close()
+	request, descriptors, err := readPageBrokerTestRequestWithDescriptors(connection)
+	if err != nil {
+		return err
+	}
+	response := &pagebroker.Response{}
+	switch {
+	case step == "stage" && request.GetStagedRestore() != nil:
+		response.Result = &pagebroker.Response_StagedRestoreDirectory{StagedRestoreDirectory: &pagebroker.StagedRestoreDirectory{ImageDirectory: proto.String(directory)}}
+	case step == "commit" && request.GetCommit() != nil:
+		response.Result = &pagebroker.Response_CommitComplete{CommitComplete: &pagebroker.CommitComplete{}}
+	case step == "refuse commit" && request.GetCommit() != nil:
+		response.Result = &pagebroker.Response_Failure{Failure: &pagebroker.Failure{Code: pagebroker.Failure_STORAGE_ERROR.Enum(), Message: proto.String("commit refused")}}
+	case step == "abort" && request.GetAbort() != nil:
+		if descriptors > 0 {
+			step = "abort through the GPU execution"
+		}
+		response.Result = &pagebroker.Response_AbortComplete{AbortComplete: &pagebroker.AbortComplete{}}
+	default:
+		return fmt.Errorf("PageBroker request %v, want %s", request, step)
+	}
+	events <- step
+	return replyPageBrokerTest(connection, request, response)
+}
+
+func readPageBrokerTestRequestWithDescriptors(connection *net.UnixConn) (*pagebroker.Request, int, error) {
+	if err := connection.SetDeadline(time.Now().Add(pageBrokerTestTimeout)); err != nil {
+		return nil, 0, err
+	}
+	header := make([]byte, 4)
+	oob := make([]byte, unix.CmsgSpace(4*8))
+	n, oobn, _, _, err := connection.ReadMsgUnix(header, oob)
+	if err != nil {
+		return nil, 0, err
+	}
+	messages, err := unix.ParseSocketControlMessage(oob[:oobn])
+	if err != nil {
+		return nil, 0, err
+	}
+	descriptors := 0
+	for i := range messages {
+		fds, err := unix.ParseUnixRights(&messages[i])
+		if err != nil {
+			return nil, 0, err
+		}
+		for _, fd := range fds {
+			_ = unix.Close(fd)
+		}
+		descriptors += len(fds)
+	}
+	if _, err := io.ReadFull(connection, header[n:]); err != nil {
+		return nil, 0, err
+	}
+	data := make([]byte, binary.BigEndian.Uint32(header))
+	if _, err := io.ReadFull(connection, data); err != nil {
+		return nil, 0, err
+	}
+	request := &pagebroker.Request{}
+	if err := proto.Unmarshal(data, request); err != nil {
+		return nil, 0, err
+	}
+	return request, descriptors, nil
+}
+
+type eventMounter struct {
+	events chan<- string
+}
+
+func (m eventMounter) MountBundle(context.Context, int) (nsmount.MountPoint, error) {
+	return eventMount{events: m.events, name: "bundle"}, nil
+}
+
+func (m eventMounter) MountCuInterpose(context.Context, nsmount.MountPoint) (nsmount.MountPoint, error) {
+	return eventMount{events: m.events, name: "cuinterpose"}, nil
+}
+
+func (m eventMounter) MountArtifact(context.Context, nsmount.MountPoint, string) (nsmount.MountPoint, error) {
+	return nil, errors.New("unexpected artifact mount")
+}
+
+func (m eventMounter) MountPageBroker(context.Context, nsmount.MountPoint, string) (nsmount.MountPoint, error) {
+	return eventMount{events: m.events, name: "staging"}, nil
+}
+
+type eventMount struct {
+	events chan<- string
+	name   string
+}
+
+func (m eventMount) Unmount(context.Context) error {
+	m.events <- "unmount " + m.name
+	return nil
+}
+
+func (m eventMount) Release() error {
+	m.events <- "release " + m.name
+	return nil
+}
+
+func (eventMount) NsFd() *os.File { return nil }
 
 type testGroupRestoreDestination struct {
 	writeEnvironment func(context.Context, *specs.Process) error

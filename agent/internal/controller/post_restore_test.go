@@ -22,10 +22,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
+	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -64,6 +65,7 @@ func newPostRestoreHarness(t *testing.T, action *snapshotv1alpha1.PostRestoreAct
 	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "app-release", MountPath: "/app-release"}}
 	pod.Spec.Containers[0].Ports = []corev1.ContainerPort{{Name: "hooks", ContainerPort: 8000}}
 	pod.Spec.Volumes = []corev1.Volume{{Name: "app-release", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+	pod.Status.ContainerStatuses[0].ContainerID = "containerd://ctr-abc"
 	h := &postRestoreHarness{t: t, pod: pod, root: t.TempDir(), maxWaits: 3}
 	require.NoError(t, os.MkdirAll(filepath.Join(h.root, "app-release"), 0o755))
 	w := makeTestController(t, pod)
@@ -81,7 +83,7 @@ func newPostRestoreHarness(t *testing.T, action *snapshotv1alpha1.PostRestoreAct
 		}
 		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 77}, nil
 	}
-	w.writeControlSentinelFn = func(_ int, name string, _ []byte) error { h.record("sentinel " + name); return nil }
+	w.writeRestoreSentinelFn = func(_ int, name string, _ []byte) error { h.record("sentinel " + name); return nil }
 	w.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error { h.record("kill"); return nil }
 	w.hookExec = h
 	w.hookHTTP = &http.Client{Transport: h}
@@ -215,7 +217,7 @@ func recoveringPod(h *postRestoreHarness) {
 		Status: corev1.ConditionFalse,
 		Reason: podcontract.RestoreReasonInProgress,
 	})
-	h.w.controlSentinelExistsFn = func(int, string) (bool, error) { return true, nil }
+	h.w.restoreSentinelExistsFn = func(int, string) (bool, error) { return true, nil }
 }
 
 func TestPostRestoreAction(t *testing.T) {
@@ -401,11 +403,9 @@ func TestRestoreSourceEventOnlyWhenRestoreStarts(t *testing.T) {
 
 			require.NoError(t, h.run(tc.recovering))
 
-			events, err := h.w.clientset.CoreV1().Events(h.pod.Namespace).List(context.Background(), metav1.ListOptions{})
-			require.NoError(t, err)
 			var messages []string
-			for _, event := range events.Items {
-				if event.InvolvedObject.UID == h.pod.UID && event.Reason == restoreSourceSelectedReason {
+			for _, event := range eventsForReason(h.w.clientset.(*fake.Clientset), restoreSourceSelectedReason) {
+				if event.InvolvedObject.UID == h.pod.UID {
 					messages = append(messages, event.Message)
 				}
 			}
@@ -427,6 +427,71 @@ func TestPostRestoreRecoveryThatNeverSucceedsFailsTheRestore(t *testing.T) {
 	events := h.recordedEvents()
 	assert.Equal(t, []string{"sentinel " + podcontract.RestoreFailedFile, "kill"}, events[len(events)-2:])
 }
+
+// The next run restores the new container, so there is nothing left to notify.
+func TestPostRestoreStopsOnceTheContainerIsReplaced(t *testing.T) {
+	for _, recovering := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recovering=%v", recovering), func(t *testing.T) {
+			h := newPostRestoreHarness(t, httpPostRestoreSpec())
+			if recovering {
+				recoveringPod(h)
+			}
+			h.httpResults = []int{0}
+			h.pod.Status.ContainerStatuses[0].ContainerID = "containerd://ctr-new"
+
+			err := h.run(recovering)
+
+			require.ErrorIs(t, err, errContainerReplaced)
+			assert.Equal(t, executor.StepPostRestore, executor.StepOf(err))
+			assert.Contains(t, err.Error(), "connection refused")
+			assert.Zero(t, h.waits, "the action is not retried")
+			events := h.recordedEvents()
+			assert.NotContains(t, events, "sentinel "+podcontract.RestoreFailedFile)
+			assert.NotContains(t, events, "kill", "the replaced container is gone")
+		})
+	}
+}
+
+func TestNotifyAttempt(t *testing.T) {
+	refused := errors.New("connection refused")
+	tests := []struct {
+		name         string
+		notifyErr    error
+		running      string
+		wantReplaced bool
+	}{
+		{name: "the action succeeds", running: testContainerID},
+		{name: "the action succeeds after the container is replaced", running: "ctr-new"},
+		{name: "the action fails in the restored container", notifyErr: refused, running: testContainerID},
+		{name: "the action fails after the container is replaced", notifyErr: refused, running: "ctr-new", wantReplaced: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+			pod.Status.ContainerStatuses[0].ContainerID = "containerd://" + test.running
+			w := makeTestController(t, pod)
+			plan := &restorePlan{artifact: &restoreArtifact{}, postRestore: notifyResult{err: test.notifyErr}}
+			op := w.newRestoreOperation(pod, plan, "main", testContainerID, time.Now())
+
+			err := op.notifyAttempt(context.Background())
+
+			if test.notifyErr == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, test.notifyErr)
+			assert.Equal(t, test.wantReplaced, errors.Is(err, errContainerReplaced))
+		})
+	}
+}
+
+// notifyResult is a postRestoreHandler whose Notify returns err.
+type notifyResult struct{ err error }
+
+func (notifyResult) Check(*corev1.Pod, string) error { return nil }
+
+func (h notifyResult) Notify(context.Context, lifecyclehooks.PostRestoreTarget) error { return h.err }
 
 func TestPostRestoreLeftForTheNextAgentWhenTheAgentStops(t *testing.T) {
 	for _, recovering := range []bool{false, true} {

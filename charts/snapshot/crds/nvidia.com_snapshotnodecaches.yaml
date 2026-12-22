@@ -149,7 +149,7 @@ spec:
                     artifactUID:
                       description: |-
                         ArtifactUID is the UID that names the directory of the copy. It equals
-                        contentUID, except for an imported content. Set when the copy is Ready.
+                        contentUID, except for an imported content. Set for Ready and Removing copies.
                       maxLength: 36
                       minLength: 1
                       type: string
@@ -166,6 +166,12 @@ spec:
                       type: string
                     lastFailureTime:
                       description: LastFailureTime is when the last attempt failed.
+                      format: date-time
+                      type: string
+                    lastTransitionTime:
+                      description: |-
+                        LastTransitionTime records when the copy entered its current state.
+                        Heartbeats and other updates to the same state leave it unchanged.
                       format: date-time
                       type: string
                     message:
@@ -201,7 +207,9 @@ spec:
                       description: State is the state of the copy.
                       enum:
                       - Pending
+                      - Filling
                       - Ready
+                      - Removing
                       - Failed
                       type: string
                   required:
@@ -224,7 +232,7 @@ spec:
                 anyOf:
                 - type: integer
                 - type: string
-                description: Used is the total size of the Ready copies.
+                description: Used is the total size of Ready and Removing copies.
                 pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                 x-kubernetes-int-or-string: true
             type: object

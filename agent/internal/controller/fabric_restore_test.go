@@ -56,7 +56,7 @@ func TestFabricImportControlsGroupRestoreCompletion(t *testing.T) {
 				pod.Name = member.ID()
 				w := makeTestController(t, pod)
 				w.runtime = &fakeRuntime{resolveContainerPID: pid}
-				w.writeControlSentinelFn = func(target int, name string, data []byte) error {
+				w.writeRestoreSentinelFn = func(target int, name string, data []byte) error {
 					if target != pid {
 						return fmt.Errorf("sentinel addressed to PID %d, want %d", target, pid)
 					}

@@ -50,7 +50,7 @@ jobs:
             go.work.sum
       - name: Check generated installer against the image payload
         working-directory: operator
-        run: go test ./internal/protocol -run '^TestCuInterposeInstallerImage' -count=1 -v
+        run: go test -race ./internal/protocol -run '^TestCuInterposeInstallerImage' -count=1 -v
       - name: Check group restore completion after a FABRIC import
         env:
           SNAPSHOT_CUINTERPOSE_TEST_DIR: ${{ runner.temp }}/cuinterpose-relay
@@ -60,7 +60,30 @@ jobs:
           docker run --rm --network=none "$SNAPSHOT_CUINTERPOSE_TEST_IMAGE" \
             tar -C /cuinterpose/build -cf - cuinterpose-coordinator fabric_participant |
             tar -C "$SNAPSHOT_CUINTERPOSE_TEST_DIR" -xf -
-          go test -count=1 -run '^(TestFabricImportControlsGroupRestoreCompletion|TestFabricImportControlsGroupWorkerRelease)$' ./agent/internal/controller
+          go test -race -count=1 -run '^(TestFabricImportControlsGroupRestoreCompletion|TestFabricImportControlsGroupWorkerRelease)$' ./agent/internal/controller
+
+  # Docker compiles the BPF programs, so this is not part of make check.
+  cgrouphold:
+    name: cgrouphold generated BPF object
+    needs: check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make -C agent cgrouphold-check-generated
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.work
+          cache-dependency-path: |
+            **/go.sum
+            go.work.sum
+      # Compile as the runner. Only the test binaries need to create cgroups,
+      # attach BPF programs and inspect another process's sockets.
+      - name: Exercise TCP holds on the runner's cgroup v2 hierarchy
+        run: |
+          go test -count=1 -v -exec 'sudo -n env SNAPSHOT_PRIVILEGED_TESTS=1' \
+            ./agent/internal/{cgrouphold,tcphold,executor,runtime}
 
   test:
     runs-on: ubuntu-24.04
@@ -76,7 +99,7 @@ jobs:
       - run: make test
       - name: Test operator E2E build
         working-directory: operator
-        run: go test -tags snapshot_e2e ./...
+        run: go test -race -tags snapshot_e2e ./...
       - run: make test-integration
       # Match the oldest Kubernetes minor in e2e-cpu.yaml (k3s 1.32.13).
       - name: Test CRD admission on Kubernetes 1.32
@@ -134,6 +157,7 @@ jobs:
             e2e/tests/test_benchmark_preview.py \
             e2e/tests/test_ci_build_image.py \
             e2e/tests/test_framework_manifests.py \
+            e2e/tests/test_group_tcp.py \
             e2e/tests/test_inference.py \
             e2e/tests/test_k8s.py \
             e2e/tests/test_pod_status_writers.py \
