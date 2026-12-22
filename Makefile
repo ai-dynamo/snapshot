@@ -26,7 +26,7 @@ AGENT_BASE_IMAGE ?= $(shell sed -n 's/^ARG AGENT_BASE_IMAGE=//p' agent/Dockerfil
 AGENT_PLATFORM ?= linux/amd64
 AGENT_BASE_PACKAGES = agent/compliance/base-packages$(if $(filter linux/arm64,$(AGENT_PLATFORM)),.arm64).tsv
 
-.PHONY: tidy generate test test-integration build lint verify-generate verify-crds verify-toc update-toc verify-troubleshooting-steps verify-changelog check fmt add-license-headers \
+.PHONY: tidy generate test test-integration build lint verify-generate verify-crds verify-toc update-toc verify-troubleshooting-steps changelog verify-changelog check fmt add-license-headers \
         verify-license-headers govulncheck helm-lint docker-build-agent docker-build-operator docker-build-pagebroker \
         capture-base-packages verify-base-packages docker-export-agent-bundle \
         linux-build linux-test pagebroker-check-generated cpu-e2e
@@ -144,7 +144,28 @@ verify-troubleshooting-steps:
 # Pull requests add changelog entries as files under changelog.d/unreleased/,
 # so no two of them edit the same lines of CHANGELOG.md. verify-changelog
 # renders every entry into a version section without writing it, so an entry
-# that cannot be placed fails the pull request.
+# that cannot be placed fails the pull request. At release time, changelog
+# writes that section for VERSION, inserts it under [Unreleased] in
+# CHANGELOG.md, and deletes the entry files. The rest of CHANGELOG.md is edited
+# by hand.
+changelog: CHANGELOG_VERSION = $(patsubst v%,%,$(VERSION))
+changelog: $(CHANGIE)
+	@test "$(VERSION)" != latest || \
+	  (echo "ERROR: set VERSION to the release version, such as 'make changelog VERSION=0.4.0'"; exit 1)
+	@! grep -qF '## [$(CHANGELOG_VERSION)]' CHANGELOG.md || \
+	  (echo "ERROR: CHANGELOG.md already has a $(CHANGELOG_VERSION) section"; exit 1)
+	@sed -n '/^## \[Unreleased\]/,$$p' CHANGELOG.md | sed 1d | grep -q '^## \[' || \
+	  (echo "ERROR: CHANGELOG.md needs a '## [Unreleased]' heading above the newest release"; exit 1)
+	@! sed -n '/^## \[Unreleased\]/,/^## \[/p' CHANGELOG.md | sed '1d;$$d' | grep -q . || \
+	  (echo "ERROR: move the entries under [Unreleased] in CHANGELOG.md to changelog.d/unreleased/ first"; exit 1)
+	$(CHANGIE) batch "$(CHANGELOG_VERSION)"
+	awk -v section=changelog.d/$(CHANGELOG_VERSION).md \
+	  '!done && seen && /^## \[/ { while ((getline line < section) > 0) print line; print ""; done = 1 } \
+	   /^## \[Unreleased\]/ { seen = 1 } { print } END { exit !done }' \
+	  CHANGELOG.md > CHANGELOG.md.tmp
+	mv CHANGELOG.md.tmp CHANGELOG.md
+	rm changelog.d/$(CHANGELOG_VERSION).md
+
 verify-changelog: $(CHANGIE)
 	@$(CHANGIE) batch 0.0.0-check --dry-run --allow-no-changes > /dev/null
 

@@ -521,7 +521,7 @@ Release candidate for 0.1.0.
 
 First tagged build, published to validate the release pipeline.
 
-[Unreleased]: https://github.com/ai-dynamo/snapshot/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/ai-dynamo/snapshot/tree/main/changelog.d/unreleased
 [0.1.0]: https://github.com/ai-dynamo/snapshot/releases/tag/v0.1.0
 [0.1.0-rc2]: https://github.com/ai-dynamo/snapshot/releases/tag/v0.1.0-rc2
 [0.1.0-rc.1]: https://github.com/ai-dynamo/snapshot/releases/tag/v0.1.0-rc.1

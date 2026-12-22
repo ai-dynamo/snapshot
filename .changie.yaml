@@ -6,7 +6,7 @@
 changesDir: changelog.d
 unreleasedDir: unreleased
 versionExt: md
-versionFormat: '## [{{.VersionNoPrefix}}] - {{.Time.Format "2006-01-02"}}'
+versionFormat: '## [{{.VersionNoPrefix}}](https://github.com/ai-dynamo/snapshot/releases/tag/v{{.VersionNoPrefix}}) - {{.Time.Format "2006-01-02"}}'
 kindFormat: '### {{.Kind}}'
 # A body that is empty, starts like a list item or holds a heading would break
 # the list, so it fails the check. Wrapped lines are indented into the item.

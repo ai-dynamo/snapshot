@@ -59,3 +59,13 @@ The fields are:
 
 `make verify-changelog` checks every entry file. `make check` and CI run it.
 changie reads only the files that end in `.yaml`.
+
+## Release the Entries
+
+`make changelog VERSION=X.Y.Z` moves the entry files into a new `X.Y.Z` section
+of `CHANGELOG.md`, under `[Unreleased]`, with the date of today, and then it
+deletes the entry files. The heading of the section links to the GitHub release
+of the version. It refuses to run while `CHANGELOG.md` has entries under
+`[Unreleased]`: move them to entry files first. The rest of `CHANGELOG.md` is a
+normal file, so fix an older section with a normal edit.
+[Release Process](../RELEASE.md) says when to run it.
