@@ -522,24 +522,18 @@ func cacheSelection(obj *snapshotv1alpha1.SnapshotNodeCache, uid string) *snapsh
 	return nil
 }
 
-// cacheGrant validates the single store grant on the object just read.
+// cacheGrant returns the selected copy covered by the Store grant, if any.
 func cacheGrant(obj *snapshotv1alpha1.SnapshotNodeCache) *snapshotv1alpha1.NodeCacheSnapshot {
 	if obj == nil || !obj.DeletionTimestamp.IsZero() {
 		return nil
 	}
-	var granted *snapshotv1alpha1.NodeCacheSnapshot
-	for i := range obj.Spec.Snapshots {
-		entry := &obj.Spec.Snapshots[i]
-		if entry.Source == nil {
-			continue
-		}
-		if granted != nil || entry.Source.From != snapshotv1alpha1.NodeCacheSourceFromStore {
-			return nil
-		}
-		granted = entry
+	source := obj.Spec.Source
+	if source == nil || source.From != snapshotv1alpha1.NodeCacheSourceFromStore {
+		return nil
 	}
-	return granted
+	return cacheSelection(obj, source.ContentUID)
 }
+
 func cacheGrantMatches(obj *snapshotv1alpha1.SnapshotNodeCache, s snapshotv1alpha1.NodeCacheSnapshot) bool {
 	grant := cacheGrant(obj)
 	return grant != nil && grant.ContentUID == s.ContentUID && grant.ContentName == s.ContentName

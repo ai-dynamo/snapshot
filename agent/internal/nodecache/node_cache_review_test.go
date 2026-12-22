@@ -330,7 +330,6 @@ func TestCacheUncertainCommitDoesNotBlockOtherRemoval(t *testing.T) {
 	selected := *obj.Spec.Snapshots[0].DeepCopy()
 	selected.ContentUID = "old"
 	selected.ContentName = "old"
-	selected.Source = nil
 	obj.Spec.Snapshots = append(obj.Spec.Snapshots, selected)
 	obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "old", State: snapshotv1alpha1.NodeCacheCopyReady, Size: resource.NewQuantity(1, resource.BinarySI)}}
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
@@ -523,7 +522,7 @@ func TestCacheWithdrawnPendingHoldSurvivesReaderBusyRestart(t *testing.T) {
 				assert.NotEqual(t, "stage", call.operation)
 			}
 			active.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
-				o.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+				grantCacheCopy(o, 0)
 			})
 			active.call("stage")
 			active.call("commit")
