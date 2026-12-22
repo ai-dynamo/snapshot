@@ -209,9 +209,13 @@ With a `lifecycle.postRestore` action (see
 opens before the workload can serve. The node agent writes `restore-complete`
 when the processes and their GPU state are restored, and then runs the action.
 It sets `nvidia.com/Restored` to `True` only after the action succeeds. For
-such a workload, keep the startup gate, which protects the restore from
-liveness probes. Also hold readiness back: add the readiness gate, or use a
-readiness probe that passes only when the workload serves.
+such a workload, keep the startup gate, which holds liveness back until
+`restore-complete`. Liveness probes run while the action runs: give them a
+`failureThreshold` that covers it, or a check that passes before the workload
+resumes. Hold readiness back with a readiness probe that passes only when the
+workload serves. The readiness gate opens when the action succeeds, which can
+be before the workload serves. A file action succeeds when the agent creates
+the file.
 
 ## Restoring Again
 
