@@ -233,15 +233,40 @@ fake_nvidia_runtime_class() {
   # The agent pod defaults to runtimeClassName: nvidia. k3s ships its own nvidia
   # RuntimeClass and `handler` is immutable, so this has to be replaced rather
   # than applied over.
+  #
+  # A new cluster may not have its own copy yet. k3s can then create it after
+  # our delete, so our create fails or our object is replaced. Retry until the
+  # handler reads runc twice in a row, a few seconds apart, so a late k3s copy
+  # is seen. Each call has a request timeout so a stuck API call cannot hang
+  # cluster-up.
   log "pointing RuntimeClass/nvidia at the runc handler"
-  kubectl delete runtimeclass nvidia --ignore-not-found
-  kubectl create -f - <<EOF
+  local deadline=$((SECONDS + 60)) handler seen=0
+  while true; do
+    handler="$(kubectl get runtimeclass nvidia --ignore-not-found \
+      --request-timeout=20s -o jsonpath='{.handler}' || true)"
+    if [[ "${handler}" == "runc" ]]; then
+      seen=$((seen + 1))
+      if ((seen >= 2)); then
+        return
+      fi
+    else
+      seen=0
+      kubectl delete runtimeclass nvidia --ignore-not-found \
+        --request-timeout=20s || true
+      kubectl create --request-timeout=20s -f - <<EOF || true
 apiVersion: node.k8s.io/v1
 kind: RuntimeClass
 metadata:
   name: nvidia
 handler: runc
 EOF
+      if ((SECONDS >= deadline)); then
+        echo "RuntimeClass/nvidia handler is '${handler}', not runc, after 60s" >&2
+        exit 1
+      fi
+    fi
+    sleep 3
+  done
 }
 
 create_checkpoint_volume() {
