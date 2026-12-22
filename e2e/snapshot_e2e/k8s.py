@@ -15,6 +15,7 @@ from kubernetes import watch
 from kubernetes.client import ApiException
 from kubernetes.stream import stream
 from urllib3.exceptions import ReadTimeoutError
+from urllib3.util.retry import Retry
 
 from snapshot_e2e.infra.preflight import load_config
 
@@ -110,6 +111,25 @@ class E2EConfig:
 
 def configure(config: E2EConfig) -> None:
     load_config(config.kubeconfig, None)
+    # In vCluster mode the API is a local port-forward that a supervisor
+    # restarts after a drop. Wait out that gap: retry refused connections with
+    # backoff for about 30 s (0, 2, 4, 8, 8, 8 s). This applies in every mode,
+    # so an API server that is really down fails each call after that wait,
+    # not at once. urllib3 counts only errors raised before the request is
+    # sent as connect errors, so these retries never send a create twice.
+    # Read and other errors keep the 3 retries of the urllib3 default, which
+    # this replaces. Error statuses are not retried, as before.
+    default = client.Configuration.get_default_copy()
+    default.retries = Retry(
+        total=12,
+        connect=6,
+        read=3,
+        status=0,
+        other=3,
+        backoff_factor=1,
+        backoff_max=8,
+    )
+    client.Configuration.set_default(default)
     config.check_cpu_nodes()
 
 
