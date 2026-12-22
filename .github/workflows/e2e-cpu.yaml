@@ -238,8 +238,8 @@ jobs:
           set -euo pipefail
           start=$(date +%s)
           hack/k3d-cpu-e2e.sh cluster-up
-          k3d image import "${RUNNER_TEMP}/operator-test-hooks/operator-test-hooks.tar" \
-            --cluster "${SNAPSHOT_E2E_K3D_CLUSTER}"
+          hack/k3d-import-image.sh "${RUNNER_TEMP}/operator-test-hooks/operator-test-hooks.tar" \
+            "${IMAGE_REGISTRY}/operator:${IMAGE_TAG}"
           hack/ci-phase.sh "Create k3d cluster" "${start}"
 
       # The restore path extracts the rootfs diff with the bundled tar, run
@@ -444,8 +444,8 @@ jobs:
           hack/k3d-cpu-e2e.sh cluster-down-keep-registry
           hack/k3d-cpu-e2e.sh cluster-up
           if [ -n "${CANDIDATE_TAG}" ]; then
-            k3d image import "${RUNNER_TEMP}/operator-test-hooks/operator-test-hooks.tar" \
-              --cluster "${SNAPSHOT_E2E_K3D_CLUSTER}"
+            hack/k3d-import-image.sh "${RUNNER_TEMP}/operator-test-hooks/operator-test-hooks.tar" \
+              "${IMAGE_REGISTRY}/operator:${IMAGE_TAG}"
           fi
           for phase in snapshot-install snapshot-ready; do
             uv run --locked --project e2e python -m snapshot_e2e.infra.setup \
