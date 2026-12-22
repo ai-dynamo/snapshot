@@ -27,12 +27,12 @@ type preparedPolicy struct {
 }
 
 // Skip snapshot and content reads if no policy selects a remaining node.
-func policiesForNodes(policies []snapshotv1alpha1.SnapshotCachePolicy, nodes map[string]*corev1.Node) []snapshotv1alpha1.SnapshotCachePolicy {
+func policiesForNodes(policies []snapshotv1alpha1.SnapshotCachePolicy, nodes []corev1.Node) []snapshotv1alpha1.SnapshotCachePolicy {
 	var matching []snapshotv1alpha1.SnapshotCachePolicy
 	for i := range policies {
 		selector := labels.ValidatedSetSelector(policies[i].Spec.NodeSelector)
-		for _, node := range nodes {
-			if node != nil && selector.Matches(labels.Set(node.Labels)) {
+		for j := range nodes {
+			if selector.Matches(labels.Set(nodes[j].Labels)) {
 				matching = append(matching, policies[i])
 				break
 			}

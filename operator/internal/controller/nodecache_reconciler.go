@@ -16,8 +16,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -54,13 +52,12 @@ type SnapshotNodeCacheReconciler struct {
 	// Now supplies the time for heartbeat checks.
 	Now func() time.Time
 
-	pending         pendingNodeCacheChanges
 	activeGrants    map[string]nodeCacheGrant
 	waitingNodes    []string
 	nextHolderCheck time.Time
 	rebuildNeeded   bool
 	rebuildingQueue bool
-	workQueue       workqueue.TypedRateLimitingInterface[reconcile.Request]
+	workQueue       nodeCacheQueue
 }
 
 // +kubebuilder:rbac:groups=nvidia.com,resources=snapshotcachepolicies,verbs=get;list;watch
@@ -81,35 +78,13 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 	var observed nodeCacheObservation
 	var err error
 	switch kind {
-	case nodeCacheSelectionWork, nodeCacheBatch.Namespace, nodeCacheNodeWork:
-		var batch *nodeCacheChanges
-		if kind == nodeCacheNodeWork {
-			// Retrying one node must leave new events in the queue.
-			batch = newNodeCacheChanges()
-			batch.nodes.Insert(request.Name)
-		} else {
-			changes := r.pending.takeBatch()
-			if kind == nodeCacheBatch.Namespace {
-				if changes == nil {
-					return ctrl.Result{}, nil
-				}
-				batch = changes
-			}
+	case nodeCacheSelectionWork:
+		budget, err = r.reconcileAllNodes(ctx, rebuild, request)
+	case nodeCacheNodeWork:
+		observed, err = r.reconcileNamedNode(ctx, request.Name)
+		if apierrors.IsAlreadyExists(err) {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
-		inputs, readErr := r.loadReconcileInputs(ctx, batch, rebuild)
-		if readErr != nil {
-			if kind == nodeCacheBatch.Namespace {
-				r.pending.restoreBatch(batch)
-			}
-			return ctrl.Result{}, readErr
-		}
-		if rebuild {
-			r.rebuildFillQueue(inputs.caches)
-			budget = max(0, r.MaxStoreFills-len(r.activeGrants))
-			r.rebuildingQueue = true
-		}
-		observed, err = r.reconcileNodes(ctx, &inputs, request)
-		r.rebuildingQueue = false
 	case nodeCacheSchedulingWork:
 		observed, err = r.refreshNodeScheduling(ctx, request.Name)
 	case nodeCacheDispatchWork:
@@ -139,62 +114,170 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 	return ctrl.Result{}, nil
 }
 
-func (r *SnapshotNodeCacheReconciler) reconcileNodes(ctx context.Context, inputs *nodeCacheInputs, request ctrl.Request) (nodeCacheObservation, error) {
-	for name := range inputs.caches {
-		if _, found := inputs.nodes[name]; !found {
-			inputs.nodes[name] = nil
-		}
+func (r *SnapshotNodeCacheReconciler) getNode(ctx context.Context, name string) (*corev1.Node, error) {
+	node := &corev1.Node{}
+	if err := r.Get(ctx, client.ObjectKey{Name: name}, node); err != nil {
+		return nil, client.IgnoreNotFound(err)
 	}
-	var observed nodeCacheObservation
-	var failures []error
-	// Rebuild the waiting list in node order, with one entry per name.
-	for _, name := range slices.Sorted(maps.Keys(inputs.nodes)) {
-		if err := ctx.Err(); err != nil {
+	return node, nil
+}
+
+func (r *SnapshotNodeCacheReconciler) reconcileNamedNode(ctx context.Context, name string) (nodeCacheObservation, error) {
+	node, err := r.getNode(ctx, name)
+	if err != nil {
+		return nodeCacheObservation{}, err
+	}
+	var policies []preparedPolicy
+	if node != nil {
+		var all snapshotv1alpha1.SnapshotCachePolicyList
+		if err := r.List(ctx, &all); err != nil {
 			return nodeCacheObservation{}, err
 		}
-		err := inputs.nodeErrors[name]
-		if err == nil {
-			observed, err = r.reconcileNode(ctx, name, inputs)
-		}
-		inputs.scheduling.Delete(name)
+		policies, err = r.loadMatchingPolicies(ctx, all.Items, []corev1.Node{*node})
 		if err != nil {
+			return nodeCacheObservation{}, err
+		}
+	}
+	cache := &snapshotv1alpha1.SnapshotNodeCache{}
+	if err := r.Get(ctx, client.ObjectKey{Name: name}, cache); err != nil {
+		if client.IgnoreNotFound(err) != nil {
+			return nodeCacheObservation{}, err
+		}
+		cache = nil
+	}
+	return r.reconcileNode(ctx, name, node, cache, selectNodeSnapshots(node, policies))
+}
+
+// Skip both snapshot lists if no policy selects any of these nodes.
+func (r *SnapshotNodeCacheReconciler) loadMatchingPolicies(ctx context.Context, all []snapshotv1alpha1.SnapshotCachePolicy, nodes []corev1.Node) ([]preparedPolicy, error) {
+	matching := policiesForNodes(all, nodes)
+	if len(matching) == 0 {
+		return nil, nil
+	}
+	var snapshots snapshotv1alpha1.PodSnapshotList
+	if err := r.List(ctx, &snapshots); err != nil {
+		return nil, err
+	}
+	var contents snapshotv1alpha1.PodSnapshotContentList
+	if err := r.List(ctx, &contents); err != nil {
+		return nil, err
+	}
+	return preparePolicies(matching, snapshots.Items, contents.Items), nil
+}
+
+// Read all live pages before rebuilding. A partial count could exceed the store limit.
+func (r *SnapshotNodeCacheReconciler) loadNodeCaches(ctx context.Context, live bool) (map[string]*snapshotv1alpha1.SnapshotNodeCache, error) {
+	caches := make(map[string]*snapshotv1alpha1.SnapshotNodeCache)
+	if !live {
+		// Include names that have not reached the informer yet.
+		for name := range r.activeGrants {
+			caches[name] = nil
+		}
+		for _, name := range r.waitingNodes {
+			caches[name] = nil
+		}
+	}
+	const pageSize = 500
+	var token string
+	for {
+		var page snapshotv1alpha1.SnapshotNodeCacheList
+		var err error
+		if live {
+			err = r.NonCacheReadClient.List(ctx, &page, client.Limit(pageSize), client.Continue(token))
+		} else {
+			err = r.List(ctx, &page)
+		}
+		if err != nil {
+			return nil, err
+		}
+		for i := range page.Items {
+			cache := &page.Items[i]
+			caches[cache.Name] = cache
+		}
+		token = page.Continue
+		if !live || token == "" {
+			return caches, nil
+		}
+	}
+}
+
+func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context, rebuild bool, request ctrl.Request) (int, error) {
+	var all snapshotv1alpha1.SnapshotCachePolicyList
+	if err := r.List(ctx, &all); err != nil {
+		return 0, err
+	}
+	var caches map[string]*snapshotv1alpha1.SnapshotNodeCache
+	var err error
+	if len(all.Items) == 0 {
+		// Without policies only existing caches can need cleanup.
+		caches, err = r.loadNodeCaches(ctx, rebuild)
+		if err != nil {
+			return 0, err
+		}
+		if len(caches) == 0 {
+			if rebuild {
+				r.rebuildFillQueue(caches)
+			}
+			return 0, nil
+		}
+	}
+	var list corev1.NodeList
+	if err := r.List(ctx, &list); err != nil {
+		return 0, err
+	}
+	policies, err := r.loadMatchingPolicies(ctx, all.Items, list.Items)
+	if err != nil {
+		return 0, err
+	}
+	if len(all.Items) > 0 {
+		caches, err = r.loadNodeCaches(ctx, rebuild)
+		if err != nil {
+			return 0, err
+		}
+	}
+
+	if rebuild {
+		r.rebuildFillQueue(caches)
+		r.rebuildingQueue = true
+		defer func() { r.rebuildingQueue = false }()
+	}
+	budget := max(0, r.MaxStoreFills-len(r.activeGrants))
+
+	// Keep orphaned names so the worker can delete their caches.
+	nodes := make(map[string]*corev1.Node, len(list.Items))
+	for name := range caches {
+		nodes[name] = nil
+	}
+	for i := range list.Items {
+		node := &list.Items[i]
+		nodes[node.Name] = node
+	}
+	var failures []error
+	for _, name := range slices.Sorted(maps.Keys(nodes)) {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		node := nodes[name]
+		desired := selectNodeSnapshots(node, policies)
+		cached, known := caches[name]
+		if !known && desired == nil {
+			continue
+		}
+		if _, err := r.reconcileNode(ctx, name, node, cached, desired); err != nil {
 			if request != nodeCacheRequest(nodeCacheNodeWork, name) {
 				r.retryNodeCache(nodeCacheNodeWork, name)
 			}
 			failures = append(failures, fmt.Errorf("reconcile SnapshotNodeCache %s: %w", name, err))
 		}
 	}
-	for _, name := range sets.List(inputs.scheduling) {
-		if err := ctx.Err(); err != nil {
-			return nodeCacheObservation{}, err
-		}
-		var err error
-		observed, err = r.refreshNodeScheduling(ctx, name)
-		if err != nil {
-			r.retryNodeCache(nodeCacheSchedulingWork, name)
-			failures = append(failures, err)
-		}
-	}
-	if inputs.fullScan {
-		observed = nodeCacheObservation{}
-	}
-	return observed, errors.Join(failures...)
+	return budget, errors.Join(failures...)
 }
 
-// Select snapshots for the node before deciding whether to grant a fill.
-func (r *SnapshotNodeCacheReconciler) reconcileNode(ctx context.Context, name string, inputs *nodeCacheInputs) (nodeCacheObservation, error) {
-	node := inputs.nodes[name]
-	desired := selectNodeSnapshots(node, inputs.policies)
-	cached, known := inputs.caches[name]
-	if inputs.fullScan && !known && desired == nil {
-		return nodeCacheObservation{}, nil
-	}
-	// If scheduling also changed, one live read covers both decisions.
-	if !inputs.fullScan && !inputs.scheduling.Has(name) {
-		cached = &snapshotv1alpha1.SnapshotNodeCache{}
-		if err := r.Get(ctx, client.ObjectKey{Name: name}, cached); client.IgnoreNotFound(err) != nil {
-			return nodeCacheObservation{}, err
-		}
+func (r *SnapshotNodeCacheReconciler) reconcileNode(
+	ctx context.Context, name string, node *corev1.Node, cached *snapshotv1alpha1.SnapshotNodeCache, desired *snapshotv1alpha1.SnapshotNodeCacheSpec,
+) (nodeCacheObservation, error) {
+	if err := ctx.Err(); err != nil {
+		return nodeCacheObservation{}, err
 	}
 	// The selected snapshots have no source. Any grant forces a live check.
 	_, held := r.activeGrants[name]
@@ -238,9 +321,6 @@ func (r *SnapshotNodeCacheReconciler) updateNodeCache(ctx context.Context, name 
 			return nil, err
 		}
 		if err := r.Create(ctx, current); err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				r.enqueueNodeCache(nodeCacheRequest(nodeCacheNodeWork, name))
-			}
 			return nil, fmt.Errorf("create SnapshotNodeCache %s: %w", name, err)
 		}
 		return current, nil

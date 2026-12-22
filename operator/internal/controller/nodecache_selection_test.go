@@ -286,7 +286,7 @@ func TestSnapshotSelectionsAreIndependentAcrossNodes(t *testing.T) {
 		cachePolicy("first", nodes[0].Labels, rule),
 	}
 	snapshots := []snapshotv1alpha1.PodSnapshot{boundSnapshot("team-a", "model", "c", nil)}
-	matching := policiesForNodes(policies, map[string]*corev1.Node{"a": &nodes[0], "b": &nodes[1]})
+	matching := policiesForNodes(policies, nodes)
 	prepared := preparePolicies(matching, snapshots, []snapshotv1alpha1.PodSnapshotContent{readyContent("c")})
 	require.Len(t, prepared, 2)
 	a := selectNodeSnapshots(&nodes[0], prepared)

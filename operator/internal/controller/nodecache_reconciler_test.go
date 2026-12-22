@@ -540,16 +540,24 @@ func TestSnapshotNodeCacheRequiredListFailureNeverWrites(t *testing.T) {
 
 func queuesNodeCacheUpdate(t *testing.T, r *SnapshotNodeCacheReconciler, before, after client.Object) bool {
 	t.Helper()
-	q := batchQueue(t)
+	q := newSelectionQueue(t)
 	r.nodeCacheEvents().Update(t.Context(), event.UpdateEvent{ObjectOld: before, ObjectNew: after}, q)
 	return q.Len() > 0
 }
 
+func selectionEventReconciler(t *testing.T) *SnapshotNodeCacheReconciler {
+	t.Helper()
+	n := cacheNode("n1", map[string]string{"pool": "a"})
+	p := cachePolicy("p", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"})
+	s := boundSnapshot("team-a", "snapshot", "c1", nil)
+	return reselectionReconciler(nodeCacheClient(t, &n, &p, &s).Build())
+}
+
 func assertNodeCacheSelectionEventDefaults(t *testing.T, obj client.Object) {
 	t.Helper()
-	r := &SnapshotNodeCacheReconciler{}
+	r := selectionEventReconciler(t)
 	h := r.nodeCacheEvents()
-	q := batchQueue(t)
+	q := newSelectionQueue(t)
 	expect := func(want ctrl.Request) {
 		t.Helper()
 		require.Equal(t, 1, q.Len())
@@ -559,9 +567,13 @@ func assertNodeCacheSelectionEventDefaults(t *testing.T, obj client.Object) {
 		require.Equal(t, want, req)
 	}
 	h.Create(t.Context(), event.CreateEvent{Object: obj}, q)
-	expect(nodeCacheBatch)
+	kind := nodeCacheNodeWork
+	if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok {
+		kind = nodeCacheSchedulingWork
+	}
+	expect(nodeCacheRequest(kind, "n1"))
 	h.Delete(t.Context(), event.DeleteEvent{Object: obj}, q)
-	expect(nodeCacheBatch)
+	expect(nodeCacheRequest(nodeCacheNodeWork, "n1"))
 	h.Generic(t.Context(), event.GenericEvent{Object: obj}, q)
 	expect(nodeCachePass)
 	assert.True(t, queuesNodeCacheUpdate(t, r, nil, obj))
@@ -607,7 +619,7 @@ func TestSnapshotSelectionChanged(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := base.DeepCopy(), base.DeepCopy()
 			tc.change(a, b)
-			assert.Equal(t, tc.want, queuesNodeCacheUpdate(t, &SnapshotNodeCacheReconciler{}, a, b))
+			assert.Equal(t, tc.want, queuesNodeCacheUpdate(t, selectionEventReconciler(t), a, b))
 		})
 	}
 	assertNodeCacheSelectionEventDefaults(t, &base)
@@ -662,7 +674,7 @@ func TestContentSelectionChanged(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := base.DeepCopy(), base.DeepCopy()
 			tc.change(a, b)
-			assert.Equal(t, tc.want, queuesNodeCacheUpdate(t, &SnapshotNodeCacheReconciler{}, a, b))
+			assert.Equal(t, tc.want, queuesNodeCacheUpdate(t, selectionEventReconciler(t), a, b))
 		})
 	}
 	assertNodeCacheSelectionEventDefaults(t, &base)
@@ -700,7 +712,7 @@ func TestCachePolicySelectionChanged(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := base.DeepCopy(), base.DeepCopy()
 			tc.change(b)
-			assert.Equal(t, tc.want, queuesNodeCacheUpdate(t, &SnapshotNodeCacheReconciler{}, a, b))
+			assert.Equal(t, tc.want, queuesNodeCacheUpdate(t, selectionEventReconciler(t), a, b))
 		})
 	}
 	assertNodeCacheSelectionEventDefaults(t, &base)

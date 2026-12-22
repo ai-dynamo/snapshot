@@ -52,7 +52,8 @@ func drainNodeCacheWork(t *testing.T, r *SnapshotNodeCacheReconciler, q workqueu
 func TestNodeCacheEventsCoalesceStartupAndClassifyUpdates(t *testing.T) {
 	q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
 	defer q.ShutDown()
-	backing := nodeCacheClient(t).Build()
+	node := cacheNode("all-nodes", nil)
+	backing := nodeCacheClient(t, &node).Build()
 	policyReads := 0
 	cl := interceptor.NewClient(backing, interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
 		if _, ok := l.(*snapshotv1alpha1.SnapshotCachePolicyList); ok {
@@ -72,15 +73,14 @@ func TestNodeCacheEventsCoalesceStartupAndClassifyUpdates(t *testing.T) {
 	require.Equal(t, nodeCachePass, req)
 	_, err := r.Reconcile(t.Context(), req)
 	require.NoError(t, err)
-	node := cacheNode("all-nodes", nil)
 	cache := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "all-nodes", UID: "first"}, Spec: snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "first", "c1", "p")}}}
 	policyReads = 0
 	h.Create(t.Context(), event.CreateEvent{Object: cache}, q)
-	require.NoError(t, runNodeCacheBatch(t, r, q))
+	require.NoError(t, runNextSelection(t, r, q))
 	require.Zero(t, policyReads, "a new cache needs scheduling only")
 
 	h.Delete(t.Context(), event.DeleteEvent{Object: cache}, q)
-	require.NoError(t, runNodeCacheBatch(t, r, q))
+	require.NoError(t, runNextSelection(t, r, q))
 	require.Equal(t, 1, policyReads, "deleting the cache must recheck selection")
 
 	for _, tc := range []struct {
@@ -154,7 +154,7 @@ func TestNodeCacheEventsCoalesceStartupAndClassifyUpdates(t *testing.T) {
 			require.Equal(t, 1, q.Len())
 			got, _ := q.Get()
 			q.Done(got)
-			require.Equal(t, nodeCacheBatch, got)
+			require.Equal(t, nodeCacheRequest(tc.kind, node.Name), got)
 			policyReads = 0
 			_, err := r.Reconcile(t.Context(), got)
 			require.NoError(t, err)
@@ -825,55 +825,51 @@ func TestSnapshotNodeCacheBroadSelectionProcessesEachNodeOnce(t *testing.T) {
 	}
 }
 
-func TestNodeCacheBatchMixedCompletionKeepsStartingBudget(t *testing.T) {
-	ctx := t.Context()
-	objects := grantObjects(queuedNode{name: "a"}, queuedNode{name: "b"}, queuedNode{name: "c"}, queuedNode{name: "d"})
-	backing := nodeCacheClient(t, objects...).Build()
-	reads := map[string]int{}
-	live := interceptor.NewClient(backing, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-		reads[key.Name]++
-		return cl.Get(ctx, key, obj, opts...)
-	}})
-	cachedReads := 0
-	cached := interceptor.NewClient(backing, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-		if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok {
-			cachedReads++
-		}
-		return cl.Get(ctx, key, obj, opts...)
-	}})
-	r, q := nodeCacheWorker(t, cached, 2)
-	r.NonCacheReadClient = live
-	_, err := r.Reconcile(ctx, nodeCachePass)
-	require.NoError(t, err)
-	drainNodeCacheWork(t, r, q)
-	require.Equal(t, map[string]string{"a": "uid-c1", "b": "uid-c1"}, storedGrants(t, backing))
-	clear(reads)
-	cachedReads = 0
-	h := r.nodeCacheEvents()
-	for _, name := range []string{"a", "b"} {
-		before, err := getNodeCache(t, backing, name)
-		require.NoError(t, err)
-		after := before.DeepCopy()
-		after.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{
-			{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyReady},
-			{ContentUID: "uid-c2", State: snapshotv1alpha1.NodeCacheCopyReady},
-		}
-		require.NoError(t, backing.Status().Update(ctx, after))
-		h.Update(ctx, event.UpdateEvent{ObjectOld: before, ObjectNew: after}, q)
+func TestNodeCacheMixedCompletionKeepsStartingBudgetPerRequest(t *testing.T) {
+	for _, order := range []string{"selection first", "scheduling first"} {
+		t.Run(order, func(t *testing.T) {
+			ctx := t.Context()
+			objects := grantObjects(queuedNode{name: "a"}, queuedNode{name: "b"}, queuedNode{name: "c"}, queuedNode{name: "d"})
+			backing := nodeCacheClient(t, objects...).Build()
+			r, q := nodeCacheWorker(t, backing, 2)
+			_, err := r.Reconcile(ctx, nodeCachePass)
+			require.NoError(t, err)
+			drainNodeCacheWork(t, r, q)
+			require.Equal(t, map[string]string{"a": "uid-c1", "b": "uid-c1"}, storedGrants(t, backing))
+			a := cacheNode("a", nil)
+			h := r.nodeCacheEvents()
+			if order == "selection first" {
+				h.Create(ctx, event.CreateEvent{Object: &a}, q)
+			}
+			for _, name := range []string{"a", "b"} {
+				before, err := getNodeCache(t, backing, name)
+				require.NoError(t, err)
+				after := before.DeepCopy()
+				after.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{
+					{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyReady},
+					{ContentUID: "uid-c2", State: snapshotv1alpha1.NodeCacheCopyReady},
+				}
+				require.NoError(t, backing.Status().Update(ctx, after))
+				h.Update(ctx, event.UpdateEvent{ObjectOld: before, ObjectNew: after}, q)
+			}
+			if order == "scheduling first" {
+				h.Create(ctx, event.CreateEvent{Object: &a}, q)
+			}
+			require.Equal(t, 3, q.Len())
+			require.NoError(t, runNextSelection(t, r, q))
+			// Both slots were taken at entry. The first request may only release A.
+			require.Equal(t, map[string]string{"b": "uid-c1"}, storedGrants(t, backing))
+			require.NoError(t, runNextSelection(t, r, q))
+			grants := storedGrants(t, backing)
+			require.Equal(t, "uid-c1", grants["c"])
+			require.NotContains(t, grants, "d")
+			drainNodeCacheWork(t, r, q)
+			require.Equal(t, map[string]string{"c": "uid-c1", "d": "uid-c1"}, storedGrants(t, backing))
+		})
 	}
-	// A also needs selection. Its completion must be observed exactly once.
-	a := cacheNode("a", nil)
-	h.Create(ctx, event.CreateEvent{Object: &a}, q)
-	require.Equal(t, 1, q.Len())
-	require.NoError(t, runNodeCacheBatch(t, r, q))
-	require.Equal(t, map[string]int{"a": 1, "b": 1}, reads)
-	require.Zero(t, cachedReads)
-	require.Empty(t, storedGrants(t, backing))
-	drainNodeCacheWork(t, r, q)
-	require.Equal(t, map[string]string{"c": "uid-c1", "d": "uid-c1"}, storedGrants(t, backing))
 }
 
-func TestNodeCacheBatchGrantRechecksBindingAfterSelection(t *testing.T) {
+func TestNodeCacheGrantRechecksBindingAfterSelection(t *testing.T) {
 	ctx := t.Context()
 	backing := nodeCacheClient(t, grantObjects(queuedNode{name: "a", notReady: true})...).Build()
 	r, q := nodeCacheWorker(t, backing, 1)
@@ -904,7 +900,7 @@ func TestNodeCacheBatchGrantRechecksBindingAfterSelection(t *testing.T) {
 		return nil
 	}})
 	r.nodeCacheEvents().Update(ctx, event.UpdateEvent{ObjectOld: &before, ObjectNew: after}, q)
-	require.NoError(t, runNodeCacheBatch(t, r, q))
+	require.NoError(t, runNextSelection(t, r, q))
 	require.True(t, changed)
 	require.Empty(t, storedGrants(t, backing))
 	drainNodeCacheWork(t, r, q)

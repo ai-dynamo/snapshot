@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,9 +26,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/yaml"
@@ -69,38 +72,47 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 	ctx := t.Context()
 	require.NoError(t, cl.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a"}}))
 
-	// The manager trims the Node as the operator does.
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Scheme:  scheme,
-		Metrics: metricsserver.Options{BindAddress: "0"},
-		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
-			&corev1.Node{}: {Transform: TrimNodeForCache},
-			// Hide source-only watch echoes. Internal dispatch must make progress
-			// even when the informer has not observed our grant or release yet.
-			&snapshotv1alpha1.SnapshotNodeCache{}: {Transform: func(obj any) (any, error) {
-				cache := obj.(*snapshotv1alpha1.SnapshotNodeCache)
-				for i := range cache.Spec.Snapshots {
-					cache.Spec.Snapshots[i].Source = nil
-				}
-				return cache, nil
+	var managerDone chan error
+	var managed *nodeCacheAdmissionClient
+	startManager := func() func() {
+		t.Helper()
+		// The manager trims the Node as the operator does.
+		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+			Controller: ctrlconfig.Controller{SkipNameValidation: ptr.To(true)},
+			Scheme:     scheme,
+			Metrics:    metricsserver.Options{BindAddress: "0"},
+			Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
+				&corev1.Node{}: {Transform: TrimNodeForCache},
+				// Hide source-only watch echoes. Internal dispatch must make progress
+				// even when the informer has not observed our grant or release yet.
+				&snapshotv1alpha1.SnapshotNodeCache{}: {Transform: func(obj any) (any, error) {
+					cache := obj.(*snapshotv1alpha1.SnapshotNodeCache)
+					for i := range cache.Spec.Snapshots {
+						cache.Spec.Snapshots[i].Source = nil
+					}
+					return cache, nil
+				}},
 			}},
-		}},
-	})
-	require.NoError(t, err)
-	managed := &nodeCacheAdmissionClient{Client: mgr.GetClient()}
-	require.NoError(t, (&SnapshotNodeCacheReconciler{Client: managed, NonCacheReadClient: mgr.GetAPIReader(), MaxStoreFills: 1, Now: time.Now}).SetupWithManager(mgr))
-	managerCtx, stop := context.WithCancel(ctx)
-	managerDone := make(chan error, 1)
-	t.Cleanup(func() {
-		stop()
-		select {
-		case err := <-managerDone:
-			assert.NoError(t, err, "manager stopped with an error")
-		case <-time.After(storeEventually):
-			t.Error("manager did not stop before envtest cleanup")
-		}
-	})
-	go func() { managerDone <- mgr.Start(managerCtx) }()
+		})
+		require.NoError(t, err)
+		managed = &nodeCacheAdmissionClient{Client: mgr.GetClient()}
+		require.NoError(t, (&SnapshotNodeCacheReconciler{Client: managed, NonCacheReadClient: mgr.GetAPIReader(), MaxStoreFills: 1, Now: time.Now}).SetupWithManager(mgr))
+		managerCtx, stop := context.WithCancel(ctx)
+		managerDone = make(chan error, 1)
+		shutdown := sync.OnceFunc(func() {
+			stop()
+			select {
+			case err := <-managerDone:
+				assert.NoError(t, err, "manager stopped with an error")
+			case <-time.After(storeEventually):
+				t.Error("manager did not stop before envtest cleanup")
+			}
+		})
+		t.Cleanup(shutdown)
+		go func() { managerDone <- mgr.Start(managerCtx) }()
+		return shutdown
+	}
+	shutdown := startManager()
 
 	node := func(name string, labels map[string]string) *corev1.Node {
 		return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}
@@ -362,11 +374,14 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 		awaitCache(t, "node-a", missing)
 	})
 
-	t.Run("the object goes with its Node", func(t *testing.T) {
+	t.Run("restart picks up a policy created while offline", func(t *testing.T) {
+		shutdown()
 		policy.ResourceVersion = ""
 		require.NoError(t, cl.Create(ctx, policy))
+		startManager()
 		awaitCache(t, "node-a", present(1))
-
+	})
+	t.Run("the object goes with its Node", func(t *testing.T) {
 		require.NoError(t, cl.Delete(ctx, node("node-a", nil)))
 		awaitCache(t, "node-a", missing)
 	})
