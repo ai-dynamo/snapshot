@@ -54,3 +54,15 @@ tests:
       - matchRegex:
           path: raw
           pattern: "WARNING: pageBroker\\.staging\\.sizeLimit 56Gi was lowered to 56371445760 bytes\\..*\\(daemonset\\.resources\\.limits\\.memory 60Gi, pageBroker\\.resources\\.limits\\.memory unset\\)"
+
+  # Two limits low at once: raising only the smaller one leaves the other
+  # capping staging, so the guidance has to name every limit under the target.
+  - it: tells the operator to raise every limit below the configured size
+    set:
+      pageBroker.staging.sizeLimit: 200Gi
+      daemonset.resources.limits.memory: 64Gi
+      pageBroker.resources.limits.memory: 128Gi
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: "every memory limit below it has to leave at least 8Gi of headroom above it, so raise each limit under that target"
