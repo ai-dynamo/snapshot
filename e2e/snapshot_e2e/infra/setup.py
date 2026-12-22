@@ -32,7 +32,7 @@ from kubernetes.client import ApiException
 from packaging.version import Version
 from urllib3.exceptions import HTTPError
 
-from snapshot_e2e import k8s
+from snapshot_e2e import k8s, workloads
 from snapshot_e2e.frameworks import SharedModelCache
 from snapshot_e2e.infra import preflight
 
@@ -443,6 +443,17 @@ def snapshot_helm_overrides(
         # Other clusters may share the vCluster's nodes: restore only this
         # vCluster's Pods. First, so the user's overrides still win.
         overrides.insert(0, f"daemonset.nriHostNamespace={host_namespace}")
+    # Run agents only on nodes the workloads can use, such as the non-MIG pool
+    # with SNAPSHOT_E2E_AVOID_MIG. An agent on a node that preflight rejects
+    # can crash-loop and break tests that exec into it. --set merges into the
+    # chart's selector, which already sets gpu.present, so skip that key.
+    # Helm splits --set keys on dots, so escape the dots in the label key.
+    selector = workloads.workload_scheduling().get("nodeSelector", {})
+    overrides[:0] = [
+        "daemonset.nodeSelector." + key.replace(".", r"\.") + f"={value}"
+        for key, value in selector.items()
+        if key != "nvidia.com/gpu.present"
+    ]
     return overrides
 
 

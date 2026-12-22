@@ -205,7 +205,12 @@ def scope(config: k8s.E2EConfig, run: snap.TestRun, multi_store: None):
             print(f"cleanup warning: {exc}")
     if nodes:
         for directory in value.directories:
-            stores.remove_tree(config, nodes[0], directory)
+            # Best-effort: an agent container that is down must not fail a
+            # test that passed.
+            try:
+                stores.remove_tree(config, nodes[0], directory)
+            except Exception as exc:
+                print(f"cleanup warning: {exc}")
     core = client.CoreV1Api()
     for name in value.secrets:
         ignore_missing(lambda: core.delete_namespaced_secret(name, config.namespace))
