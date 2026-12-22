@@ -123,12 +123,23 @@ type cacheHarness struct {
 	cancel       context.CancelFunc
 }
 
+func grantCacheCopy(obj *snapshotv1alpha1.SnapshotNodeCache, index int) {
+	obj.Spec.Source = &snapshotv1alpha1.NodeCacheSource{
+		ContentUID: obj.Spec.Snapshots[index].ContentUID,
+		From:       snapshotv1alpha1.NodeCacheSourceFromStore,
+	}
+}
+
+func withdrawCacheGrant(obj *snapshotv1alpha1.SnapshotNodeCache) {
+	obj.Spec.Source = nil
+}
+
 func cacheFixture(grant bool) (*snapshotv1alpha1.SnapshotNodeCache, *snapshotv1alpha1.PodSnapshotContent) {
 	s := snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: "snapshot", ContentUID: "content-uid", ContentName: "content", Policies: []string{"policy"}}
-	if grant {
-		s.Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
-	}
 	obj := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "cache-uid"}, Spec: snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: []snapshotv1alpha1.NodeCacheSnapshot{s}}}
+	if grant {
+		grantCacheCopy(obj, 0)
+	}
 	content := &snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: "content", UID: "content-uid"}}
 	content.Spec.Source = &snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Containers: []string{"main"}}}
 	content.Spec.Storage = &snapshotv1alpha1.CheckpointStorageBinding{StoreID: "store-v1-" + strings.Repeat("a", 64), SnapshotStoreName: "pvc"}
@@ -448,7 +459,7 @@ func TestNodeCacheWithdrawalAbortsWithoutCharging(t *testing.T) {
 	}
 	h.start()
 	h.call("stage")
-	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots[0].Source = nil })
+	h.edit(withdrawCacheGrant)
 	select {
 	case <-cancelled:
 	case <-time.After(10 * time.Second):
@@ -722,7 +733,7 @@ func TestNodeCachePublicationAfterWithdrawalRetainsOwnership(t *testing.T) {
 	}
 	h.start()
 	h.call("commit")
-	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots = nil })
+	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { withdrawCacheGrant(o); o.Spec.Snapshots = nil })
 	once.Do(func() { close(release) })
 	assert.Equal(t, "content-uid", h.call("delete").uid)
 	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyRemoving))
@@ -806,7 +817,7 @@ func TestNodeCacheContactLossCancelsHangingRead(t *testing.T) {
 		t.Fatal("hung read prevented cancellation")
 	}
 	blocked.Store(false)
-	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots[0].Source = nil })
+	h.edit(withdrawCacheGrant)
 	once.Do(func() { close(release) })
 	h.call("abort")
 	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyPending))
@@ -1093,7 +1104,7 @@ func TestNodeCacheActiveFill(t *testing.T) {
 					return
 				}
 
-				live.Spec.Snapshots[0].Source = nil
+				withdrawCacheGrant(live)
 				require.NoError(t, h.client.Update(h.queryContext, live))
 				if mode == "watch withdrawal" {
 					// The informer and live client have separate stores in this fixture.
@@ -1273,7 +1284,7 @@ func TestNodeCacheStoppedFillLogsAtInfo(t *testing.T) {
 			if shutdown {
 				h.stop()
 			} else {
-				h.edit(func(obj *snapshotv1alpha1.SnapshotNodeCache) { obj.Spec.Snapshots[0].Source = nil })
+				h.edit(withdrawCacheGrant)
 			}
 			select {
 			case entry := <-ended:
