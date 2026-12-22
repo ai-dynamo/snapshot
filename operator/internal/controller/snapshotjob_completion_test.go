@@ -101,7 +101,7 @@ func TestSnapshotJobTerminalFailure(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			job := &batchv1.Job{Status: batchv1.JobStatus{Conditions: test.conditions}}
-			failure := snapshotJobTerminalFailure(job, test.snapshot)
+			failure := snapshotJobTerminalFailure(classifySourceJobTerminal(job), test.snapshot)
 			if test.wantReason == "" {
 				assert.Nil(t, failure)
 				return
@@ -149,7 +149,7 @@ func TestSnapshotJobDeadlineAfterSourcePodDeletion(t *testing.T) {
 
 			job := &batchv1.Job{}
 			setJobFailureCondition(job, batchv1.JobFailed, batchv1.JobReasonDeadlineExceeded, "Job was active longer than specified deadline")
-			failure := snapshotJobTerminalFailure(job, snap)
+			failure := snapshotJobTerminalFailure(classifySourceJobTerminal(job), snap)
 			require.NotNil(t, failure)
 			assert.Equal(t, snapshotv1alpha1.ReasonDeadlineExceeded, failure.reason)
 			assert.EqualError(t, failure.cause, tt.wantMessage)
@@ -882,6 +882,70 @@ func TestSnapshotJobReconcileDeadlineExceeded(t *testing.T) {
 			assert.NotNil(t, getBatchJobByName(jobs, sj.Name), "preserved for debug")
 		})
 	}
+}
+
+func TestSnapshotJobReconcilePodDeadlineExceeded(t *testing.T) {
+	for _, captureReady := range []bool{false, true} {
+		name := "before capture"
+		if captureReady {
+			name = "after capture"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := snapshotJobReconcilerScheme()
+			sj := minimalSnapshotJob()
+			sj.UID = types.UID("sj-uid")
+			sj.Spec.NonTargetArtifacts = &snapshotv1alpha1.NonTargetArtifactPolicy{
+				Containers: []string{"saver"}, OnFailure: snapshotv1alpha1.NonTargetArtifactCleanup,
+			}
+			sj.Spec.PodTemplate.Spec.Containers = append(sj.Spec.PodTemplate.Spec.Containers,
+				corev1.Container{Name: "saver"})
+			job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
+			require.NoError(t, err)
+			require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
+			setJobFailureCondition(job, batchv1.JobFailed, "BackoffLimitExceeded", "source Pod failed")
+			pod := sourcePodForJob(job)
+			pod.Status.Phase = corev1.PodFailed
+			pod.Status.Reason = batchv1.JobReasonDeadlineExceeded
+
+			objects := []client.Object{sj, job, pod}
+			if captureReady {
+				objects = append(objects, readySnapshot(t, sj, pod))
+			}
+			r := makeSnapshotJobReconciler(s, objects...)
+			_, err = r.Reconcile(context.Background(), reconcileRequest(sj))
+			require.NoError(t, err)
+
+			updated := &snapshotv1alpha1.SnapshotJob{}
+			require.NoError(t, r.Get(context.Background(), reconcileRequest(sj).NamespacedName, updated))
+			failed := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionFailed)
+			require.NotNil(t, failed)
+			assert.Equal(t, snapshotv1alpha1.ReasonDeadlineExceeded, failed.Reason)
+			assert.Contains(t, failed.Message, "source Pod \"warm-worker-abcde\" exceeded activeDeadlineSeconds")
+			assert.False(t, snapshotv1alpha1.IsSnapshotJobCompleted(updated))
+		})
+	}
+}
+
+func TestObserveSourceJobTerminalConfirmsNonterminalCacheEntry(t *testing.T) {
+	s := snapshotJobReconcilerScheme()
+	sj := minimalSnapshotJob()
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
+	require.NoError(t, err)
+	job.UID = types.UID("job-uid")
+	setJobFailureCondition(job, batchv1.JobFailed, "BackoffLimitExceeded", "source Pod failed")
+	cached := sourcePodForJob(job)
+	cached.Status.Phase = corev1.PodRunning
+	live := cached.DeepCopy()
+	live.Status.Phase = corev1.PodFailed
+	live.Status.Reason = batchv1.JobReasonDeadlineExceeded
+
+	r := makeSnapshotJobReconciler(s, cached)
+	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).WithObjects(live).Build()
+	terminal, err := r.observeSourceJobTerminal(context.Background(), job)
+	require.NoError(t, err)
+	require.Equal(t, sourceJobDeadlineExceeded, terminal.state)
+	require.NotNil(t, terminal.failure)
+	assert.Equal(t, snapshotv1alpha1.ReasonDeadlineExceeded, terminal.failure.reason)
 }
 
 // ---- the remaining non-execution failure reasons ----

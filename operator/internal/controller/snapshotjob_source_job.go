@@ -230,17 +230,53 @@ func classifySourceJobTerminal(job *batchv1.Job) sourceJobTerminalResult {
 	return sourceJobTerminalResult{state: sourceJobActive}
 }
 
+// observeSourceJobTerminal preserves the Job as the primary lifecycle signal,
+// but recovers the more specific cause when the earlier Pod deadline made the
+// one-shot Job report BackoffLimitExceeded. A terminal cached Pod is immutable
+// enough to trust. A cache miss or nonterminal Pod is confirmed directly before
+// the SnapshotJob records a sticky failure reason.
+func (r *SnapshotJobReconciler) observeSourceJobTerminal(ctx context.Context, job *batchv1.Job) (sourceJobTerminalResult, error) {
+	terminal := classifySourceJobTerminal(job)
+	if terminal.state != sourceJobFailed {
+		return terminal, nil
+	}
+	pod, found, err := findSourcePodConfirmed(ctx, r.Client, r.NonCacheReadClient, job,
+		func(pod *corev1.Pod, found bool) bool {
+			return found && (pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded)
+		})
+	if err != nil {
+		return sourceJobTerminalResult{}, fmt.Errorf("find source Pod to classify Job failure: %w", err)
+	}
+	if !found || pod.Status.Phase != corev1.PodFailed || pod.Status.Reason != batchv1.JobReasonDeadlineExceeded {
+		return terminal, nil
+	}
+	return sourceJobTerminalResult{
+		state: sourceJobDeadlineExceeded,
+		failure: &snapshotJobFailure{
+			reason: snapshotv1alpha1.ReasonDeadlineExceeded,
+			cause:  fmt.Errorf("source Pod %q exceeded activeDeadlineSeconds", pod.Name),
+		},
+	}, nil
+}
+
+func sourceJobTerminalForObservation(observed snapshotJobObservation) sourceJobTerminalResult {
+	if observed.sourceJobTerminal.state != sourceJobActive || observed.sourceJobTerminal.failure != nil {
+		return observed.sourceJobTerminal
+	}
+	return classifySourceJobTerminal(observed.job)
+}
+
 // snapshotJobTerminalFailure derives the aggregate failure only; Captured is
 // owned by deriveCapturedStatus. Once a capture exists its result decides: a
 // Failed capture keeps its own reason, a pending one is never failed on the
 // Job's word alone. Before any capture exists a Job failure fails the
 // SnapshotJob immediately. One exception: a deadline expiry is the root cause
 // of a capture that died with it, so DeadlineExceeded wins the aggregate.
-func snapshotJobTerminalFailure(job *batchv1.Job, snap *snapshotv1alpha1.PodSnapshot) *snapshotJobFailure {
+func snapshotJobTerminalFailure(terminal sourceJobTerminalResult, snap *snapshotv1alpha1.PodSnapshot) *snapshotJobFailure {
 	if snap != nil {
 		failed := meta.FindStatusCondition(snap.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
 		if failed != nil && failed.Status == metav1.ConditionTrue {
-			if terminal := classifySourceJobTerminal(job); terminal.state == sourceJobDeadlineExceeded {
+			if terminal.state == sourceJobDeadlineExceeded {
 				// The Job knows when its deadline expired. The PodSnapshot
 				// can also say what it observed before the Pod disappeared.
 				boundName := ptr.Deref(snap.Status.BoundPodSnapshotContentName, "")
@@ -254,7 +290,7 @@ func snapshotJobTerminalFailure(job *batchv1.Job, snap *snapshotv1alpha1.PodSnap
 		}
 		return nil
 	}
-	return classifySourceJobTerminal(job).failure
+	return terminal.failure
 }
 
 // ensureJobDeleted deletes the owned source Job after successful completion.

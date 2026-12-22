@@ -190,7 +190,7 @@ one declarative object.
 | `podSnapshotTemplate.checkpointRetryLimit` | int32 | no       | —          | Copied to the generated `PodSnapshot`: times a failed checkpoint may be retried, to a maximum of 10. Unset defers to `config.checkpoint.defaultRetryLimit`.                                                        |
 | `podSnapshotTemplate.containers`       | []ContainerSnapshotConfig | no       | —          | [Container settings](#container-settings), copied to the generated `PodSnapshot`. Each `name` must be in `targetContainers`.                                                            |
 | `podSnapshotTemplate.snapshotStoreName` | string | no       | default store | The `SnapshotStore` that holds the snapshot, copied to the generated `PodSnapshot`. |
-| `activeDeadlineSeconds`                | int64           | no       | `3600`     | Total time allowed for scheduling, quiesce, and dump; applied to the batch/v1 Job.                                                                                                      |
+| `activeDeadlineSeconds`                | int64           | no       | `3600`     | Total time allowed for scheduling, quiesce, and dump; applied to the batch/v1 Job. Failed-artifact cleanup can give the source Pod a deadline up to 5% shorter.                          |
 | `nonTargetArtifacts.containers`        | []string        | no       | —          | Non-target containers that write artifacts to the snapshot volume. Must be nonempty if `nonTargetArtifacts` is set.                                                               |
 | `nonTargetArtifacts.onFailure`         | string          | no       | `Retain`   | `Retain` keeps a failed attempt's artifacts. `Cleanup` lets the operator delete them once all writers have stopped.                                                                     |
 
@@ -555,4 +555,17 @@ A non-target container can write output to the snapshot volume. Declare it in `s
 
 Snapshot injects `SNAPSHOT_JOB_UID` and `SNAPSHOT_NON_TARGET_ARTIFACT_SUBDIR` (`non-target-artifacts/<SnapshotJob UID>`, relative to the PVC root). Supply the PVC mount, write beneath that directory, and finish before the container exits. It must be writable by the container and removable by the operator. Restore consumers find the attempt through the `PodSnapshot`'s `nvidia.com/snapshot-job-uid` label.
 
-On failure, `Retain` (the default) keeps the output. `Cleanup` deletes it only when the `SnapshotJob` is `Failed` and all source Pod containers are confirmed stopped. If proof cannot arrive, such as after Pod removal, Snapshot retains the directory and emits a `NonTargetArtifactsRetained` warning once per attempt per operator process. Verify writer exit before manual removal. Successful output is caller-managed. This applies only to the shared PVC, not S3 or snapshots.
+On failure, `Retain` (the default) keeps the output. `Cleanup` deletes it only
+when the `SnapshotJob` is `Failed` and all source Pod containers are confirmed
+stopped. To preserve this evidence, the operator can set the source Pod's
+active deadline up to 5% shorter than the Job deadline. The Job keeps the full
+deadline. The operator skips the shorter deadline when its margin does not
+exceed the Pod's termination grace period, or when
+`podTemplate.spec.activeDeadlineSeconds` is set. Scheduling delay can consume
+the margin, so this optimization is best effort.
+
+If proof cannot arrive, such as after Pod removal, Snapshot retains the
+directory and emits a `NonTargetArtifactsRetained` warning once per attempt per
+operator process. Verify non-target container exit before manual removal.
+Successful output is caller-managed. This applies only to the shared PVC, not
+S3 or snapshots.

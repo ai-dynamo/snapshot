@@ -1,0 +1,7 @@
+kind: Fixed
+body: |-
+  A `SnapshotJob` that opts into failed non-target artifact cleanup now gives
+  its source Pod a best-effort earlier deadline. This can preserve non-target
+  container exit evidence for automatic cleanup. Other jobs keep their full
+  execution budget.
+time: 2026-12-22T15:00:54Z

@@ -43,11 +43,11 @@ import (
 // SnapshotJobReconciler reconciles a SnapshotJob.
 //
 // Each condition has one owner: PodSnapshot.status is the only capture signal
-// (Captured), Job.status is the only workload completion/failure signal, and
-// SnapshotJob publishes the aggregate Completed/Failed result. The source Pod
-// is read solely for the identity needed to construct the PodSnapshot and to
-// verify helper containers; SnapshotJob never reinterprets PodSnapshotContent
-// or Pod state into a capture result of its own.
+// (Captured), Job.status is the workload completion/failure signal, and
+// SnapshotJob publishes the aggregate Completed/Failed result. A failed source
+// Pod supplies only the specific DeadlineExceeded reason hidden by the Job's
+// BackoffLimitExceeded result. SnapshotJob never reinterprets
+// PodSnapshotContent or Pod state into a capture result of its own.
 //
 // Resource helpers create, find, and classify the Job, source Pod, and
 // PodSnapshot without mutating SnapshotJob status. Reconcile then derives the
@@ -84,10 +84,11 @@ type snapshotJobWait struct {
 }
 
 type snapshotJobObservation struct {
-	job              *batchv1.Job
-	waiting          *snapshotJobWait
-	podSnapshot      *snapshotv1alpha1.PodSnapshot
-	sourcePodMissing bool
+	job               *batchv1.Job
+	sourceJobTerminal sourceJobTerminalResult
+	waiting           *snapshotJobWait
+	podSnapshot       *snapshotv1alpha1.PodSnapshot
+	sourcePodMissing  bool
 	// sourceJobFinished is true once the capture is Ready AND the source Job
 	// reached a terminal state with every non-target container exited 0 — the
 	// second stage of the completion gate.
@@ -231,7 +232,11 @@ func (r *SnapshotJobReconciler) reconcileResources(ctx context.Context, sj *snap
 // never invent a competing result; direct API reads are limited to identity
 // and confirmed-absence checks immediately before an irreversible decision.
 func (r *SnapshotJobReconciler) reconcilePodSnapshotResources(ctx context.Context, sj *snapshotv1alpha1.SnapshotJob, job *batchv1.Job) (snapshotJobObservation, ctrl.Result, error) {
-	observed := snapshotJobObservation{job: job}
+	terminal, err := r.observeSourceJobTerminal(ctx, job)
+	if err != nil {
+		return snapshotJobObservation{}, ctrl.Result{}, err
+	}
+	observed := snapshotJobObservation{job: job, sourceJobTerminal: terminal}
 	snap, err := r.findOwnedPodSnapshot(ctx, sj)
 	if apierrors.IsNotFound(err) && (sj.Status.PodSnapshotName != "" || sj.Status.PodSnapshotUID != "") {
 		// The recorded capture arbitrates even against a terminal source Job, so
@@ -251,7 +256,6 @@ func (r *SnapshotJobReconciler) reconcilePodSnapshotResources(ctx context.Contex
 		observed.failure = &snapshotJobFailure{reason: snapshotv1alpha1.ReasonPodSnapshotNameConflict, cause: err}
 		return observed, ctrl.Result{}, nil
 	case apierrors.IsNotFound(err):
-		terminal := classifySourceJobTerminal(job)
 		if terminal.failure != nil {
 			observed.failure = terminal.failure
 			return observed, ctrl.Result{}, nil
@@ -293,14 +297,14 @@ func (r *SnapshotJobReconciler) reconcilePodSnapshotResources(ctx context.Contex
 	}
 
 	observed.podSnapshot = snap
-	observed.failure = snapshotJobTerminalFailure(observed.job, snap)
+	observed.failure = snapshotJobTerminalFailure(terminal, snap)
 	if observed.failure != nil {
 		return observed, ctrl.Result{}, nil
 	}
 	if snapshotv1alpha1.IsPodSnapshotSucceeded(snap) {
 		return r.reconcileCapturedSourceJob(ctx, sj, observed)
 	}
-	if classifySourceJobTerminal(observed.job).state != sourceJobActive {
+	if terminal.state != sourceJobActive {
 		// The source Job is terminal but the capture is still resolving. The
 		// PodSnapshot watch is the normal wake-up; the requeue is a backstop for
 		// a missed event. The wait itself is bounded by the PodSnapshot
@@ -324,7 +328,7 @@ const captureResolutionBackstop = 30 * time.Second
 // every non-target container to exit 0; an explicit deadline still fails the
 // run, because it bounds the whole source lifecycle, helpers included.
 func (r *SnapshotJobReconciler) reconcileCapturedSourceJob(ctx context.Context, sj *snapshotv1alpha1.SnapshotJob, observed snapshotJobObservation) (snapshotJobObservation, ctrl.Result, error) {
-	terminal := classifySourceJobTerminal(observed.job)
+	terminal := sourceJobTerminalForObservation(observed)
 	switch terminal.state {
 	case sourceJobComplete:
 		// Every container exited 0; nothing to inspect.
@@ -516,7 +520,7 @@ func deriveRunningStatus(next *snapshotv1alpha1.SnapshotJob, observed snapshotJo
 		next.Status.StartedAt = &reconciliationTime
 	}
 
-	terminal := classifySourceJobTerminal(observed.job)
+	terminal := sourceJobTerminalForObservation(observed)
 	switch terminal.state {
 	case sourceJobActive:
 		// Continue below and derive current readiness.

@@ -1827,7 +1827,7 @@ func TestSnapshotReconciler_ContentCreateErrorEmitsEventAndRequeues(t *testing.T
 
 	job := &batchv1.Job{}
 	setJobFailureCondition(job, batchv1.JobFailed, batchv1.JobReasonDeadlineExceeded, "deadline expired")
-	failure := snapshotJobTerminalFailure(job, updated)
+	failure := snapshotJobTerminalFailure(classifySourceJobTerminal(job), updated)
 	require.NotNil(t, failure)
 	assert.Equal(t, snapshotv1alpha1.ReasonDeadlineExceeded, failure.reason)
 	assert.EqualError(t, failure.cause, missing+": source Job exceeded activeDeadlineSeconds: deadline expired")
