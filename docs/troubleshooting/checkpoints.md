@@ -51,11 +51,14 @@ constraints before the Job deleted the Pod.
 
 With `nonTargetArtifacts.onFailure: Cleanup`, the operator can give the source
 Pod a shorter deadline so that it can confirm all artifact writers stopped
-before the Job deadline. If that operator-generated Pod deadline expires first,
-the `SnapshotJob` also reports `DeadlineExceeded`. This means the source Pod
-ran out of time, not that scheduling necessarily failed. A deadline set by the
-caller in `podTemplate.spec.activeDeadlineSeconds` retains the usual
-`JobFailed` reason.
+before the Job deadline. If that operator-generated Pod deadline expires first
+and its terminal Pod record is still available, the `SnapshotJob` reports
+`DeadlineExceeded`. This means the source Pod ran out of time, not that
+scheduling necessarily failed. If the Pod record is removed before Snapshot
+classifies the generic Job failure, the `SnapshotJob` reports `JobFailed`
+because the Pod's deadline reason is no longer available. A deadline set by
+the caller in `podTemplate.spec.activeDeadlineSeconds` also reports
+`JobFailed`.
 
 ## A Checkpoint Fails with `InvalidCheckpointReadinessProbe`
 

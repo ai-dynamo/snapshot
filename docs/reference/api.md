@@ -564,10 +564,13 @@ exceed the Pod's termination grace period, or when
 `podTemplate.spec.activeDeadlineSeconds` is set. Scheduling delay can consume
 the margin, so this optimization is best effort.
 
-If the operator-generated Pod deadline expires first, the `SnapshotJob`
-reports `DeadlineExceeded`. A deadline set by the caller in
-`podTemplate.spec.activeDeadlineSeconds` retains the usual `JobFailed` reason;
-only the operator-generated cleanup deadline changes the reason mapping.
+If the operator-generated Pod deadline expires first and its terminal Pod
+record is still available, the `SnapshotJob` reports `DeadlineExceeded`. If
+the Pod record is removed before Snapshot classifies the generic Job failure,
+the `SnapshotJob` reports `JobFailed` because the Pod's deadline reason is no
+longer available. A deadline set by the caller in
+`podTemplate.spec.activeDeadlineSeconds` also reports `JobFailed`; only an
+observed operator-generated cleanup deadline changes the reason mapping.
 
 If proof cannot arrive, such as after Pod removal, Snapshot retains the
 directory and emits a `NonTargetArtifactsRetained` warning once per attempt per

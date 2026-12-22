@@ -152,7 +152,8 @@ type SnapshotJobSpec struct {
 	PodTemplate corev1.PodTemplateSpec `json:"podTemplate"`
 
 	// ActiveDeadlineSeconds bounds the total time allowed for pod scheduling,
-	// quiesce, and dump. Applied verbatim to the batch/v1 Job.
+	// quiesce, and dump. Applied to the batch/v1 Job. Failed non-target artifact
+	// cleanup can give the source Pod a deadline up to 5% shorter.
 	// +optional
 	// +kubebuilder:default=3600
 	// +kubebuilder:validation:Minimum=1
