@@ -153,7 +153,9 @@ it. It has two uses, and `spec.source` selects one:
 
 In both cases, a `PodSnapshot` in one of the allowed namespaces names the
 `SharedSnapshot` in `source.sharedSnapshotRef`. A Pod in that namespace then
-restores from that `PodSnapshot` as from any other.
+restores from that `PodSnapshot` as from any other. For the import procedure
+and the reasons of the `Ready` condition, see
+[Share Snapshots Between Clusters](../operate/share-snapshots.md).
 
 `spec`: set exactly one of `source.podSnapshotRef` and `source.storage`.
 `source` and `containers` are immutable.
