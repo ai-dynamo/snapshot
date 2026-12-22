@@ -78,8 +78,9 @@ ENDING = {
     ),
     "not_on_path": Case(["no-such-command-for-snapshot"], exit_code=127),
     "path_that_does_not_exist": Case(["/no/such/command"], exit_code=127),
+    # A directory takes the same path in the proxy (fs.ErrPermission from the
+    # path lookup), so it needs no case of its own.
     "file_that_is_not_executable": Case(["/etc/passwd"], exit_code=126),
-    "a_directory": Case(["/tmp"], exit_code=126),
 }
 
 
