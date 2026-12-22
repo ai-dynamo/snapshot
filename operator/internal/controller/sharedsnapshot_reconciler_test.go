@@ -79,6 +79,8 @@ func newSharedFixtureWithInterceptor(t *testing.T, funcs interceptor.Funcs, obje
 		WithIndex(&snapshotv1alpha1.PodSnapshotContent{}, contentArtifactField, contentArtifactIndexValues).
 		WithIndex(&snapshotv1alpha1.SharedSnapshot{}, sharedSnapshotHandleField, sharedSnapshotHandleIndexValues).
 		WithIndex(&snapshotv1alpha1.SharedSnapshot{}, sharedSnapshotStoreField, sharedSnapshotStoreIndexValues("default")).
+		WithIndex(&snapshotv1alpha1.SharedSnapshot{}, sharedSnapshotPodSnapshotField, sharedSnapshotPodSnapshotIndexValues).
+		WithIndex(&snapshotv1alpha1.SharedSnapshot{}, sharedSnapshotContentField, sharedSnapshotContentIndexValues).
 		WithIndex(&snapshotv1alpha1.PodSnapshot{}, podSnapshotBoundContentField, podSnapshotBoundContentIndexValues).
 		WithInterceptorFuncs(funcs).Build()
 	inStore := &fakeArtifacts{found: map[string]bool{importHandle: true}}
@@ -694,24 +696,6 @@ func TestSharedSnapshotImportWaitsForAPlaceInTheList(t *testing.T) {
 	assertSharedNotReady(t, f, "late", ReasonSharedSnapshotLimitReached)
 	assert.Equal(t, importedName(), f.shared(t, "late").Status.ContentName)
 	assert.Len(t, f.content(t, importedName()).Status.SharedSnapshots, maxBoundSharedSnapshots)
-}
-
-func TestSharedSnapshotOfAPodSnapshotIsNotSupportedYet(t *testing.T) {
-	shared := importOf("llama", func(shared *snapshotv1alpha1.SharedSnapshot) {
-		shared.Spec.Source = snapshotv1alpha1.SharedSnapshotSource{
-			PodSnapshotRef: &snapshotv1alpha1.SharedPodSnapshotReference{Namespace: "team-a", Name: "owner"},
-		}
-	})
-	f := newSharedFixture(t, importStore(importStoreName, importStoreID), shared)
-
-	result := f.reconcile(t, "llama")
-
-	assert.Zero(t, result)
-	assertSharedNotReady(t, f, "llama", ReasonSourceNotSupported)
-	assert.Empty(t, f.contents(t))
-
-	f.delete(t, "llama")
-	f.assertGone(t, "llama")
 }
 
 func TestSharedSnapshotDeleteReleasesItsContent(t *testing.T) {
