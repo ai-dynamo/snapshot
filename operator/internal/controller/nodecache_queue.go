@@ -76,12 +76,6 @@ func (r *SnapshotNodeCacheReconciler) scheduleGrantCheck() {
 }
 
 func (r *SnapshotNodeCacheReconciler) updateWaitingNodes(name string, eligible bool) {
-	if r.rebuildingQueue {
-		if eligible {
-			r.waitingNodes = append(r.waitingNodes, name)
-		}
-		return
-	}
 	i, found := slices.BinarySearch(r.waitingNodes, name)
 	if eligible && !found {
 		r.waitingNodes = slices.Insert(r.waitingNodes, i, name)
@@ -91,7 +85,7 @@ func (r *SnapshotNodeCacheReconciler) updateWaitingNodes(name string, eligible b
 	}
 }
 
-func (r *SnapshotNodeCacheReconciler) rebuildFillQueue(caches map[string]*snapshotv1alpha1.SnapshotNodeCache) {
+func (r *SnapshotNodeCacheReconciler) countGrants(caches map[string]*snapshotv1alpha1.SnapshotNodeCache) map[string]nodeCacheGrant {
 	grants := make(map[string]nodeCacheGrant)
 	for _, cache := range caches {
 		if source := sourceIndex(cache.Spec.Snapshots); source >= 0 {
@@ -100,11 +94,49 @@ func (r *SnapshotNodeCacheReconciler) rebuildFillQueue(caches map[string]*snapsh
 			grants[cache.Name] = previous
 		}
 	}
+	return grants
+}
+
+// Install both collections together after all reads succeed.
+func (r *SnapshotNodeCacheReconciler) resetFillQueue(grants map[string]nodeCacheGrant, waiting []string) {
 	r.activeGrants = grants
-	r.waitingNodes = nil
+	r.waitingNodes = waiting
 	r.lastServed = ""
 	r.rebuildNeeded = false
 	r.scheduleGrantCheck()
+}
+
+// Recount from live sources without changing any node's selection.
+func (r *SnapshotNodeCacheReconciler) recountSlots(ctx context.Context) error {
+	caches, err := r.loadLiveNodeCaches(ctx)
+	if err != nil {
+		return err
+	}
+	var nodes corev1.NodeList
+	if err := r.List(ctx, &nodes); err != nil {
+		return err
+	}
+	grants := r.countGrants(caches)
+	var waiting []string
+	for i := range nodes.Items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		node := &nodes.Items[i]
+		cache := caches[node.Name]
+		if _, held := grants[node.Name]; held || cache == nil {
+			continue
+		}
+		if nextFillIndex(cache, nodeIsReady(node), r.Now()) >= 0 {
+			waiting = append(waiting, node.Name)
+		}
+	}
+	slices.Sort(waiting)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.resetFillQueue(grants, waiting)
+	return nil
 }
 
 // Only a live read or write can release a slot.
@@ -122,7 +154,7 @@ func (r *SnapshotNodeCacheReconciler) recordGrant(cache *snapshotv1alpha1.Snapsh
 	if !held || previous.cacheUID != cache.UID || previous.contentUID != uid {
 		// An unexpected grant means we must recount slots before granting more.
 		r.rebuildNeeded = true
-		r.enqueueNodeCache(nodeCachePass)
+		r.enqueueNodeCache(nodeCacheDispatch)
 	} else if previous.resourceVersion != "" {
 		// Only a confirmed local grant advances the turn, including a lost reply.
 		r.lastServed = cache.Name

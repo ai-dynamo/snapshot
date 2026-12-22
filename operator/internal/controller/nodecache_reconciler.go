@@ -57,7 +57,6 @@ type SnapshotNodeCacheReconciler struct {
 	lastServed      string
 	nextHolderCheck time.Time
 	rebuildNeeded   bool
-	rebuildingQueue bool
 	workQueue       nodeCacheQueue
 }
 
@@ -70,16 +69,20 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 	if err := ctx.Err(); err != nil {
 		return ctrl.Result{}, err
 	}
-	rebuild := r.activeGrants == nil || r.rebuildNeeded
 	kind := request.Namespace
-	if rebuild {
+	if r.activeGrants == nil {
+		// A priority event can arrive before the initial full pass.
 		kind = nodeCacheSelectionWork
+	} else if r.rebuildNeeded {
+		if err := r.recountSlots(ctx); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	budget := max(0, r.MaxStoreFills-len(r.activeGrants))
 	var err error
 	switch kind {
 	case nodeCacheSelectionWork:
-		budget, err = r.reconcileAllNodes(ctx, rebuild, request)
+		budget, err = r.reconcileAllNodes(ctx, request)
 	case nodeCacheNodeWork:
 		err = r.reconcileNamedNode(ctx, request.Name)
 		if apierrors.IsAlreadyExists(err) {
@@ -165,29 +168,17 @@ func (r *SnapshotNodeCacheReconciler) loadMatchingPolicies(ctx context.Context, 
 	return preparePolicies(matching, snapshots.Items, contents.Items), nil
 }
 
-// Read all live pages before rebuilding. A partial count could exceed the store limit.
-func (r *SnapshotNodeCacheReconciler) loadNodeCaches(ctx context.Context, live bool) (map[string]*snapshotv1alpha1.SnapshotNodeCache, error) {
+// Startup and recounts need every live page before a grant can be issued.
+func (r *SnapshotNodeCacheReconciler) loadLiveNodeCaches(ctx context.Context) (map[string]*snapshotv1alpha1.SnapshotNodeCache, error) {
 	caches := make(map[string]*snapshotv1alpha1.SnapshotNodeCache)
-	if !live {
-		// Include names that have not reached the informer yet.
-		for name := range r.activeGrants {
-			caches[name] = nil
-		}
-		for _, name := range r.waitingNodes {
-			caches[name] = nil
-		}
-	}
 	const pageSize = 500
 	var token string
 	for {
-		var page snapshotv1alpha1.SnapshotNodeCacheList
-		var err error
-		if live {
-			err = r.NonCacheReadClient.List(ctx, &page, client.Limit(pageSize), client.Continue(token))
-		} else {
-			err = r.List(ctx, &page)
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		if err != nil {
+		var page snapshotv1alpha1.SnapshotNodeCacheList
+		if err := r.NonCacheReadClient.List(ctx, &page, client.Limit(pageSize), client.Continue(token)); err != nil {
 			return nil, err
 		}
 		for i := range page.Items {
@@ -195,51 +186,73 @@ func (r *SnapshotNodeCacheReconciler) loadNodeCaches(ctx context.Context, live b
 			caches[cache.Name] = cache
 		}
 		token = page.Continue
-		if !live || token == "" {
+		if token == "" {
 			return caches, nil
 		}
 	}
 }
 
-func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context, rebuild bool, request ctrl.Request) (int, error) {
+func (r *SnapshotNodeCacheReconciler) loadNodeCaches(ctx context.Context) (map[string]*snapshotv1alpha1.SnapshotNodeCache, error) {
+	var list snapshotv1alpha1.SnapshotNodeCacheList
+	if err := r.List(ctx, &list); err != nil {
+		return nil, err
+	}
+	caches := make(map[string]*snapshotv1alpha1.SnapshotNodeCache, len(list.Items))
+	// Include names that have not reached the informer yet.
+	for name := range r.activeGrants {
+		caches[name] = nil
+	}
+	for _, name := range r.waitingNodes {
+		caches[name] = nil
+	}
+	for i := range list.Items {
+		cache := &list.Items[i]
+		caches[cache.Name] = cache
+	}
+	return caches, nil
+}
+
+func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context, request ctrl.Request) (int, error) {
 	var all snapshotv1alpha1.SnapshotCachePolicyList
 	if err := r.List(ctx, &all); err != nil {
 		return 0, err
 	}
+	startup := r.activeGrants == nil
+	loadCaches := r.loadNodeCaches
+	if startup {
+		loadCaches = r.loadLiveNodeCaches
+	}
 	var caches map[string]*snapshotv1alpha1.SnapshotNodeCache
 	var err error
+	// Without policies, only existing caches can need cleanup.
 	if len(all.Items) == 0 {
-		// Without policies only existing caches can need cleanup.
-		caches, err = r.loadNodeCaches(ctx, rebuild)
+		caches, err = loadCaches(ctx)
 		if err != nil {
 			return 0, err
 		}
-		if len(caches) == 0 {
-			if rebuild {
-				r.rebuildFillQueue(caches)
-			}
-			return 0, nil
-		}
 	}
 	var list corev1.NodeList
-	if err := r.List(ctx, &list); err != nil {
-		return 0, err
+	if len(all.Items) > 0 || len(caches) > 0 {
+		if err := r.List(ctx, &list); err != nil {
+			return 0, err
+		}
 	}
 	policies, err := r.loadMatchingPolicies(ctx, all.Items, list.Items)
 	if err != nil {
 		return 0, err
 	}
 	if len(all.Items) > 0 {
-		caches, err = r.loadNodeCaches(ctx, rebuild)
+		caches, err = loadCaches(ctx)
 		if err != nil {
 			return 0, err
 		}
 	}
-
-	if rebuild {
-		r.rebuildFillQueue(caches)
-		r.rebuildingQueue = true
-		defer func() { r.rebuildingQueue = false }()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if startup {
+		// Selection below adds eligible nodes in name order.
+		r.resetFillQueue(r.countGrants(caches), nil)
 	}
 	budget := max(0, r.MaxStoreFills-len(r.activeGrants))
 

@@ -1174,3 +1174,126 @@ func TestNodeCacheDispatchFallsBackToLiveRead(t *testing.T) {
 		})
 	}
 }
+
+func TestNodeCacheNamedStartupRemovesOrphanMissingFromInformer(t *testing.T) {
+	ctx := t.Context()
+	orphan := queuedNode{name: "orphan", statusAge: -1}.objects()[1]
+	backing := nodeCacheClient(t, orphan).Build()
+	cached := interceptor.NewClient(nodeCacheClient(t).Build(), interceptor.Funcs{
+		Delete: func(ctx context.Context, _ client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			return backing.Delete(ctx, obj, opts...)
+		},
+	})
+	lists := 0
+	r := nodeCacheReconciler(cached, 1)
+	r.NonCacheReadClient = interceptor.NewClient(backing, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			lists++
+			return c.List(ctx, list, opts...)
+		},
+	})
+	_, err := r.Reconcile(ctx, nodeCacheRequest(nodeCacheSchedulingWork, "other"))
+	require.NoError(t, err)
+	require.Equal(t, 1, lists)
+	_, err = getNodeCache(t, backing, "orphan")
+	require.True(t, apierrors.IsNotFound(err))
+}
+
+func TestNodeCacheRecountPreservesQueuedWork(t *testing.T) {
+	for _, work := range []string{"dispatch only", "completion", "full selection", "failed second page"} {
+		t.Run(work, func(t *testing.T) {
+			ctx := t.Context()
+			holder := queuedNode{name: "a", source: "c1", states: map[string]snapshotv1alpha1.NodeCacheCopyState{"c2": snapshotv1alpha1.NodeCacheCopyReady}}
+			backing := nodeCacheClient(t, grantObjects(holder, queuedNode{name: "b"}, queuedNode{name: "c"})...).Build()
+			r, q := nodeCacheWorker(t, backing, 1)
+			q.Add(nodeCachePass)
+			drainNodeCacheWork(t, r, q)
+
+			// A full selection would restore the second copy on B.
+			b, err := getNodeCache(t, backing, "b")
+			require.NoError(t, err)
+			b.Spec.Snapshots = b.Spec.Snapshots[:1]
+			require.NoError(t, backing.Update(ctx, b))
+			c, err := getNodeCache(t, backing, "c")
+			require.NoError(t, err)
+			c.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			require.NoError(t, backing.Update(ctx, c))
+
+			var writes []string
+			selectionLists, pages := 0, 0
+			r.Client = interceptor.NewClient(backing, interceptor.Funcs{
+				List: func(ctx context.Context, cl client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
+					if _, nodes := l.(*corev1.NodeList); !nodes {
+						selectionLists++
+					}
+					return cl.List(ctx, l, opts...)
+				},
+				Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					writes = append(writes, obj.GetName())
+					return cl.Update(ctx, obj, opts...)
+				},
+			})
+			failPage := work == "failed second page"
+			failed := errors.New("failed to read next page")
+			r.NonCacheReadClient = interceptor.NewClient(backing, interceptor.Funcs{
+				List: func(ctx context.Context, cl client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
+					pages++
+					if failPage && pages == 2 {
+						return failed
+					}
+					if err := cl.List(ctx, l, opts...); err != nil {
+						return err
+					}
+					if failPage && pages == 1 {
+						list := l.(*snapshotv1alpha1.SnapshotNodeCacheList)
+						list.Items = list.Items[:1]
+						list.Continue = "next"
+					}
+					return nil
+				},
+			})
+
+			switch work {
+			case "completion", "failed second page":
+				before, after := completeNodeCacheCopy(t, backing, "a", "uid-c1")
+				r.nodeCacheEvents().Update(ctx, event.UpdateEvent{ObjectOld: before, ObjectNew: after}, q)
+			case "full selection":
+				q.Add(nodeCachePass)
+			}
+			// Discover C before the next queued request. It must trigger a recount.
+			_, err = r.Reconcile(ctx, nodeCacheRequest(nodeCacheSchedulingWork, "c"))
+			require.NoError(t, err)
+			require.Zero(t, pages)
+			require.Empty(t, writes)
+			if work == "failed second page" {
+				require.ErrorIs(t, runNextSelection(t, r, q), failed)
+				require.Equal(t, 2, pages)
+				require.Empty(t, writes)
+				pages = 0
+				failPage = false
+				// Simulate the controller retry of the failed scheduling request.
+				q.Add(nodeCacheRequest(nodeCacheSchedulingWork, "a"))
+			}
+			drainNodeCacheWork(t, r, q)
+			require.Equal(t, 1, pages)
+			switch work {
+			case "full selection":
+				require.Positive(t, selectionLists)
+				require.Equal(t, []string{"b"}, writes)
+			case "dispatch only":
+				require.Zero(t, selectionLists)
+				require.Empty(t, writes)
+			default:
+				require.Equal(t, []string{"a"}, writes)
+				require.Equal(t, map[string]string{"c": "uid-c1"}, storedGrants(t, backing))
+				// B must still be waiting after the recount, without another event for B.
+				before, after := completeNodeCacheCopy(t, backing, "c", "uid-c1")
+				r.nodeCacheEvents().Update(ctx, event.UpdateEvent{ObjectOld: before, ObjectNew: after}, q)
+				drainNodeCacheWork(t, r, q)
+				require.Equal(t, map[string]string{"b": "uid-c1"}, storedGrants(t, backing))
+				require.Zero(t, selectionLists)
+				require.Equal(t, 1, pages)
+			}
+		})
+	}
+}
