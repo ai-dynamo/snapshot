@@ -204,6 +204,15 @@ neither option, still needs liveness probes with an `initialDelaySeconds` or
 `failureThreshold` that covers the longest restore you expect. Only
 `Options.EnableStartupGate` holds back both.
 
+With a `lifecycle.postRestore` action (see
+[Workload Contract](workload-contract.md#lifecycle-hooks)), the startup gate
+opens before the workload can serve. The node agent writes `restore-complete`
+when the processes and their GPU state are restored, and then runs the action.
+It sets `nvidia.com/Restored` to `True` only after the action succeeds. For
+such a workload, keep the startup gate, which protects the restore from
+liveness probes. Also hold readiness back: add the readiness gate, or use a
+readiness probe that passes only when the workload serves.
+
 ## Restoring Again
 
 This section applies to Pods with `nvidia.com/restore-from`. A group restore
