@@ -107,6 +107,9 @@ adds them here.
   `example.com/pool DoesNotExist` keeps the agent off those nodes. An install
   that sets none is unchanged. See
   [Agent DaemonSet and Access](docs/reference/helm-values.md#agent-daemonset-and-access).
+- `PodSnapshotContent.status.source.node.cpuFeatures` records the instruction
+  sets that the CPU of the source node offers. CRD change; a content already
+  `Ready` before the upgrade is not backfilled.
 
 ### Changed
 
