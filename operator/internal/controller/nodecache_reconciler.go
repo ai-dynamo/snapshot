@@ -328,7 +328,7 @@ func (r *SnapshotNodeCacheReconciler) updateNodeCache(ctx context.Context, name 
 	if err != nil {
 		return nil, err
 	}
-	released := r.updateGrantState(current)
+	released := r.observeGrant(current)
 	if !current.DeletionTimestamp.IsZero() {
 		return current, nil
 	}
@@ -347,7 +347,7 @@ func (r *SnapshotNodeCacheReconciler) updateNodeCache(ctx context.Context, name 
 			}
 			return nil, err
 		}
-		r.updateGrantState(latest)
+		r.observeGrant(latest)
 		return latest, nil
 	}
 	keepExistingFillGrant(spec.Snapshots, current.Spec.Snapshots)
@@ -359,7 +359,7 @@ func (r *SnapshotNodeCacheReconciler) updateNodeCache(ctx context.Context, name 
 		if err := r.Update(ctx, current); err != nil {
 			return nil, fmt.Errorf("update SnapshotNodeCache %s: %w", current.Name, err)
 		}
-		released = r.updateGrantState(current) || released
+		released = r.observeGrant(current) || released
 	}
 	if released && sourceIndex(current.Spec.Snapshots) < 0 {
 		return nil, nil

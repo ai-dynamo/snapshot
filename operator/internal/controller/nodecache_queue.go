@@ -96,7 +96,7 @@ func (r *SnapshotNodeCacheReconciler) rebuildFillQueue(caches map[string]*snapsh
 	for _, cache := range caches {
 		if source := sourceIndex(cache.Spec.Snapshots); source >= 0 {
 			grants[cache.Name] = nodeCacheGrant{cacheUID: cache.UID, contentUID: cache.Spec.Snapshots[source].ContentUID}
-		} else if previous, held := r.activeGrants[cache.Name]; held && previous.resourceVersion != "" && previous.cacheUID == cache.UID && previous.resourceVersion == cache.ResourceVersion {
+		} else if previous, held := r.activeGrants[cache.Name]; held && previous.canStillApply(cache) {
 			grants[cache.Name] = previous
 		}
 	}
@@ -107,31 +107,43 @@ func (r *SnapshotNodeCacheReconciler) rebuildFillQueue(caches map[string]*snapsh
 	r.scheduleGrantCheck()
 }
 
-// Only a live read or write can release a slot. Return true when it does.
-func (r *SnapshotNodeCacheReconciler) updateGrantState(cache *snapshotv1alpha1.SnapshotNodeCache) bool {
-	previous, held := r.activeGrants[cache.Name]
+// Only a live read or write can release a slot.
+func (r *SnapshotNodeCacheReconciler) observeGrant(cache *snapshotv1alpha1.SnapshotNodeCache) (released bool) {
 	if source := sourceIndex(cache.Spec.Snapshots); source >= 0 {
-		uid := cache.Spec.Snapshots[source].ContentUID
-		if !held || previous.cacheUID != cache.UID || previous.contentUID != uid {
-			// An unexpected grant means we must recount slots before granting more.
-			r.rebuildNeeded = true
-			r.enqueueNodeCache(nodeCachePass)
-		} else if previous.resourceVersion != "" {
-			// Only a confirmed local grant advances the turn, including a lost reply.
-			r.lastServed = cache.Name
-		}
-		r.activeGrants[cache.Name] = nodeCacheGrant{cacheUID: cache.UID, contentUID: uid}
-		r.updateWaitingNodes(cache.Name, false)
-		r.scheduleGrantCheck()
+		r.recordGrant(cache, source)
 		return false
 	}
-	if held && previous.resourceVersion != "" && previous.cacheUID == cache.UID && previous.resourceVersion == cache.ResourceVersion {
+	return r.releaseSlot(cache)
+}
+
+func (r *SnapshotNodeCacheReconciler) recordGrant(cache *snapshotv1alpha1.SnapshotNodeCache, source int) {
+	previous, held := r.activeGrants[cache.Name]
+	uid := cache.Spec.Snapshots[source].ContentUID
+	if !held || previous.cacheUID != cache.UID || previous.contentUID != uid {
+		// An unexpected grant means we must recount slots before granting more.
+		r.rebuildNeeded = true
+		r.enqueueNodeCache(nodeCachePass)
+	} else if previous.resourceVersion != "" {
+		// Only a confirmed local grant advances the turn, including a lost reply.
+		r.lastServed = cache.Name
+	}
+	r.activeGrants[cache.Name] = nodeCacheGrant{cacheUID: cache.UID, contentUID: uid}
+	r.updateWaitingNodes(cache.Name, false)
+	r.scheduleGrantCheck()
+}
+
+func (r *SnapshotNodeCacheReconciler) releaseSlot(cache *snapshotv1alpha1.SnapshotNodeCache) bool {
+	previous, held := r.activeGrants[cache.Name]
+	if !held || previous.canStillApply(cache) {
 		return false
 	}
-	if held {
-		r.clearNodeSchedulingState(cache.Name)
-	}
-	return held
+	r.clearNodeSchedulingState(cache.Name)
+	return true
+}
+
+// Kubernetes can still accept the original write against the same object version.
+func (g nodeCacheGrant) canStillApply(cache *snapshotv1alpha1.SnapshotNodeCache) bool {
+	return g.resourceVersion != "" && g.cacheUID == cache.UID && g.resourceVersion == cache.ResourceVersion
 }
 
 func (r *SnapshotNodeCacheReconciler) clearNodeSchedulingState(name string) {
@@ -188,7 +200,10 @@ func (r *SnapshotNodeCacheReconciler) reconcileFillGrant(ctx context.Context, no
 	if previous, held := r.activeGrants[cache.Name]; held && previous.cacheUID != cache.UID {
 		r.enqueueNodeCache(nodeCacheRequest(nodeCacheNodeWork, cache.Name))
 	}
-	if r.updateGrantState(cache) {
+	source := sourceIndex(cache.Spec.Snapshots)
+	if source >= 0 {
+		r.recordGrant(cache, source)
+	} else if r.releaseSlot(cache) {
 		return nil
 	}
 	if !cache.DeletionTimestamp.IsZero() {
@@ -201,7 +216,7 @@ func (r *SnapshotNodeCacheReconciler) reconcileFillGrant(ctx context.Context, no
 	if reservation, exists := r.activeGrants[cache.Name]; exists && reservation.resourceVersion != "" {
 		return r.retryFillGrant(ctx, node, cache, reservation)
 	}
-	if source := sourceIndex(cache.Spec.Snapshots); source >= 0 {
+	if source >= 0 {
 		if shouldKeepGrant(cache, source, r.Now()) {
 			return nil
 		}
@@ -213,7 +228,7 @@ func (r *SnapshotNodeCacheReconciler) reconcileFillGrant(ctx context.Context, no
 		if err := r.Update(ctx, cache); err != nil {
 			return fmt.Errorf("release SnapshotNodeCache %s: %w", cache.Name, err)
 		}
-		r.updateGrantState(cache)
+		r.observeGrant(cache)
 		return nil
 	}
 	r.updateWaitingNodes(cache.Name, nextFillIndex(cache, ready, r.Now()) >= 0)
@@ -304,7 +319,7 @@ func (r *SnapshotNodeCacheReconciler) retryFillGrant(ctx context.Context, node *
 	if err := r.Update(ctx, updated); err != nil {
 		return errors.Join(fmt.Errorf("retry SnapshotNodeCache grant %s: %w", cache.Name, err), r.confirmFillGrant(ctx, cache.Name))
 	}
-	r.updateGrantState(updated)
+	r.observeGrant(updated)
 	return nil
 }
 
@@ -375,7 +390,8 @@ func (r *SnapshotNodeCacheReconciler) readCandidate(ctx context.Context, name st
 		}
 		return nil, nil, -1, err
 	}
-	if r.updateGrantState(cache) || r.rebuildNeeded {
+	if source := sourceIndex(cache.Spec.Snapshots); source >= 0 {
+		r.recordGrant(cache, source)
 		return nil, nil, -1, nil
 	}
 	index := nextFillIndex(cache, node != nil && nodeIsReady(node), r.Now())
@@ -400,7 +416,7 @@ func (r *SnapshotNodeCacheReconciler) grantSlot(ctx context.Context, node *corev
 	r.scheduleGrantCheck()
 	err = r.Update(ctx, updated)
 	if err == nil {
-		r.updateGrantState(updated)
+		r.observeGrant(updated)
 		return true, nil
 	}
 	rejected := apierrors.IsForbidden(err) || apierrors.IsInvalid(err)
@@ -423,6 +439,6 @@ func (r *SnapshotNodeCacheReconciler) confirmFillGrant(ctx context.Context, name
 		}
 		return fmt.Errorf("confirm SnapshotNodeCache grant %s: %w", name, err)
 	}
-	r.updateGrantState(&latest)
+	r.observeGrant(&latest)
 	return nil
 }
