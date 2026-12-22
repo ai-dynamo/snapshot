@@ -98,7 +98,6 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 			}
 			continue
 		}
-		spec = deferNodeCacheReselection(spec, cache)
 		preserveNodeCacheSource(spec.Snapshots, cache.Spec.Snapshots)
 		if apiequality.Semantic.DeepEqual(spec, cache.Spec) {
 			continue
@@ -120,33 +119,6 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 		}
 	}
 	return ctrl.Result{}, errors.Join(failures...)
-}
-
-// deferNodeCacheReselection preserves withdrawal while the agent resolves a
-// Ready copy or interrupted start. A failed attempt in backoff does not hold
-// reselection. Filtering keeps the existing cap and overflow count.
-func deferNodeCacheReselection(desired snapshotv1alpha1.SnapshotNodeCacheSpec, current *snapshotv1alpha1.SnapshotNodeCache) snapshotv1alpha1.SnapshotNodeCacheSpec {
-	selected := make(map[string]bool, len(current.Spec.Snapshots))
-	for _, entry := range current.Spec.Snapshots {
-		selected[entry.ContentUID] = true
-	}
-	removing := make(map[string]bool)
-	for _, row := range current.Status.Snapshots {
-		if !selected[row.ContentUID] && (row.State == snapshotv1alpha1.NodeCacheCopyReady || row.State == snapshotv1alpha1.NodeCacheCopyPending && row.LastFailureTime == nil) {
-			removing[row.ContentUID] = true
-		}
-	}
-	entries := desired.Snapshots[:0]
-	for _, entry := range desired.Snapshots {
-		if !removing[entry.ContentUID] {
-			entries = append(entries, entry)
-		}
-	}
-	if len(entries) == 0 {
-		entries = nil
-	}
-	desired.Snapshots = entries
-	return desired
 }
 
 // preserveNodeCacheSource keeps the one grant only while its content UID stays selected.
