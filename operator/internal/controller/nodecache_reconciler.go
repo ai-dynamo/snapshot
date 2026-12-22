@@ -375,9 +375,7 @@ func nodeIsReady(node *corev1.Node) bool {
 	return false
 }
 
-// deferNodeCacheReselection preserves withdrawal while the agent resolves a
-// Ready copy or interrupted start. A failed attempt in backoff does not hold
-// reselection. Filtering keeps the existing cap and overflow count.
+// preserveNodeCacheSource keeps the one grant only while its content UID stays selected.
 func preserveNodeCacheSource(desired, current []snapshotv1alpha1.NodeCacheSnapshot) {
 	i := sourceIndex(current)
 	if i < 0 {
