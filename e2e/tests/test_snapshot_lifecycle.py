@@ -2776,6 +2776,24 @@ def plant_cold_start_record(
     annotate_pod(config, pod, {COLD_START_STATUS_ANNOTATION: json.dumps(record)})
 
 
+# The agent writes this when a restore ends, in the same update as the
+# condition: destination=container ID, comma separated. A terminal Pod without
+# it looks like one that an older agent restored, and the agent then rewrites
+# its condition with a message about the older agent.
+RESTORE_CONTAINER_IDS_ANNOTATION = "nvidia.com/restore-container-ids"
+
+
+def plant_restore_container_ids(
+    config: k8s.E2EConfig, pod: str, destinations: list[str]
+) -> None:
+    """Write the container IDs of a restore that ended, as the old agent did."""
+    ids = ",".join(
+        f"{destination}={container_id_in(config, pod, destination)}"
+        for destination in sorted(destinations)
+    )
+    annotate_pod(config, pod, {RESTORE_CONTAINER_IDS_ANNOTATION: ids})
+
+
 def wait_for_containers_running(
     config: k8s.E2EConfig, pod: str, names: list[str]
 ) -> None:
@@ -2935,6 +2953,7 @@ def test_agent_restart_before_the_trigger_ends_the_cold_start_as_before(
         )
         with agent_paused(config):
             plant_cold_start_record(config, run.restore_pod, destinations)
+            plant_restore_container_ids(config, run.restore_pod, destinations)
             write_restored_condition(config, run.restore_pod, chosen)
         wait_for_agent_ready(config, node)
 
