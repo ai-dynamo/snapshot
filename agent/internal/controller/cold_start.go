@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
+	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
@@ -252,7 +254,11 @@ func (w *NodeController) startColdStarts(ctx context.Context, pod *corev1.Pod, r
 	// is owed. recordRestoreResults writes the final verdict later. When it
 	// equals this one, that write is skipped, and only the event and the
 	// finalizer follow.
-	if _, err := w.applyRestoredCondition(ctx, pod, verdict.status, verdict.reason, verdict.message); err != nil {
+	//
+	// The write is fenced to this Pod's UID. A Pod that was replaced while the
+	// agent waited for its containers must not get the verdict of the old one, and
+	// a failed write also stops the triggers.
+	if _, err := w.applyUIDFencedRestoredCondition(ctx, pod, verdict.status, verdict.reason, verdict.message); err != nil {
 		w.log.Error(err, "Cannot record the cold start; ending the held destinations without it",
 			"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "reason", verdict.reason)
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason,
@@ -311,4 +317,106 @@ func (w *NodeController) endHeldRestore(ctx context.Context, pod *corev1.Pod, de
 	if err := op.failRestore(ctx, task.restoreErr); err != task.restoreErr {
 		op.log.Error(err, "Failed to end the restore after its cold start could not start")
 	}
+}
+
+// coldStartAfterRefusal cold starts the destinations of a refused Pod, if it asked.
+// It returns handled=false when none can.
+func (w *NodeController) coldStartAfterRefusal(ctx context.Context, pod *corev1.Pod, refusal *preflightRefusalError) (requeue, handled bool) {
+	plan, incompatible := refusal.plan, refusal.incompatible
+	policy, err := podcontract.RestoreFailurePolicyFromAnnotations(pod.Annotations)
+	if err != nil {
+		w.log.Error(err, "Using the default restore failure policy")
+	}
+	if policy != podcontract.RestoreFailurePolicyColdStart {
+		return false, false
+	}
+	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
+	reason := compat.Reasons(incompatible.Mismatches)
+	results := make([]restoreResult, len(plan.mappings))
+	held := false
+	for i, mapping := range plan.mappings {
+		results[i] = restoreResult{destination: mapping.Destination, state: restoreResultIncompatible, reason: reason}
+		containerID, _ := w.resolveRestoreContainerID(ctx, pod, mapping.Destination, podKey)
+		if containerID == "" {
+			w.reportColdStartNotPossible(ctx, pod, mapping.Destination, "the container did not start")
+			continue
+		}
+		op := w.newRestoreOperation(pod, plan, mapping.Destination, containerID, time.Now())
+		if hold := op.holdForColdStart(ctx, incompatible, false); hold != nil {
+			results[i].coldStart = hold.task()
+			held = true
+		}
+	}
+	if !held {
+		return false, false
+	}
+	w.compatibility.logRestoreRefusal(pod, incompatible, reason)
+	base := restoreVerdict{
+		status:  corev1.ConditionFalse,
+		reason:  podcontract.RestoreReasonIncompatible,
+		message: refusalMessage(reason),
+	}
+	w.startColdStarts(ctx, pod, results, base)
+	verdict := tallyRestoreResults(results).withColdStart(base)
+	// A refused restore reached no container, so it records none, as refuseRestore does.
+	return w.finishRestore(ctx, pod, nil, verdict.status, verdict.reason, verdict.message) != nil, true
+}
+
+// heldForColdStartError is the error of a destination held for a cold start. It
+// reads as the failure it wraps.
+type heldForColdStartError struct {
+	err error
+	// pid is the proxy PID that was checked.
+	pid int
+	// containerID is the container to end the old way if the cold start cannot
+	// start. It is empty for a refused destination: its placeholder keeps running.
+	containerID string
+}
+
+func (e *heldForColdStartError) Error() string { return e.err.Error() }
+func (e *heldForColdStartError) Unwrap() error { return e.err }
+
+// task is the cold start the destination is held for.
+func (e *heldForColdStartError) task() coldStartTask {
+	return coldStartTask{pid: e.pid, containerID: e.containerID, restoreErr: e.err}
+}
+
+// coldStartTaskOf returns the cold start that err holds its destination for. It
+// returns the zero task when err is not a hold.
+func coldStartTaskOf(err error) coldStartTask {
+	var held *heldForColdStartError
+	if !errors.As(err, &held) {
+		return coldStartTask{}
+	}
+	return held.task()
+}
+
+// failOrHold holds the destination for a cold start if it can, and otherwise
+// ends it the old way.
+func (op *restoreOperation) failOrHold(ctx context.Context, restoreErr error) error {
+	if held := op.holdForColdStart(ctx, restoreErr, true); held != nil {
+		return held
+	}
+	return op.failRestore(ctx, restoreErr)
+}
+
+// holdForColdStart returns the hold, or nil when the restore ends the old way.
+// A Pod that asked and cannot get one gets an event. releasable is false for a
+// refused destination: its placeholder keeps running.
+func (op *restoreOperation) holdForColdStart(ctx context.Context, restoreErr error, releasable bool) *heldForColdStartError {
+	policy, err := podcontract.RestoreFailurePolicyFromAnnotations(op.pod.Annotations)
+	if err != nil {
+		op.log.Error(err, "Using the default restore failure policy")
+	}
+	state := op.newColdStartState(ctx, policy, restoreErr)
+	if !state.canColdStart() {
+		op.controller.reportColdStartBlocked(ctx, op.pod, op.destination, state)
+		return nil
+	}
+	op.log.Info("Holding the container for a cold start", "pid", state.proxyPID)
+	held := &heldForColdStartError{err: restoreErr, pid: state.proxyPID}
+	if releasable {
+		held.containerID = op.containerID
+	}
+	return held
 }
