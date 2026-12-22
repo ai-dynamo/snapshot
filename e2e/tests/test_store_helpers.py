@@ -159,9 +159,12 @@ def test_the_cpu_store_job_requires_every_store_test() -> None:
     }
 
     tests = ROOT / "e2e" / "tests"
-    assert required == function_names(tests / "test_snapshot_stores.py") | function_names(
-        tests / "test_shared_snapshot_import.py"
+    files = (
+        "test_snapshot_stores.py",
+        "test_shared_snapshot_import.py",
+        "test_shared_snapshot_namespaces.py",
     )
+    assert required == {name for file in files for name in function_names(tests / file)}
 
 
 def test_the_s3_job_requires_tests_that_exist() -> None:

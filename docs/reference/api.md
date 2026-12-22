@@ -67,8 +67,8 @@ checkpoint. Imported content requires `storage` with a `snapshotStoreName` and
 
 | Field                   | Type         | Required | Description                                                                                                                                                                                                      |
 |-------------------------|--------------|----------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `snapshotRef.namespace` | string       | with `snapshotRef` | Namespace of the `PodSnapshot` that took the checkpoint. |
-| `snapshotRef.name`      | string       | with `snapshotRef` | Name of the `PodSnapshot` that took the checkpoint. |
+| `snapshotRef.namespace` | string       | with `snapshotRef` | Namespace of the `PodSnapshot` that took the snapshot. |
+| `snapshotRef.name`      | string       | with `snapshotRef` | Name of the `PodSnapshot` that took the snapshot. |
 | `snapshotRef.uid`       | string       | no       | UID recorded at binding time, to detect a delete-and-recreate.                                                                                                                                                   |
 | `source.podRef`         | PodReference | with `source` | The pod to dump (`name` / `uid` / `containers`). |
 | `source.nodeName`       | string       | with `source` | Node the source pod runs on; selects the node agent that performs the dump. |
@@ -153,9 +153,9 @@ it. It has two uses, and `spec.source` selects one:
 
 In both cases, a `PodSnapshot` in one of the allowed namespaces names the
 `SharedSnapshot` in `source.sharedSnapshotRef`. A Pod in that namespace then
-restores from that `PodSnapshot` as from any other. For the import procedure
+restores from that `PodSnapshot` as from any other. For the two procedures
 and the reasons of the `Ready` condition, see
-[Share Snapshots Between Clusters](../operate/share-snapshots.md).
+[Share Snapshots Across Namespaces and Clusters](../operate/share-snapshots.md).
 
 `spec`: set exactly one of `source.podSnapshotRef` and `source.storage`.
 `source` and `containers` are immutable.

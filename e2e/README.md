@@ -247,6 +247,12 @@ test creates one namespace, named after the test run, and removes it at the
 end. A second store on the same location is refused, so the test cannot use
 two stores as two clusters do.
 
+`tests/test_shared_snapshot_namespaces.py` checks a `SharedSnapshot` that names
+a `PodSnapshot` of the cluster. The job runs it in the same pass and lists it
+as required. The test restores the snapshot in another namespace. Then it
+deletes the `PodSnapshot` that took the checkpoint and restores again. At the
+end it deletes the last user and waits until the store removed the data.
+
 No test checks that an agent rollout stops at the first pod when a listed claim
 cannot mount. The check needs a cluster with more than one agent node, because
 on one node the first pod is the only pod.

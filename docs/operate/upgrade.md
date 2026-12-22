@@ -95,7 +95,7 @@ release that does not have the kind:
   the new release. A node agent of an older release refuses a restore from a
   `PodSnapshot` that names a `SharedSnapshot`.
 
-See [Share Snapshots Between Clusters](share-snapshots.md).
+See [Share Snapshots Across Namespaces and Clusters](share-snapshots.md).
 
 ## Supported Upgrades
 

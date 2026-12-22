@@ -76,6 +76,18 @@ class Imports:
         self.shared_snapshots.append(name)
         return name
 
+    def share(
+        self, label: str, *, namespace: str, snapshot: str, allowed_namespaces: list[str]
+    ) -> str:
+        name = f"{self.suffix}-{label}"
+        sharing.create_shared_snapshot(
+            sharing.share_body(
+                name, namespace=namespace, snapshot=snapshot, allowed_namespaces=allowed_namespaces
+            )
+        )
+        self.shared_snapshots.append(name)
+        return name
+
 
 @pytest.fixture
 def imports(run: snap.TestRun, scope: StoreScope):
