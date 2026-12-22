@@ -16,8 +16,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/event"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -47,7 +45,7 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	} else if changes == nil {
 		return ctrl.Result{}, nil
 	}
-	inputs, err := r.loadInputs(ctx, changes)
+	inputs, err := r.loadReconcileInputs(ctx, changes)
 	if err != nil {
 		if changes != nil {
 			r.pending.restoreBatch(changes)
@@ -135,51 +133,6 @@ func sourceIndex(snapshots []snapshotv1alpha1.NodeCacheSnapshot) int {
 		}
 	}
 	return -1
-}
-
-// snapshotSelectionChanged tracks identity, labels and the bound content.
-func snapshotSelectionChanged() predicate.Predicate {
-	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
-		before, okBefore := e.ObjectOld.(*snapshotv1alpha1.PodSnapshot)
-		after, okAfter := e.ObjectNew.(*snapshotv1alpha1.PodSnapshot)
-		if !okBefore || !okAfter || before == nil || after == nil {
-			return true
-		}
-		return before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.Labels, after.Labels) || !apiequality.Semantic.DeepEqual(before.Status.BoundPodSnapshotContentName, after.Status.BoundPodSnapshotContentName)
-	}}
-}
-
-// contentSelectionChanged tracks whether the selected content remains usable.
-func contentSelectionChanged() predicate.Predicate {
-	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
-		before, okBefore := e.ObjectOld.(*snapshotv1alpha1.PodSnapshotContent)
-		after, okAfter := e.ObjectNew.(*snapshotv1alpha1.PodSnapshotContent)
-		if !okBefore || !okAfter || before == nil || after == nil {
-			return true
-		}
-		return before.UID != after.UID || snapshotv1alpha1.IsPodSnapshotContentSucceeded(before) != snapshotv1alpha1.IsPodSnapshotContentSucceeded(after) || before.DeletionTimestamp.IsZero() != after.DeletionTimestamp.IsZero()
-	}}
-}
-
-// cachePolicySelectionChanged ignores policy metadata that selection never reads.
-func cachePolicySelectionChanged() predicate.Predicate {
-	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
-		before, okBefore := e.ObjectOld.(*snapshotv1alpha1.SnapshotCachePolicy)
-		after, okAfter := e.ObjectNew.(*snapshotv1alpha1.SnapshotCachePolicy)
-		if !okBefore || !okAfter || before == nil || after == nil {
-			return true
-		}
-		return before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.Spec, after.Spec)
-	}}
-}
-
-// Recheck a node when its labels change or a new node takes its name.
-func nodeSelectionChanged() predicate.Predicate {
-	return predicate.Funcs{
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			return e.ObjectOld.GetUID() != e.ObjectNew.GetUID() || !apiequality.Semantic.DeepEqual(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels())
-		},
-	}
 }
 
 // TrimNodeForCache drops fields the controller does not use.
