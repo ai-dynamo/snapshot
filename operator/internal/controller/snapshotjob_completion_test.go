@@ -936,6 +936,7 @@ func TestSnapshotJobDoesNotReclassifyCallerOwnedPodDeadline(t *testing.T) {
 			s := snapshotJobReconcilerScheme()
 			sj := minimalSnapshotJob()
 			sj.UID = types.UID("sj-uid")
+			sj.Spec.ActiveDeadlineSeconds = ptr.To(int64(3600))
 			// This equals the deadline the operator would derive from the 3600s
 			// Job budget. Its provenance is still caller-owned because it was
 			// explicit in the Pod template.
@@ -949,6 +950,8 @@ func TestSnapshotJobDoesNotReclassifyCallerOwnedPodDeadline(t *testing.T) {
 			}
 			job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 			require.NoError(t, err)
+			require.Equal(t, int64(3600), *job.Spec.ActiveDeadlineSeconds)
+			require.Equal(t, int64(3420), *job.Spec.Template.Spec.ActiveDeadlineSeconds)
 			require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
 			setJobFailureCondition(job, batchv1.JobFailed, "BackoffLimitExceeded", "source Pod failed")
 			pod := sourcePodForJob(job)
