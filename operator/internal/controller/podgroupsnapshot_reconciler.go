@@ -459,7 +459,7 @@ func resolveCheckpointMemberContent(ctx context.Context, reader client.Reader, s
 		if content.UID == binding.UID {
 			return &content, nil
 		}
-	} else if verifyContentBacklink(snap, &content) == nil && ptr.Equal(content.Spec.PodGroup, snap.Spec.PodGroup) {
+	} else if verifyCheckpointContent(snap, &content) == nil && ptr.Equal(content.Spec.PodGroup, snap.Spec.PodGroup) {
 		return &content, nil
 	}
 	return nil, nil

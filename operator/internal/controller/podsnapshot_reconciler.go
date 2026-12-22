@@ -152,8 +152,39 @@ func (sr *PodSnapshotReconciler) mirrorBoundContent(ctx context.Context, snap *s
 	if err := sr.Get(ctx, client.ObjectKey{Name: boundName}, content); err != nil {
 		return ctrl.Result{}, fmt.Errorf("get bound PodSnapshotContent %q: %w", boundName, err)
 	}
-	// Defense-in-depth: the content's backref to this snapshot. Its spec is immutable, so this is a
-	// no-op after the first pass; it never triggers an extra API read (the Get above is needed anyway).
+	// Content from before status.boundPodSnapshots existed does not list the
+	// PodSnapshot that asked for the checkpoint. Add it. A failed write does
+	// not stop this pass: until the write succeeds, content with an empty
+	// list still admits this PodSnapshot.
+	retryFill := false
+	if content.IsCheckpointOf(snap) && !content.ListsPodSnapshot(snap) {
+		if err := sr.addBoundPodSnapshot(ctx, snap, content); err != nil {
+			// A list with other entries does not admit this PodSnapshot until
+			// the write succeeds. Return the error and try again: the check
+			// below would fail the PodSnapshot for good.
+			if !content.AdmitsPodSnapshot(snap) {
+				return ctrl.Result{}, err
+			}
+			// A conflict means that the content changed, and its watch event
+			// runs the reconcile again. No event follows any other error, so
+			// ask for another pass.
+			retryFill = !apierrors.IsConflict(err)
+			log.FromContext(ctx).V(1).Info("PodSnapshot is not listed on its content yet",
+				"content", content.Name, "error", err.Error())
+		}
+	}
+	result, err := sr.mirrorAdmittedContent(ctx, snap, content)
+	if err == nil && retryFill && result.RequeueAfter == 0 {
+		result.RequeueAfter = contentListRetryRequeue
+	}
+	return result, err
+}
+
+// mirrorAdmittedContent checks that the content admits the PodSnapshot and
+// mirrors the status of the content onto it.
+func (sr *PodSnapshotReconciler) mirrorAdmittedContent(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) (ctrl.Result, error) {
+	// Defense-in-depth: the content must list this snapshot. It never triggers an extra API read
+	// (the Get in the caller is needed anyway).
 	if err := verifyContentBacklink(snap, content); err != nil {
 		return sr.failPodSnapshot(ctx, snap, "ContentConflict", err)
 	}
@@ -382,12 +413,16 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 			return sr.waitForStore(ctx, snap, err)
 		}
 	}
-	return sr.bindContent(ctx, snap, content.Name)
+	return sr.bindContent(ctx, snap, content)
 }
 
 // deletedContentRequeue is the wait for content of this PodSnapshot that is
 // being deleted, before new content is created.
 const deletedContentRequeue = 5 * time.Second
+
+// contentListRetryRequeue is the wait before another try to add a PodSnapshot
+// to the list of its content, after a write that failed without a conflict.
+const contentListRetryRequeue = 30 * time.Second
 
 // waitForStore records why the content of the PodSnapshot was deleted: its
 // store is terminating, gone or replaced. The PodSnapshot waits for a usable
@@ -410,7 +445,7 @@ func (sr *PodSnapshotReconciler) bindLeftoverContent(ctx context.Context, snap *
 	if err != nil || leftover == nil {
 		return false, ctrl.Result{}, err
 	}
-	result, err := sr.bindContent(ctx, snap, leftover.Name)
+	result, err := sr.bindContent(ctx, snap, leftover)
 	return true, result, err
 }
 
@@ -426,7 +461,7 @@ func (sr *PodSnapshotReconciler) leftoverContent(ctx context.Context, snap *snap
 		}
 		return nil, fmt.Errorf("read PodSnapshotContent %q: %w", podSnapshotContentName(snap), err)
 	}
-	if verifyContentBacklink(snap, content) != nil || !content.DeletionTimestamp.IsZero() {
+	if verifyCheckpointContent(snap, content) != nil || !content.DeletionTimestamp.IsZero() {
 		return nil, nil
 	}
 	return content, nil
@@ -441,20 +476,30 @@ func containerReady(pod *corev1.Pod, name string) bool {
 	return false
 }
 
-// verifyContentBacklink errors when a content's complete backref does not point at this PodSnapshot
-// (namespace, name, and UID). It is pod-free: the content↔pod relationship is the
-// PodSnapshotContent's own concern, not the PodSnapshot reconciler's.
+// verifyContentBacklink errors when the content does not admit this PodSnapshot. The content
+// admits a PodSnapshot that status.boundPodSnapshots names by namespace, name, and UID. Content
+// with an empty list admits the PodSnapshot that asked for the checkpoint. The check is pod-free:
+// the content↔pod relationship is the PodSnapshotContent's own concern, not the PodSnapshot
+// reconciler's.
 func verifyContentBacklink(snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) error {
-	ref := content.Spec.PodSnapshotRef
-	if ref == nil {
-		return fmt.Errorf("PodSnapshotContent %q has no backlink to a PodSnapshot", content.Name)
+	if content.AdmitsPodSnapshot(snap) {
+		return nil
 	}
-	if ref.Namespace != snap.Namespace || ref.Name != snap.Name ||
-		ref.UID == "" || ref.UID != snap.UID {
-		return fmt.Errorf("PodSnapshotContent %q is bound to %s/%s (uid %q), not %s/%s (uid %q)",
-			content.Name, ref.Namespace, ref.Name, ref.UID, snap.Namespace, snap.Name, snap.UID)
+	return fmt.Errorf("PodSnapshotContent %q does not list PodSnapshot %s/%s (uid %q) as bound",
+		content.Name, snap.Namespace, snap.Name, snap.UID)
+}
+
+// verifyCheckpointContent errors when the content is not the checkpoint that this PodSnapshot
+// asked for: spec.snapshotRef must name it by namespace, name, and UID. It decides which content
+// a checkpoint PodSnapshot adopts and enters. verifyContentBacklink decides the use of content
+// after that.
+func verifyCheckpointContent(snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) error {
+	if content.IsCheckpointOf(snap) {
+		return nil
 	}
-	return nil
+	ref := ptr.Deref(content.Spec.PodSnapshotRef, snapshotv1alpha1.PodSnapshotReference{})
+	return fmt.Errorf("PodSnapshotContent %q holds the snapshot of %s/%s (uid %q), not %s/%s (uid %q)",
+		content.Name, ref.Namespace, ref.Name, ref.UID, snap.Namespace, snap.Name, snap.UID)
 }
 
 // getSourcePod loads the source pod referenced by the PodSnapshot.
@@ -498,7 +543,7 @@ func (sr *PodSnapshotReconciler) ensurePodSnapshotContent(ctx context.Context, s
 			if err := sr.NonCacheReadClient.Get(ctx, client.ObjectKey{Name: contentName}, existing); err != nil {
 				return nil, false, fmt.Errorf("get existing PodSnapshotContent %q: %w", contentName, err)
 			}
-			if err := verifyContentBacklink(snap, existing); err != nil {
+			if err := verifyCheckpointContent(snap, existing); err != nil {
 				// %v on the inner: only errContentConflict needs to be unwrappable by the caller.
 				return nil, false, fmt.Errorf("%w: %v", errContentConflict, err)
 			}
@@ -594,12 +639,19 @@ func (sr *PodSnapshotReconciler) buildPodSnapshotContent(snap *snapshotv1alpha1.
 	}
 }
 
-// bindContent records the one-time binding of the created/adopted PodSnapshotContent. Mirroring the
-// content's status is the bound path's job (mirrorBoundContent), driven by the content watch.
-func (sr *PodSnapshotReconciler) bindContent(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, contentName string) (ctrl.Result, error) {
-	snap.Status.BoundPodSnapshotContentName = ptr.To(contentName)
+// bindContent records the one-time binding of the created/adopted PodSnapshotContent. It writes
+// the content before the PodSnapshot. If it stops between the two writes, the next reconcile
+// adopts the content (ensurePodSnapshotContent, or bindLeftoverContent when the source pod or the
+// store can no longer be used), finds the PodSnapshot listed, and completes the binding. The
+// reverse order could leave a bound PodSnapshot that the content does not list. Mirroring the content's status is the bound path's
+// job (mirrorBoundContent), driven by the content watch.
+func (sr *PodSnapshotReconciler) bindContent(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) (ctrl.Result, error) {
+	if err := sr.addBoundPodSnapshot(ctx, snap, content); err != nil {
+		return ctrl.Result{}, err
+	}
+	snap.Status.BoundPodSnapshotContentName = ptr.To(content.Name)
 	if err := sr.Status().Update(ctx, snap); err != nil {
-		return ctrl.Result{}, fmt.Errorf("record bound PodSnapshotContent %q: %w", contentName, err)
+		return ctrl.Result{}, fmt.Errorf("record bound PodSnapshotContent %q: %w", content.Name, err)
 	}
 	return ctrl.Result{}, nil
 }

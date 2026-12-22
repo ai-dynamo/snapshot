@@ -1609,6 +1609,19 @@ func TestPreflightRestoreValidatesContentBacklink(t *testing.T) {
 		"mismatched UID": func(content *snapshotv1alpha1.PodSnapshotContent) {
 			content.Spec.PodSnapshotRef.UID = "other-uid"
 		},
+		// Once the list has an entry, the list decides, also against the
+		// PodSnapshot that asked for the checkpoint.
+		"list names only another PodSnapshot": func(content *snapshotv1alpha1.PodSnapshotContent) {
+			content.Status.BoundPodSnapshots = []snapshotv1alpha1.BoundPodSnapshot{
+				{Namespace: "other", Name: "consumer", UID: "other-uid"},
+			}
+		},
+		"list names a replaced PodSnapshot": func(content *snapshotv1alpha1.PodSnapshotContent) {
+			ref := content.Spec.PodSnapshotRef
+			content.Status.BoundPodSnapshots = []snapshotv1alpha1.BoundPodSnapshot{
+				{Namespace: ref.Namespace, Name: ref.Name, UID: "replaced-uid"},
+			}
+		},
 	}
 	for name, mutate := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -1617,9 +1630,27 @@ func TestPreflightRestoreValidatesContentBacklink(t *testing.T) {
 			w := makeTestController(t, pod, snapshot, content)
 			_, err := w.preflightRestore(context.Background(), pod)
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), "stale backlink")
+			assert.Contains(t, err.Error(), "does not list PodSnapshot")
 		})
 	}
+}
+
+// A PodSnapshot that the list names is admitted, whatever spec.snapshotRef
+// of the content says.
+func TestPreflightRestoreAdmitsAListedPodSnapshot(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	snapshot, content := readySnapshotObjects()
+	content.Status.BoundPodSnapshots = []snapshotv1alpha1.BoundPodSnapshot{
+		{Namespace: "other", Name: "consumer", UID: "other-uid"},
+		{Namespace: snapshot.Namespace, Name: snapshot.Name, UID: snapshot.UID},
+	}
+	content.Spec.PodSnapshotRef.UID = "an-older-podsnapshot"
+	w := makeTestController(t, pod, snapshot, content)
+
+	listed, err := w.getPodSnapshotContentFromSnapshot(context.Background(), pod, snapshot)
+
+	require.NoError(t, err)
+	assert.Equal(t, content.Name, listed.Name)
 }
 
 func TestPreflightRestoreTerminalStates(t *testing.T) {
