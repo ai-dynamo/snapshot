@@ -1,0 +1,4 @@
+kind: Fixed
+body: |-
+  - A test entry whose body starts with a list marker. Do not merge.
+time: 2026-12-22T15:12:00Z
