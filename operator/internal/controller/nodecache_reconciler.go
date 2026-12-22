@@ -40,8 +40,8 @@ type SnapshotNodeCacheReconciler struct {
 // +kubebuilder:rbac:groups=nvidia.com,resources=snapshotnodecaches,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 
-// Reconcile runs one pass. It changes a node's list only after it has read
-// every policy, Node, PodSnapshot, PodSnapshotContent and SnapshotNodeCache.
+// Reconcile reads all required inputs before changing any selection.
+// Without policies, only existing caches and their Nodes need to be read.
 func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
 	var (
 		policies  snapshotv1alpha1.SnapshotCachePolicyList
@@ -53,28 +53,20 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 	if err := r.List(ctx, &policies); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list %T: %w", &policies, err)
 	}
-	listCaches := func() error {
-		if err := r.List(ctx, &caches); err != nil {
-			return fmt.Errorf("list %T: %w", &caches, err)
-		}
-		return nil
-	}
+	lists := []client.ObjectList{&nodes}
 	if len(policies.Items) == 0 {
-		if err := listCaches(); err != nil {
-			return ctrl.Result{}, err
+		if err := r.List(ctx, &caches); err != nil {
+			return ctrl.Result{}, fmt.Errorf("list %T: %w", &caches, err)
 		}
 		if len(caches.Items) == 0 {
 			return ctrl.Result{}, nil
 		}
+	} else {
+		lists = append(lists, &snapshots, &contents, &caches)
 	}
-	for _, list := range []client.ObjectList{&nodes, &snapshots, &contents} {
+	for _, list := range lists {
 		if err := r.List(ctx, list); err != nil {
 			return ctrl.Result{}, fmt.Errorf("list %T: %w", list, err)
-		}
-	}
-	if len(policies.Items) > 0 {
-		if err := listCaches(); err != nil {
-			return ctrl.Result{}, err
 		}
 	}
 
