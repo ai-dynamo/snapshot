@@ -68,7 +68,7 @@ func makeSnapshotForReconcile() *snapshotv1alpha1.PodSnapshot {
 			Finalizers: []string{podSnapshotFinalizer},
 		},
 		Spec: snapshotv1alpha1.PodSnapshotSpec{
-			Source: snapshotv1alpha1.PodSnapshotSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0"}},
+			Source: snapshotv1alpha1.PodSnapshotSource{PodRef: &snapshotv1alpha1.PodReference{Name: "worker-0"}},
 		},
 	}
 }
@@ -87,8 +87,8 @@ func pendingBoundSnapshotContent() (*snapshotv1alpha1.PodSnapshot, *snapshotv1al
 	content := &snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-snap-uid"},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: "snap-uid"},
-			Source: snapshotv1alpha1.PodSnapshotContentSource{
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: "snap-uid"},
+			Source: &snapshotv1alpha1.PodSnapshotContentSource{
 				PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: "pod-uid-9"}, NodeName: "node-a",
 			},
 		},
@@ -146,6 +146,34 @@ func TestSnapshotReconciler_PodUnscheduledWaitsPending(t *testing.T) {
 	bound := &snapshotv1alpha1.PodSnapshot{}
 	require.NoError(t, r.Get(context.Background(), key, bound))
 	assert.Equal(t, "podsnapshotcontent-snap-uid", ptr.Deref(bound.Status.BoundPodSnapshotContentName, ""))
+}
+
+// A PodSnapshot that names a SharedSnapshot has no source Pod. The capture path
+// must not read source.podRef for it.
+func TestSnapshotReconciler_SkipsAPodSnapshotWithNoSourcePod(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	snap.Spec.Source = snapshotv1alpha1.PodSnapshotSource{
+		SharedSnapshotRef: &snapshotv1alpha1.SharedSnapshotReference{Name: "shared"},
+	}
+	r := makeSnapshotReconciler(s, snap)
+
+	// The first pass can add the finalizer. The second pass reaches the capture path.
+	reconcileSnapshot(t, r, snap.Name)
+	reconcileSnapshot(t, r, snap.Name)
+
+	var contents snapshotv1alpha1.PodSnapshotContentList
+	require.NoError(t, r.List(context.Background(), &contents))
+	assert.Empty(t, contents.Items)
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "inference", Name: snap.Name}, updated))
+	assert.Nil(t, meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
+}
+
+func TestVerifyContentBacklinkRefusesContentWithNoBacklink(t *testing.T) {
+	snap := makeSnapshotForReconcile()
+	content := &snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: "imported"}}
+	require.ErrorContains(t, verifyContentBacklink(snap, content), "has no backlink")
 }
 
 func TestSnapshotReconciler_BuildsWorkOrderAndBinds(t *testing.T) {
@@ -808,8 +836,8 @@ func TestSnapshotReconciler_ReadySnapReMirrorsViaBoundContent(t *testing.T) {
 	content := &snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-snap-uid"},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: "snap-uid"},
-			Source:         snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: "pod-uid-9"}, NodeName: "node-a"},
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: "snap-uid"},
+			Source:         &snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: "pod-uid-9"}, NodeName: "node-a"},
 		},
 		Status: snapshotv1alpha1.PodSnapshotContentStatus{
 			Conditions: []metav1.Condition{{Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue, Reason: "Agent", Message: "done"}},
@@ -836,8 +864,8 @@ func TestSnapshotReconciler_ReadySnapRevertsToPendingWhenContentPending(t *testi
 	content := &snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-snap-uid"},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: "snap-uid"},
-			Source:         snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: "pod-uid-9"}, NodeName: "node-a"},
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: "snap-uid"},
+			Source:         &snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: "pod-uid-9"}, NodeName: "node-a"},
 		},
 	}
 	r := makeSnapshotReconciler(s, snap, content, scheduledPod())
@@ -1128,8 +1156,8 @@ func TestSnapshotReconciler_ContentConflictFails(t *testing.T) {
 	content := &snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-snap-uid"},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: "other-snap-uid"},
-			Source:         snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: "pod-uid-9"}, NodeName: "node-a"},
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: "other-snap-uid"},
+			Source:         &snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: "pod-uid-9"}, NodeName: "node-a"},
 		},
 	}
 	r := makeSnapshotReconciler(s, snap, content, scheduledPod())
@@ -1152,8 +1180,8 @@ func TestSnapshotReconciler_AdoptsExistingContentAndMirrors(t *testing.T) {
 	content := &snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-snap-uid"},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: "snap-uid"},
-			Source:         snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: "pod-uid-9"}, NodeName: "node-a"},
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: "snap-uid"},
+			Source:         &snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: "pod-uid-9"}, NodeName: "node-a"},
 		},
 		Status: snapshotv1alpha1.PodSnapshotContentStatus{
 			Conditions: []metav1.Condition{{Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue, Reason: "Agent", Message: "done"}},
@@ -1232,8 +1260,8 @@ func TestSnapshotReconciler_MirrorsReadyAndFailed(t *testing.T) {
 			content := &snapshotv1alpha1.PodSnapshotContent{
 				ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-snap-uid"},
 				Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-					PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: "snap-uid"},
-					Source: snapshotv1alpha1.PodSnapshotContentSource{
+					PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: "snap-uid"},
+					Source: &snapshotv1alpha1.PodSnapshotContentSource{
 						PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: "pod-uid-9"}, NodeName: "node-a",
 					},
 				},
@@ -1309,8 +1337,8 @@ func TestSnapshotReconciler_CascadeDelete(t *testing.T) {
 	content := &snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-snap-uid"},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name},
-			Source:         snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0"}, NodeName: "node-a"},
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name},
+			Source:         &snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0"}, NodeName: "node-a"},
 		},
 	}
 	r := makeSnapshotReconciler(s, snap, content)
@@ -1334,7 +1362,7 @@ func TestSnapshotContentToSnapshot_UnwrapsTombstone(t *testing.T) {
 	content := &snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-abc123"},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "podsnapshot-abc123"},
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "podsnapshot-abc123"},
 		},
 	}
 
@@ -1365,7 +1393,7 @@ func TestSnapshotReconciler_EnsureFinalizerAddsThenProceeds(t *testing.T) {
 	snap := &snapshotv1alpha1.PodSnapshot{
 		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshot-abc123", Namespace: "inference", UID: types.UID("snap-uid")},
 		Spec: snapshotv1alpha1.PodSnapshotSpec{
-			Source: snapshotv1alpha1.PodSnapshotSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0"}},
+			Source: snapshotv1alpha1.PodSnapshotSource{PodRef: &snapshotv1alpha1.PodReference{Name: "worker-0"}},
 		},
 	}
 	r := makeSnapshotReconciler(s, snap, scheduledPod())
@@ -1417,7 +1445,7 @@ func TestSnapshotReconciler_FinalizerIsWrittenWithoutTheSpec(t *testing.T) {
 	add := &snapshotv1alpha1.PodSnapshot{
 		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshot-abc123", Namespace: "inference", UID: types.UID("snap-uid")},
 		Spec: snapshotv1alpha1.PodSnapshotSpec{
-			Source: snapshotv1alpha1.PodSnapshotSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0"}},
+			Source: snapshotv1alpha1.PodSnapshotSource{PodRef: &snapshotv1alpha1.PodReference{Name: "worker-0"}},
 		},
 	}
 	r := makeSnapshotReconcilerWithInterceptor(s, funcs, add, scheduledPod())
@@ -1444,7 +1472,7 @@ func TestSnapshotReconciler_DeleteWithNoFinalizerIsNoop(t *testing.T) {
 	content := &snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-snap-uid"},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "podsnapshot-abc123", UID: "snap-uid"},
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "podsnapshot-abc123", UID: "snap-uid"},
 		},
 	}
 	r := makeSnapshotReconciler(s, content)
@@ -1468,7 +1496,7 @@ func TestSnapshotReconciler_BoundContentConflictFails(t *testing.T) {
 	content := &snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-snap-uid"},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "podsnapshot-abc123", UID: "other-snap-uid"},
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "podsnapshot-abc123", UID: "other-snap-uid"},
 		},
 	}
 	r := makeSnapshotReconciler(s, snap, content) // no source pod: the bound path must not need it
@@ -1489,7 +1517,7 @@ func TestSnapshotReconciler_BoundContentMissingBacklinkUIDFails(t *testing.T) {
 	content := &snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-snap-uid"},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: snap.Namespace, Name: snap.Name},
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: snap.Namespace, Name: snap.Name},
 		},
 	}
 	r := makeSnapshotReconciler(s, snap, content)
@@ -1509,7 +1537,7 @@ func TestSnapshotReconciler_PropagateStatusIsIdempotent(t *testing.T) {
 		return &snapshotv1alpha1.PodSnapshotContent{
 			ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-snap-uid"},
 			Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-				PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "podsnapshot-abc123", UID: "snap-uid"},
+				PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "podsnapshot-abc123", UID: "snap-uid"},
 			},
 			Status: snapshotv1alpha1.PodSnapshotContentStatus{
 				Conditions: []metav1.Condition{{Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue, Reason: reason, Message: "done"}},
@@ -1643,7 +1671,7 @@ func TestSnapshotReconciler_CascadeDeleteRequeuesUntilContentGone(t *testing.T) 
 	content := &snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-snap-uid"},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name},
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name},
 		},
 	}
 	// No-op the FIRST Delete only, so the content survives one pass and the requeue-while-present arm

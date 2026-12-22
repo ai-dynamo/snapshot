@@ -58,7 +58,7 @@ func storeContent(name, uid, store, storeID string, policy snapshotv1alpha1.Recl
 			Finalizers: []string{PodSnapshotContentArtifactCleanupFinalizer},
 		},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "team", Name: "snap"},
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "team", Name: "snap"},
 			Storage: &snapshotv1alpha1.CheckpointStorageBinding{
 				StoreID: storeID, SnapshotStoreName: store, ReclaimPolicy: policy,
 			},

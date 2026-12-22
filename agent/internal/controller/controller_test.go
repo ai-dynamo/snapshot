@@ -499,7 +499,7 @@ func readySnapshotObjects() (*snapshotv1alpha1.PodSnapshot, *snapshotv1alpha1.Po
 		ObjectMeta: metav1.ObjectMeta{Name: "snapshot-a", Namespace: "inference", UID: ktypes.UID("snapshot-uid")},
 		Spec: snapshotv1alpha1.PodSnapshotSpec{
 			Source: snapshotv1alpha1.PodSnapshotSource{
-				PodRef: snapshotv1alpha1.PodReference{Name: "source", Containers: []string{"main"}},
+				PodRef: &snapshotv1alpha1.PodReference{Name: "source", Containers: []string{"main"}},
 			},
 		},
 		Status: snapshotv1alpha1.PodSnapshotStatus{
@@ -512,8 +512,8 @@ func readySnapshotObjects() (*snapshotv1alpha1.PodSnapshot, *snapshotv1alpha1.Po
 	content := &snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: contentName, UID: ktypes.UID("content-uid")},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "snapshot-a", UID: snapshot.UID},
-			Source: snapshotv1alpha1.PodSnapshotContentSource{
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "snapshot-a", UID: snapshot.UID},
+			Source: &snapshotv1alpha1.PodSnapshotContentSource{
 				PodRef:   snapshotv1alpha1.PodReference{Name: "source", Containers: []string{"main"}},
 				NodeName: "source-node",
 			},
