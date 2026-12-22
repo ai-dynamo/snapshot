@@ -15,6 +15,11 @@ import (
 // checkpoint artifacts.
 const DirectoryName = "artifacts"
 
+// ContainersDirectoryName is the directory, below the directory of a content,
+// that holds one artifact for each container. PageBroker defines this layout,
+// so do not change the name here alone.
+const ContainersDirectoryName = "containers"
+
 // ResolveRoot returns the reserved directory containing all content roots.
 func ResolveRoot(basePath string) (string, error) {
 	if err := ValidateBasePath(basePath); err != nil {
