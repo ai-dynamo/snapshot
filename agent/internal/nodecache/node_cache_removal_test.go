@@ -126,7 +126,7 @@ func TestCacheRemovalReselectionFinishesBeforeRefill(t *testing.T) {
 	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
 	h.event("CopyRemoved")
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
-		o.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+		grantCacheCopy(o, 0)
 	})
 	h.call("stage")
 	h.call("commit")
@@ -455,7 +455,6 @@ func TestCacheRemovalRechecksPermissionsAfterSizeLimit(t *testing.T) {
 	for _, mode := range []string{"retained grant", "new grant"} {
 		t.Run(mode, func(t *testing.T) {
 			obj, content := cacheFixture(true)
-			grant := obj.Spec.Snapshots[0].Source
 			old := snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: "old", ContentName: "old", ContentUID: "old", Policies: []string{"policy"}}
 			obj.Spec.Snapshots = append(obj.Spec.Snapshots, old)
 			limit := resource.MustParse("1Mi")
@@ -479,13 +478,13 @@ func TestCacheRemovalRechecksPermissionsAfterSizeLimit(t *testing.T) {
 			h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
 				o.Spec.Snapshots = o.Spec.Snapshots[:1]
 				if mode == "new grant" {
-					o.Spec.Snapshots[0].Source = nil
+					withdrawCacheGrant(o)
 				}
 			})
 			h.event("CopyRemoved")
 			if mode == "new grant" {
 				h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
-					o.Spec.Snapshots[0].Source = grant
+					grantCacheCopy(o, 0)
 				})
 			}
 			ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
@@ -716,7 +715,7 @@ func TestCacheRemovalDuringObjectReplacement(t *testing.T) {
 					replacement.Status = snapshotv1alpha1.SnapshotNodeCacheStatus{}
 					replacement.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{selected}
 					if grant {
-						replacement.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+						grantCacheCopy(replacement, 0)
 					}
 					other := content.DeepCopy()
 					other.Name = "other"
@@ -763,7 +762,7 @@ func TestCacheRemovalDuringObjectReplacement(t *testing.T) {
 						})
 					} else {
 						h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
-							o.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+							grantCacheCopy(o, 0)
 						})
 						h.call("stage")
 						h.call("commit")
