@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -56,6 +57,10 @@ func runCheckpoint(args []string) error {
 	applySeccompProfile := flags.Bool("apply-seccomp-profile", true, "Set the block-iouring seccomp profile on the source Pod; false leaves the manifest's seccomp settings unchanged")
 
 	if err := flags.Parse(args); err != nil {
+		// The flag set has already printed the usage for --help.
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	if len(flags.Args()) != 0 {
@@ -106,6 +111,10 @@ func runRestore(args []string) error {
 	applySeccompProfile := flags.Bool("apply-seccomp-profile", true, "Set the block-iouring seccomp profile on the restore containers; false leaves the manifest's seccomp settings unchanged")
 
 	if err := flags.Parse(args); err != nil {
+		// The flag set has already printed the usage for --help.
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	if len(flags.Args()) != 0 {
