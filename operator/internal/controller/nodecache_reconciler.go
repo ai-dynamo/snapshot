@@ -202,45 +202,31 @@ func (r *SnapshotNodeCacheReconciler) applyNodeCacheSelection(ctx context.Contex
 	known := append(slices.Clone(r.waitingNodes), slices.Sorted(maps.Keys(r.activeGrants))...)
 	seen := make(map[string]bool, len(view.caches.Items))
 	var failures []error
-	for i := range view.caches.Items {
-		cache := &view.caches.Items[i]
+	apply := func(cache *snapshotv1alpha1.SnapshotNodeCache) {
+		if seen[cache.Name] {
+			return
+		}
 		seen[cache.Name] = true
+		node := nodes[cache.Name]
 		spec, isSelected := selected[cache.Name]
 		delete(selected, cache.Name)
-		current, live, err := r.applyNodeCacheSpec(ctx, cache, spec, isSelected, nodes[cache.Name] != nil)
+		current, live, err := r.applyNodeCacheSpec(ctx, cache, spec, isSelected, node != nil)
 		if err == nil && current != nil {
-			_, err = r.considerNodeCache(ctx, nodes[cache.Name], current, live)
+			_, err = r.considerNodeCache(ctx, node, current, live)
 		}
 		if err != nil {
 			r.retryNodeCache(nodeCacheNodeWork, cache.Name)
 			failures = append(failures, err)
 		}
 	}
+	for i := range view.caches.Items {
+		apply(&view.caches.Items[i])
+	}
 	for _, name := range known {
-		if seen[name] {
-			continue
-		}
-		seen[name] = true
-		spec, isSelected := selected[name]
-		delete(selected, name)
-		current, live, err := r.applyNodeCacheSpec(ctx, &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}}, spec, isSelected, nodes[name] != nil)
-		if err == nil && current != nil {
-			_, err = r.considerNodeCache(ctx, nodes[name], current, live)
-		}
-		if err != nil {
-			r.retryNodeCache(nodeCacheNodeWork, name)
-			failures = append(failures, err)
-		}
+		apply(&snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}})
 	}
 	for _, name := range slices.Sorted(maps.Keys(selected)) {
-		current, live, err := r.applyNodeCacheSpec(ctx, &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}}, selected[name], true, true)
-		if err == nil && current != nil {
-			_, err = r.considerNodeCache(ctx, nodes[name], current, live)
-		}
-		if err != nil {
-			r.retryNodeCache(nodeCacheNodeWork, name)
-			failures = append(failures, err)
-		}
+		apply(&snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}})
 	}
 	return errors.Join(failures...)
 }
@@ -256,16 +242,15 @@ func (r *SnapshotNodeCacheReconciler) selectNodeCache(ctx context.Context, name 
 	}
 	var snapshots snapshotv1alpha1.PodSnapshotList
 	var contents snapshotv1alpha1.PodSnapshotContentList
-	canSelect := false
+	var matchingPolicies []snapshotv1alpha1.SnapshotCachePolicy
 	if node != nil {
 		for _, policy := range policies.Items {
 			if labels.SelectorFromSet(policy.Spec.NodeSelector).Matches(labels.Set(node.Labels)) {
-				canSelect = true
-				break
+				matchingPolicies = append(matchingPolicies, policy)
 			}
 		}
 	}
-	if canSelect {
+	if len(matchingPolicies) > 0 {
 		if err := r.List(ctx, &snapshots); err != nil {
 			return nodeCacheObservation{}, err
 		}
@@ -277,7 +262,7 @@ func (r *SnapshotNodeCacheReconciler) selectNodeCache(ctx context.Context, name 
 	if node != nil {
 		nodes = []corev1.Node{*node}
 	}
-	selection := selectNodeCacheCopies(policies.Items, nodes, snapshots.Items, contents.Items)
+	selection := selectNodeCacheCopies(matchingPolicies, nodes, snapshots.Items, contents.Items)
 	spec, selected := selection[name]
 	cached := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}}
 	if err := r.Get(ctx, client.ObjectKey{Name: name}, cached); client.IgnoreNotFound(err) != nil {

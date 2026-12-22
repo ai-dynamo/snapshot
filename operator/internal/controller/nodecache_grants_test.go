@@ -624,32 +624,85 @@ func TestSnapshotNodeCacheWithdrawnFillingReleasesSourceButWaitsForAgent(t *test
 	require.Equal(t, map[string]string{"a": "uid-c2"}, storedGrants(t, cl))
 }
 
-func TestSnapshotNodeCacheRetryRechecksFreshnessAfterValidation(t *testing.T) {
-	backing := nodeCacheClient(t, grantObjects(queuedNode{name: "a", statusAge: 4*time.Minute + 50*time.Second}, queuedNode{name: "b"})...).Build()
-	now, retrying, writes := nodeCacheNow, false, 0
-	lost := apierrors.NewTimeoutError("write outcome unknown", 1)
+func TestSnapshotNodeCacheGrantRechecksFreshnessAfterValidation(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		for _, delay := range []time.Duration{10 * time.Second, 20 * time.Second} {
+			t.Run(fmt.Sprintf("retry-%t/delay-%s", retry, delay), func(t *testing.T) {
+				backing := nodeCacheClient(t, grantObjects(queuedNode{name: "a", statusAge: 4*time.Minute + 50*time.Second}, queuedNode{name: "b"})...).Build()
+				now, slowRead := nodeCacheNow, !retry
+				var writes []string
+				lost := apierrors.NewTimeoutError("write outcome unknown", 1)
+				cl := interceptor.NewClient(backing, interceptor.Funcs{
+					Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if slowRead {
+							if _, ok := obj.(*snapshotv1alpha1.SnapshotCachePolicy); ok {
+								now = nodeCacheNow.Add(delay)
+							}
+						}
+						return cl.Get(ctx, key, obj, opts...)
+					},
+					Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						writes = append(writes, obj.GetName())
+						if retry && len(writes) == 1 {
+							return lost
+						}
+						return cl.Update(ctx, obj, opts...)
+					},
+				})
+				r := nodeCacheReconciler(cl, 1)
+				r.Now = func() time.Time { return now }
+				_, err := r.Reconcile(t.Context(), nodeCachePass)
+				if retry {
+					require.ErrorIs(t, err, lost)
+					require.Equal(t, []string{"a"}, writes)
+					slowRead = true
+					_, err = r.Reconcile(t.Context(), nodeCacheRequest(nodeCacheSchedulingWork, "a"))
+				}
+				require.NoError(t, err)
+				if delay == 10*time.Second {
+					require.Equal(t, map[string]string{"a": "uid-c1"}, storedGrants(t, backing), "exactly five minutes stays fresh after validation")
+				} else if retry {
+					require.Equal(t, []string{"a"}, writes, "expiry skips the retry but keeps its uncertain reservation")
+					require.Empty(t, storedGrants(t, backing))
+				} else {
+					require.Equal(t, []string{"b"}, writes, "a skipped new grant leaves the slot available")
+					require.Equal(t, map[string]string{"b": "uid-c1"}, storedGrants(t, backing))
+				}
+			})
+		}
+	}
+}
+
+func TestSnapshotNodeCacheCancelledGrantReturnsEarlierFailures(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	backing := nodeCacheClient(t, grantObjects(queuedNode{name: "a"}, queuedNode{name: "b"}, queuedNode{name: "c"})...).Build()
+	rejected := apierrors.NewForbidden(schema.GroupResource{Group: "nvidia.com", Resource: "snapshotnodecaches"}, "a", errors.New("grant rejected"))
+	var current string
+	var reads, writes []string
 	cl := interceptor.NewClient(backing, interceptor.Funcs{
 		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if retrying {
-				if _, ok := obj.(*snapshotv1alpha1.SnapshotCachePolicy); ok {
-					now = nodeCacheNow.Add(20 * time.Second)
+			err := cl.Get(ctx, key, obj, opts...)
+			switch obj.(type) {
+			case *corev1.Node:
+				current = key.Name
+				reads = append(reads, key.Name)
+			case *snapshotv1alpha1.SnapshotCachePolicy:
+				if current == "b" {
+					cancel()
 				}
 			}
-			return cl.Get(ctx, key, obj, opts...)
+			return err
 		},
 		Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
-			writes++
-			return lost
+			writes = append(writes, current)
+			return rejected
 		},
 	})
-	r := nodeCacheReconciler(cl, 1)
-	r.Now = func() time.Time { return now }
-	_, err := r.Reconcile(t.Context(), nodeCachePass)
-	require.ErrorIs(t, err, lost)
-	require.Equal(t, 1, writes)
-	retrying = true
-	_, err = r.Reconcile(t.Context(), nodeCacheRequest(nodeCacheSchedulingWork, "a"))
-	require.NoError(t, err)
-	require.Equal(t, 1, writes, "validation crossed the freshness limit, so neither retry nor B may write")
+	_, err := nodeCacheReconciler(cl, 1).Reconcile(ctx, nodeCachePass)
+	require.ErrorIs(t, err, rejected)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []string{"a", "b"}, reads, "cancellation stops before the next node")
+	require.Equal(t, []string{"a"}, writes)
 	require.Empty(t, storedGrants(t, backing))
 }

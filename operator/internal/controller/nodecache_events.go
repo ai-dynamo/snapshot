@@ -66,8 +66,15 @@ func nodeCacheEvents() handler.EventHandler {
 				}
 			case *snapshotv1alpha1.SnapshotNodeCache:
 				before, ok := e.ObjectOld.(*snapshotv1alpha1.SnapshotNodeCache)
+				if !ok || before == nil {
+					q.Add(nodeCacheRequest(nodeCacheNodeWork, after.Name))
+					return
+				}
+				uidChanged := before.UID != after.UID
+				deletionChanged := !apiequality.Semantic.DeepEqual(before.DeletionTimestamp, after.DeletionTimestamp)
+				cleanupFinished := len(before.Status.Snapshots) > 0 && len(after.Status.Snapshots) == 0 && len(after.Spec.Snapshots) == 0
 				kind := nodeCacheSchedulingWork
-				if !ok || before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.DeletionTimestamp, after.DeletionTimestamp) || (len(before.Status.Snapshots) > 0 && len(after.Status.Snapshots) == 0 && len(after.Spec.Snapshots) == 0) {
+				if uidChanged || deletionChanged || cleanupFinished {
 					kind = nodeCacheNodeWork
 				}
 				q.Add(nodeCacheRequest(kind, after.Name))

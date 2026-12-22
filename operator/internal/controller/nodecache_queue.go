@@ -32,9 +32,8 @@ const (
 
 // keepNodeCacheSource checks the current grant independently of admission.
 // Filling and Pending retain a fresh grant even when the Node is not Ready.
-func keepNodeCacheSource(cache *snapshotv1alpha1.SnapshotNodeCache, now time.Time) bool {
-	source := sourceIndex(cache.Spec.Snapshots)
-	if source < 0 || !statusIsFresh(&cache.Status, now) {
+func keepNodeCacheSource(cache *snapshotv1alpha1.SnapshotNodeCache, source int, now time.Time) bool {
+	if !statusIsFresh(&cache.Status, now) {
 		return false
 	}
 	uid := cache.Spec.Snapshots[source].ContentUID
@@ -239,7 +238,7 @@ func (r *SnapshotNodeCacheReconciler) refreshLiveNodeCache(ctx context.Context, 
 	if reservation, exists := r.activeGrants[cache.Name]; exists && reservation.resourceVersion != "" {
 		return nodeCacheObservation{}, r.retryNodeCacheGrant(ctx, node, cache, reservation)
 	}
-	if source := sourceIndex(cache.Spec.Snapshots); source >= 0 && !keepNodeCacheSource(cache, r.Now()) {
+	if source := sourceIndex(cache.Spec.Snapshots); source >= 0 && !keepNodeCacheSource(cache, source, r.Now()) {
 		cache = cache.DeepCopy()
 		cache.Spec.Snapshots[source].Source = nil
 		if err := ctx.Err(); err != nil {
@@ -292,6 +291,27 @@ func (r *SnapshotNodeCacheReconciler) validateNodeCacheCandidate(ctx context.Con
 	return false, nil
 }
 
+// prepareNodeCacheGrant validates the chosen index in this observed version.
+// The caller owns reservation accounting, cancellation, and the versioned write.
+func (r *SnapshotNodeCacheReconciler) prepareNodeCacheGrant(ctx context.Context, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache, index int) (*snapshotv1alpha1.SnapshotNodeCache, error) {
+	valid, err := r.validateNodeCacheCandidate(ctx, node, &cache.Spec.Snapshots[index])
+	if err != nil {
+		return nil, err
+	}
+	if !valid {
+		r.enqueueNodeCache(nodeCacheRequest(nodeCacheNodeWork, cache.Name))
+		return nil, nil
+	}
+	updated := cache.DeepCopy()
+	updated.Spec.Snapshots[index].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+	// Validation and preparation can take time. Recheck this version's
+	// heartbeat immediately before the caller attempts its write.
+	if !statusIsFresh(&cache.Status, r.Now()) {
+		return nil, nil
+	}
+	return updated, nil
+}
+
 func (r *SnapshotNodeCacheReconciler) retryNodeCacheGrant(ctx context.Context, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache, reservation nodeCacheGrant) error {
 	if cache.UID != reservation.cacheUID || cache.ResourceVersion != reservation.resourceVersion {
 		return nil
@@ -300,29 +320,19 @@ func (r *SnapshotNodeCacheReconciler) retryNodeCacheGrant(ctx context.Context, n
 	if index < 0 || cache.Spec.Snapshots[index].ContentUID != reservation.contentUID {
 		return nil
 	}
-	entry := &cache.Spec.Snapshots[index]
-	valid, err := r.validateNodeCacheCandidate(ctx, node, entry)
-	if err != nil {
+	updated, err := r.prepareNodeCacheGrant(ctx, node, cache, index)
+	if err != nil || updated == nil {
 		return err
-	}
-	if !valid {
-		r.enqueueNodeCache(nodeCacheRequest(nodeCacheNodeWork, cache.Name))
-		return nil
 	}
 	// Retry only the same conditional update. Never drop this reservation on
 	// a rejection: the original request may still be accepted at this version.
-	cache = cache.DeepCopy()
-	cache.Spec.Snapshots[index].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
-	if !statusIsFresh(&cache.Status, r.Now()) {
-		return nil
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := r.Update(ctx, cache); err != nil {
+	if err := r.Update(ctx, updated); err != nil {
 		return errors.Join(fmt.Errorf("retry SnapshotNodeCache grant %s: %w", cache.Name, err), r.confirmNodeCacheGrant(ctx, cache.Name))
 	}
-	r.observeNodeCache(cache)
+	r.observeNodeCache(updated)
 	return nil
 }
 
@@ -377,28 +387,19 @@ func (r *SnapshotNodeCacheReconciler) dispatchNodeCacheFills(ctx context.Context
 		if index < 0 {
 			continue
 		}
-		entry := &cache.Spec.Snapshots[index]
-		valid, err := r.validateNodeCacheCandidate(ctx, node, entry)
+		updated, err := r.prepareNodeCacheGrant(ctx, node, cache, index)
+		if cancelled := ctx.Err(); cancelled != nil {
+			return errors.Join(append(failures, err, cancelled)...)
+		}
 		if err != nil {
 			retry(name)
 			failures = append(failures, err)
 			continue
 		}
-		if !valid {
-			r.enqueueNodeCache(nodeCacheRequest(nodeCacheNodeWork, name))
+		if updated == nil {
 			continue
 		}
-		updated := cache.DeepCopy()
-		updated.Spec.Snapshots[index].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
-		// Validation and earlier writes can take time. The chosen entry belongs
-		// to this immutable version; only its heartbeat can expire meanwhile.
-		if !statusIsFresh(&cache.Status, r.Now()) {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return errors.Join(append(failures, err)...)
-		}
-		r.activeGrants[name] = nodeCacheGrant{cacheUID: cache.UID, contentUID: entry.ContentUID, resourceVersion: cache.ResourceVersion}
+		r.activeGrants[name] = nodeCacheGrant{cacheUID: cache.UID, contentUID: cache.Spec.Snapshots[index].ContentUID, resourceVersion: cache.ResourceVersion}
 		r.armNodeCacheCheck()
 		err = r.Update(ctx, updated)
 		if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
