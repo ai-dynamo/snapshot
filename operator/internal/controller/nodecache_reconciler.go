@@ -177,18 +177,17 @@ func (r *SnapshotNodeCacheReconciler) readNodeCacheSelection(ctx context.Context
 		if len(view.caches.Items) == 0 && (live || len(r.activeGrants) == 0 && len(r.waitingNodes) == 0) {
 			return view, nil
 		}
+		// Withdrawal needs the Nodes to distinguish cleanup from Node deletion.
+		err := r.List(ctx, &view.nodes)
+		return view, err
 	}
 	for _, list := range []client.ObjectList{&view.nodes, &view.snapshots, &view.contents} {
 		if err := r.List(ctx, list); err != nil {
 			return view, err
 		}
 	}
-	if len(view.policies.Items) > 0 {
-		if err := listCaches(); err != nil {
-			return view, err
-		}
-	}
-	return view, nil
+	err := listCaches()
+	return view, err
 }
 
 func (r *SnapshotNodeCacheReconciler) applyNodeCacheSelection(ctx context.Context, view *nodeCacheSelectionView) error {

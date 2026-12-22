@@ -424,7 +424,10 @@ func TestSnapshotNodeCacheIdleNeedsOnlyPolicyAndCacheLists(t *testing.T) {
 }
 
 func TestSnapshotNodeCacheNoPoliciesFinishesWithdrawal(t *testing.T) {
-	for _, state := range []snapshotv1alpha1.NodeCacheCopyState{snapshotv1alpha1.NodeCacheCopyReady, snapshotv1alpha1.NodeCacheCopyPending} {
+	for _, state := range []snapshotv1alpha1.NodeCacheCopyState{
+		snapshotv1alpha1.NodeCacheCopyReady, snapshotv1alpha1.NodeCacheCopyPending,
+		snapshotv1alpha1.NodeCacheCopyFilling, snapshotv1alpha1.NodeCacheCopyRemoving,
+	} {
 		t.Run(string(state), func(t *testing.T) {
 			node := cacheNode("n1", nil)
 			entry := cacheEntry("team-a", "first", "c1", "p")
@@ -437,7 +440,7 @@ func TestSnapshotNodeCacheNoPoliciesFinishesWithdrawal(t *testing.T) {
 					return cl.List(ctx, list, opts...)
 				},
 				Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-					require.Len(t, lists, 5, "finish every read before withdrawal")
+					require.Len(t, lists, 3, "finish the required reads before withdrawal")
 					return cl.Update(ctx, obj, opts...)
 				},
 			}).Build()
@@ -446,12 +449,10 @@ func TestSnapshotNodeCacheNoPoliciesFinishesWithdrawal(t *testing.T) {
 			require.NoError(t, err)
 			stored, err := getNodeCache(t, cl, "n1")
 			require.NoError(t, err)
-			require.Len(t, lists, 5)
+			require.Len(t, lists, 3)
 			require.IsType(t, &snapshotv1alpha1.SnapshotCachePolicyList{}, lists[0])
 			require.IsType(t, &snapshotv1alpha1.SnapshotNodeCacheList{}, lists[1])
 			require.IsType(t, &corev1.NodeList{}, lists[2])
-			require.IsType(t, &snapshotv1alpha1.PodSnapshotList{}, lists[3])
-			require.IsType(t, &snapshotv1alpha1.PodSnapshotContentList{}, lists[4])
 			require.Empty(t, stored.Spec.Snapshots)
 			require.Equal(t, cache.Status, stored.Status)
 			require.Equal(t, cache.UID, stored.UID)
@@ -465,14 +466,20 @@ func TestSnapshotNodeCacheNoPoliciesFinishesWithdrawal(t *testing.T) {
 	}
 }
 
-func TestSnapshotNodeCacheNoPoliciesListFailureNeverWrites(t *testing.T) {
+func TestSnapshotNodeCacheRequiredListFailureNeverWrites(t *testing.T) {
 	for _, failed := range []client.ObjectList{&snapshotv1alpha1.SnapshotCachePolicyList{}, &snapshotv1alpha1.SnapshotNodeCacheList{}, &corev1.NodeList{}, &snapshotv1alpha1.PodSnapshotList{}, &snapshotv1alpha1.PodSnapshotContentList{}} {
 		t.Run(fmt.Sprintf("%T", failed), func(t *testing.T) {
 			failure := errors.New("required list unavailable")
 			node := cacheNode("n1", nil)
 			cache := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Spec: snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "first", "c1", "p")}}, Status: snapshotv1alpha1.SnapshotNodeCacheStatus{Snapshots: []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyReady}}}}
+			objects := []client.Object{&node, cache}
+			switch failed.(type) {
+			case *snapshotv1alpha1.PodSnapshotList, *snapshotv1alpha1.PodSnapshotContentList:
+				policy := cachePolicy("p", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"})
+				objects = append(objects, &policy)
+			}
 			writes := 0
-			cl := nodeCacheClient(t, &node, cache).WithInterceptorFuncs(interceptor.Funcs{
+			cl := nodeCacheClient(t, objects...).WithInterceptorFuncs(interceptor.Funcs{
 				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 					if reflect.TypeOf(list) == reflect.TypeOf(failed) {
 						return failure
