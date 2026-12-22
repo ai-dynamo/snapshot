@@ -91,10 +91,9 @@ func (r *SnapshotNodeCacheReconciler) updateWaitingNodes(name string, eligible b
 	}
 }
 
-func (r *SnapshotNodeCacheReconciler) rebuildFillQueue(caches []snapshotv1alpha1.SnapshotNodeCache) {
+func (r *SnapshotNodeCacheReconciler) rebuildFillQueue(caches map[string]*snapshotv1alpha1.SnapshotNodeCache) {
 	grants := make(map[string]nodeCacheGrant)
-	for i := range caches {
-		cache := &caches[i]
+	for _, cache := range caches {
 		if source := sourceIndex(cache.Spec.Snapshots); source >= 0 {
 			grants[cache.Name] = nodeCacheGrant{cacheUID: cache.UID, contentUID: cache.Spec.Snapshots[source].ContentUID}
 		} else if previous, held := r.activeGrants[cache.Name]; held && previous.resourceVersion != "" && previous.cacheUID == cache.UID && previous.resourceVersion == cache.ResourceVersion {
@@ -139,17 +138,6 @@ func (r *SnapshotNodeCacheReconciler) clearNodeSchedulingState(name string) {
 		r.enqueueNodeCache(nodeCacheRequest(nodeCacheSchedulingWork, name))
 		r.scheduleGrantCheck()
 	}
-}
-
-func (r *SnapshotNodeCacheReconciler) getNode(ctx context.Context, name string) (*corev1.Node, error) {
-	node := &corev1.Node{}
-	if err := r.Get(ctx, client.ObjectKey{Name: name}, node); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return node, nil
 }
 
 // Return -1 if no copy can start. A running fill blocks the whole node.

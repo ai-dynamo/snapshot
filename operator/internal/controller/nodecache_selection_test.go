@@ -208,7 +208,7 @@ func TestSelectNodeSnapshots(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			policies := preparePolicies(tc.policies, tc.nodes, tc.snapshots, tc.contents)
+			policies := preparePolicies(tc.policies, tc.snapshots, tc.contents)
 			lists := map[string][]snapshotv1alpha1.NodeCacheSnapshot{}
 			for i := range tc.nodes {
 				node := &tc.nodes[i]
@@ -238,7 +238,7 @@ func TestSelectNodeSnapshotsCountsWhatItDoesNotList(t *testing.T) {
 	}
 
 	node := cacheNode("n1", nil)
-	selection := selectNodeSnapshots(&node, preparePolicies(policies, []corev1.Node{node}, snapshots, contents))
+	selection := selectNodeSnapshots(&node, preparePolicies(policies, snapshots, contents))
 	require.NotNil(t, selection)
 	require.Len(t, selection.Snapshots, snapshotv1alpha1.NodeCacheMaxSnapshots)
 	assert.EqualValues(t, 3, selection.UnlistedSnapshotCount)
@@ -261,7 +261,7 @@ func TestSelectNodeSnapshotsKeepsAliasAfterPolicyCap(t *testing.T) {
 				policies = append(policies, cachePolicy(fmt.Sprintf("policy-%d", i), nil, entry, entry))
 			}
 			node := cacheNode("node", nil)
-			prepared := preparePolicies(policies, []corev1.Node{node}, []snapshotv1alpha1.PodSnapshot{
+			prepared := preparePolicies(policies, []snapshotv1alpha1.PodSnapshot{
 				boundSnapshot("team-b", "late", "content", nil), boundSnapshot("team-a", "early", "content", nil),
 			}, []snapshotv1alpha1.PodSnapshotContent{readyContent("content")})
 			got := selectNodeSnapshots(&node, prepared)
@@ -286,7 +286,8 @@ func TestSnapshotSelectionsAreIndependentAcrossNodes(t *testing.T) {
 		cachePolicy("first", nodes[0].Labels, rule),
 	}
 	snapshots := []snapshotv1alpha1.PodSnapshot{boundSnapshot("team-a", "model", "c", nil)}
-	prepared := preparePolicies(policies, nodes, snapshots, []snapshotv1alpha1.PodSnapshotContent{readyContent("c")})
+	matching := policiesForNodes(policies, map[string]*corev1.Node{"a": &nodes[0], "b": &nodes[1]})
+	prepared := preparePolicies(matching, snapshots, []snapshotv1alpha1.PodSnapshotContent{readyContent("c")})
 	require.Len(t, prepared, 2)
 	a := selectNodeSnapshots(&nodes[0], prepared)
 	require.NotNil(t, a)

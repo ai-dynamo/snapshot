@@ -49,7 +49,7 @@ func (r *SnapshotNodeCacheReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 // A create has no old object. A delete has no new object. Only the worker reads Kubernetes.
 func (r *SnapshotNodeCacheReconciler) nodeCacheEvents() handler.EventHandler {
-	handle := func(before, after client.Object, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	handle := func(before, after client.Object, created bool, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 		var changed bool
 		switch cmp.Or(after, before).(type) {
 		case *corev1.Node:
@@ -59,7 +59,7 @@ func (r *SnapshotNodeCacheReconciler) nodeCacheEvents() handler.EventHandler {
 		case *api.SnapshotNodeCache:
 			oldCache, _ := before.(*api.SnapshotNodeCache)
 			cache, _ := after.(*api.SnapshotNodeCache)
-			changed = r.onNodeCacheChange(oldCache, cache)
+			changed = r.onNodeCacheChange(oldCache, cache, created)
 		case *api.SnapshotCachePolicy:
 			oldPolicy, _ := before.(*api.SnapshotCachePolicy)
 			policy, _ := after.(*api.SnapshotCachePolicy)
@@ -80,19 +80,13 @@ func (r *SnapshotNodeCacheReconciler) nodeCacheEvents() handler.EventHandler {
 				q.Add(nodeCachePass)
 				return
 			}
-			// A newly created cache already has its selection.
-			if cache, ok := e.Object.(*api.SnapshotNodeCache); ok {
-				r.pending.recordNode(cache.Name, false)
-				q.Add(nodeCacheBatch)
-				return
-			}
-			handle(nil, e.Object, q)
+			handle(nil, e.Object, true, q)
 		},
 		UpdateFunc: func(_ context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			handle(e.ObjectOld, e.ObjectNew, q)
+			handle(e.ObjectOld, e.ObjectNew, false, q)
 		},
 		DeleteFunc: func(_ context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			handle(e.Object, nil, q)
+			handle(e.Object, nil, false, q)
 		},
 		GenericFunc: func(_ context.Context, _ event.GenericEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			q.Add(nodeCachePass)
@@ -119,31 +113,32 @@ func (p *pendingNodeCacheChanges) onPolicyChange(before, after *api.SnapshotCach
 
 // Content events need a binding lookup. Defer it so all changes share one snapshot list.
 func (p *pendingNodeCacheChanges) onSnapshotChange(before, after client.Object) bool {
-	switch current := cmp.Or(after, before).(type) {
-	case *api.PodSnapshotContent:
-		old, _ := before.(*api.PodSnapshotContent)
-		if old != nil && after != nil &&
-			old.UID == current.UID && api.IsPodSnapshotContentSucceeded(old) == api.IsPodSnapshotContentSucceeded(current) &&
-			old.DeletionTimestamp.IsZero() == current.DeletionTimestamp.IsZero() {
-			return false
-		}
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		p.batchLocked().contents.Insert(current.Name)
-	case *api.PodSnapshot:
-		old, _ := before.(*api.PodSnapshot)
-		if old != nil && after != nil && old.UID == current.UID &&
-			apiequality.Semantic.DeepEqual(old.Labels, current.Labels) &&
-			apiequality.Semantic.DeepEqual(old.Status.BoundPodSnapshotContentName, current.Status.BoundPodSnapshotContentName) {
-			return false
-		}
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		changes := p.batchLocked()
-		if old != nil && after != nil {
-			changes.addSnapshot(old)
-		}
-		changes.addSnapshot(current)
+	old, _ := before.(*api.PodSnapshot)
+	snapshot, _ := after.(*api.PodSnapshot)
+	if old != nil && snapshot != nil && old.UID == snapshot.UID &&
+		apiequality.Semantic.DeepEqual(old.Labels, snapshot.Labels) &&
+		apiequality.Semantic.DeepEqual(old.Status.BoundPodSnapshotContentName, snapshot.Status.BoundPodSnapshotContentName) {
+		return false
+	}
+	oldContent, _ := before.(*api.PodSnapshotContent)
+	content, _ := after.(*api.PodSnapshotContent)
+	if oldContent != nil && content != nil && oldContent.UID == content.UID &&
+		api.IsPodSnapshotContentSucceeded(oldContent) == api.IsPodSnapshotContentSucceeded(content) &&
+		oldContent.DeletionTimestamp.IsZero() == content.DeletionTimestamp.IsZero() {
+		return false
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	changes := p.batchLocked()
+	if old != nil {
+		changes.addSnapshot(old)
+	}
+	if snapshot != nil {
+		changes.addSnapshot(snapshot)
+	}
+	if changed := cmp.Or(content, oldContent); changed != nil {
+		changes.contents.Insert(changed.Name)
 	}
 	return true
 }
@@ -158,26 +153,26 @@ func (b *nodeCacheChanges) addSnapshot(s *api.PodSnapshot) {
 
 // Labels determine which copies are needed. Readiness only affects fill scheduling.
 func (p *pendingNodeCacheChanges) onNodeChange(before, after *corev1.Node) bool {
-	selectCopies := before == nil || after == nil || before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.Labels, after.Labels)
-	if !selectCopies && nodeIsReady(before) == nodeIsReady(after) {
+	reselect := before == nil || after == nil || before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.Labels, after.Labels)
+	if !reselect && nodeIsReady(before) == nodeIsReady(after) {
 		return false
 	}
-	p.recordNode(cmp.Or(after, before).Name, selectCopies)
+	p.recordNode(cmp.Or(after, before).Name, reselect)
 	return true
 }
 
-func (r *SnapshotNodeCacheReconciler) onNodeCacheChange(before, after *api.SnapshotNodeCache) bool {
-	// Recheck selection after deletion or an update with no previous cache.
+func (r *SnapshotNodeCacheReconciler) onNodeCacheChange(before, after *api.SnapshotNodeCache, created bool) bool {
+	// A new cache already has its selection. An update missing the old cache needs a recheck.
 	if before == nil || after == nil {
-		r.pending.recordNode(cmp.Or(after, before).Name, true)
+		r.pending.recordNode(cmp.Or(after, before).Name, !created)
 		return true
 	}
 	cleanupFinished := len(before.Status.Snapshots) > 0 && len(after.Status.Snapshots) == 0 && len(after.Spec.Snapshots) == 0
-	selectCopies := before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.DeletionTimestamp, after.DeletionTimestamp) || cleanupFinished
-	if !selectCopies && !r.schedulingChanged(before, after) {
+	reselect := before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.DeletionTimestamp, after.DeletionTimestamp) || cleanupFinished
+	if !reselect && !r.schedulingChanged(before, after) {
 		return false
 	}
-	r.pending.recordNode(after.Name, selectCopies)
+	r.pending.recordNode(after.Name, reselect)
 	return true
 }
 
@@ -194,11 +189,11 @@ func (r *SnapshotNodeCacheReconciler) schedulingChanged(before, after *api.Snaps
 	return !statusIsFresh(&before.Status, now) && statusIsFresh(&after.Status, now)
 }
 
-func (p *pendingNodeCacheChanges) recordNode(name string, selectCopies bool) {
+func (p *pendingNodeCacheChanges) recordNode(name string, reselect bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	b := p.batchLocked()
-	if selectCopies {
+	if reselect {
 		b.nodes.Insert(name)
 	} else {
 		b.scheduling.Insert(name)
@@ -253,7 +248,7 @@ func (p *pendingNodeCacheChanges) restoreBatch(changes *nodeCacheChanges) {
 }
 
 func (b *nodeCacheChanges) addSelector(selector map[string]string) {
-	b.selectors[labels.Set(selector).String()] = labels.SelectorFromSet(maps.Clone(selector))
+	b.selectors[labels.Set(selector).String()] = labels.ValidatedSetSelector(maps.Clone(selector))
 }
 
 // Call with the pending changes locked.
@@ -264,107 +259,128 @@ func (p *pendingNodeCacheChanges) batchLocked() *nodeCacheChanges {
 	return p.changes
 }
 
-// A nil scope means a full scan. Only a full scan can find all orphaned caches.
+// A missing node keeps its name so we can remove the orphaned cache.
 type nodeCacheInputs struct {
-	policies   api.SnapshotCachePolicyList
-	nodes      corev1.NodeList
-	snapshots  api.PodSnapshotList
-	contents   api.PodSnapshotContentList
-	caches     api.SnapshotNodeCacheList
-	scope      sets.Set[string]
+	fullScan   bool
 	scheduling sets.Set[string]
+	nodes      map[string]*corev1.Node
 	nodeErrors map[string]error
+	caches     map[string]*api.SnapshotNodeCache
+	policies   []preparedPolicy
 }
 
-// Read each shared input once. A nil batch requests a full cluster scan.
+// Read shared inputs once. Only content changes need bindings before we know the nodes.
 func (r *SnapshotNodeCacheReconciler) loadReconcileInputs(ctx context.Context, changes *nodeCacheChanges, live bool) (nodeCacheInputs, error) {
-	var inputs nodeCacheInputs
-	if changes != nil {
+	inputs := nodeCacheInputs{fullScan: changes == nil}
+	if !inputs.fullScan {
 		inputs.scheduling = changes.scheduling
+		// Scheduling alone needs no policy or snapshot lists.
 		if len(changes.nodes)+len(changes.selectors)+len(changes.snapshots)+len(changes.contents) == 0 {
-			inputs.scope = changes.nodes
 			return inputs, nil
 		}
 	}
-	if err := r.List(ctx, &inputs.policies); err != nil {
+	var policies api.SnapshotCachePolicyList
+	if err := r.List(ctx, &policies); err != nil {
 		return inputs, err
 	}
-	if changes == nil {
-		err := r.loadClusterInputs(ctx, &inputs, live)
+
+	if inputs.fullScan && len(policies.Items) == 0 {
+		// With no policies, we only need nodes to clean up existing caches.
+		err := r.loadNodeCaches(ctx, &inputs, live)
+		if err == nil && len(inputs.caches) > 0 {
+			err = r.findAffectedNodes(ctx, changes, &inputs)
+		}
 		return inputs, err
 	}
-	readBindings := len(changes.contents) > 0 && len(inputs.policies.Items) > 0
+
+	var snapshots api.PodSnapshotList
+	readBindings := !inputs.fullScan && len(changes.contents) > 0 && len(policies.Items) > 0
 	if readBindings {
-		if err := r.List(ctx, &inputs.snapshots); err != nil {
+		if err := r.List(ctx, &snapshots); err != nil {
 			return inputs, err
 		}
 	}
-	changes.findAffectedSelectors(&inputs)
+	if !inputs.fullScan {
+		changes.findAffectedSelectors(policies.Items, snapshots.Items)
+	}
 	if err := r.findAffectedNodes(ctx, changes, &inputs); err != nil {
 		return inputs, err
 	}
-	for i := range inputs.policies.Items {
-		if !matchesAnyNode(labels.SelectorFromSet(inputs.policies.Items[i].Spec.NodeSelector), inputs.nodes.Items) {
-			continue
+
+	matching := policiesForNodes(policies.Items, inputs.nodes)
+	if len(matching) > 0 && !readBindings {
+		if err := r.List(ctx, &snapshots); err != nil {
+			return inputs, err
 		}
-		if !readBindings {
-			if err := r.List(ctx, &inputs.snapshots); err != nil {
-				return inputs, err
-			}
+	}
+	if len(matching) > 0 {
+		var contents api.PodSnapshotContentList
+		if err := r.List(ctx, &contents); err != nil {
+			return inputs, err
 		}
-		err := r.List(ctx, &inputs.contents)
+		inputs.policies = preparePolicies(matching, snapshots.Items, contents.Items)
+	}
+	if inputs.fullScan {
+		err := r.loadNodeCaches(ctx, &inputs, live)
 		return inputs, err
 	}
 	return inputs, nil
 }
 
-// During recovery read all grants from Kubernetes before assigning any slots.
-func (r *SnapshotNodeCacheReconciler) loadClusterInputs(ctx context.Context, inputs *nodeCacheInputs, live bool) error {
-	if len(inputs.policies.Items) > 0 {
-		for _, list := range []client.ObjectList{&inputs.nodes, &inputs.snapshots, &inputs.contents} {
-			if err := r.List(ctx, list); err != nil {
-				return err
-			}
+// Read every page of live grants before assigning slots on startup or recovery.
+func (r *SnapshotNodeCacheReconciler) loadNodeCaches(ctx context.Context, inputs *nodeCacheInputs, live bool) error {
+	inputs.caches = make(map[string]*api.SnapshotNodeCache)
+	if !live {
+		// Keep names seen in live reads even if the informer has not seen them yet.
+		for name := range r.activeGrants {
+			inputs.caches[name] = nil
+		}
+		for _, name := range r.waitingNodes {
+			inputs.caches[name] = nil
+		}
+		var caches api.SnapshotNodeCacheList
+		if err := r.List(ctx, &caches); err != nil {
+			return err
+		}
+		inputs.addCaches(caches.Items)
+		return nil
+	}
+
+	const pageSize = 500
+	var token string
+	for {
+		var page api.SnapshotNodeCacheList
+		if err := r.NonCacheReadClient.List(ctx, &page, client.Limit(pageSize), client.Continue(token)); err != nil {
+			return err
+		}
+		inputs.addCaches(page.Items)
+		token = page.Continue
+		if token == "" {
+			return nil
 		}
 	}
-	if live {
-		const pageSize = 500
-		var token string
-		for {
-			var page api.SnapshotNodeCacheList
-			if err := r.NonCacheReadClient.List(ctx, &page, client.Limit(pageSize), client.Continue(token)); err != nil {
-				return err
-			}
-			inputs.caches.Items = append(inputs.caches.Items, page.Items...)
-			token = page.Continue
-			if token == "" {
-				break
-			}
-		}
-	} else if err := r.List(ctx, &inputs.caches); err != nil {
-		return err
+}
+
+func (inputs *nodeCacheInputs) addCaches(caches []api.SnapshotNodeCache) {
+	for i := range caches {
+		inputs.caches[caches[i].Name] = &caches[i]
 	}
-	// Withdrawal still needs to distinguish a deleted node from a deselected one.
-	if len(inputs.policies.Items) == 0 && (len(inputs.caches.Items) > 0 || !live && (len(r.activeGrants) > 0 || len(r.waitingNodes) > 0)) {
-		return r.List(ctx, &inputs.nodes)
-	}
-	return nil
 }
 
 // Include old snapshot labels and every snapshot bound to changed content.
-func (changes *nodeCacheChanges) findAffectedSelectors(inputs *nodeCacheInputs) {
+func (changes *nodeCacheChanges) findAffectedSelectors(policies []api.SnapshotCachePolicy, snapshots []api.PodSnapshot) {
 	if len(changes.snapshots) == 0 && len(changes.contents) == 0 {
 		return
 	}
 	matches := slices.Collect(maps.Values(changes.snapshots))
-	for i := range inputs.snapshots.Items {
-		s := &inputs.snapshots.Items[i]
+	for i := range snapshots {
+		s := &snapshots[i]
 		if ref := s.Status.BoundPodSnapshotContentName; ref != nil && changes.contents.Has(*ref) {
 			matches = append(matches, s)
 		}
 	}
-	for i := range inputs.policies.Items {
-		policy := &inputs.policies.Items[i]
+	for i := range policies {
+		policy := &policies[i]
 		for _, s := range matches {
 			if policySelectsSnapshot(policy, s) {
 				changes.addSelector(policy.Spec.NodeSelector)
@@ -374,63 +390,58 @@ func (changes *nodeCacheChanges) findAffectedSelectors(inputs *nodeCacheInputs) 
 	}
 }
 
-// Scan node labels once for all selectors. For named changes, read just those nodes.
+// A named change needs only a Get. A selector change needs one scan of node labels.
 func (r *SnapshotNodeCacheReconciler) findAffectedNodes(ctx context.Context, changes *nodeCacheChanges, inputs *nodeCacheInputs) error {
-	inputs.scope = changes.nodes
-	if len(changes.selectors) > 0 {
-		var nodes corev1.NodeList
-		if err := r.List(ctx, &nodes); err != nil {
-			return err
-		}
-		inputs.nodes.Items = nodes.Items[:0]
-		for i := range nodes.Items {
-			node := &nodes.Items[i]
-			for _, selector := range changes.selectors {
-				if selector.Matches(labels.Set(node.Labels)) {
-					inputs.scope.Insert(node.Name)
-					break
-				}
-			}
-			if inputs.scope.Has(node.Name) {
-				inputs.nodes.Items = append(inputs.nodes.Items, *node)
+	if !inputs.fullScan && len(changes.selectors) == 0 {
+		inputs.nodes = make(map[string]*corev1.Node, len(changes.nodes))
+		inputs.nodeErrors = make(map[string]error)
+		for name := range changes.nodes {
+			node, err := r.getNode(ctx, name)
+			inputs.nodes[name] = node
+			if err != nil {
+				inputs.nodeErrors[name] = err
 			}
 		}
 		return nil
 	}
-	for name := range changes.nodes {
-		node, err := r.getNode(ctx, name)
-		if node != nil {
-			inputs.nodes.Items = append(inputs.nodes.Items, *node)
-		} else if err != nil {
-			if inputs.nodeErrors == nil {
-				inputs.nodeErrors = map[string]error{}
-			}
-			inputs.nodeErrors[name] = err
+
+	var nodes corev1.NodeList
+	if err := r.List(ctx, &nodes); err != nil {
+		return err
+	}
+	if inputs.fullScan {
+		inputs.nodes = make(map[string]*corev1.Node, len(nodes.Items))
+	} else {
+		inputs.nodes = make(map[string]*corev1.Node, len(changes.nodes))
+		for name := range changes.nodes {
+			inputs.nodes[name] = nil
+		}
+	}
+	for i := range nodes.Items {
+		node := &nodes.Items[i]
+		if inputs.fullScan || changes.affectsNode(node) {
+			inputs.nodes[node.Name] = node
 		}
 	}
 	return nil
 }
 
-// Include deleted nodes by name. A full scan also has a cache list to reuse.
-func (inputs *nodeCacheInputs) indexNodes() (map[string]*corev1.Node, map[string]*api.SnapshotNodeCache) {
-	nodes := make(map[string]*corev1.Node, len(inputs.nodes.Items))
-	for name := range inputs.scope {
-		nodes[name] = nil
+func (changes *nodeCacheChanges) affectsNode(node *corev1.Node) bool {
+	if changes.nodes.Has(node.Name) {
+		return true
 	}
-	for i := range inputs.nodes.Items {
-		node := &inputs.nodes.Items[i]
-		nodes[node.Name] = node
-	}
-	if inputs.scope != nil {
-		return nodes, nil
-	}
-	caches := make(map[string]*api.SnapshotNodeCache, len(inputs.caches.Items))
-	for i := range inputs.caches.Items {
-		cache := &inputs.caches.Items[i]
-		caches[cache.Name] = cache
-		if _, found := nodes[cache.Name]; !found {
-			nodes[cache.Name] = nil
+	for _, selector := range changes.selectors {
+		if selector.Matches(labels.Set(node.Labels)) {
+			return true
 		}
 	}
-	return nodes, caches
+	return false
+}
+
+func (r *SnapshotNodeCacheReconciler) getNode(ctx context.Context, name string) (*corev1.Node, error) {
+	node := &corev1.Node{}
+	if err := r.Get(ctx, client.ObjectKey{Name: name}, node); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	return node, nil
 }

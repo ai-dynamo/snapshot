@@ -104,7 +104,7 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 			return ctrl.Result{}, readErr
 		}
 		if rebuild {
-			r.rebuildFillQueue(inputs.caches.Items)
+			r.rebuildFillQueue(inputs.caches)
 			budget = max(0, r.MaxStoreFills-len(r.activeGrants))
 			r.rebuildingQueue = true
 		}
@@ -140,31 +140,21 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 }
 
 func (r *SnapshotNodeCacheReconciler) reconcileNodes(ctx context.Context, inputs *nodeCacheInputs, request ctrl.Request) (nodeCacheObservation, error) {
-	policies := preparePolicies(inputs.policies.Items, inputs.nodes.Items, inputs.snapshots.Items, inputs.contents.Items)
-	nodes, caches := inputs.indexNodes()
-	if inputs.scope == nil {
-		// A live read may have found a grant before the informer saw its cache.
-		known := append(slices.Clone(r.waitingNodes), slices.Collect(maps.Keys(r.activeGrants))...)
-		for _, name := range known {
-			if caches[name] != nil {
-				continue
-			}
-			caches[name] = &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}}
-			if _, ok := nodes[name]; !ok {
-				nodes[name] = nil
-			}
+	for name := range inputs.caches {
+		if _, found := inputs.nodes[name]; !found {
+			inputs.nodes[name] = nil
 		}
 	}
 	var observed nodeCacheObservation
 	var failures []error
 	// Rebuild the waiting list in node order, with one entry per name.
-	for _, name := range slices.Sorted(maps.Keys(nodes)) {
+	for _, name := range slices.Sorted(maps.Keys(inputs.nodes)) {
 		if err := ctx.Err(); err != nil {
 			return nodeCacheObservation{}, err
 		}
 		err := inputs.nodeErrors[name]
 		if err == nil {
-			observed, err = r.reconcileNode(ctx, name, nodes[name], caches, policies, inputs.scheduling.Has(name))
+			observed, err = r.reconcileNode(ctx, name, inputs)
 		}
 		inputs.scheduling.Delete(name)
 		if err != nil {
@@ -185,24 +175,22 @@ func (r *SnapshotNodeCacheReconciler) reconcileNodes(ctx context.Context, inputs
 			failures = append(failures, err)
 		}
 	}
-	if inputs.scope == nil {
+	if inputs.fullScan {
 		observed = nodeCacheObservation{}
 	}
 	return observed, errors.Join(failures...)
 }
 
 // Select snapshots for the node before deciding whether to grant a fill.
-func (r *SnapshotNodeCacheReconciler) reconcileNode(
-	ctx context.Context, name string, node *corev1.Node,
-	caches map[string]*snapshotv1alpha1.SnapshotNodeCache, policies []preparedPolicy, needsLive bool,
-) (nodeCacheObservation, error) {
-	desired := selectNodeSnapshots(node, policies)
-	cached := caches[name]
-	if caches != nil && cached == nil && desired == nil {
+func (r *SnapshotNodeCacheReconciler) reconcileNode(ctx context.Context, name string, inputs *nodeCacheInputs) (nodeCacheObservation, error) {
+	node := inputs.nodes[name]
+	desired := selectNodeSnapshots(node, inputs.policies)
+	cached, known := inputs.caches[name]
+	if inputs.fullScan && !known && desired == nil {
 		return nodeCacheObservation{}, nil
 	}
 	// If scheduling also changed, one live read covers both decisions.
-	if caches == nil && !needsLive {
+	if !inputs.fullScan && !inputs.scheduling.Has(name) {
 		cached = &snapshotv1alpha1.SnapshotNodeCache{}
 		if err := r.Get(ctx, client.ObjectKey{Name: name}, cached); client.IgnoreNotFound(err) != nil {
 			return nodeCacheObservation{}, err
@@ -210,21 +198,26 @@ func (r *SnapshotNodeCacheReconciler) reconcileNode(
 	}
 	// The selected snapshots have no source. Any grant forces a live check.
 	_, held := r.activeGrants[name]
-	if !held && cached != nil && cached.ResourceVersion != "" && node != nil && (desired != nil || len(cached.Status.Snapshots) > 0) {
-		var spec snapshotv1alpha1.SnapshotNodeCacheSpec
-		if desired != nil {
-			spec = *desired
-		}
-		if apiequality.Semantic.DeepEqual(spec, cached.Spec) {
-			r.updateWaitingNodes(name, nextFillIndex(cached, nodeIsReady(node), r.Now()) >= 0)
-			return nodeCacheObservation{}, nil
-		}
+	if !held && node != nil && selectionUnchanged(cached, desired) {
+		r.updateWaitingNodes(name, nextFillIndex(cached, nodeIsReady(node), r.Now()) >= 0)
+		return nodeCacheObservation{}, nil
 	}
 	current, err := r.updateNodeCache(ctx, name, node != nil, desired)
 	if err != nil || current == nil {
 		return nodeCacheObservation{}, err
 	}
 	return r.reconcileFillGrant(ctx, node, current)
+}
+
+// A deselected cache stays until the agent removes the last copy.
+func selectionUnchanged(cached *snapshotv1alpha1.SnapshotNodeCache, desired *snapshotv1alpha1.SnapshotNodeCacheSpec) bool {
+	if cached == nil || cached.ResourceVersion == "" {
+		return false
+	}
+	if desired == nil {
+		return len(cached.Status.Snapshots) > 0 && apiequality.Semantic.DeepEqual(snapshotv1alpha1.SnapshotNodeCacheSpec{}, cached.Spec)
+	}
+	return apiequality.Semantic.DeepEqual(*desired, cached.Spec)
 }
 
 // Recheck the live cache before writing. Only a live source can survive an update.
