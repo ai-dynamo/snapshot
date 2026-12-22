@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -33,6 +35,19 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/api/v1alpha1/crds"
 )
+
+// Reject one grant without changing its object. The normal queue must retry it.
+type nodeCacheAdmissionClient struct {
+	client.Client
+	rejected atomic.Bool
+}
+
+func (c *nodeCacheAdmissionClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	if cache, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok && sourceIndex(cache.Spec.Snapshots) >= 0 && c.rejected.CompareAndSwap(false, true) {
+		return apierrors.NewForbidden(schema.GroupResource{Group: "nvidia.com", Resource: "snapshotnodecaches"}, cache.Name, fmt.Errorf("temporary admission rejection"))
+	}
+	return c.Client.Update(ctx, obj, opts...)
+}
 
 func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 	var defs []*apiextensionsv1.CustomResourceDefinition
@@ -60,10 +75,20 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 		Metrics: metricsserver.Options{BindAddress: "0"},
 		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
 			&corev1.Node{}: {Transform: TrimNodeForCache},
+			// Hide source-only watch echoes. Internal dispatch must make progress
+			// even when the informer has not observed our grant or release yet.
+			&snapshotv1alpha1.SnapshotNodeCache{}: {Transform: func(obj any) (any, error) {
+				cache := obj.(*snapshotv1alpha1.SnapshotNodeCache)
+				for i := range cache.Spec.Snapshots {
+					cache.Spec.Snapshots[i].Source = nil
+				}
+				return cache, nil
+			}},
 		}},
 	})
 	require.NoError(t, err)
-	require.NoError(t, (&SnapshotNodeCacheReconciler{Client: mgr.GetClient(), NonCacheReadClient: mgr.GetAPIReader(), MaxStoreFills: 1, Now: time.Now}).SetupWithManager(mgr))
+	managed := &nodeCacheAdmissionClient{Client: mgr.GetClient()}
+	require.NoError(t, (&SnapshotNodeCacheReconciler{Client: managed, NonCacheReadClient: mgr.GetAPIReader(), MaxStoreFills: 1, Now: time.Now}).SetupWithManager(mgr))
 	managerCtx, stop := context.WithCancel(ctx)
 	managerDone := make(chan error, 1)
 	t.Cleanup(func() {
@@ -245,6 +270,7 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 		nodeCache.Status.UpdatedAt = &metav1.Time{Time: time.Now()}
 		require.NoError(t, cl.Status().Update(ctx, nodeCache))
 		awaitCache(t, "node-a", hasSource)
+		require.True(t, managed.rejected.Load(), "a rejected grant must retry without another user event")
 
 		waiting := node("node-b", nil)
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-b"}, waiting))

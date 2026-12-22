@@ -150,16 +150,7 @@ func TestSnapshotNodeCacheReconcilerQueuesTheFills(t *testing.T) {
 				}
 			}
 			assert.Equal(t, tc.want, got)
-			// The next pass comes by itself only while a node has a source.
-			wantRequeue := time.Duration(0)
-			hadSource := false
-			for _, node := range tc.nodes {
-				hadSource = hadSource || node.source != ""
-			}
-			if len(tc.want) > 0 || hadSource {
-				wantRequeue = time.Minute
-			}
-			assert.Equal(t, wantRequeue, result.RequeueAfter)
+			assert.Zero(t, result.RequeueAfter, "only dispatch schedules the holder timer")
 		})
 	}
 }

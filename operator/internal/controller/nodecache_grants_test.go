@@ -135,7 +135,7 @@ func TestSnapshotNodeCacheReleaseThenRestartGrantsNextNode(t *testing.T) {
 			cl := nodeCacheClient(t, grantObjects(tc.holder, queuedNode{name: "b"})...).Build()
 			result, err := nodeCacheReconciler(cl, 1).Reconcile(t.Context(), nodeCachePass)
 			require.NoError(t, err)
-			require.Equal(t, time.Minute, result.RequeueAfter)
+			require.Zero(t, result.RequeueAfter, "only dispatch schedules the holder timer")
 			require.Empty(t, storedGrants(t, cl))
 			_, err = nodeCacheReconciler(cl, 1).Reconcile(t.Context(), nodeCachePass)
 			require.NoError(t, err)
@@ -189,7 +189,7 @@ func TestSnapshotNodeCacheCapacityCountsOriginalSources(t *testing.T) {
 			result, err := nodeCacheReconciler(cl, tc.limit).Reconcile(t.Context(), nodeCachePass)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, storedGrants(t, cl))
-			require.Equal(t, time.Minute, result.RequeueAfter)
+			require.Zero(t, result.RequeueAfter, "only dispatch schedules the holder timer")
 		})
 	}
 }
@@ -225,7 +225,7 @@ func TestSnapshotNodeCacheTerminatingGrantCountsAndPreventsRecreation(t *testing
 	result, err := nodeCacheReconciler(cl, 1).Reconcile(t.Context(), nodeCachePass)
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{"a": "uid-c1"}, storedGrants(t, cl))
-	require.Equal(t, time.Minute, result.RequeueAfter)
+	require.Zero(t, result.RequeueAfter, "only dispatch schedules the holder timer")
 }
 
 func TestSnapshotNodeCacheFailureOfOneNodeDoesNotBlockTheOthers(t *testing.T) {
@@ -275,7 +275,11 @@ func TestSnapshotNodeCacheFailureOfOneNodeDoesNotBlockTheOthers(t *testing.T) {
 			require.Zero(t, result, "errors must use controller-runtime backoff rather than an explicit requeue")
 			second, err := getNodeCache(t, cl, "n2")
 			require.NoError(t, err)
-			require.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "first", "c1", "p"), cacheEntry("team-a", "second", "c2", "p")}, second.Spec.Snapshots)
+			want := []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "first", "c1", "p"), cacheEntry("team-a", "second", "c2", "p")}
+			if operation == "update" {
+				want[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			}
+			require.Equal(t, want, second.Spec.Snapshots)
 			if operation == "update" {
 				require.LessOrEqual(t, len(storedGrants(t, cl)), 1, "one free slot must not fund multiple grants after a failed update")
 			}
@@ -494,9 +498,6 @@ func TestSnapshotNodeCacheNoPoliciesCleansUpLiveObjects(t *testing.T) {
 	// The informer has the Node but has not observed its cache object.
 	cached := nodeCacheClient(t, objects[0]).WithInterceptorFuncs(interceptor.Funcs{
 		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-			if _, ok := list.(*snapshotv1alpha1.SnapshotNodeCacheList); ok {
-				t.Error("cache objects must be read from the live reader")
-			}
 			return cl.List(ctx, list, opts...)
 		},
 		Update: func(ctx context.Context, _ client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
@@ -526,9 +527,9 @@ func TestSnapshotNodeCacheNoPoliciesCleansUpLiveObjects(t *testing.T) {
 	stored.Status.Snapshots = nil
 	require.NoError(t, live.Status().Update(t.Context(), stored))
 	liveLists = 0
-	_, err = r.Reconcile(t.Context(), nodeCachePass)
+	_, err = r.Reconcile(t.Context(), nodeCacheRequest(nodeCacheNodeWork, "a"))
 	require.NoError(t, err)
-	require.Equal(t, 1, liveLists)
+	require.Zero(t, liveLists)
 	require.Equal(t, 1, updates)
 	require.Equal(t, 1, deletes)
 	_, err = getNodeCache(t, live, "a")
