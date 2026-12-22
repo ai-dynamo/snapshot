@@ -55,19 +55,22 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, req ctrl.Re
 }
 
 func (r *SnapshotNodeCacheReconciler) reconcileNodes(ctx context.Context, inputs *nodeCacheInputs) error {
-	policies := preparePolicies(inputs.policies.Items, inputs.nodes.Items, inputs.snapshots.Items, inputs.contents.Items)
-	nodes, caches := inputs.indexNodes()
+	for name := range inputs.caches {
+		if _, found := inputs.nodes[name]; !found {
+			inputs.nodes[name] = nil
+		}
+	}
 	var failures []error
-	for _, name := range slices.Sorted(maps.Keys(nodes)) {
+	for _, name := range slices.Sorted(maps.Keys(inputs.nodes)) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		err := inputs.nodeErrors[name]
 		if err == nil {
-			err = r.reconcileNode(ctx, name, nodes[name], caches, policies)
+			err = r.reconcileNode(ctx, name, inputs)
 		}
 		if err != nil {
-			if inputs.scope != nil {
+			if !inputs.fullScan {
 				r.pending.recordNode(name)
 			}
 			failures = append(failures, fmt.Errorf("reconcile SnapshotNodeCache %s: %w", name, err))
@@ -77,9 +80,10 @@ func (r *SnapshotNodeCacheReconciler) reconcileNodes(ctx context.Context, inputs
 }
 
 // Keep the name even when the Node is gone so we can remove its cache.
-func (r *SnapshotNodeCacheReconciler) reconcileNode(ctx context.Context, name string, node *corev1.Node, caches map[string]*snapshotv1alpha1.SnapshotNodeCache, policies []preparedPolicy) error {
-	cache := caches[name]
-	if caches == nil {
+func (r *SnapshotNodeCacheReconciler) reconcileNode(ctx context.Context, name string, inputs *nodeCacheInputs) error {
+	node := inputs.nodes[name]
+	cache := inputs.caches[name]
+	if !inputs.fullScan {
 		cache = &snapshotv1alpha1.SnapshotNodeCache{}
 		if err := r.Get(ctx, client.ObjectKey{Name: name}, cache); err != nil {
 			if client.IgnoreNotFound(err) != nil {
@@ -88,7 +92,7 @@ func (r *SnapshotNodeCacheReconciler) reconcileNode(ctx context.Context, name st
 			cache = nil
 		}
 	}
-	desired := selectNodeSnapshots(node, policies)
+	desired := selectNodeSnapshots(node, inputs.policies)
 	if cache == nil {
 		if desired == nil {
 			return nil

@@ -263,3 +263,52 @@ func TestNodeCacheBatchUpdatesCopiesWhenOnlyContentChanges(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, cache.Spec.Snapshots)
 }
+
+func TestNodeCacheBatchDistinguishesDeletedNodeFromFailedRead(t *testing.T) {
+	ctx := t.Context()
+	a, b := cacheNode("a", nil), cacheNode("b", nil)
+	policy := cachePolicy("p", nil, api.CachePolicySnapshot{Namespace: "team-a"})
+	backing := nodeCacheClient(t, &a, &b, &policy).Build()
+	r := reselectionReconciler(backing)
+	_, err := r.Reconcile(ctx, nodeCachePass)
+	require.NoError(t, err)
+	require.NoError(t, backing.Delete(ctx, &b))
+
+	failure := errors.New("node unavailable")
+	r.Client = interceptor.NewClient(backing, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Node); ok && key.Name == a.Name {
+				return failure
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+	})
+	q := batchQueue(t)
+	h := r.nodeCacheEvents()
+	h.Create(ctx, event.CreateEvent{Object: &a}, q)
+	h.Delete(ctx, event.DeleteEvent{Object: &b}, q)
+	require.ErrorIs(t, runNodeCacheBatch(t, r, q), failure)
+	_, err = getNodeCache(t, backing, a.Name)
+	require.NoError(t, err)
+	_, err = getNodeCache(t, backing, b.Name)
+	require.True(t, apierrors.IsNotFound(err))
+}
+
+func TestNodeCacheFullScanSkipsSnapshotsWhenNoNodeMatches(t *testing.T) {
+	node := cacheNode("a", nil)
+	policy := cachePolicy("p", map[string]string{"pool": "gpu"}, api.CachePolicySnapshot{Namespace: "team-a"})
+	orphan := &api.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "gone"}}
+	cl := nodeCacheClient(t, &node, &policy, orphan).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			switch list.(type) {
+			case *api.PodSnapshotList, *api.PodSnapshotContentList:
+				return errors.New("unexpected snapshot read")
+			}
+			return cl.List(ctx, list, opts...)
+		},
+	}).Build()
+	_, err := reselectionReconciler(cl).Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	_, err = getNodeCache(t, cl, orphan.Name)
+	require.True(t, apierrors.IsNotFound(err))
+}

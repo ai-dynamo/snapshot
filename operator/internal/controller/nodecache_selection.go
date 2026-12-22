@@ -26,14 +26,26 @@ type preparedPolicy struct {
 	snapshots map[types.UID]selectedSnapshot
 }
 
-// Match snapshots once for each policy that selects a node in this batch.
+// Skip snapshot and content reads if no policy selects a remaining node.
+func policiesForNodes(policies []snapshotv1alpha1.SnapshotCachePolicy, nodes map[string]*corev1.Node) []snapshotv1alpha1.SnapshotCachePolicy {
+	var matching []snapshotv1alpha1.SnapshotCachePolicy
+	for i := range policies {
+		selector := labels.ValidatedSetSelector(policies[i].Spec.NodeSelector)
+		for _, node := range nodes {
+			if node != nil && selector.Matches(labels.Set(node.Labels)) {
+				matching = append(matching, policies[i])
+				break
+			}
+		}
+	}
+	return matching
+}
+
+// Match snapshots once per policy and reuse the result across nodes.
 func preparePolicies(
-	policies []snapshotv1alpha1.SnapshotCachePolicy, nodes []corev1.Node,
+	policies []snapshotv1alpha1.SnapshotCachePolicy,
 	snapshots []snapshotv1alpha1.PodSnapshot, contents []snapshotv1alpha1.PodSnapshotContent,
 ) []preparedPolicy {
-	if len(policies) == 0 || len(nodes) == 0 {
-		return nil
-	}
 	usable := make(map[string]types.UID, len(contents))
 	for i := range contents {
 		content := &contents[i]
@@ -42,27 +54,18 @@ func preparePolicies(
 		}
 	}
 
-	var prepared []preparedPolicy
+	prepared := make([]preparedPolicy, len(policies))
 	for i := range policies {
 		policy := &policies[i]
-		selector := labels.SelectorFromSet(policy.Spec.NodeSelector)
-		if matchesAnyNode(selector, nodes) {
-			selected := selectPolicySnapshots(policy, snapshots, usable)
-			prepared = append(prepared, preparedPolicy{name: policy.Name, selector: selector, snapshots: selected})
+		prepared[i] = preparedPolicy{
+			name:      policy.Name,
+			selector:  labels.ValidatedSetSelector(policy.Spec.NodeSelector),
+			snapshots: selectPolicySnapshots(policy, snapshots, usable),
 		}
 	}
 	// Record policy names in order, even when the list is capped.
 	slices.SortFunc(prepared, func(a, b preparedPolicy) int { return cmp.Compare(a.name, b.name) })
 	return prepared
-}
-
-func matchesAnyNode(selector labels.Selector, nodes []corev1.Node) bool {
-	for i := range nodes {
-		if selector.Matches(labels.Set(nodes[i].Labels)) {
-			return true
-		}
-	}
-	return false
 }
 
 // A nil spec means no policy selects the node. An empty spec still needs a cache.
@@ -141,15 +144,7 @@ func policySelectsSnapshot(policy *snapshotv1alpha1.SnapshotCachePolicy, snapsho
 		if entry.Name != "" && entry.Name != snapshot.Name {
 			continue
 		}
-		matches := true
-		for key, value := range entry.Selector {
-			actual, present := snapshot.Labels[key]
-			if !present || actual != value {
-				matches = false
-				break
-			}
-		}
-		if matches {
+		if labels.ValidatedSetSelector(entry.Selector).Matches(labels.Set(snapshot.Labels)) {
 			return true
 		}
 	}
