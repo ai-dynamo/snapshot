@@ -20,7 +20,9 @@ import pytest
 from snapshot_e2e import k8s
 from snapshot_e2e import lifecycle as snap
 
-COLD_START_REQUEST = f"{snap.CONTROL_DIR}/cold-start"
+# The proxy reads the cold-start file in the status directory of its own
+# container (podcontract.StatusDirPath), not in the control volume.
+COLD_START_REQUEST = f"{snap.SENTINEL_DIR}/cold-start"
 
 # An image with an ENTRYPOINT, a shell and touch, and no command in the Pod.
 ENTRYPOINT_IMAGE = os.environ.get("COLD_START_ENTRYPOINT_IMAGE", "nginx:stable")
