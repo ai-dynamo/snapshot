@@ -232,7 +232,7 @@ func (r *SnapshotJobReconciler) reconcileResources(ctx context.Context, sj *snap
 // never invent a competing result; direct API reads are limited to identity
 // and confirmed-absence checks immediately before an irreversible decision.
 func (r *SnapshotJobReconciler) reconcilePodSnapshotResources(ctx context.Context, sj *snapshotv1alpha1.SnapshotJob, job *batchv1.Job) (snapshotJobObservation, ctrl.Result, error) {
-	terminal, err := r.observeSourceJobTerminal(ctx, job)
+	terminal, err := r.observeSourceJobTerminal(ctx, sj, job)
 	if err != nil {
 		return snapshotJobObservation{}, ctrl.Result{}, err
 	}

@@ -926,9 +926,56 @@ func TestSnapshotJobReconcilePodDeadlineExceeded(t *testing.T) {
 	}
 }
 
+func TestSnapshotJobDoesNotReclassifyCallerOwnedPodDeadline(t *testing.T) {
+	for _, cleanup := range []bool{false, true} {
+		name := "outside cleanup"
+		if cleanup {
+			name = "cleanup with an explicit Pod deadline"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := snapshotJobReconcilerScheme()
+			sj := minimalSnapshotJob()
+			sj.UID = types.UID("sj-uid")
+			// This equals the deadline the operator would derive from the 3600s
+			// Job budget. Its provenance is still caller-owned because it was
+			// explicit in the Pod template.
+			sj.Spec.PodTemplate.Spec.ActiveDeadlineSeconds = ptr.To(int64(3420))
+			if cleanup {
+				sj.Spec.NonTargetArtifacts = &snapshotv1alpha1.NonTargetArtifactPolicy{
+					Containers: []string{"saver"}, OnFailure: snapshotv1alpha1.NonTargetArtifactCleanup,
+				}
+				sj.Spec.PodTemplate.Spec.Containers = append(sj.Spec.PodTemplate.Spec.Containers,
+					corev1.Container{Name: "saver"})
+			}
+			job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
+			require.NoError(t, err)
+			require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
+			setJobFailureCondition(job, batchv1.JobFailed, "BackoffLimitExceeded", "source Pod failed")
+			pod := sourcePodForJob(job)
+			pod.Status.Phase = corev1.PodFailed
+			pod.Status.Reason = batchv1.JobReasonDeadlineExceeded
+
+			r := makeSnapshotJobReconciler(s, sj, job, pod)
+			_, err = r.Reconcile(context.Background(), reconcileRequest(sj))
+			require.NoError(t, err)
+
+			updated := &snapshotv1alpha1.SnapshotJob{}
+			require.NoError(t, r.Get(context.Background(), reconcileRequest(sj).NamespacedName, updated))
+			failed := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionFailed)
+			require.NotNil(t, failed)
+			assert.Equal(t, snapshotv1alpha1.ReasonJobFailed, failed.Reason)
+		})
+	}
+}
+
 func TestObserveSourceJobTerminalConfirmsNonterminalCacheEntry(t *testing.T) {
 	s := snapshotJobReconcilerScheme()
 	sj := minimalSnapshotJob()
+	sj.Spec.NonTargetArtifacts = &snapshotv1alpha1.NonTargetArtifactPolicy{
+		Containers: []string{"saver"}, OnFailure: snapshotv1alpha1.NonTargetArtifactCleanup,
+	}
+	sj.Spec.PodTemplate.Spec.Containers = append(sj.Spec.PodTemplate.Spec.Containers,
+		corev1.Container{Name: "saver"})
 	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	job.UID = types.UID("job-uid")
@@ -941,7 +988,7 @@ func TestObserveSourceJobTerminalConfirmsNonterminalCacheEntry(t *testing.T) {
 
 	r := makeSnapshotJobReconciler(s, cached)
 	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).WithObjects(live).Build()
-	terminal, err := r.observeSourceJobTerminal(context.Background(), job)
+	terminal, err := r.observeSourceJobTerminal(context.Background(), sj, job)
 	require.NoError(t, err)
 	require.Equal(t, sourceJobDeadlineExceeded, terminal.state)
 	require.NotNil(t, terminal.failure)

@@ -235,9 +235,9 @@ func classifySourceJobTerminal(job *batchv1.Job) sourceJobTerminalResult {
 // one-shot Job report BackoffLimitExceeded. A terminal cached Pod is immutable
 // enough to trust. A cache miss or nonterminal Pod is confirmed directly before
 // the SnapshotJob records a sticky failure reason.
-func (r *SnapshotJobReconciler) observeSourceJobTerminal(ctx context.Context, job *batchv1.Job) (sourceJobTerminalResult, error) {
+func (r *SnapshotJobReconciler) observeSourceJobTerminal(ctx context.Context, sj *snapshotv1alpha1.SnapshotJob, job *batchv1.Job) (sourceJobTerminalResult, error) {
 	terminal := classifySourceJobTerminal(job)
-	if terminal.state != sourceJobFailed {
+	if terminal.state != sourceJobFailed || !sourceJobHasOperatorManagedCleanupPodDeadline(sj, job) {
 		return terminal, nil
 	}
 	pod, found, err := findSourcePodConfirmed(ctx, r.Client, r.NonCacheReadClient, job,
