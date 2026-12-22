@@ -300,6 +300,10 @@ const (
 	// waitingForCheckpointReadinessReason is the Event on the source Pod when
 	// the agent starts waiting for its checkpoint readiness probe.
 	waitingForCheckpointReadinessReason = "WaitingForCheckpointReadiness"
+
+	// postRestoreActionFailedReason is the Event on the restore Pod when the
+	// first attempt of its post-restore action fails and the agent retries it.
+	postRestoreActionFailedReason = "PostRestoreActionFailed"
 )
 
 // podSnapshotContentGVR is the cluster-scoped resource the capture informer watches.

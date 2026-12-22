@@ -13,6 +13,7 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
@@ -123,7 +124,7 @@ func (op *restoreOperation) notifyPostRestore(ctx context.Context) error {
 		return nil
 	}
 	return retryNotify(logr.NewContext(ctx, op.log), op.log, op.postRestorePeriod, op.controller.postRestoreWaitFn,
-		op.notifyAttempt)
+		op.notifyAttempt, postRestoreWarning(op.controller.clientset, op.pod, op.destination))
 }
 
 // notifyAttempt runs the post-restore action once, for retryNotify. If the
@@ -147,16 +148,29 @@ func (op *restoreOperation) postRestoreTarget() lifecyclehooks.PostRestoreTarget
 	}
 }
 
+// postRestoreWarning returns the warnFn for one destination container of pod.
+// It posts an Event, because the retries are logged at debug level only, and
+// until the restore deadline the Pod otherwise looks like a slow restore.
+func postRestoreWarning(clientset kubernetes.Interface, pod *corev1.Pod, container string) func(context.Context, error) {
+	return func(ctx context.Context, err error) {
+		emitPodEvent(ctx, clientset, logr.FromContextOrDiscard(ctx), pod, snapshotEventComponent, corev1.EventTypeWarning,
+			postRestoreActionFailedReason,
+			fmt.Sprintf("The post-restore action of container %q failed and is retried until the restore deadline: %v", container, err))
+	}
+}
+
 // retryNotify runs notifyFn every period until it succeeds, until notifyFn
 // fails with errContainerReplaced, or until waitFn fails because ctx ended.
 // Every other failure is retried: a 404 or a missing directory may be an
-// application that is still starting.
+// application that is still starting. warnFn gets the first of them only, and
+// none once ctx ended: then nothing is retried.
 func retryNotify(
 	ctx context.Context,
 	log logr.Logger,
 	period time.Duration,
 	waitFn func(context.Context, time.Duration) error,
 	notifyFn func(context.Context) error,
+	warnFn func(context.Context, error),
 ) error {
 	for n := 1; ; n++ {
 		err := notifyFn(ctx)
@@ -168,6 +182,9 @@ func retryNotify(
 			return postRestoreStepError(executor.StepPostRestore, fmt.Errorf("after %d attempt(s): %w", n, err))
 		}
 		log.V(1).Info("Post-restore action failed; retrying", "attempt", n, "error", err.Error())
+		if n == 1 && ctx.Err() == nil {
+			warnFn(ctx, err)
+		}
 		if waitErr := waitFn(ctx, period); waitErr != nil {
 			return postRestoreStepError(executor.StepPostRestore,
 				fmt.Errorf("no success before the restore deadline after %d attempt(s); last error: %w", n, err))

@@ -358,6 +358,58 @@ func TestPostRestoreThatNeverSucceedsFailsTheRestore(t *testing.T) {
 		"a restored process whose application was never notified is stopped")
 }
 
+func TestPostRestoreWarnsOnceWhenTheActionFails(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		httpResults []int
+		replaced    bool // the destination already runs another container
+		stopping    bool // the agent stops during the first attempt
+		wantErr     bool
+		wantMessage string // "" for no event
+	}{
+		{name: "the first attempt succeeds", httpResults: []int{http.StatusOK}},
+		{name: "a later attempt succeeds", httpResults: []int{http.StatusNotFound, 0, http.StatusOK}, wantMessage: "404"},
+		{name: "no attempt succeeds", httpResults: []int{0}, wantErr: true, wantMessage: "connection refused"},
+		{name: "the container is replaced", httpResults: []int{0}, replaced: true, wantErr: true},
+		{name: "the agent stops", httpResults: []int{0}, stopping: true, wantErr: true},
+	} {
+		for _, recovering := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/recovering=%v", tc.name, recovering), func(t *testing.T) {
+				h := newPostRestoreHarness(t, httpPostRestoreSpec())
+				if recovering {
+					recoveringPod(h)
+				}
+				h.httpResults = tc.httpResults
+				if tc.replaced {
+					h.pod.Status.ContainerStatuses[0].ContainerID = "containerd://ctr-new"
+				}
+				ctx, stop := context.WithCancel(context.Background())
+				defer stop()
+				if tc.stopping {
+					h.w.hookHTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+						stop()
+						return h.RoundTrip(r)
+					})
+				}
+
+				err := h.w.runRestore(ctx, h.pod, h.plan, "main", "ctr-abc", time.Now(), recovering)
+
+				assert.Equal(t, tc.wantErr, err != nil, "error: %v", err)
+				events := eventsForReason(h.w.clientset.(*fake.Clientset), postRestoreActionFailedReason)
+				if tc.wantMessage == "" {
+					assert.Empty(t, events)
+					return
+				}
+				require.Len(t, events, 1, "only the first failure is announced")
+				assert.Equal(t, corev1.EventTypeWarning, events[0].Type)
+				assert.Equal(t, h.pod.UID, events[0].InvolvedObject.UID)
+				assert.Contains(t, events[0].Message, `container "main"`)
+				assert.Contains(t, events[0].Message, tc.wantMessage)
+			})
+		}
+	}
+}
+
 func TestPostRestoreRecoveryRunsOnlyThePostRestoreStep(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

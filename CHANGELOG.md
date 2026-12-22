@@ -112,6 +112,11 @@ commit-level history for each release is on its
   Off by default. Deploy the matching agent and PageBroker images together. See
   [Node Cache](docs/operate/configure-storage.md#node-cache).
 
+- The node agent emits a `PostRestoreActionFailed` Warning event on the restore
+  Pod when the first attempt of a `lifecycle.postRestore` action fails. Before,
+  only the agent's debug log showed the failure until the restore deadline. See
+  [running the post-restore action](docs/troubleshooting/restores.md#running-the-post-restore-action).
+
 - Lifecycle hooks: `PodSnapshot.spec.containers` and
   `SnapshotJob.spec.podSnapshotTemplate.containers` can set a
   `checkpointReadinessProbe`, which decides when to checkpoint instead of the

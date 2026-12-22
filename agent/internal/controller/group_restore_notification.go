@@ -47,8 +47,8 @@ func (n groupNotification) Notify(ctx context.Context) (bool, error) {
 
 // retryGroupNotify retries an action that failed while the application starts.
 // An inconclusive ownership check must return to reconciliation. The
-// standalone loop retries every action error.
-func retryGroupNotify(ctx context.Context, log logr.Logger, period time.Duration, wait func(context.Context, time.Duration) error, notification groupNotification) error {
+// standalone loop retries every action error. warnFn is as for retryNotify.
+func retryGroupNotify(ctx context.Context, log logr.Logger, period time.Duration, wait func(context.Context, time.Duration) error, notification groupNotification, warnFn func(context.Context, error)) error {
 	for n := 1; ; n++ {
 		retry, err := notification.Notify(ctx)
 		if err == nil {
@@ -59,6 +59,9 @@ func retryGroupNotify(ctx context.Context, log logr.Logger, period time.Duration
 			return err
 		}
 		log.V(1).Info("Post-restore action failed; retrying", "attempt", n, "error", err.Error())
+		if n == 1 && ctx.Err() == nil {
+			warnFn(ctx, err)
+		}
 		if waitErr := wait(ctx, period); waitErr != nil {
 			return postRestoreStepError(executor.StepPostRestore,
 				fmt.Errorf("no success before the restore deadline after %d attempt(s); last error: %w", n, err))
