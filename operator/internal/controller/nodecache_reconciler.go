@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -23,76 +25,160 @@ import (
 
 const snapshotNodeCacheControllerName = "snapshotnodecache"
 
-// Startup and recovery require a full comparison, including orphaned caches.
-var nodeCachePass = reconcile.Request{NamespacedName: types.NamespacedName{Name: "all-nodes"}}
+const (
+	nodeCacheSelectionWork = "selection"
+	nodeCacheNodeWork      = "node-selection"
+)
+
+var nodeCachePass = nodeCacheRequest(nodeCacheSelectionWork, "")
+
+func nodeCacheRequest(kind, name string) reconcile.Request {
+	return reconcile.Request{NamespacedName: types.NamespacedName{Namespace: kind, Name: name}}
+}
 
 // SnapshotNodeCacheReconciler selects the snapshots each node should cache.
 type SnapshotNodeCacheReconciler struct {
 	client.Client
-	pending pendingNodeCacheChanges
 }
 
 // +kubebuilder:rbac:groups=nvidia.com,resources=snapshotcachepolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=nvidia.com,resources=snapshotnodecaches,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 
-// Reconcile handles a full scan or the changes waiting at the start of this pass.
+// Reconcile checks one node, except at startup or when an event could not be mapped.
 func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	changes := r.pending.takeBatch()
 	if req == nodeCachePass {
-		changes = nil
-	} else if changes == nil {
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.reconcileAllNodes(ctx)
 	}
-	inputs, err := r.loadReconcileInputs(ctx, changes)
-	if err != nil {
-		if changes != nil {
-			r.pending.restoreBatch(changes)
-		}
-		return ctrl.Result{}, err
+	err := r.reconcileNamedNode(ctx, req.Name)
+	if apierrors.IsAlreadyExists(err) {
+		// The informer may still be missing a cache we just created.
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
-	return ctrl.Result{}, r.reconcileNodes(ctx, &inputs)
+	return ctrl.Result{}, err
 }
 
-func (r *SnapshotNodeCacheReconciler) reconcileNodes(ctx context.Context, inputs *nodeCacheInputs) error {
-	for name := range inputs.caches {
-		if _, found := inputs.nodes[name]; !found {
-			inputs.nodes[name] = nil
+func (r *SnapshotNodeCacheReconciler) getNode(ctx context.Context, name string) (*corev1.Node, error) {
+	node := &corev1.Node{}
+	if err := r.Get(ctx, client.ObjectKey{Name: name}, node); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	return node, nil
+}
+
+func (r *SnapshotNodeCacheReconciler) reconcileNamedNode(ctx context.Context, name string) error {
+	node, err := r.getNode(ctx, name)
+	if err != nil {
+		return err
+	}
+	var policies []preparedPolicy
+	if node != nil {
+		var all snapshotv1alpha1.SnapshotCachePolicyList
+		if err := r.List(ctx, &all); err != nil {
+			return err
+		}
+		policies, err = r.loadMatchingPolicies(ctx, all.Items, []corev1.Node{*node})
+		if err != nil {
+			return err
 		}
 	}
+	cache := &snapshotv1alpha1.SnapshotNodeCache{}
+	if err := r.Get(ctx, client.ObjectKey{Name: name}, cache); err != nil {
+		if client.IgnoreNotFound(err) != nil {
+			return err
+		}
+		cache = nil
+	}
+	return r.reconcileNode(ctx, name, node, cache, policies)
+}
+
+// Skip both snapshot lists if no policy selects any of these nodes.
+func (r *SnapshotNodeCacheReconciler) loadMatchingPolicies(ctx context.Context, all []snapshotv1alpha1.SnapshotCachePolicy, nodes []corev1.Node) ([]preparedPolicy, error) {
+	matching := policiesForNodes(all, nodes)
+	if len(matching) == 0 {
+		return nil, nil
+	}
+	var snapshots snapshotv1alpha1.PodSnapshotList
+	if err := r.List(ctx, &snapshots); err != nil {
+		return nil, err
+	}
+	var contents snapshotv1alpha1.PodSnapshotContentList
+	if err := r.List(ctx, &contents); err != nil {
+		return nil, err
+	}
+	return preparePolicies(matching, snapshots.Items, contents.Items), nil
+}
+
+func (r *SnapshotNodeCacheReconciler) loadNodeCaches(ctx context.Context) (map[string]*snapshotv1alpha1.SnapshotNodeCache, error) {
+	var list snapshotv1alpha1.SnapshotNodeCacheList
+	if err := r.List(ctx, &list); err != nil {
+		return nil, err
+	}
+	caches := make(map[string]*snapshotv1alpha1.SnapshotNodeCache, len(list.Items))
+	for i := range list.Items {
+		cache := &list.Items[i]
+		caches[cache.Name] = cache
+	}
+	return caches, nil
+}
+
+func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context) error {
+	var all snapshotv1alpha1.SnapshotCachePolicyList
+	if err := r.List(ctx, &all); err != nil {
+		return err
+	}
+	var caches map[string]*snapshotv1alpha1.SnapshotNodeCache
+	var err error
+	if len(all.Items) == 0 {
+		// Without policies only existing caches can need cleanup.
+		caches, err = r.loadNodeCaches(ctx)
+		if err != nil || len(caches) == 0 {
+			return err
+		}
+	}
+	var list corev1.NodeList
+	if err := r.List(ctx, &list); err != nil {
+		return err
+	}
+	policies, err := r.loadMatchingPolicies(ctx, all.Items, list.Items)
+	if err != nil {
+		return err
+	}
+	if len(all.Items) > 0 {
+		caches, err = r.loadNodeCaches(ctx)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Keep orphaned names so the worker can delete their caches.
+	nodes := make(map[string]*corev1.Node, len(list.Items))
+	for name := range caches {
+		nodes[name] = nil
+	}
+	for i := range list.Items {
+		node := &list.Items[i]
+		nodes[node.Name] = node
+	}
 	var failures []error
-	for _, name := range slices.Sorted(maps.Keys(inputs.nodes)) {
+	for _, name := range slices.Sorted(maps.Keys(nodes)) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err := inputs.nodeErrors[name]
-		if err == nil {
-			err = r.reconcileNode(ctx, name, inputs)
-		}
-		if err != nil {
-			if !inputs.fullScan {
-				r.pending.recordNode(name)
-			}
+		if err := r.reconcileNode(ctx, name, nodes[name], caches[name], policies); err != nil {
 			failures = append(failures, fmt.Errorf("reconcile SnapshotNodeCache %s: %w", name, err))
 		}
 	}
 	return errors.Join(failures...)
 }
 
-// Keep the name even when the Node is gone so we can remove its cache.
-func (r *SnapshotNodeCacheReconciler) reconcileNode(ctx context.Context, name string, inputs *nodeCacheInputs) error {
-	node := inputs.nodes[name]
-	cache := inputs.caches[name]
-	if !inputs.fullScan {
-		cache = &snapshotv1alpha1.SnapshotNodeCache{}
-		if err := r.Get(ctx, client.ObjectKey{Name: name}, cache); err != nil {
-			if client.IgnoreNotFound(err) != nil {
-				return err
-			}
-			cache = nil
-		}
+func (r *SnapshotNodeCacheReconciler) reconcileNode(
+	ctx context.Context, name string, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache, policies []preparedPolicy,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	desired := selectNodeSnapshots(node, inputs.policies)
+	desired := selectNodeSnapshots(node, policies)
 	if cache == nil {
 		if desired == nil {
 			return nil

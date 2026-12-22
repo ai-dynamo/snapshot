@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	api "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/stretchr/testify/require"
@@ -22,13 +23,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 )
 
-func batchQueue(t *testing.T) workqueue.TypedRateLimitingInterface[ctrl.Request] {
+func newSelectionQueue(t *testing.T) workqueue.TypedRateLimitingInterface[ctrl.Request] {
 	q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
 	t.Cleanup(q.ShutDown)
 	return q
 }
 
-func runNodeCacheBatch(t *testing.T, r *SnapshotNodeCacheReconciler, q workqueue.TypedRateLimitingInterface[ctrl.Request]) error {
+func runNextSelection(t *testing.T, r *SnapshotNodeCacheReconciler, q workqueue.TypedRateLimitingInterface[ctrl.Request]) error {
 	t.Helper()
 	require.Positive(t, q.Len())
 	req, stop := q.Get()
@@ -38,7 +39,16 @@ func runNodeCacheBatch(t *testing.T, r *SnapshotNodeCacheReconciler, q workqueue
 	return err
 }
 
-func TestNodeCacheBatchOverlappingEventsShareReads(t *testing.T) {
+func runSelections(t *testing.T, r *SnapshotNodeCacheReconciler, q nodeCacheQueue, count int) {
+	t.Helper()
+	require.Equal(t, count, q.Len())
+	for range count {
+		require.NoError(t, runNextSelection(t, r, q))
+	}
+	require.Zero(t, q.Len())
+}
+
+func TestNodeCacheOverlappingEventsEnqueueEachNodeOnce(t *testing.T) {
 	ctx := t.Context()
 	p := cachePolicy("p", map[string]string{"a": "yes"}, api.CachePolicySnapshot{Namespace: "team-a"})
 	other := cachePolicy("other", map[string]string{"b": "yes"}, api.CachePolicySnapshot{Namespace: "team-a"})
@@ -59,13 +69,8 @@ func TestNodeCacheBatchOverlappingEventsShareReads(t *testing.T) {
 		objects = append(objects, &node)
 	}
 	backing := nodeCacheClient(t, objects...).Build()
-	lists := map[string]int{}
 	reads := map[string]int{}
 	cl := interceptor.NewClient(backing, interceptor.Funcs{
-		List: func(ctx context.Context, c client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
-			lists[fmt.Sprintf("%T", l)]++
-			return c.List(ctx, l, opts...)
-		},
 		Get: func(ctx context.Context, c client.WithWatch, k client.ObjectKey, o client.Object, opts ...client.GetOption) error {
 			if _, ok := o.(*api.SnapshotNodeCache); ok {
 				reads[k.Name]++
@@ -78,27 +83,21 @@ func TestNodeCacheBatchOverlappingEventsShareReads(t *testing.T) {
 	require.NoError(t, err)
 	unrelated := &api.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "n6"}}
 	require.NoError(t, backing.Create(ctx, unrelated))
-	clear(lists)
 	clear(reads)
-	q := batchQueue(t)
+	q := newSelectionQueue(t)
 	h := r.nodeCacheEvents()
 	var wg sync.WaitGroup
 	for _, o := range []client.Object{&p, &other, &snap, &nodes[2], &content} {
 		wg.Go(func() { h.Create(ctx, event.CreateEvent{Object: o}, q) })
 	}
 	wg.Wait()
-	require.Equal(t, 1, q.Len())
-	require.NoError(t, runNodeCacheBatch(t, r, q))
+	runSelections(t, r, q, 5)
 	require.Equal(t, map[string]int{"n1": 1, "n2": 1, "n3": 1, "n4": 1, "n5": 1}, reads)
-	require.Len(t, lists, 4)
-	for _, l := range []client.ObjectList{&corev1.NodeList{}, &api.SnapshotCachePolicyList{}, &api.PodSnapshotList{}, &api.PodSnapshotContentList{}} {
-		require.Equal(t, 1, lists[fmt.Sprintf("%T", l)])
-	}
 	_, err = getNodeCache(t, backing, "n6")
 	require.NoError(t, err)
 }
 
-func TestNodeCacheBatchPreservesOldSelectorsAndSnapshotLabels(t *testing.T) {
+func TestNodeCachePreservesOldSelectorsAndSnapshotLabels(t *testing.T) {
 	ctx := t.Context()
 	rule := api.CachePolicySnapshot{Namespace: "team-a", Selector: map[string]string{"model": "yes"}}
 	p := cachePolicy("p", map[string]string{"pool": "a"}, rule)
@@ -109,7 +108,7 @@ func TestNodeCacheBatchPreservesOldSelectorsAndSnapshotLabels(t *testing.T) {
 	r := reselectionReconciler(cl)
 	_, err := r.Reconcile(ctx, nodeCachePass)
 	require.NoError(t, err)
-	q := batchQueue(t)
+	q := newSelectionQueue(t)
 	h := r.nodeCacheEvents()
 	for _, pool := range []string{"b", "c"} {
 		before := p.DeepCopy()
@@ -117,7 +116,7 @@ func TestNodeCacheBatchPreservesOldSelectorsAndSnapshotLabels(t *testing.T) {
 		require.NoError(t, cl.Update(ctx, &p))
 		h.Update(ctx, event.UpdateEvent{ObjectOld: before, ObjectNew: &p}, q)
 	}
-	require.NoError(t, runNodeCacheBatch(t, r, q))
+	runSelections(t, r, q, 3)
 	for _, name := range []string{"a", "b"} {
 		_, err = getNodeCache(t, cl, name)
 		require.True(t, apierrors.IsNotFound(err))
@@ -129,25 +128,25 @@ func TestNodeCacheBatchPreservesOldSelectorsAndSnapshotLabels(t *testing.T) {
 	snap.Labels = nil
 	require.NoError(t, cl.Update(ctx, &snap))
 	h.Update(ctx, event.UpdateEvent{ObjectOld: before, ObjectNew: &snap}, q)
-	require.NoError(t, runNodeCacheBatch(t, r, q))
+	require.NoError(t, runNextSelection(t, r, q))
 	cache, err = getNodeCache(t, cl, "c")
 	require.NoError(t, err)
 	require.Empty(t, cache.Spec.Snapshots)
 	require.NoError(t, cl.Delete(ctx, &p))
 	h.Delete(ctx, event.DeleteEvent{Object: &p}, q)
-	require.NoError(t, runNodeCacheBatch(t, r, q))
+	require.NoError(t, runNextSelection(t, r, q))
 	_, err = getNodeCache(t, cl, "c")
 	require.True(t, apierrors.IsNotFound(err))
 }
 
-func TestNodeCacheBatchKeepsChangesDuringRead(t *testing.T) {
+func TestNodeCacheKeepsChangesDuringRead(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprintf("failure=%t", fail), func(t *testing.T) {
 			ctx := t.Context()
 			p := cachePolicy("p", nil, api.CachePolicySnapshot{Namespace: "team-a"})
 			a, b := cacheNode("a", nil), cacheNode("b", nil)
 			backing := nodeCacheClient(t, &p).Build()
-			q := batchQueue(t)
+			q := newSelectionQueue(t)
 			r := reselectionReconciler(backing)
 			_, err := r.Reconcile(ctx, nodeCachePass)
 			require.NoError(t, err)
@@ -164,6 +163,7 @@ func TestNodeCacheBatchKeepsChangesDuringRead(t *testing.T) {
 							return err
 						}
 						h.Create(ctx, event.CreateEvent{Object: &b}, q)
+						h.Create(ctx, event.CreateEvent{Object: &a}, q)
 						if fail {
 							return readErr
 						}
@@ -171,7 +171,7 @@ func TestNodeCacheBatchKeepsChangesDuringRead(t *testing.T) {
 					return c.List(ctx, l, opts...)
 				},
 			})
-			err = runNodeCacheBatch(t, r, q)
+			err = runNextSelection(t, r, q)
 			if fail {
 				require.ErrorIs(t, err, readErr)
 				_, err = getNodeCache(t, backing, "a")
@@ -182,7 +182,7 @@ func TestNodeCacheBatchKeepsChangesDuringRead(t *testing.T) {
 			require.True(t, injected)
 			_, err = getNodeCache(t, backing, "b")
 			require.True(t, apierrors.IsNotFound(err))
-			require.NoError(t, runNodeCacheBatch(t, r, q))
+			runSelections(t, r, q, 2)
 			for _, name := range []string{"a", "b"} {
 				_, err = getNodeCache(t, backing, name)
 				require.NoError(t, err)
@@ -191,7 +191,7 @@ func TestNodeCacheBatchKeepsChangesDuringRead(t *testing.T) {
 	}
 }
 
-func TestNodeCacheBatchReusesBindingsAndRetriesOnlyFailedNode(t *testing.T) {
+func TestNodeCacheRetriesOnlyFailedNode(t *testing.T) {
 	ctx := t.Context()
 	a, b := cacheNode("a", nil), cacheNode("b", nil)
 	p := cachePolicy("p", nil, api.CachePolicySnapshot{Namespace: "team-a"})
@@ -204,14 +204,7 @@ func TestNodeCacheBatchReusesBindingsAndRetriesOnlyFailedNode(t *testing.T) {
 	require.NoError(t, backing.Create(ctx, &c))
 	failure := errors.New("update conflict")
 	var writes []string
-	lists := 0
 	r.Client = interceptor.NewClient(backing, interceptor.Funcs{
-		List: func(ctx context.Context, cl client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
-			if _, ok := l.(*api.PodSnapshotList); ok {
-				lists++
-			}
-			return cl.List(ctx, l, opts...)
-		},
 		Update: func(ctx context.Context, cl client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
 			writes = append(writes, o.GetName())
 			if len(writes) == 1 {
@@ -220,15 +213,19 @@ func TestNodeCacheBatchReusesBindingsAndRetriesOnlyFailedNode(t *testing.T) {
 			return cl.Update(ctx, o, opts...)
 		},
 	})
-	q := batchQueue(t)
+	q := newSelectionQueue(t)
 	r.nodeCacheEvents().Create(ctx, event.CreateEvent{Object: &c}, q)
-	require.ErrorIs(t, runNodeCacheBatch(t, r, q), failure)
-	require.Equal(t, []string{"a", "b"}, writes)
-	require.Equal(t, 1, lists)
-	// Replay the rate-limited request without depending on a wall clock.
-	q.Add(nodeCacheBatch)
-	require.NoError(t, runNodeCacheBatch(t, r, q))
-	require.Equal(t, []string{"a", "b", "a"}, writes)
+	require.ErrorIs(t, runNextSelection(t, r, q), failure)
+	require.Len(t, writes, 1)
+	failed := writes[0]
+	require.Equal(t, 1, q.Len())
+	require.NoError(t, runNextSelection(t, r, q))
+	require.ElementsMatch(t, []string{"a", "b"}, writes)
+	// Direct Reconcile calls bypass controller backoff. Replay only the failed key.
+	q.Add(nodeCacheRequest(nodeCacheNodeWork, failed))
+	runSelections(t, r, q, 1)
+	require.Len(t, writes, 3)
+	require.Equal(t, failed, writes[2])
 	for _, name := range []string{"a", "b"} {
 		cache, err := getNodeCache(t, backing, name)
 		require.NoError(t, err)
@@ -236,7 +233,7 @@ func TestNodeCacheBatchReusesBindingsAndRetriesOnlyFailedNode(t *testing.T) {
 	}
 }
 
-func TestNodeCacheBatchUpdatesCopiesWhenOnlyContentChanges(t *testing.T) {
+func TestNodeCacheUpdatesCopiesWhenOnlyContentChanges(t *testing.T) {
 	ctx := t.Context()
 	policy := cachePolicy("p", nil, api.CachePolicySnapshot{Namespace: "team-a"})
 	node := cacheNode("n", nil)
@@ -246,11 +243,11 @@ func TestNodeCacheBatchUpdatesCopiesWhenOnlyContentChanges(t *testing.T) {
 	r := reselectionReconciler(cl)
 	_, err := r.Reconcile(ctx, nodeCachePass)
 	require.NoError(t, err)
-	q := batchQueue(t)
+	q := newSelectionQueue(t)
 	h := r.nodeCacheEvents()
 	require.NoError(t, cl.Create(ctx, &content))
 	h.Create(ctx, event.CreateEvent{Object: &content}, q)
-	require.NoError(t, runNodeCacheBatch(t, r, q))
+	require.NoError(t, runNextSelection(t, r, q))
 	cache, err := getNodeCache(t, cl, node.Name)
 	require.NoError(t, err)
 	require.Len(t, cache.Spec.Snapshots, 1)
@@ -258,13 +255,13 @@ func TestNodeCacheBatchUpdatesCopiesWhenOnlyContentChanges(t *testing.T) {
 
 	require.NoError(t, cl.Delete(ctx, &content))
 	h.Delete(ctx, event.DeleteEvent{Object: &content}, q)
-	require.NoError(t, runNodeCacheBatch(t, r, q))
+	require.NoError(t, runNextSelection(t, r, q))
 	cache, err = getNodeCache(t, cl, node.Name)
 	require.NoError(t, err)
 	require.Empty(t, cache.Spec.Snapshots)
 }
 
-func TestNodeCacheBatchDistinguishesDeletedNodeFromFailedRead(t *testing.T) {
+func TestNodeCacheDistinguishesDeletedNodeFromFailedRead(t *testing.T) {
 	ctx := t.Context()
 	a, b := cacheNode("a", nil), cacheNode("b", nil)
 	policy := cachePolicy("p", nil, api.CachePolicySnapshot{Namespace: "team-a"})
@@ -283,11 +280,12 @@ func TestNodeCacheBatchDistinguishesDeletedNodeFromFailedRead(t *testing.T) {
 			return cl.Get(ctx, key, obj, opts...)
 		},
 	})
-	q := batchQueue(t)
+	q := newSelectionQueue(t)
 	h := r.nodeCacheEvents()
 	h.Create(ctx, event.CreateEvent{Object: &a}, q)
 	h.Delete(ctx, event.DeleteEvent{Object: &b}, q)
-	require.ErrorIs(t, runNodeCacheBatch(t, r, q), failure)
+	require.ErrorIs(t, runNextSelection(t, r, q), failure)
+	runSelections(t, r, q, 1)
 	_, err = getNodeCache(t, backing, a.Name)
 	require.NoError(t, err)
 	_, err = getNodeCache(t, backing, b.Name)
@@ -311,4 +309,144 @@ func TestNodeCacheFullScanSkipsSnapshotsWhenNoNodeMatches(t *testing.T) {
 	require.NoError(t, err)
 	_, err = getNodeCache(t, cl, orphan.Name)
 	require.True(t, apierrors.IsNotFound(err))
+}
+
+func TestNodeCacheInitialListAndNamedNode(t *testing.T) {
+	r := selectionEventReconciler(t)
+	q := newSelectionQueue(t)
+	h := r.nodeCacheEvents()
+	n := cacheNode("all-nodes", nil)
+	for range 2000 {
+		h.Create(t.Context(), event.CreateEvent{Object: &n, IsInInitialList: true}, q)
+	}
+	require.Equal(t, 1, q.Len())
+	full, _ := q.Get()
+	q.Done(full)
+	require.Equal(t, nodeCachePass, full)
+	h.Create(t.Context(), event.CreateEvent{Object: &n}, q)
+	require.Equal(t, 1, q.Len())
+	named, _ := q.Get()
+	q.Done(named)
+	require.Equal(t, nodeCacheRequest(nodeCacheNodeWork, n.Name), named)
+}
+
+func TestNodeCacheMappingFailureRepairsSelection(t *testing.T) {
+	ctx := t.Context()
+	p := cachePolicy("p", nil, api.CachePolicySnapshot{Namespace: "team-a"})
+	n := cacheNode("n", nil)
+	backing := nodeCacheClient(t, &p, &n).Build()
+	r := reselectionReconciler(backing)
+	_, err := r.Reconcile(ctx, nodeCachePass)
+	require.NoError(t, err)
+	_, err = getNodeCache(t, backing, "n")
+	require.NoError(t, err)
+	require.NoError(t, backing.Delete(ctx, &p))
+	fail := true
+	r.Client = interceptor.NewClient(backing, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := l.(*corev1.NodeList); ok && fail {
+				fail = false
+				return errors.New("node list unavailable")
+			}
+			return c.List(ctx, l, opts...)
+		},
+	})
+	q := newSelectionQueue(t)
+	r.nodeCacheEvents().Delete(ctx, event.DeleteEvent{Object: &p}, q)
+	require.False(t, fail)
+	runSelections(t, r, q, 1)
+	_, err = getNodeCache(t, backing, "n")
+	require.True(t, apierrors.IsNotFound(err))
+}
+
+func TestNodeCacheScansNodesOncePerRelevantEvent(t *testing.T) {
+	ctx := t.Context()
+	n := cacheNode("n", map[string]string{"pool": "gpu"})
+	p := cachePolicy("p", nil, api.CachePolicySnapshot{Namespace: "team-a"})
+	other := cachePolicy("other", n.Labels, p.Spec.Snapshots...)
+	s := boundSnapshot("team-a", "model", "c", nil)
+	content := readyContent("c")
+	scans := 0
+	cl := nodeCacheClient(t, &n, &p, &other, &s, &content).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := l.(*corev1.NodeList); ok {
+				scans++
+			}
+			return c.List(ctx, l, opts...)
+		},
+	}).Build()
+	r := reselectionReconciler(cl)
+	q := newSelectionQueue(t)
+	h := r.nodeCacheEvents()
+	before := p.DeepCopy()
+	before.Spec.NodeSelector = n.Labels
+	h.Update(ctx, event.UpdateEvent{ObjectOld: before, ObjectNew: &p}, q)
+	require.Equal(t, 1, scans)
+	for i := range 20 {
+		old := s.DeepCopy()
+		s.Labels = map[string]string{"revision": fmt.Sprint(i)}
+		h.Update(ctx, event.UpdateEvent{ObjectOld: old, ObjectNew: &s}, q)
+		require.Equal(t, i+2, scans)
+	}
+	irrelevant := boundSnapshot("team-b", "model", "c", nil)
+	h.Create(ctx, event.CreateEvent{Object: &irrelevant}, q)
+	h.Update(ctx, event.UpdateEvent{ObjectOld: &s, ObjectNew: s.DeepCopy()}, q)
+	require.Equal(t, 21, scans)
+	runSelections(t, r, q, 1)
+	cache, err := getNodeCache(t, cl, n.Name)
+	require.NoError(t, err)
+	require.Equal(t, []api.NodeCacheSnapshot{cacheEntry("team-a", "model", "c", "other", "p")}, cache.Spec.Snapshots)
+}
+
+func TestNodeCacheRetriesCreateAfterInformerMiss(t *testing.T) {
+	ctx := t.Context()
+	n := cacheNode("n", nil)
+	p := cachePolicy("p", nil, api.CachePolicySnapshot{Namespace: "team-a"})
+	cl := nodeCacheClient(t, &n, &p).Build()
+	r := reselectionReconciler(cl)
+	_, err := r.Reconcile(ctx, nodeCachePass)
+	require.NoError(t, err)
+	cache, err := getNodeCache(t, cl, n.Name)
+	require.NoError(t, err)
+	cache.Status.UpdatedAt = &metav1.Time{Time: time.Unix(10, 0)}
+	require.NoError(t, cl.Status().Update(ctx, cache))
+	request := nodeCacheRequest(nodeCacheNodeWork, n.Name)
+	miss := true
+	attempts := 0
+	r.Client = interceptor.NewClient(cl, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*api.SnapshotNodeCache); ok && miss {
+				miss = false
+				return apierrors.NewNotFound(api.GroupVersion.WithResource("snapshotnodecaches").GroupResource(), key.Name)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			attempts++
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+	result, err := r.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Equal(t, time.Second, result.RequeueAfter)
+	result, err = r.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Zero(t, result)
+	require.Equal(t, 1, attempts)
+	after, err := getNodeCache(t, cl, n.Name)
+	require.NoError(t, err)
+	require.Equal(t, cache, after)
+}
+
+func TestNodeCacheMissingOldSelectorRequiresFullSelection(t *testing.T) {
+	h := selectionEventReconciler(t).nodeCacheEvents()
+	for _, old := range []client.Object{nil, (*api.SnapshotCachePolicy)(nil), &corev1.Node{}} {
+		q := newSelectionQueue(t)
+		h.Update(t.Context(), event.UpdateEvent{ObjectOld: old, ObjectNew: &api.SnapshotCachePolicy{}}, q)
+		require.Equal(t, 1, q.Len())
+		req, stop := q.Get()
+		require.False(t, stop)
+		q.Done(req)
+		require.Equal(t, nodeCachePass, req)
+	}
 }
