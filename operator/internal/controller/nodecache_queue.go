@@ -102,6 +102,7 @@ func (r *SnapshotNodeCacheReconciler) rebuildFillQueue(caches map[string]*snapsh
 	}
 	r.activeGrants = grants
 	r.waitingNodes = nil
+	r.lastServed = ""
 	r.rebuildNeeded = false
 	r.scheduleGrantCheck()
 }
@@ -115,6 +116,9 @@ func (r *SnapshotNodeCacheReconciler) updateGrantState(cache *snapshotv1alpha1.S
 			// An unexpected grant means we must recount slots before granting more.
 			r.rebuildNeeded = true
 			r.enqueueNodeCache(nodeCachePass)
+		} else if previous.resourceVersion != "" {
+			// Only a confirmed local grant advances the turn, including a lost reply.
+			r.lastServed = cache.Name
 		}
 		r.activeGrants[cache.Name] = nodeCacheGrant{cacheUID: cache.UID, contentUID: uid}
 		r.updateWaitingNodes(cache.Name, false)
@@ -315,6 +319,20 @@ func (r *SnapshotNodeCacheReconciler) retryFillGrant(ctx context.Context, node *
 	return nil
 }
 
+// Start after the last confirmed grant and wrap around the sorted waiting list.
+func (r *SnapshotNodeCacheReconciler) popWaitingNode() string {
+	i, found := slices.BinarySearch(r.waitingNodes, r.lastServed)
+	if found {
+		i++
+	}
+	if i == len(r.waitingNodes) {
+		i = 0
+	}
+	name := r.waitingNodes[i]
+	r.waitingNodes = slices.Delete(r.waitingNodes, i, i+1)
+	return name
+}
+
 func (r *SnapshotNodeCacheReconciler) dispatchFills(ctx context.Context, budget int, observed nodeCacheObservation, request reconcile.Request) error {
 	// The controller already retries the current request.
 	retry := func(name string) {
@@ -324,8 +342,7 @@ func (r *SnapshotNodeCacheReconciler) dispatchFills(ctx context.Context, budget 
 	}
 	var failures []error
 	for budget > 0 && !r.rebuildNeeded && len(r.waitingNodes) > 0 && len(r.activeGrants) < r.MaxStoreFills {
-		name := r.waitingNodes[0]
-		r.waitingNodes = slices.Delete(r.waitingNodes, 0, 1)
+		name := r.popWaitingNode()
 		if _, held := r.activeGrants[name]; held {
 			continue
 		}

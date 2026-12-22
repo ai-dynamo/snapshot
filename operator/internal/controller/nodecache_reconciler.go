@@ -54,6 +54,7 @@ type SnapshotNodeCacheReconciler struct {
 
 	activeGrants    map[string]nodeCacheGrant
 	waitingNodes    []string
+	lastServed      string
 	nextHolderCheck time.Time
 	rebuildNeeded   bool
 	rebuildingQueue bool

@@ -700,20 +700,87 @@ func TestSnapshotNodeCacheRoutineNodeSelectionDoesNotListOtherNodes(t *testing.T
 	}
 }
 
-func TestSnapshotNodeCacheNextFillKeepsNodeNameOrder(t *testing.T) {
-	cl := nodeCacheClient(t, grantObjects(queuedNode{name: "a"}, queuedNode{name: "b"})...).Build()
-	r, q := nodeCacheWorker(t, cl, 1)
-	_, err := r.Reconcile(t.Context(), nodeCachePass)
-	require.NoError(t, err)
-	drainNodeCacheWork(t, r, q)
-	a, err := getNodeCache(t, cl, "a")
-	require.NoError(t, err)
-	before := a.DeepCopy()
-	a.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyReady}}
-	require.NoError(t, cl.Status().Update(t.Context(), a))
-	r.nodeCacheEvents().Update(t.Context(), event.UpdateEvent{ObjectOld: before, ObjectNew: a}, q)
-	drainNodeCacheWork(t, r, q)
-	require.Equal(t, map[string]string{"a": "uid-c2"}, storedGrants(t, cl))
+func TestNodeCacheRotatesGrantsAcrossEligibleNodes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		delayA bool
+		order  []string
+	}{
+		{"all ready", false, []string{"a", "b", "c", "a", "b", "c"}},
+		{"a becomes ready after b gets a slot", true, []string{"b", "c", "a", "b", "c", "a"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			cl := nodeCacheClient(t, grantObjects(queuedNode{name: "a", notReady: tc.delayA}, queuedNode{name: "b"}, queuedNode{name: "c"})...).Build()
+			r, q := nodeCacheWorker(t, cl, 1)
+			q.Add(nodeCachePass)
+			drainNodeCacheWork(t, r, q)
+			for i, name := range tc.order {
+				uid := "uid-c1"
+				if i >= 3 {
+					uid = "uid-c2"
+				}
+				require.Equal(t, map[string]string{name: uid}, storedGrants(t, cl), "turn %d", i+1)
+				if tc.delayA && i == 0 {
+					var node corev1.Node
+					require.NoError(t, cl.Get(ctx, client.ObjectKey{Name: "a"}, &node))
+					previous := node.DeepCopy()
+					node.Status.Conditions[0].Status = corev1.ConditionTrue
+					require.NoError(t, cl.Status().Update(ctx, &node))
+					r.nodeCacheEvents().Update(ctx, event.UpdateEvent{ObjectOld: previous, ObjectNew: &node}, q)
+					drainNodeCacheWork(t, r, q)
+				}
+				before, after := completeNodeCacheCopy(t, cl, name, uid)
+				r.nodeCacheEvents().Update(ctx, event.UpdateEvent{ObjectOld: before, ObjectNew: after}, q)
+				drainNodeCacheWork(t, r, q)
+			}
+			require.Empty(t, storedGrants(t, cl))
+		})
+	}
+}
+
+func TestNodeCacheRotatesOnlyAfterConfirmedWrites(t *testing.T) {
+	ctx := t.Context()
+	for _, lost := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lost-reply-%t", lost), func(t *testing.T) {
+			backing := nodeCacheClient(t, grantObjects(queuedNode{name: "a", notReady: true}, queuedNode{name: "b"}, queuedNode{name: "c"})...).Build()
+			fault := true
+			cl := interceptor.NewClient(backing, interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if fault && obj.GetName() == "c" {
+					if !lost {
+						return apierrors.NewForbidden(schema.GroupResource{Resource: "snapshotnodecaches"}, "c", errors.New("refused"))
+					}
+					if err := c.Update(ctx, obj, opts...); err != nil {
+						return err
+					}
+					return apierrors.NewTimeoutError("reply lost", 1)
+				}
+				return c.Update(ctx, obj, opts...)
+			}})
+			r := nodeCacheReconciler(cl, 2)
+			_, err := r.Reconcile(ctx, nodeCachePass)
+			require.Error(t, err)
+			fault = false
+			// Free one slot without dispatching. A and C then compete for it.
+			if lost {
+				completeNodeCacheCopy(t, backing, "c", "uid-c1")
+				_, err = r.Reconcile(ctx, nodeCacheRequest(nodeCacheSchedulingWork, "c"))
+				require.NoError(t, err)
+			}
+			require.Equal(t, map[string]string{"b": "uid-c1"}, storedGrants(t, backing))
+			var node corev1.Node
+			require.NoError(t, backing.Get(ctx, client.ObjectKey{Name: "a"}, &node))
+			node.Status.Conditions[0].Status = corev1.ConditionTrue
+			require.NoError(t, backing.Status().Update(ctx, &node))
+			_, err = r.Reconcile(ctx, nodeCachePass)
+			require.NoError(t, err)
+			next := "c"
+			if lost {
+				next = "a"
+			}
+			require.Equal(t, map[string]string{"b": "uid-c1", next: "uid-c1"}, storedGrants(t, backing))
+		})
+	}
 }
 
 func TestSnapshotNodeCacheBroadWithdrawalIncludesKnownMissingInformerObjects(t *testing.T) {
