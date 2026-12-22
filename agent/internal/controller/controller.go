@@ -773,6 +773,13 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		}
 		return
 	}
+	// A Pod that cold started is out of the restore flow: its container runs its
+	// own command, or soon will. Finish its paperwork and stop, before the skip
+	// request, so that a skip request on it changes nothing.
+	if podColdStarted(pod) {
+		requeue = w.finishColdStartedPod(ctx, pod)
+		return
+	}
 	// Read before containerRestarted, which can keep the annotation's record in memory.
 	handled := w.restoreHandled(pod)
 	if w.skipRequestedAfterRefusal(pod) {
@@ -790,15 +797,6 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 	} else if isRestoreTerminal(pod) {
 		requeue = w.handleTerminalRestorePod(ctx, pod)
 		requeue = w.failLegacyRestoredPod(ctx, pod) || requeue
-		return
-	} else if mayRunOwnCommand(pod) {
-		// The agent recorded a cold start, and restarted before it wrote the
-		// result. The container may already run its own command, so the agent
-		// must not restore into it. This reads the record, not the condition.
-		// A restore that is still running does not reach this point, and the
-		// agent holds a finished result in memory (restoreCompletions) until it
-		// is written.
-		requeue = w.finishColdStartedPod(ctx, pod)
 		return
 	}
 	if pod.DeletionTimestamp != nil {
@@ -819,11 +817,6 @@ func (w *NodeController) handleTerminalRestorePod(ctx context.Context, pod *core
 	eventType := corev1.EventTypeWarning
 	reason := restoreAlreadyFailedReason
 	message := condition.Message
-	// After a restart, finish the check of a cold start that it cut off. A Pod
-	// that is deleted does not wait for it.
-	if w.checkColdStartsAfterRestart(ctx, pod) && pod.DeletionTimestamp == nil {
-		return true
-	}
 
 	switch {
 	case isRestoreSucceeded(pod):

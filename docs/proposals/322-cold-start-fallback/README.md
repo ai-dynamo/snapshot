@@ -508,10 +508,10 @@ would not close any of them.
   open its restore again, because the container is not the container that the
   restore expects.
   - *How we solve it:* the agent reads the record, not the reason or the
-    message. It ignores `nvidia.com/skip-compat-check` for a Pod that has a
-    destination whose entry is not `ended`, and emits the event
-    `RestoreSkipRequestIgnored`. A test covers this. To restore again, the user
-    creates a new restore Pod.
+    message. A Pod that has a destination whose entry is not `ended` is out of
+    the restore flow. The agent checks for it before it reads
+    `nvidia.com/skip-compat-check`, so the request does nothing. A test covers
+    this. To restore again, the user creates a new restore Pod.
 - **Readers outside the agent (row 9).** `Restored=False` does not mean that
   the container is down.
   - *How we solve it:* the restore Pod contract and the CLI reference say so.
@@ -616,8 +616,8 @@ Tracking: #322 (design), #689 (implementation), #244 (feature).
   message that names the destinations that cold start.
 - The gate: each of the two conditions false on its own gives today's result.
 - A refused Pod that cold started ignores a later `nvidia.com/skip-compat-check`,
-  and its container is not touched. The agent emits `RestoreSkipRequestIgnored`
-  once. A refused Pod that did not cold start still reopens.
+  and its container is not touched. A refused Pod that did not cold start still
+  reopens.
 - Classification: each row of the step table, with a failure injected into that
   step; and every restore `Step` has a row, so a new step without one fails the
   test.

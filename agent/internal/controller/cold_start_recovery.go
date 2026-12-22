@@ -23,12 +23,14 @@ import (
 // agentRestartedBeforeColdStart is the cause for a cold start that a restart cut off.
 const agentRestartedBeforeColdStart = "the agent restarted before the cold start was requested"
 
-// mayRunOwnCommand reports a Pod that has a destination which was held for a
-// cold start and did not end the old way: the container may run its own command,
-// or soon will. It reads the cold start status of the Pod, not the text of the
-// condition. A status it cannot read gives true, because the safe answer is to
-// not restore into a container that may run.
-func mayRunOwnCommand(pod *corev1.Pod) bool {
+// podColdStarted reports a Pod with a cold start record in which at least one
+// destination is not ended: it is held, or it started. It is also true for a
+// destination that is only held, whose trigger may not be written yet, and for a
+// record it cannot read. That container may run its own command, or soon will, so
+// no restore goes into it. It reads the record, not the text of the condition. An
+// unreadable record gives true, because the safe answer is to not restore into a
+// container that may run.
+func podColdStarted(pod *corev1.Pod) bool {
 	status, err := coldstartstatus.Parse(pod)
 	if err != nil {
 		return true
@@ -138,16 +140,25 @@ func (w *NodeController) checkColdStart(ctx context.Context, pod *corev1.Pod, de
 	return types.ColdStartEnded, agentRestartedBeforeColdStart
 }
 
-// finishColdStartedPod ends a Pod that a restart cut off after it recorded a
-// cold start and before it wrote the result. The container may run its own
-// command, so the agent does not restore into it.
+// finishColdStartedPod does the paperwork of a Pod that cold started. Its
+// container may run its own command, so the agent does not restore into it, and
+// a skip request does not reopen it.
 //
-// It first checks each held destination, as for a terminal Pod. Then it writes
-// the condition, from the record. The record has no result per destination, so
-// the verdict is coarse: see verdictFromColdStartRecord.
+// A Pod that this process already finished only has its finalizer left. For any
+// other Pod it first checks each held destination, which finishes a cold start
+// that an agent restart cut off. A Pod that is deleted does not wait for that
+// check. Then it reports the final condition of the Pod. A Pod that has none yet
+// gets one from the record. The record has no result per destination, so the
+// verdict is coarse: see verdictFromColdStartRecord.
 func (w *NodeController) finishColdStartedPod(ctx context.Context, pod *corev1.Pod) (requeue bool) {
+	if w.restoreHandled(pod) {
+		return w.removeRestoreFinalizerWithEvent(ctx, pod)
+	}
 	if w.checkColdStartsAfterRestart(ctx, pod) && pod.DeletionTimestamp == nil {
 		return true
+	}
+	if isRestoreTerminal(pod) {
+		return w.handleTerminalRestorePod(ctx, pod)
 	}
 	verdict := w.verdictFromColdStartRecord(pod)
 	// The agent lost the result in the restart, and with it the containers that the
