@@ -189,7 +189,7 @@ func (w *memberCapture) captureMemberOf(ctx context.Context, content *snapshotv1
 			ref.MemberID, key, pin.Name, pin.UID, snapshot.Name, snapshot.UID)
 	}
 	if !snapshotv1alpha1.PodGroupMemberSourceMatches(
-		podGroup.Spec.Members[rank].Source.PodRef, podGroup.Status.Members[i].SourcePod, content.Spec.Source.PodRef,
+		*podGroup.Spec.Members[rank].Source.PodRef, podGroup.Status.Members[i].SourcePod, content.Spec.Source.PodRef,
 	) {
 		return nil, false, invalidMember("member %q of PodGroupSnapshot %s does not match the recorded source Pod", ref.MemberID, key)
 	}

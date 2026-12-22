@@ -16,25 +16,32 @@ To use them in a checkpoint and restore, follow
 | `PodSnapshotContent` | Cluster    | `podsnapcontent`  | The operator only                            |
 | `SnapshotJob`        | Namespaced | `snapjob`         | The caller                                   |
 | `SnapshotStore`      | Cluster    | `snapstore`       | The administrator, or the operator for the default store |
+| `SharedSnapshot`     | Cluster    | `sharedsnap`      | The administrator                            |
 | `PodGroupSnapshot`   | Namespaced | `podgroupsnap`    | The caller                                   |
 | `PodGroupSnapshotContent` | Cluster | `podgroupsnapcontent` | The operator only |
 | `PodGroupRestore`    | Namespaced | `podgrouprestore` | The operator only |
 
 Each resource's `spec` is immutable after creation, except that of a
-`SnapshotStore`. The location fields and the backend of a store are immutable.
-`reclaimPolicy`, `allowedNamespaces` and the S3 access settings can be edited.
+`SnapshotStore` and a `SharedSnapshot`. The location fields and the backend of a
+store are immutable. `reclaimPolicy`, `allowedNamespaces` and the S3 access
+settings can be edited. On a `SharedSnapshot`, only `allowedNamespaces` can be
+edited.
 
 ### PodSnapshot
 
 The namespaced binding for one container's snapshot; consumed by restore.
 
-`spec`:
+`spec`: set exactly one of `source.podRef` and `source.sharedSnapshotRef`. With
+`source.sharedSnapshotRef`, the `PodSnapshot` checkpoints no pod, and
+`checkpointRetryLimit`, `containers`, `snapshotStoreName` and `podGroup` are
+not allowed.
 
 | Field                      | Type     | Required | Description                                                                                                         |
 |----------------------------|----------|----------|---------------------------------------------------------------------------------------------------------------------|
-| `source.podRef.name`       | string   | yes      | Name of the source pod, in the same namespace.                                                                      |
+| `source.podRef.name`       | string   | with `podRef` | Name of the source pod, in the same namespace. |
 | `source.podRef.uid`        | string   | no       | UID of the source pod, so the agent dumps that exact pod and not a same-named recreation.                           |
-| `source.podRef.containers` | []string | yes      | Container(s) to checkpoint. Exactly one in `v1alpha1`; each must be a DNS label.                                    |
+| `source.podRef.containers` | []string | with `podRef` | Container(s) to checkpoint. Exactly one in `v1alpha1`; each must be a DNS label. |
+| `source.sharedSnapshotRef.name` | string | with `sharedSnapshotRef` | Name of a [SharedSnapshot](#sharedsnapshot). The operator binds the `PodSnapshot` to its snapshot when the `SharedSnapshot` allows this namespace. |
 | `checkpointRetryLimit`     | int32    | no       | Maximum retries for a failed standalone checkpoint, up to 10. An unset value uses `config.checkpoint.defaultRetryLimit`. Set `0` to disable retries. |
 | `containers`               | []ContainerSnapshotConfig | no       | Settings for a checkpointed container, by `name`. At most one entry. See [Container settings](#container-settings). |
 | `snapshotStoreName`        | string   | no       | The `SnapshotStore` that holds the snapshot. Empty means the default store. See [SnapshotStore](#snapshotstore). |
@@ -50,18 +57,22 @@ The namespaced binding for one container's snapshot; consumed by restore.
 ### PodSnapshotContent
 
 The cluster-scoped record of one container's snapshot. The operator creates it
-when it binds a `PodSnapshot`; callers never create it.
+when it binds a `PodSnapshot` that checkpoints a pod, or for a `SharedSnapshot`
+that imports a snapshot. Callers never create it.
 
-`spec`:
+`spec`: `snapshotRef` and `source` are set together. Both are absent on
+imported content, which describes a snapshot that this cluster did not
+checkpoint. Imported content requires `storage` with a `snapshotStoreName` and
+`reclaimPolicy: Retain`, and has no `checkpointRetryLimit` and no `podGroup`.
 
 | Field                   | Type         | Required | Description                                                                                                                                                                                                      |
 |-------------------------|--------------|----------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `snapshotRef.namespace` | string       | yes      | Namespace of the bound `PodSnapshot`.                                                                                                                                                                            |
-| `snapshotRef.name`      | string       | yes      | Name of the bound `PodSnapshot`.                                                                                                                                                                                 |
+| `snapshotRef.namespace` | string       | with `snapshotRef` | Namespace of the `PodSnapshot` that took the snapshot. |
+| `snapshotRef.name`      | string       | with `snapshotRef` | Name of the `PodSnapshot` that took the snapshot. |
 | `snapshotRef.uid`       | string       | no       | UID recorded at binding time, to detect a delete-and-recreate.                                                                                                                                                   |
-| `source.podRef`         | PodReference | yes      | The pod to dump (`name` / `uid` / `containers`).                                                                                                                                                                 |
-| `source.nodeName`       | string       | yes      | Node the source pod runs on; selects the node agent that performs the dump.                                                                                                                                      |
-| `storage.storeID`       | string       | no       | Backend-neutral store binding, immutable with the rest of `spec`. When `storage` is present, the ID must be `store-v1-` followed by 64 lowercase hexadecimal characters. Omitted by legacy filesystem producers. |
+| `source.podRef`         | PodReference | with `source` | The pod to dump (`name` / `uid` / `containers`). |
+| `source.nodeName`       | string       | with `source` | Node the source pod runs on; selects the node agent that performs the dump. |
+| `storage.storeID`       | string       | with `storage` | Backend-neutral store binding, immutable with the rest of `spec`. When `storage` is present, the ID must be `store-v1-` followed by 64 lowercase hexadecimal characters. Omitted by legacy filesystem producers. |
 | `checkpointRetryLimit`  | int32                     | no       | The retry limit copied from the `PodSnapshot`. For standalone checkpoints, an unset value uses `config.checkpoint.defaultRetryLimit`.                                                          |
 | `containers`            | []ContainerSnapshotConfig | no       | The `PodSnapshot`'s [container settings](#container-settings), with defaults filled in. Every restore of this checkpoint uses them, even after the `PodSnapshot` or `SnapshotJob` changes or is gone.            |
 | `podGroup` | PodGroupSnapshotMembership | no | Coordinated checkpoint membership. Omitted means standalone. See [Pod Group Membership](#pod-group-membership). |
@@ -86,6 +97,8 @@ when it binds a `PodSnapshot`; callers never create it.
 | `storage.artifacts`                             | []PublishedContainerArtifact | Optional confirmed publications, keyed by `containerName`. Requires `spec.storage`; container names must be checkpointed containers. Does not replace Ready/Failed conditions.                                                                    |
 | `storage.artifacts[].containerName`             | string                       | Required container name; entries must be unique.                                                                                                                                                                                           |
 | `storage.artifacts[].artifactHandle`            | string                       | Required opaque publication locator within the bound store, up to 4096 characters. Callers must not interpret it as a filesystem path.                                                                                                     |
+| `boundPodSnapshots` | []{namespace, name, uid} | The `PodSnapshot` objects that can restore from this content. At most 64 entries. Only the operator writes it. A `PodSnapshot` that is not in the list cannot restore from the content, except the one in `spec.snapshotRef` while the list is empty. |
+| `sharedSnapshots` | []{name, uid} | The `SharedSnapshot` objects that resolve to this content. At most 64 entries. Only the operator writes it. |
 
 For group members, the node agent adds `nvidia.com/snapshot-source-cleanup`
 before it records `Started`. This finalizer keeps the work order while the agent
@@ -125,6 +138,43 @@ change to each other.
 The operator keeps a store while content is bound to it. The default store is
 named by `storage.defaultStoreName`; the operator creates it from the `storage.*`
 values when the cluster has no store.
+
+### SharedSnapshot
+
+Makes one snapshot available to a set of namespaces. An administrator creates
+it. It has two uses, and `spec.source` selects one:
+
+- **Share a snapshot of this cluster.** `source.podSnapshotRef` names a
+  `PodSnapshot` in another namespace of the cluster.
+- **Import a snapshot from another cluster.** `source.storage` names a
+  `SnapshotStore` of this cluster and the artifact handles of the snapshot.
+  The store must point at the location where the other cluster wrote the
+  snapshot. No data is copied.
+
+In both cases, a `PodSnapshot` in one of the allowed namespaces names the
+`SharedSnapshot` in `source.sharedSnapshotRef`. A Pod in that namespace then
+restores from that `PodSnapshot` as from any other. For the two procedures
+and the reasons of the `Ready` condition, see
+[Share Snapshots Across Namespaces and Clusters](../operate/share-snapshots.md).
+
+`spec`: set exactly one of `source.podSnapshotRef` and `source.storage`.
+`source` and `containers` are immutable.
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `allowedNamespaces` | {from, names} | yes | The namespaces that can bind a `PodSnapshot` to this snapshot. `from: All` admits every namespace. `from: List` admits only the namespaces in `names`, and an empty list admits none. A change applies to later bindings only. |
+| `source.podSnapshotRef.namespace` | string | with `podSnapshotRef` | Namespace of a `PodSnapshot` in this cluster. |
+| `source.podSnapshotRef.name` | string | with `podSnapshotRef` | Name of that `PodSnapshot`. |
+| `source.storage.snapshotStoreName` | string | no | The `SnapshotStore` of this cluster that points at the location of the snapshot. Empty means the default store. |
+| `source.storage.artifacts` | []PublishedContainerArtifact | with `storage` | The artifact handles of the snapshot, copied from `status.storage.artifacts` of the `PodSnapshotContent` in the cluster that took it. Exactly one entry in `v1alpha1`. |
+| `containers` | []ContainerSnapshotConfig | no | [Container settings](#container-settings) that a restore applies. Allowed only with `source.storage`. At most one entry, whose `name` appears in `source.storage.artifacts`. `checkpointReadinessProbe` is not allowed. |
+
+`status`:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `contentName` | string | The `PodSnapshotContent` that this object resolves to. |
+| `conditions` | []Condition | `Ready`. |
 
 ### SnapshotJob
 
@@ -411,7 +461,7 @@ The caller sets these annotations on the new pod to trigger a restore:
 |-----------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `nvidia.com/restore-from`               | Names the `PodSnapshot`, in the pod's namespace, to restore into the pod.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `nvidia.com/restore-container-map`      | Optional. Comma-separated `source=destination` pairs mapping the single checkpointed container to one or more restore containers. When absent, the checkpointed container name is the destination.                                                                                                                                                                                                                                                                                                                                                                       |
-| `nvidia.com/snapshot-skip-compat-check` | Optional. Set to `"true"` to attempt the restore without the compatibility checks, which otherwise refuse a snapshot this node cannot run. The value must parse as a boolean, so any other spelling, including `"yes"`, leaves the checks in place. Treat it as a debugging escape hatch: a restore that should have been refused instead fails somewhere inside CRIU. Adding it to a pod whose restore was already refused reopens that restore in place, so this is the one case that needs no new pod. A restore that was attempted and failed still does. |
+| `nvidia.com/snapshot-skip-compat-check` | Optional. Set to `"true"` to attempt the restore without the compatibility checks, which otherwise refuse a snapshot this node cannot run. The value must parse as a boolean, so any other spelling, including `"yes"`, leaves the checks in place. Treat it as a debugging escape hatch: a restore that should have been refused instead fails somewhere inside CRIU. Adding it to a pod whose restore was already refused reopens that restore in place, so this is the one case that needs no new pod. A restore that was attempted and failed still does. A refused pod that already cold started is not reopened, and the request does nothing: its container runs its own command. The same is true when the cold start record has a destination that did not end, or when the agent cannot read the record. To restore again, create a new restore pod. |
 | `nvidia.com/restore-retry-limit`        | Optional. How many more restore attempts each destination container gets after its first attempt fails, as a non-negative integer. Overrides `config.restore.defaultRetryLimit`, which defaults to `0`. Any other value fails the restore before its first attempt.                                                                                                                                                                                                                                                                                           |
 
 Snapshot then reports restore progress with a pod status condition, written by

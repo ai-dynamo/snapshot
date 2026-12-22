@@ -235,6 +235,24 @@ differently. `SNAPSHOT_E2E_CHART_REF` and `SNAPSHOT_E2E_CHART_VERSION` name the
 chart that those upgrades use, the same as for the installer. When the installer
 ran with `--chart-ref`, the upgrades use that chart.
 
+`tests/test_shared_snapshot_import.py` checks the import of a snapshot with a
+`SharedSnapshot`. It needs the same install, and the job runs it in the pass
+that is not `serial` and lists it as required. The test takes a snapshot into a
+store with `reclaimPolicy: Retain` and deletes the `PodSnapshot`, so only the
+store holds the snapshot. It imports the snapshot by its artifact handle and
+restores it in a namespace that the `SharedSnapshot` allows. A `PodSnapshot`
+in a namespace that is not allowed stays not `Ready`. At the end the test
+deletes the `SharedSnapshot` and checks that the store kept its files. The
+test creates one namespace, named after the test run, and removes it at the
+end. A second store on the same location is refused, so the test cannot use
+two stores as two clusters do.
+
+`tests/test_shared_snapshot_namespaces.py` checks a `SharedSnapshot` that names
+a `PodSnapshot` of the cluster. The job runs it in the same pass and lists it
+as required. The test restores the snapshot in another namespace. Then it
+deletes the `PodSnapshot` that took the checkpoint and restores again. At the
+end it deletes the last user and waits until the store removed the data.
+
 No test checks that an agent rollout stops at the first pod when a listed claim
 cannot mount. The check needs a cluster with more than one agent node, because
 on one node the first pod is the only pod.
@@ -272,9 +290,10 @@ PodSnapshotContent status and that nothing was written to the checkpoint volume.
 
 The `e2e-s3-stores` job of `e2e.yaml` installs Snapshot against the in-cluster S3
 store, like the `vllm-s3` job, and also sets `SNAPSHOT_E2E_MULTI_STORE=true`.
-It runs `tests/test_snapshot_stores_s3.py`, which skips unless
-`SNAPSHOT_E2E_STORAGE=s3`. The test creates stores in prefixes of the bucket of
-the default store. The job lists it as required.
+It runs `tests/test_snapshot_stores_s3.py` and
+`tests/test_shared_snapshot_import_s3.py`, which skip unless
+`SNAPSHOT_E2E_STORAGE=s3`. The tests create stores in prefixes of the bucket of
+the default store. The job lists them as required.
 
 - `test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore`: two S3 stores
   and a PVC store on the second claim. One S3 store uses the bucket and the
@@ -282,6 +301,10 @@ the default store. The job lists it as required.
   its restores need another session of the native reader. Each store takes a
   checkpoint and restores on another node when the cluster has one. Then each
   snapshot is deleted, and the test waits until its data is gone from its store.
+
+- `test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows`:
+  the import test of `tests/test_shared_snapshot_import.py`, with a store in a
+  prefix of the bucket.
 
 The S3 store of the fixture has no workload identity and no credential endpoint,
 so a store without a Secret is not tested here. The CA bundle check does not
