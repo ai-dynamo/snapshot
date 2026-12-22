@@ -71,11 +71,10 @@ func (r *SnapshotNodeCacheReconciler) findAffectedNodes(ctx context.Context, b *
 		return nil
 	}
 	for name := range b.nodes {
-		var node corev1.Node
-		err := r.Get(ctx, client.ObjectKey{Name: name}, &node)
-		if err == nil {
-			v.nodes.Items = append(v.nodes.Items, node)
-		} else if client.IgnoreNotFound(err) != nil {
+		node, err := r.getNode(ctx, name)
+		if node != nil {
+			v.nodes.Items = append(v.nodes.Items, *node)
+		} else if err != nil {
 			if v.nodeErrors == nil {
 				v.nodeErrors = map[string]error{}
 			}

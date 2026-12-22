@@ -106,19 +106,19 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 			return ctrl.Result{}, readErr
 		}
 		if rebuild {
-			r.rebuildNodeCacheQueue(inputs.caches.Items)
+			r.rebuildFillQueue(inputs.caches.Items)
 			budget = max(0, r.MaxStoreFills-len(r.activeGrants))
 			r.rebuildingQueue = true
 		}
 		observed, err = r.reconcileNodes(ctx, &inputs, request)
 		r.rebuildingQueue = false
 	case nodeCacheSchedulingWork:
-		observed, err = r.refreshNodeCache(ctx, request.Name)
+		observed, err = r.refreshNodeScheduling(ctx, request.Name)
 	case nodeCacheDispatchWork:
 		if !r.nextHolderCheck.IsZero() && !r.Now().Before(r.nextHolderCheck) {
 			r.nextHolderCheck = r.Now().Add(nodeCacheQueueInterval)
 			for _, name := range slices.Sorted(maps.Keys(r.activeGrants)) {
-				if _, failure := r.refreshNodeCache(ctx, name); failure != nil {
+				if _, failure := r.refreshNodeScheduling(ctx, name); failure != nil {
 					r.retryNodeCache(nodeCacheSchedulingWork, name)
 					err = errors.Join(err, failure)
 				}
@@ -131,7 +131,7 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 	}
 
 	// A slot released in this pass can be reused on the next pass.
-	err = errors.Join(err, r.dispatchNodeCacheFills(ctx, budget, observed, request))
+	err = errors.Join(err, r.dispatchFills(ctx, budget, observed, request))
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -148,11 +148,12 @@ func (r *SnapshotNodeCacheReconciler) reconcileNodes(ctx context.Context, inputs
 		// A live read may have found a grant before the informer saw its cache.
 		known := append(slices.Clone(r.waitingNodes), slices.Collect(maps.Keys(r.activeGrants))...)
 		for _, name := range known {
-			if caches[name] == nil {
-				caches[name] = &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}}
-				if _, ok := nodes[name]; !ok {
-					nodes[name] = nil
-				}
+			if caches[name] != nil {
+				continue
+			}
+			caches[name] = &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}}
+			if _, ok := nodes[name]; !ok {
+				nodes[name] = nil
 			}
 		}
 	}
@@ -180,115 +181,119 @@ func (r *SnapshotNodeCacheReconciler) reconcileNodes(ctx context.Context, inputs
 			return nodeCacheObservation{}, err
 		}
 		var err error
-		observed, err = r.refreshNodeCache(ctx, name)
+		observed, err = r.refreshNodeScheduling(ctx, name)
 		if err != nil {
 			r.retryNodeCache(nodeCacheSchedulingWork, name)
 			failures = append(failures, err)
 		}
 	}
 	if inputs.scope == nil {
-		return nodeCacheObservation{}, errors.Join(failures...)
+		observed = nodeCacheObservation{}
 	}
 	return observed, errors.Join(failures...)
 }
 
 // Reconcile the node's copies before deciding whether it can fill one.
-func (r *SnapshotNodeCacheReconciler) reconcileNode(ctx context.Context, name string, node *corev1.Node, caches map[string]*snapshotv1alpha1.SnapshotNodeCache, policies []preparedPolicy, needsLive bool) (nodeCacheObservation, error) {
+func (r *SnapshotNodeCacheReconciler) reconcileNode(
+	ctx context.Context, name string, node *corev1.Node,
+	caches map[string]*snapshotv1alpha1.SnapshotNodeCache, policies []preparedPolicy, needsLive bool,
+) (nodeCacheObservation, error) {
 	desired := selectNodeCopies(node, policies)
 	cached := caches[name]
-	if cached == nil {
-		if caches != nil && desired == nil {
-			return nodeCacheObservation{}, nil
-		}
-		cached = &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}}
-		// If scheduling also changed, one live read covers both decisions.
-		if caches == nil && !needsLive {
-			if err := r.Get(ctx, client.ObjectKey{Name: name}, cached); client.IgnoreNotFound(err) != nil {
-				return nodeCacheObservation{}, err
-			}
+	if caches != nil && cached == nil && desired == nil {
+		return nodeCacheObservation{}, nil
+	}
+	// If scheduling also changed, one live read covers both decisions.
+	if caches == nil && !needsLive {
+		cached = &snapshotv1alpha1.SnapshotNodeCache{}
+		if err := r.Get(ctx, client.ObjectKey{Name: name}, cached); client.IgnoreNotFound(err) != nil {
+			return nodeCacheObservation{}, err
 		}
 	}
-	current, live, err := r.updateNodeCache(ctx, cached, desired, node != nil)
+	// The desired copies have no source. Any grant forces a live check.
+	_, held := r.activeGrants[name]
+	if !held && cached != nil && cached.ResourceVersion != "" && node != nil && (desired != nil || len(cached.Status.Snapshots) > 0) {
+		var spec snapshotv1alpha1.SnapshotNodeCacheSpec
+		if desired != nil {
+			spec = *desired
+		}
+		if apiequality.Semantic.DeepEqual(spec, cached.Spec) {
+			r.updateWaitingNodes(name, nextFillIndex(cached, nodeIsReady(node), r.Now()) >= 0)
+			return nodeCacheObservation{}, nil
+		}
+	}
+	current, err := r.updateNodeCache(ctx, name, node != nil, desired)
 	if err != nil || current == nil {
 		return nodeCacheObservation{}, err
 	}
-	return r.considerNodeCache(ctx, node, current, live)
+	return r.reconcileFillGrant(ctx, node, current)
 }
 
-// Return whether the cache came from a live read or a successful write.
-func (r *SnapshotNodeCacheReconciler) updateNodeCache(ctx context.Context, cached *snapshotv1alpha1.SnapshotNodeCache, desired *snapshotv1alpha1.SnapshotNodeCacheSpec, hasNode bool) (*snapshotv1alpha1.SnapshotNodeCache, bool, error) {
-	selected := desired != nil
+// Recheck the live cache before writing. Only a live source can survive an update.
+func (r *SnapshotNodeCacheReconciler) updateNodeCache(ctx context.Context, name string, hasNode bool, desired *snapshotv1alpha1.SnapshotNodeCacheSpec) (*snapshotv1alpha1.SnapshotNodeCache, error) {
 	var spec snapshotv1alpha1.SnapshotNodeCacheSpec
-	if selected {
+	if desired != nil {
 		spec = *desired
 	}
-	preserveNodeCacheSource(spec.Snapshots, cached.Spec.Snapshots)
-	if cached.ResourceVersion != "" && hasNode && (selected || len(cached.Status.Snapshots) > 0) && apiequality.Semantic.DeepEqual(spec, cached.Spec) {
-		return cached, false, nil
-	}
 	current := &snapshotv1alpha1.SnapshotNodeCache{}
-	err := r.NonCacheReadClient.Get(ctx, client.ObjectKeyFromObject(cached), current)
-	// Only the live cache can confirm that a grant still exists.
-	for i := range spec.Snapshots {
-		spec.Snapshots[i].Source = nil
-	}
+	err := r.NonCacheReadClient.Get(ctx, client.ObjectKey{Name: name}, current)
 	if apierrors.IsNotFound(err) {
-		r.observeNodeCacheAbsent(cached.Name)
-		if !hasNode || !selected {
-			return nil, false, nil
+		r.clearNodeSchedulingState(name)
+		if desired == nil {
+			return nil, nil
 		}
-		current = &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: cached.Name}, Spec: spec}
+		current = &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: spec}
 		if err := ctx.Err(); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		if err := r.Create(ctx, current); err != nil {
 			if apierrors.IsAlreadyExists(err) {
-				r.enqueueNodeCache(nodeCacheRequest(nodeCacheNodeWork, cached.Name))
+				r.enqueueNodeCache(nodeCacheRequest(nodeCacheNodeWork, name))
 			}
-			return nil, false, fmt.Errorf("create SnapshotNodeCache %s: %w", cached.Name, err)
+			return nil, fmt.Errorf("create SnapshotNodeCache %s: %w", name, err)
 		}
-		return current, true, nil
+		return current, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	released := r.observeNodeCache(current)
+	released := r.updateGrantState(current)
 	if !current.DeletionTimestamp.IsZero() {
-		return current, true, nil
+		return current, nil
 	}
-	if !hasNode || (!selected && len(current.Status.Snapshots) == 0) {
+	if !hasNode || (desired == nil && len(current.Status.Snapshots) == 0) {
 		if err := ctx.Err(); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		if err := r.Delete(ctx, current, client.Preconditions{UID: &current.UID, ResourceVersion: &current.ResourceVersion}); client.IgnoreNotFound(err) != nil {
-			return nil, false, fmt.Errorf("delete SnapshotNodeCache %s: %w", current.Name, err)
+			return nil, fmt.Errorf("delete SnapshotNodeCache %s: %w", current.Name, err)
 		}
 		latest := &snapshotv1alpha1.SnapshotNodeCache{}
 		if err := r.NonCacheReadClient.Get(ctx, client.ObjectKeyFromObject(current), latest); err != nil {
 			if apierrors.IsNotFound(err) {
-				r.observeNodeCacheAbsent(current.Name)
-				return nil, false, nil
+				r.clearNodeSchedulingState(current.Name)
+				return nil, nil
 			}
-			return nil, false, err
+			return nil, err
 		}
-		r.observeNodeCache(latest)
-		return latest, true, nil
+		r.updateGrantState(latest)
+		return latest, nil
 	}
 	preserveNodeCacheSource(spec.Snapshots, current.Spec.Snapshots)
 	if !apiequality.Semantic.DeepEqual(spec, current.Spec) {
 		current.Spec = spec
 		if err := ctx.Err(); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		if err := r.Update(ctx, current); err != nil {
-			return nil, false, fmt.Errorf("update SnapshotNodeCache %s: %w", current.Name, err)
+			return nil, fmt.Errorf("update SnapshotNodeCache %s: %w", current.Name, err)
 		}
-		released = r.observeNodeCache(current) || released
+		released = r.updateGrantState(current) || released
 	}
 	if released && sourceIndex(current.Spec.Snapshots) < 0 {
-		return nil, false, nil
+		return nil, nil
 	}
-	return current, true, nil
+	return current, nil
 }
 
 func nodeIsReady(node *corev1.Node) bool {
@@ -300,7 +305,7 @@ func nodeIsReady(node *corev1.Node) bool {
 	return false
 }
 
-// preserveNodeCacheSource keeps the one grant only while its content UID stays selected.
+// Keep a grant only if the node still needs the same content.
 func preserveNodeCacheSource(desired, current []snapshotv1alpha1.NodeCacheSnapshot) {
 	i := sourceIndex(current)
 	if i < 0 {
@@ -359,8 +364,7 @@ func cachePolicySelectionChanged() predicate.Predicate {
 	}}
 }
 
-// Scheduling depends on which copies exist and their states. The agent
-// owns capacity, failure details and retry timing.
+// The agent handles storage limits and retry timing. Skip those updates.
 func nodeCacheChanged(now func() time.Time) predicate.Predicate {
 	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
