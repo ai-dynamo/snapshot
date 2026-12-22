@@ -462,6 +462,7 @@ func TestNodeCacheRetriesCompetingCreateOnce(t *testing.T) {
 	r, q := nodeCacheWorker(t, cl, 1)
 	_, err := r.Reconcile(ctx, nodeCachePass)
 	require.NoError(t, err)
+	drainNodeCacheWork(t, r, q)
 	require.NoError(t, cl.Create(ctx, &n))
 	request := nodeCacheRequest(nodeCacheNodeWork, n.Name)
 	attempts := 0

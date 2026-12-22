@@ -31,11 +31,13 @@ const (
 	nodeCacheNodeWork       = "node-selection"
 	nodeCacheSchedulingWork = "node-scheduling"
 	nodeCacheDispatchWork   = "dispatch"
+	nodeCacheHolderWork     = "check-holders"
 )
 
 var (
-	nodeCachePass     = reconcile.Request{NamespacedName: types.NamespacedName{Namespace: nodeCacheSelectionWork}}
-	nodeCacheDispatch = reconcile.Request{NamespacedName: types.NamespacedName{Namespace: nodeCacheDispatchWork}}
+	nodeCacheHolderCheck = nodeCacheRequest(nodeCacheHolderWork, "")
+	nodeCachePass        = reconcile.Request{NamespacedName: types.NamespacedName{Namespace: nodeCacheSelectionWork}}
+	nodeCacheDispatch    = reconcile.Request{NamespacedName: types.NamespacedName{Namespace: nodeCacheDispatchWork}}
 )
 
 func nodeCacheRequest(kind, name string) reconcile.Request {
@@ -52,19 +54,18 @@ type SnapshotNodeCacheReconciler struct {
 	// Now supplies the time for heartbeat checks.
 	Now func() time.Time
 
-	activeGrants    map[string]nodeCacheGrant
-	waitingNodes    []string
-	lastServed      string
-	nextHolderCheck time.Time
-	rebuildNeeded   bool
-	workQueue       nodeCacheQueue
+	activeGrants  map[string]nodeCacheGrant
+	waitingNodes  []string
+	lastServed    string
+	rebuildNeeded bool
+	workQueue     nodeCacheQueue
 }
 
 // +kubebuilder:rbac:groups=nvidia.com,resources=snapshotcachepolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=nvidia.com,resources=snapshotnodecaches,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 
-// Reconcile runs one request by its work kind, then grants free fill slots.
+// Reconcile keeps selection separate from granting fill slots.
 // The first request always runs the full pass.
 func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
 	if err := ctx.Err(); err != nil {
@@ -79,16 +80,10 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 			return ctrl.Result{}, err
 		}
 	}
-	// The budget is the number of free slots when the request starts. The full pass reads
-	// it after it loads the grants at startup.
-	var startingFree int
-	if kind != nodeCacheSelectionWork {
-		startingFree = r.freeSlots()
-	}
 	var err error
 	switch kind {
 	case nodeCacheSelectionWork:
-		startingFree, err = r.reconcileAllNodes(ctx, request)
+		err = r.reconcileAllNodes(ctx, request)
 	case nodeCacheNodeWork:
 		err = r.reconcileNamedNode(ctx, request.Name)
 		if apierrors.IsAlreadyExists(err) {
@@ -96,23 +91,19 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 		}
 	case nodeCacheSchedulingWork:
 		err = r.refreshNodeScheduling(ctx, request.Name)
-	case nodeCacheDispatchWork:
+	case nodeCacheDispatchWork, nodeCacheHolderWork:
 		err = r.checkSlotHolders(ctx)
+		err = errors.Join(err, r.grantFreeSlots(ctx, r.freeSlots(), request))
+		if len(r.activeGrants) > 0 {
+			r.scheduleGrantCheck()
+		}
 	default:
 		r.rebuildNeeded = true
 		r.enqueueNodeCache(nodeCachePass)
 		return ctrl.Result{}, fmt.Errorf("unknown node cache work kind %q", request.Namespace)
 	}
 
-	// Grant at most the budget. A later request grants a slot that this request released.
-	err = errors.Join(err, r.grantFreeSlots(ctx, startingFree, request))
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if request == nodeCacheDispatch && len(r.activeGrants) > 0 {
-		return ctrl.Result{RequeueAfter: max(time.Nanosecond, r.nextHolderCheck.Sub(r.Now()))}, nil
-	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, err
 }
 
 // getNode returns nil if the node does not exist.
@@ -217,11 +208,10 @@ func (r *SnapshotNodeCacheReconciler) loadNodeCaches(ctx context.Context) (map[s
 }
 
 // reconcileAllNodes runs selection for every node and for every cache whose node is gone.
-// It returns the budget of this request.
-func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context, request ctrl.Request) (int, error) {
+func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context, request ctrl.Request) error {
 	var all snapshotv1alpha1.SnapshotCachePolicyList
 	if err := r.List(ctx, &all); err != nil {
-		return 0, err
+		return err
 	}
 	startup := r.activeGrants == nil
 	loadCaches := r.loadNodeCaches
@@ -234,33 +224,33 @@ func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context, req
 	if len(all.Items) == 0 {
 		caches, err = loadCaches(ctx)
 		if err != nil {
-			return 0, err
+			return err
 		}
 	}
 	var list corev1.NodeList
 	if len(all.Items) > 0 || len(caches) > 0 {
 		if err := r.List(ctx, &list); err != nil {
-			return 0, err
+			return err
 		}
 	}
 	policies, err := r.loadMatchingPolicies(ctx, all.Items, list.Items)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	if len(all.Items) > 0 {
 		caches, err = loadCaches(ctx)
 		if err != nil {
-			return 0, err
+			return err
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return err
 	}
 	if startup {
 		// The loop below fills the waiting list.
 		r.resetFillQueue(r.countGrants(caches), nil)
 	}
-	startingFree := r.freeSlots()
+	r.enqueueNodeCache(nodeCacheDispatch)
 
 	// Keep caches whose node is gone so the loop below deletes them.
 	nodes := make(map[string]*corev1.Node, len(list.Items))
@@ -274,7 +264,7 @@ func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context, req
 	var failures []error
 	for _, name := range slices.Sorted(maps.Keys(nodes)) {
 		if err := ctx.Err(); err != nil {
-			return 0, err
+			return err
 		}
 		node := nodes[name]
 		desired := selectNodeSnapshots(node, policies)
@@ -289,7 +279,7 @@ func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context, req
 			failures = append(failures, fmt.Errorf("reconcile SnapshotNodeCache %s: %w", name, err))
 		}
 	}
-	return startingFree, errors.Join(failures...)
+	return errors.Join(failures...)
 }
 
 // reconcileNode makes one node's cache match the selection, then updates its fill grant.

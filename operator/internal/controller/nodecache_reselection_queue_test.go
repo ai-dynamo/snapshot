@@ -24,7 +24,7 @@ func TestSnapshotNodeCacheQueueReselectsDuringRemoval(t *testing.T) {
 			current.Spec.Snapshots = current.Spec.Snapshots[1:]
 			require.NoError(t, cl.Update(t.Context(), current))
 			r := nodeCacheReconciler(cl, 1)
-			_, err = r.Reconcile(t.Context(), nodeCachePass)
+			_, err = selectAndDispatch(t.Context(), r)
 			require.NoError(t, err)
 			held, err := getNodeCache(t, cl, "n1")
 			require.NoError(t, err)
@@ -39,13 +39,13 @@ func TestSnapshotNodeCacheQueueReselectsDuringRemoval(t *testing.T) {
 			if restart {
 				r = nodeCacheReconciler(cl, 1)
 			}
-			_, err = r.Reconcile(t.Context(), nodeCachePass)
+			_, err = selectAndDispatch(t.Context(), r)
 			require.NoError(t, err)
 			assert.Empty(t, storedGrants(t, cl))
 			if restart {
 				r = nodeCacheReconciler(cl, 1)
 			}
-			_, err = r.Reconcile(t.Context(), nodeCachePass)
+			_, err = selectAndDispatch(t.Context(), r)
 			require.NoError(t, err)
 			assert.Equal(t, map[string]string{"n1": "uid-c1"}, storedGrants(t, cl))
 		})
@@ -96,7 +96,7 @@ func TestSnapshotNodeCacheSelectionUsesOnlyLiveSources(t *testing.T) {
 			require.NoError(t, err)
 			r := nodeCacheReconciler(cached, 1)
 			r.NonCacheReadClient = live
-			_, err = r.Reconcile(t.Context(), nodeCachePass)
+			_, err = selectAndDispatch(t.Context(), r)
 			require.NoError(t, err)
 			wantSource := "none"
 			if liveSource == "c2" {

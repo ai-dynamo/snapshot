@@ -112,19 +112,19 @@ func TestSnapshotNodeCacheReconcilerQueuesTheFills(t *testing.T) {
 			name:  "a Ready copy releases its source before replacement",
 			limit: 1,
 			nodes: []queuedNode{{name: "n1", source: "c1", states: states{"c1": ready}}, {name: "n2"}},
-			want:  map[string]string{},
+			want:  map[string]string{"n2": "c1"},
 		},
 		{
 			name:  "a Failed copy frees the place for another node",
 			limit: 1,
 			nodes: []queuedNode{{name: "n1", source: "c2", states: states{"c1": ready, "c2": failed}}, {name: "n2"}},
-			want:  map[string]string{},
+			want:  map[string]string{"n2": "c1"},
 		},
 		{
 			name:  "a node that stopped reporting loses its source",
 			limit: 1,
 			nodes: []queuedNode{{name: "n1", source: "c1", statusAge: 6 * time.Minute}, {name: "n2"}},
-			want:  map[string]string{},
+			want:  map[string]string{"n2": "c1"},
 		},
 		{
 			name:  "a node with nothing to fill gets no source",
@@ -136,7 +136,7 @@ func TestSnapshotNodeCacheReconcilerQueuesTheFills(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cl := nodeCacheClient(t, grantObjects(tc.nodes...)...).Build()
 
-			result, err := nodeCacheReconciler(cl, tc.limit).Reconcile(t.Context(), nodeCachePass)
+			result, err := selectAndDispatch(t.Context(), nodeCacheReconciler(cl, tc.limit))
 			require.NoError(t, err)
 
 			got := map[string]string{}
@@ -171,7 +171,7 @@ func TestSnapshotNodeCacheUnsourcedFillingBlocksOnlyItsNode(t *testing.T) {
 			}
 			cl := nodeCacheClient(t, objects...).Build()
 			for range 2 {
-				_, err := nodeCacheReconciler(cl, 1).Reconcile(t.Context(), nodeCachePass)
+				_, err := selectAndDispatch(t.Context(), nodeCacheReconciler(cl, 1))
 				require.NoError(t, err)
 				require.Equal(t, map[string]string{"b": "uid-c1"}, storedGrants(t, cl), "an unsourced Filling row blocks its node without reserving a global slot")
 			}
@@ -229,7 +229,7 @@ func TestSnapshotNodeCacheStateAndStatusCapacity(t *testing.T) {
 				cl := nodeCacheClient(t, objects...).Build()
 				before, err := getNodeCache(t, cl, "a")
 				require.NoError(t, err)
-				_, err = nodeCacheReconciler(cl, 1).Reconcile(t.Context(), nodeCachePass)
+				_, err = selectAndDispatch(t.Context(), nodeCacheReconciler(cl, 1))
 				require.NoError(t, err)
 				after, err := getNodeCache(t, cl, "a")
 				require.NoError(t, err)

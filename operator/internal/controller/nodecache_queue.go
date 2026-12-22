@@ -70,27 +70,8 @@ func (r *SnapshotNodeCacheReconciler) retryNodeCache(kind, name string) {
 	}
 }
 
-// scheduleGrantCheck starts the timed check of slot holders when the first grant appears,
-// and stops it when no grant remains.
-func (r *SnapshotNodeCacheReconciler) scheduleGrantCheck() {
-	if len(r.activeGrants) == 0 {
-		r.nextHolderCheck = time.Time{}
-		return
-	}
-	if r.nextHolderCheck.IsZero() {
-		r.nextHolderCheck = r.Now().Add(nodeCacheQueueInterval)
-		r.enqueueNodeCache(nodeCacheDispatch)
-	}
-}
-
-// checkSlotHolders reads every slot holder once the check interval has passed. This releases
-// the slot of a node that stopped sending heartbeats.
+// checkSlotHolders releases slots held by agents that stopped sending heartbeats.
 func (r *SnapshotNodeCacheReconciler) checkSlotHolders(ctx context.Context) error {
-	now := r.Now()
-	if r.nextHolderCheck.IsZero() || now.Before(r.nextHolderCheck) {
-		return nil
-	}
-	r.nextHolderCheck = now.Add(nodeCacheQueueInterval)
 	var failures []error
 	for _, name := range slices.Sorted(maps.Keys(r.activeGrants)) {
 		if err := ctx.Err(); err != nil {
@@ -136,7 +117,6 @@ func (r *SnapshotNodeCacheReconciler) resetFillQueue(grants map[string]nodeCache
 	r.waitingNodes = waiting
 	r.lastServed = ""
 	r.rebuildNeeded = false
-	r.scheduleGrantCheck()
 }
 
 // recountSlots rebuilds the grants and the waiting list from a live list of caches. It
@@ -199,7 +179,6 @@ func (r *SnapshotNodeCacheReconciler) recordGrant(cache *snapshotv1alpha1.Snapsh
 	}
 	r.activeGrants[cache.Name] = nodeCacheGrant{cacheUID: cache.UID, contentUID: uid}
 	r.updateWaitingNodes(cache.Name, false)
-	r.scheduleGrantCheck()
 }
 
 // releaseSlot frees the slot of a node whose live cache has no grant. It keeps the slot
@@ -223,9 +202,9 @@ func (r *SnapshotNodeCacheReconciler) clearNodeSchedulingState(name string) {
 	r.updateWaitingNodes(name, false)
 	if _, held := r.activeGrants[name]; held {
 		delete(r.activeGrants, name)
+		queueUrgentDispatch(r.workQueue)
 		// Recheck this node even if the watch misses the release.
 		r.enqueueNodeCache(nodeCacheRequest(nodeCacheSchedulingWork, name))
-		r.scheduleGrantCheck()
 	}
 }
 
@@ -509,7 +488,7 @@ func (r *SnapshotNodeCacheReconciler) grantSlot(ctx context.Context, node *corev
 		contentUID:      cache.Spec.Snapshots[index].ContentUID,
 		resourceVersion: cache.ResourceVersion,
 	}
-	r.scheduleGrantCheck()
+
 	err = r.Update(ctx, updated)
 	if err == nil {
 		r.observeGrant(updated)
@@ -518,7 +497,7 @@ func (r *SnapshotNodeCacheReconciler) grantSlot(ctx context.Context, node *corev
 	rejected := apierrors.IsForbidden(err) || apierrors.IsInvalid(err)
 	if rejected {
 		delete(r.activeGrants, name)
-		r.scheduleGrantCheck()
+		queueUrgentDispatch(r.workQueue)
 	} else {
 		// Kubernetes may still accept the write after a timeout.
 		err = errors.Join(err, r.confirmFillGrant(ctx, name))

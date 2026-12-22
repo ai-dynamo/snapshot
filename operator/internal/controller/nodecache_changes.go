@@ -150,14 +150,29 @@ func (r *SnapshotNodeCacheReconciler) onNodeCacheChange(before, after *api.Snaps
 		return
 	}
 
-	// Let the worker release the slot ahead of queued policy changes.
-	req := nodeCacheRequest(nodeCacheSchedulingWork, cache.Name)
-	if pq, ok := q.(priorityqueue.PriorityQueue[reconcile.Request]); ok && fillFinished(before, after) {
-		const finishedFillPriority = 1
-		pq.AddWithOpts(priorityqueue.AddOpts{Priority: new(finishedFillPriority)}, req)
+	if fillFinished(before, after) {
+		queueUrgentDispatch(q)
 		return
 	}
-	q.Add(req)
+	q.Add(nodeCacheRequest(nodeCacheSchedulingWork, cache.Name))
+}
+
+// A completed fill should release its slot ahead of queued policy changes.
+func queueUrgentDispatch(q nodeCacheQueue) {
+	if pq, ok := q.(priorityqueue.PriorityQueue[reconcile.Request]); ok {
+		pq.AddWithOpts(priorityqueue.AddOpts{Priority: new(1)}, nodeCacheDispatch)
+	} else if q != nil {
+		q.Add(nodeCacheDispatch)
+	}
+}
+
+// Use a distinct timer key so its priority cannot promote ordinary dispatches.
+func (r *SnapshotNodeCacheReconciler) scheduleGrantCheck() {
+	if pq, ok := r.workQueue.(priorityqueue.PriorityQueue[reconcile.Request]); ok {
+		pq.AddWithOpts(priorityqueue.AddOpts{After: nodeCacheQueueInterval, Priority: new(1)}, nodeCacheHolderCheck)
+	} else if r.workQueue != nil {
+		r.workQueue.AddAfter(nodeCacheHolderCheck, nodeCacheQueueInterval)
+	}
 }
 
 // cacheNeedsSelection reports whether the cache was deleted or replaced, started deletion,
