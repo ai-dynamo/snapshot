@@ -102,7 +102,7 @@ func TestSnapshotCachePolicyAdmission(t *testing.T) {
 
 func TestSnapshotNodeCacheSpecAdmission(t *testing.T) {
 	cl := startNodeCacheEnvironment(t)
-	store := &snapshotv1.NodeCacheSource{From: snapshotv1.NodeCacheSourceFromStore}
+	store := &snapshotv1.NodeCacheSource{ContentUID: "uid-0", From: snapshotv1.NodeCacheSourceFromStore}
 
 	for _, tc := range []struct {
 		name   string
@@ -110,12 +110,16 @@ func TestSnapshotNodeCacheSpecAdmission(t *testing.T) {
 		valid  bool
 	}{
 		{"empty", func(s *snapshotv1.SnapshotNodeCacheSpec) { s.Snapshots = nil }, true},
-		{"one-source", func(s *snapshotv1.SnapshotNodeCacheSpec) { s.Snapshots[0].Source = store }, true},
-		{"two-sources", func(s *snapshotv1.SnapshotNodeCacheSpec) {
-			s.Snapshots[0].Source, s.Snapshots[1].Source = store, store
+		{"listed-source", func(s *snapshotv1.SnapshotNodeCacheSpec) { s.Source = store }, true},
+		{"unlisted-source", func(s *snapshotv1.SnapshotNodeCacheSpec) {
+			s.Source = &snapshotv1.NodeCacheSource{ContentUID: "other", From: snapshotv1.NodeCacheSourceFromStore}
+		}, false},
+		{"empty-with-source", func(s *snapshotv1.SnapshotNodeCacheSpec) {
+			s.Snapshots = nil
+			s.Source = store
 		}, false},
 		{"unknown-source", func(s *snapshotv1.SnapshotNodeCacheSpec) {
-			s.Snapshots[0].Source = &snapshotv1.NodeCacheSource{From: "Peer"}
+			s.Source = &snapshotv1.NodeCacheSource{ContentUID: "uid-0", From: "Peer"}
 		}, false},
 		{"most-snapshots", func(s *snapshotv1.SnapshotNodeCacheSpec) {
 			s.Snapshots = nodeCacheSnapshots(snapshotv1.NodeCacheMaxSnapshots)
@@ -151,6 +155,38 @@ func TestSnapshotNodeCacheSpecAdmission(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSnapshotNodeCacheListsOnlyStoreHolders(t *testing.T) {
+	ctx := t.Context()
+	cl := startNodeCacheEnvironment(t)
+	var first *snapshotv1.SnapshotNodeCache
+	for _, name := range []string{"a", "b", "c"} {
+		cache := &snapshotv1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		cache.Spec.Snapshots = nodeCacheSnapshots(2)
+		if name != "c" {
+			cache.Spec.Source = &snapshotv1.NodeCacheSource{ContentUID: cache.Spec.Snapshots[1].ContentUID, From: snapshotv1.NodeCacheSourceFromStore}
+		}
+		require.NoError(t, cl.Create(ctx, cache))
+		if name == "a" {
+			first = cache
+		}
+	}
+	holders := func() []string {
+		var caches snapshotv1.SnapshotNodeCacheList
+		require.NoError(t, cl.List(ctx, &caches, client.MatchingFields{"spec.source.from": "Store"}))
+		var names []string
+		for _, cache := range caches.Items {
+			names = append(names, cache.Name)
+		}
+		return names
+	}
+	require.ElementsMatch(t, []string{"a", "b"}, holders())
+	first.Spec.Snapshots = first.Spec.Snapshots[:1]
+	require.True(t, apierrors.IsInvalid(cl.Update(ctx, first)))
+	first.Spec.Source = nil
+	require.NoError(t, cl.Update(ctx, first))
+	require.Equal(t, []string{"b"}, holders())
 }
 
 func TestSnapshotNodeCacheStatusAdmission(t *testing.T) {
@@ -260,7 +296,7 @@ func TestSnapshotNodeCacheFullObjectWithinWriterBudgetIsStored(t *testing.T) {
 				}
 				cache.Spec.Snapshots = append(cache.Spec.Snapshots, entry)
 			}
-			cache.Spec.Snapshots[0].Source = &snapshotv1.NodeCacheSource{From: snapshotv1.NodeCacheSourceFromStore}
+			cache.Spec.Source = &snapshotv1.NodeCacheSource{ContentUID: cache.Spec.Snapshots[0].ContentUID, From: snapshotv1.NodeCacheSourceFromStore}
 			cache.Spec.UnlistedSnapshotCount = 1000000
 			require.NoError(t, cl.Create(t.Context(), cache))
 
