@@ -114,7 +114,10 @@ func main() {
 	// The plugin registers before the controller runs, so every restore knows
 	// whether the node has the restore proxy.
 	plugin := nri.NewPlugin(nodeController, rootLog.WithName("nri"), os.Getenv(nri.HostNamespaceEnv))
-	if err := plugin.Start(groupCtx); err != nil {
+	if err := plugin.Start(groupCtx); errors.Is(err, nri.ErrNoAnswer) {
+		// The runtime has NRI, so the proxy may work after a restart.
+		fatal(agentLog, err, "Failed to register the NRI plugin")
+	} else if err != nil {
 		agentLog.Error(err, "Restoring without the restore proxy: restore containers keep their own command as PID 1")
 		nodeController.RestoreWithoutProxy()
 	} else {

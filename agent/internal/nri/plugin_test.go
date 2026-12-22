@@ -364,6 +364,7 @@ func TestStartFailsWithoutNRI(t *testing.T) {
 	err := p.Start(ctx)
 
 	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrNoAnswer, "the agent must keep running without the proxy")
 	assert.Contains(t, err.Error(), "could not register with the container runtime")
 	assert.NoError(t, ctx.Err(), "fails at once, without waiting")
 }

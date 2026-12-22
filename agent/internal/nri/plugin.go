@@ -48,9 +48,10 @@ const (
 	// accept it and drop it silently.
 	argsNRIVersion = "v0.10.0"
 
-	// registerTimeout bounds Start. After registering, the stub waits for
-	// the runtime's Configure call without a deadline, and a runtime that
-	// drops the connection in between would hold the agent there forever.
+	// registerTimeout bounds Start, with its retries: the NRI library gives
+	// up on one registration call after 5 s. After registering, the stub
+	// waits for the runtime's Configure call without a deadline, and a runtime
+	// that drops the connection in between would hold the agent there forever.
 	registerTimeout = 30 * time.Second
 
 	// lookupTimeout bounds the API read for Pods without a container map. It
@@ -68,6 +69,10 @@ const (
 	vclusterNameAnnotation      = "vcluster.loft.sh/object-name"
 	vclusterUIDAnnotation       = "vcluster.loft.sh/object-uid"
 )
+
+// ErrNoAnswer is returned by Start when the runtime has NRI but did not finish
+// the registration in time.
+var ErrNoAnswer = errors.New("container runtime did not answer the NRI registration")
 
 // Restorer is the agent's restore controller, as the plugin sees it.
 type Restorer interface {
@@ -94,11 +99,12 @@ type Plugin struct {
 	restorer      Restorer
 	log           logr.Logger
 	hostNamespace string
-	// openControlDir, proxyPath and socketPath are replaced in tests. An
-	// empty socketPath is NRI's default.
-	openControlDir func(podUID, containerName string) (*os.File, error)
-	proxyPath      string
-	socketPath     string
+	// openControlDir, proxyPath, socketPath and registerTimeout are replaced
+	// in tests. An empty socketPath is NRI's default.
+	openControlDir  func(podUID, containerName string) (*os.File, error)
+	proxyPath       string
+	socketPath      string
+	registerTimeout time.Duration
 	// runtimeNRIVersion is the stub's, set in Start.
 	runtimeNRIVersion func() string
 	// stub and closed are set when Start registers.
@@ -120,18 +126,38 @@ type Plugin struct {
 // namespace.
 func NewPlugin(restorer Restorer, log logr.Logger, hostNamespace string) *Plugin {
 	return &Plugin{
-		restorer:       restorer,
-		log:            log,
-		hostNamespace:  hostNamespace,
-		openControlDir: snapshotruntime.OpenPodControlDir,
-		proxyPath:      ProxyBinaryPath,
+		restorer:        restorer,
+		log:             log,
+		hostNamespace:   hostNamespace,
+		openControlDir:  snapshotruntime.OpenPodControlDir,
+		proxyPath:       ProxyBinaryPath,
+		registerTimeout: registerTimeout,
 	}
 }
 
 // Start registers with the runtime. It fails when the runtime has no NRI, or
 // one too old for the restore proxy, and restores on the node then run without
-// the proxy.
+// the proxy. A runtime that is only slow to answer is tried again until
+// registerTimeout. Start then returns ErrNoAnswer, and the agent exits.
 func (p *Plugin) Start(ctx context.Context) error {
+	deadline := time.Now().Add(p.registerTimeout)
+	for {
+		err := p.register(ctx, time.Until(deadline))
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("%w within %s: %w", ErrNoAnswer, p.registerTimeout, err)
+		}
+		p.log.Info("Container runtime did not answer the NRI registration, trying again", "error", err.Error())
+	}
+}
+
+// register makes one attempt to register, on a new connection.
+func (p *Plugin) register(ctx context.Context, timeout time.Duration) error {
 	closed := make(chan struct{})
 	var once sync.Once
 	opts := []stub.Option{
@@ -148,7 +174,7 @@ func (p *Plugin) Start(ctx context.Context) error {
 	}
 	// Configure, called during Start, reads the runtime's NRI version.
 	p.runtimeNRIVersion = s.RuntimeNRIVersion
-	if err := within(registerTimeout, func() error { return s.Start(ctx) }); err != nil {
+	if err := within(timeout, func() error { return s.Start(ctx) }); err != nil {
 		return fmt.Errorf("NRI plugin could not register with the container runtime: %w", err)
 	}
 	p.stub, p.closed = s, closed
@@ -164,7 +190,7 @@ func within(timeout time.Duration, fn func() error) error {
 	case err := <-errC:
 		return err
 	case <-time.After(timeout):
-		return fmt.Errorf("no answer in %s", timeout)
+		return fmt.Errorf("no answer in %s: %w", timeout, context.DeadlineExceeded)
 	}
 }
 

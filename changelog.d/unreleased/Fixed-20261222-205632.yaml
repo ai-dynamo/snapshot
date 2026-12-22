@@ -1,0 +1,6 @@
+kind: Fixed
+body: |-
+  An agent whose NRI registration times out tries again for up to 30 seconds,
+  and then exits so that the DaemonSet restarts it. Before, one timeout after 5
+  seconds made it restore without the restore proxy until its Pod restarted.
+time: 2026-12-22T20:56:32Z
