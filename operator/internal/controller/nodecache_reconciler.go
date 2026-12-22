@@ -293,19 +293,26 @@ func (r *SnapshotNodeCacheReconciler) selectNodeCache(ctx context.Context, name 
 // applyNodeCacheSpec reports whether its returned object is already live, so
 // source handling can reuse that read or write response within this decision.
 func (r *SnapshotNodeCacheReconciler) applyNodeCacheSpec(ctx context.Context, cached *snapshotv1alpha1.SnapshotNodeCache, desired snapshotv1alpha1.SnapshotNodeCacheSpec, selected, hasNode bool) (*snapshotv1alpha1.SnapshotNodeCache, bool, error) {
-	preview := *desired.DeepCopy()
-	preserveNodeCacheSource(preview.Snapshots, cached.Spec.Snapshots)
-	if cached.ResourceVersion != "" && hasNode && (selected || len(cached.Status.Snapshots) > 0) && apiequality.Semantic.DeepEqual(preview, cached.Spec) {
+	// Selection owns desired.Snapshots. Only Source fields change here; neither
+	// the cached entries nor their source objects are modified.
+	spec := desired
+	preserveNodeCacheSource(spec.Snapshots, cached.Spec.Snapshots)
+	if cached.ResourceVersion != "" && hasNode && (selected || len(cached.Status.Snapshots) > 0) && apiequality.Semantic.DeepEqual(spec, cached.Spec) {
 		return cached, false, nil
 	}
 	current := &snapshotv1alpha1.SnapshotNodeCache{}
 	err := r.NonCacheReadClient.Get(ctx, client.ObjectKeyFromObject(cached), current)
+	// Discard the cached preview's sources, including when the object vanished
+	// and must be created again. Only the live object may supply a source.
+	for i := range spec.Snapshots {
+		spec.Snapshots[i].Source = nil
+	}
 	if apierrors.IsNotFound(err) {
 		r.observeNodeCacheAbsent(cached.Name)
 		if !hasNode || !selected {
 			return nil, false, nil
 		}
-		current = &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: cached.Name}, Spec: desired}
+		current = &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: cached.Name}, Spec: spec}
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
@@ -342,7 +349,6 @@ func (r *SnapshotNodeCacheReconciler) applyNodeCacheSpec(ctx context.Context, ca
 		r.observeNodeCache(latest)
 		return latest, true, nil
 	}
-	spec := *desired.DeepCopy()
 	preserveNodeCacheSource(spec.Snapshots, current.Spec.Snapshots)
 	if !apiequality.Semantic.DeepEqual(spec, current.Spec) {
 		current.Spec = spec

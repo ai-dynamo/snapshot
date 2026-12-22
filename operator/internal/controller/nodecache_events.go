@@ -67,7 +67,7 @@ func nodeCacheEvents() handler.EventHandler {
 			case *snapshotv1alpha1.SnapshotNodeCache:
 				before, ok := e.ObjectOld.(*snapshotv1alpha1.SnapshotNodeCache)
 				kind := nodeCacheSchedulingWork
-				if !ok || before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.DeletionTimestamp, after.DeletionTimestamp) || nodeCacheRemovalChanged(before, after) {
+				if !ok || before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.DeletionTimestamp, after.DeletionTimestamp) || (len(before.Status.Snapshots) > 0 && len(after.Status.Snapshots) == 0 && len(after.Spec.Snapshots) == 0) {
 					kind = nodeCacheNodeWork
 				}
 				q.Add(nodeCacheRequest(kind, after.Name))
@@ -91,25 +91,4 @@ func nodeCacheObjectRequest(obj client.Object, selection bool) reconcile.Request
 	default:
 		return nodeCachePass
 	}
-}
-
-func nodeCacheRemovalChanged(before, after *snapshotv1alpha1.SnapshotNodeCache) bool {
-	selected := make(map[string]bool, len(before.Spec.Snapshots))
-	for _, entry := range before.Spec.Snapshots {
-		selected[entry.ContentUID] = true
-	}
-	rows := make(map[string]snapshotv1alpha1.NodeCacheSnapshotStatus, len(after.Status.Snapshots))
-	for _, row := range after.Status.Snapshots {
-		rows[row.ContentUID] = row
-	}
-	for _, row := range before.Status.Snapshots {
-		if selected[row.ContentUID] {
-			continue
-		}
-		next, exists := rows[row.ContentUID]
-		if !exists || row.State != next.State || !apiequality.Semantic.DeepEqual(row.LastFailureTime, next.LastFailureTime) {
-			return true
-		}
-	}
-	return false
 }

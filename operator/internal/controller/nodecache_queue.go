@@ -30,51 +30,20 @@ const (
 	nodeCacheQueueInterval = time.Minute
 )
 
-// nodeCachePlan is the spec that one pass wants for an existing object.
-type nodeCachePlan struct {
-	cache *snapshotv1alpha1.SnapshotNodeCache
-	spec  snapshotv1alpha1.SnapshotNodeCacheSpec
-}
-
-// queueNodeCacheFill releases an unusable source or proposes one new grant.
-// A persisted source prevents replacement in this pass, even after release.
-// The caller charges capacity next to the API write, in node-name order.
-func queueNodeCacheFill(plan *nodeCachePlan, ready bool, now time.Time, available int) bool {
-	source := sourceIndex(plan.spec.Snapshots)
-	fresh := statusIsFresh(&plan.cache.Status, now)
-	if source < 0 {
-		if len(plan.spec.Snapshots) == 0 || available == 0 || !ready || !fresh || sourceIndex(plan.cache.Spec.Snapshots) >= 0 {
-			return false
-		}
-	} else if !fresh {
-		plan.spec.Snapshots[source].Source = nil
+// keepNodeCacheSource checks the current grant independently of admission.
+// Filling and Pending retain a fresh grant even when the Node is not Ready.
+func keepNodeCacheSource(cache *snapshotv1alpha1.SnapshotNodeCache, now time.Time) bool {
+	source := sourceIndex(cache.Spec.Snapshots)
+	if source < 0 || !statusIsFresh(&cache.Status, now) {
 		return false
 	}
-
-	states := make(map[string]snapshotv1alpha1.NodeCacheCopyState, len(plan.cache.Status.Snapshots))
-	for _, row := range plan.cache.Status.Snapshots {
-		states[row.ContentUID] = row.State
-	}
-	eligible := func(uid string) bool {
-		state, present := states[uid]
-		if present {
-			return state == snapshotv1alpha1.NodeCacheCopyPending
-		}
-		return len(plan.cache.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots
-	}
-	if source >= 0 {
-		if !eligible(plan.spec.Snapshots[source].ContentUID) {
-			plan.spec.Snapshots[source].Source = nil
-		}
-		return false
-	}
-	for i := range plan.spec.Snapshots {
-		if eligible(plan.spec.Snapshots[i].ContentUID) {
-			plan.spec.Snapshots[i].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
-			return true
+	uid := cache.Spec.Snapshots[source].ContentUID
+	for _, row := range cache.Status.Snapshots {
+		if row.ContentUID == uid {
+			return row.State == snapshotv1alpha1.NodeCacheCopyPending || row.State == snapshotv1alpha1.NodeCacheCopyFilling
 		}
 	}
-	return false
+	return len(cache.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots
 }
 
 func statusIsFresh(status *snapshotv1alpha1.SnapshotNodeCacheStatus, now time.Time) bool {
@@ -192,15 +161,27 @@ func (r *SnapshotNodeCacheReconciler) nodeCacheNode(ctx context.Context, name st
 	return node, nil
 }
 
-func nodeCacheCandidate(cache *snapshotv1alpha1.SnapshotNodeCache, ready bool, now time.Time) *snapshotv1alpha1.NodeCacheSnapshot {
-	if !cache.DeletionTimestamp.IsZero() || sourceIndex(cache.Spec.Snapshots) >= 0 {
-		return nil
+// nodeCacheCandidate returns an index in this observed version without
+// changing it. A Filling row blocks the node even after its source is gone.
+func nodeCacheCandidate(cache *snapshotv1alpha1.SnapshotNodeCache, ready bool, now time.Time) int {
+	if !ready || !cache.DeletionTimestamp.IsZero() || !statusIsFresh(&cache.Status, now) || sourceIndex(cache.Spec.Snapshots) >= 0 {
+		return -1
 	}
-	plan := nodeCachePlan{cache: cache, spec: *cache.Spec.DeepCopy()}
-	if !queueNodeCacheFill(&plan, ready, now, 1) {
-		return nil
+	states := make(map[string]snapshotv1alpha1.NodeCacheCopyState, len(cache.Status.Snapshots))
+	for _, row := range cache.Status.Snapshots {
+		if row.State == snapshotv1alpha1.NodeCacheCopyFilling {
+			return -1
+		}
+		states[row.ContentUID] = row.State
 	}
-	return &plan.spec.Snapshots[sourceIndex(plan.spec.Snapshots)]
+	room := len(cache.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots
+	for i, entry := range cache.Spec.Snapshots {
+		state, present := states[entry.ContentUID]
+		if (present && state == snapshotv1alpha1.NodeCacheCopyPending) || (!present && room) {
+			return i
+		}
+	}
+	return -1
 }
 
 // nodeCacheObservation is a single, per-request live read. Dispatch can reuse
@@ -218,17 +199,13 @@ func (r *SnapshotNodeCacheReconciler) considerNodeCache(ctx context.Context, nod
 	if held || sourceIndex(cache.Spec.Snapshots) >= 0 {
 		return r.refreshNodeCache(ctx, cache.Name)
 	}
-	r.waitForNodeCache(cache.Name, node != nil && nodeCacheCandidate(cache, nodeIsReady(node), r.Now()) != nil)
+	r.waitForNodeCache(cache.Name, node != nil && nodeCacheCandidate(cache, nodeIsReady(node), r.Now()) >= 0)
 	return nodeCacheObservation{}, nil
 }
 
 func (r *SnapshotNodeCacheReconciler) refreshNodeCache(ctx context.Context, name string) (nodeCacheObservation, error) {
 	node, err := r.nodeCacheNode(ctx, name)
 	if err != nil {
-		return nodeCacheObservation{}, err
-	}
-	var cached snapshotv1alpha1.SnapshotNodeCache
-	if err := r.Get(ctx, client.ObjectKey{Name: name}, &cached); client.IgnoreNotFound(err) != nil {
 		return nodeCacheObservation{}, err
 	}
 	cache := &snapshotv1alpha1.SnapshotNodeCache{}
@@ -262,10 +239,9 @@ func (r *SnapshotNodeCacheReconciler) refreshLiveNodeCache(ctx context.Context, 
 	if reservation, exists := r.activeGrants[cache.Name]; exists && reservation.resourceVersion != "" {
 		return nodeCacheObservation{}, r.retryNodeCacheGrant(ctx, node, cache, reservation)
 	}
-	plan := nodeCachePlan{cache: cache, spec: *cache.Spec.DeepCopy()}
-	queueNodeCacheFill(&plan, ready, r.Now(), 0)
-	if sourceIndex(cache.Spec.Snapshots) >= 0 && sourceIndex(plan.spec.Snapshots) < 0 {
-		cache.Spec = plan.spec
+	if source := sourceIndex(cache.Spec.Snapshots); source >= 0 && !keepNodeCacheSource(cache, r.Now()) {
+		cache = cache.DeepCopy()
+		cache.Spec.Snapshots[source].Source = nil
 		if err := ctx.Err(); err != nil {
 			return nodeCacheObservation{}, err
 		}
@@ -276,7 +252,7 @@ func (r *SnapshotNodeCacheReconciler) refreshLiveNodeCache(ctx context.Context, 
 		return nodeCacheObservation{}, nil
 	}
 	_, held := r.activeGrants[cache.Name]
-	eligible := !held && node != nil && nodeCacheCandidate(cache, ready, r.Now()) != nil
+	eligible := !held && node != nil && nodeCacheCandidate(cache, ready, r.Now()) >= 0
 	r.waitForNodeCache(cache.Name, eligible)
 	if eligible {
 		return nodeCacheObservation{node: node, cache: cache}, nil
@@ -317,10 +293,14 @@ func (r *SnapshotNodeCacheReconciler) validateNodeCacheCandidate(ctx context.Con
 }
 
 func (r *SnapshotNodeCacheReconciler) retryNodeCacheGrant(ctx context.Context, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache, reservation nodeCacheGrant) error {
-	entry := nodeCacheCandidate(cache, node != nil && nodeIsReady(node), r.Now())
-	if entry == nil || entry.ContentUID != reservation.contentUID {
+	if cache.UID != reservation.cacheUID || cache.ResourceVersion != reservation.resourceVersion {
 		return nil
 	}
+	index := nodeCacheCandidate(cache, node != nil && nodeIsReady(node), r.Now())
+	if index < 0 || cache.Spec.Snapshots[index].ContentUID != reservation.contentUID {
+		return nil
+	}
+	entry := &cache.Spec.Snapshots[index]
 	valid, err := r.validateNodeCacheCandidate(ctx, node, entry)
 	if err != nil {
 		return err
@@ -331,11 +311,11 @@ func (r *SnapshotNodeCacheReconciler) retryNodeCacheGrant(ctx context.Context, n
 	}
 	// Retry only the same conditional update. Never drop this reservation on
 	// a rejection: the original request may still be accepted at this version.
-	plan := nodeCachePlan{cache: cache, spec: *cache.Spec.DeepCopy()}
-	if !queueNodeCacheFill(&plan, true, r.Now(), 1) {
+	cache = cache.DeepCopy()
+	cache.Spec.Snapshots[index].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+	if !statusIsFresh(&cache.Status, r.Now()) {
 		return nil
 	}
-	cache.Spec = plan.spec
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -376,12 +356,6 @@ func (r *SnapshotNodeCacheReconciler) dispatchNodeCacheFills(ctx context.Context
 			if node == nil || !nodeIsReady(node) {
 				continue
 			}
-			var cached snapshotv1alpha1.SnapshotNodeCache
-			if err := r.Get(ctx, client.ObjectKey{Name: name}, &cached); client.IgnoreNotFound(err) != nil {
-				retry(name)
-				failures = append(failures, err)
-				continue
-			}
 			cache = &snapshotv1alpha1.SnapshotNodeCache{}
 			if err := r.NonCacheReadClient.Get(ctx, client.ObjectKey{Name: name}, cache); err != nil {
 				if apierrors.IsNotFound(err) {
@@ -399,10 +373,11 @@ func (r *SnapshotNodeCacheReconciler) dispatchNodeCacheFills(ctx context.Context
 		if _, held := r.activeGrants[name]; held {
 			continue
 		}
-		entry := nodeCacheCandidate(cache, true, r.Now())
-		if entry == nil {
+		index := nodeCacheCandidate(cache, node != nil && nodeIsReady(node), r.Now())
+		if index < 0 {
 			continue
 		}
+		entry := &cache.Spec.Snapshots[index]
 		valid, err := r.validateNodeCacheCandidate(ctx, node, entry)
 		if err != nil {
 			retry(name)
@@ -413,12 +388,13 @@ func (r *SnapshotNodeCacheReconciler) dispatchNodeCacheFills(ctx context.Context
 			r.enqueueNodeCache(nodeCacheRequest(nodeCacheNodeWork, name))
 			continue
 		}
-		plan := nodeCachePlan{cache: cache, spec: *cache.Spec.DeepCopy()}
-		if !queueNodeCacheFill(&plan, true, r.Now(), 1) {
+		updated := cache.DeepCopy()
+		updated.Spec.Snapshots[index].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+		// Validation and earlier writes can take time. The chosen entry belongs
+		// to this immutable version; only its heartbeat can expire meanwhile.
+		if !statusIsFresh(&cache.Status, r.Now()) {
 			continue
 		}
-		updated := cache.DeepCopy()
-		updated.Spec = plan.spec
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failures, err)...)
 		}

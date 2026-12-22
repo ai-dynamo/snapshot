@@ -272,6 +272,22 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 		awaitCache(t, "node-a", hasSource)
 		require.True(t, managed.rejected.Load(), "a rejected grant must retry without another user event")
 
+		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-a"}, nodeCache))
+		nodeCache.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: string(content.UID), State: snapshotv1alpha1.NodeCacheCopyFilling}}
+		require.NoError(t, cl.Status().Update(ctx, nodeCache))
+		// Publishing a changed selection forces a live decision after Filling.
+		// Its persisted policy list is the barrier for that manager pass.
+		fillingPolicy := &snapshotv1alpha1.SnapshotCachePolicy{ObjectMeta: metav1.ObjectMeta{Name: "filling-probe"}, Spec: snapshotv1alpha1.SnapshotCachePolicySpec{Snapshots: []snapshotv1alpha1.CachePolicySnapshot{{Namespace: "team-a"}}}}
+		require.NoError(t, cl.Create(ctx, fillingPolicy))
+		filling := awaitCache(t, "node-a", func(obj *snapshotv1alpha1.SnapshotNodeCache) bool {
+			return present(1)(obj) && slices.Contains(obj.Spec.Snapshots[0].Policies, fillingPolicy.Name)
+		})
+		require.True(t, hasSource(filling), "the manager retains a fresh Filling source")
+		require.NoError(t, cl.Delete(ctx, fillingPolicy))
+		awaitCache(t, "node-a", func(obj *snapshotv1alpha1.SnapshotNodeCache) bool {
+			return present(1)(obj) && !slices.Contains(obj.Spec.Snapshots[0].Policies, fillingPolicy.Name)
+		})
+
 		waiting := node("node-b", nil)
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-b"}, waiting))
 		waiting.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
@@ -313,6 +329,20 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 		awaitCache(t, "node-a", func(obj *snapshotv1alpha1.SnapshotNodeCache) bool {
 			return present(1)(obj) && len(obj.Spec.Snapshots[0].Policies) == 1
 		})
+	})
+
+	t.Run("a selected empty node keeps its object after its last row disappears", func(t *testing.T) {
+		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: policy.Name}, policy))
+		policy.Spec.Snapshots[0].Selector = map[string]string{"preheat": "no-match"}
+		require.NoError(t, cl.Update(ctx, policy))
+		empty := awaitCache(t, "node-a", present(0))
+		empty.Status.Snapshots = nil
+		require.NoError(t, cl.Status().Update(ctx, empty))
+		// Restoring the selector proves the manager retains and reuses the object.
+		policy.Spec.Snapshots[0].Selector = map[string]string{"preheat": "true"}
+		require.NoError(t, cl.Update(ctx, policy))
+		selected := awaitCache(t, "node-a", present(1))
+		require.Equal(t, empty.UID, selected.UID)
 	})
 
 	t.Run("an unselected node keeps its object until it reports no copy", func(t *testing.T) {

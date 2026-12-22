@@ -84,6 +84,27 @@ func TestNodeCacheEventsCoalesceStartupAndClassifyUpdates(t *testing.T) {
 		}(), nodeCacheSchedulingWork},
 		{"desired copies", cache, func() *snapshotv1alpha1.SnapshotNodeCache { x := cache.DeepCopy(); x.Spec.Snapshots = nil; return x }(), nodeCacheSchedulingWork},
 		{"replacement", cache, func() *snapshotv1alpha1.SnapshotNodeCache { x := cache.DeepCopy(); x.UID = "second"; return x }(), nodeCacheNodeWork},
+		{"Filling transition", cache, func() *snapshotv1alpha1.SnapshotNodeCache {
+			x := cache.DeepCopy()
+			x.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyFilling}}
+			return x
+		}(), nodeCacheSchedulingWork},
+		{"reselected removal clearance", func() *snapshotv1alpha1.SnapshotNodeCache {
+			x := cache.DeepCopy()
+			x.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyRemoving}}
+			return x
+		}(), cache, nodeCacheSchedulingWork},
+		{"withdrawn state change", func() *snapshotv1alpha1.SnapshotNodeCache {
+			x := cache.DeepCopy()
+			x.Spec.Snapshots = nil
+			x.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyReady}}
+			return x
+		}(), func() *snapshotv1alpha1.SnapshotNodeCache {
+			x := cache.DeepCopy()
+			x.Spec.Snapshots = nil
+			x.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyRemoving}}
+			return x
+		}(), nodeCacheSchedulingWork},
 		{"removal clearance", func() *snapshotv1alpha1.SnapshotNodeCache {
 			x := cache.DeepCopy()
 			x.Spec.Snapshots = nil
@@ -105,9 +126,15 @@ func TestNodeCacheEventsCoalesceStartupAndClassifyUpdates(t *testing.T) {
 func TestSnapshotNodeCacheCompletionUsesOnlyNamedReadsWithoutWatchEcho(t *testing.T) {
 	objects := grantObjects(queuedNode{name: "a", states: map[string]snapshotv1alpha1.NodeCacheCopyState{"c2": snapshotv1alpha1.NodeCacheCopyFailed}}, queuedNode{name: "b"}, queuedNode{name: "c"})
 	backing := nodeCacheClient(t, objects...).Build()
-	lists, liveGets := 0, 0
+	lists, liveGets, cachedCacheGets := 0, 0, 0
 	var writes []string
 	cached := interceptor.NewClient(backing, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok {
+				cachedCacheGets++
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
 		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			lists++
 			return cl.List(ctx, list, opts...)
@@ -138,12 +165,13 @@ func TestSnapshotNodeCacheCompletionUsesOnlyNamedReadsWithoutWatchEcho(t *testin
 	after := before.DeepCopy()
 	after.Status.Snapshots = append(after.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyReady})
 	require.NoError(t, backing.Status().Update(t.Context(), after))
-	lists, liveGets = 0, 0
+	lists, liveGets, cachedCacheGets = 0, 0, 0
 	writes = nil
 	nodeCacheEvents().Update(t.Context(), event.UpdateEvent{ObjectOld: before, ObjectNew: after}, q)
 	drainNodeCacheWork(t, r, q)
 	require.Equal(t, map[string]string{"b": "uid-c1"}, storedGrants(t, backing))
 	require.Zero(t, lists, "completion and internal follow-ups must not list any resource")
+	require.Zero(t, cachedCacheGets, "routine scheduling reads the cache object live once, without a discarded informer GET")
 	require.Equal(t, []string{"a", "b"}, writes)
 	require.LessOrEqual(t, liveGets, 3, "read work must stay bounded independently of unrelated nodes")
 	// Deliver delayed source events in reverse order. Dequeue must use current state.
