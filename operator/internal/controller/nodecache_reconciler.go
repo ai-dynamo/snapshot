@@ -96,14 +96,23 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 	} else {
 		budget = max(0, r.MaxStoreFills-len(r.activeGrants))
 		switch request.Namespace {
-		case nodeCacheBatch.Namespace:
-			batch := r.pending.take()
-			if batch == nil {
-				return ctrl.Result{}, nil
+		case nodeCacheBatch.Namespace, nodeCacheNodeWork:
+			var batch *nodeCacheChanges
+			if request.Namespace == nodeCacheNodeWork {
+				// A named retry must not consume the next batch of events.
+				batch = newNodeCacheChanges()
+				batch.nodes.Insert(request.Name)
+			} else {
+				batch = r.pending.take()
+				if batch == nil {
+					return ctrl.Result{}, nil
+				}
 			}
 			view, readErr := r.readNodeCacheBatch(ctx, batch)
 			if readErr != nil {
-				r.pending.restore(batch)
+				if request == nodeCacheBatch {
+					r.pending.restore(batch)
+				}
 				return ctrl.Result{}, readErr
 			}
 			observed, err = r.applyNodeCacheSelection(ctx, &view, batch.scheduling, request)
@@ -116,14 +125,6 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 			} else {
 				return ctrl.Result{}, err
 			}
-		case nodeCacheNodeWork:
-			batch := newNodeCacheChanges()
-			batch.nodes.Insert(request.Name)
-			view, readErr := r.readNodeCacheBatch(ctx, batch)
-			if readErr != nil {
-				return ctrl.Result{}, readErr
-			}
-			observed, err = r.applyNodeCacheSelection(ctx, &view, nil, request)
 		case nodeCacheSchedulingWork:
 			observed, err = r.refreshNodeCache(ctx, request.Name)
 		case nodeCacheDispatchWork:
@@ -221,11 +222,7 @@ func (r *SnapshotNodeCacheReconciler) applyNodeCacheSelection(ctx context.Contex
 			current, live, err = r.applyNodeCacheSpec(ctx, cache, spec, isSelected, node != nil)
 		}
 		if err == nil && current != nil {
-			if scheduling.Has(name) && !live {
-				observed, err = r.refreshNodeCache(ctx, name)
-			} else {
-				observed, err = r.considerNodeCache(ctx, node, current, live)
-			}
+			observed, err = r.considerNodeCache(ctx, node, current, live)
 		}
 		scheduling.Delete(name)
 		if err != nil {
@@ -261,7 +258,9 @@ func (r *SnapshotNodeCacheReconciler) applyNodeCacheSelection(ctx context.Contex
 		}
 		cache := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}}
 		err := view.nodeErrors[name]
-		if err == nil {
+		// Scheduling needs a live observation. Pass only the name in that
+		// case so applyNodeCacheSpec reads it once for both decisions.
+		if err == nil && !scheduling.Has(name) {
 			err = client.IgnoreNotFound(r.Get(ctx, client.ObjectKey{Name: name}, cache))
 		}
 		apply(cache, err)
