@@ -33,6 +33,11 @@ func reconcileSnapshotContent(ctx context.Context, kubeClient client.Client, que
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if content.DeletionTimestamp.IsZero() {
+		// Imported content created no directory in the store. It gets no cleanup
+		// finalizer and no `.origin`, so its deletion writes nothing to the store.
+		if content.IsImported() {
+			return ctrl.Result{}, nil
+		}
 		if !controllerutil.ContainsFinalizer(content, maintenance.PodSnapshotContentArtifactCleanupFinalizer) {
 			before := content.DeepCopy()
 			controllerutil.AddFinalizer(content, maintenance.PodSnapshotContentArtifactCleanupFinalizer)

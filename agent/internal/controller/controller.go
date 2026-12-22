@@ -201,7 +201,11 @@ type restoreArtifact struct {
 }
 
 type restoreTarget struct {
-	SnapshotName        string
+	SnapshotName string
+	// ContentUID is the UID of the content that took the checkpoint. It names
+	// the artifact in the snapshot store, in the node cache and in the
+	// checkpoint manifest. Imported content did not take the checkpoint, so
+	// for it this UID comes from the artifact handle.
 	ContentUID          string
 	SourceContainerName string
 }
@@ -960,9 +964,11 @@ func (w *NodeController) getPodSnapshotContentFromSnapshot(ctx context.Context, 
 		w.log.Error(err, "Failed to read PodSnapshotContent during restore preflight", "snapshot", client.ObjectKeyFromObject(snapshot).String(), "content", contentName)
 		return nil, newRestorePendingError("ContentPending", fmt.Sprintf("Unable to read bound PodSnapshotContent %s; retrying", contentName))
 	}
-	ref := content.Spec.PodSnapshotRef
-	if ref.Namespace != snapshot.Namespace || ref.Name != snapshot.Name || ref.UID == "" || ref.UID != snapshot.UID {
-		return nil, fmt.Errorf("PodSnapshotContent %s has a stale backlink to %s/%s uid %q", content.Name, ref.Namespace, ref.Name, ref.UID)
+	// status.boundPodSnapshots of the content decides who can restore from it.
+	// The status of the PodSnapshot, which names the content, is not proof.
+	if !content.AdmitsPodSnapshot(snapshot) {
+		return nil, fmt.Errorf("PodSnapshotContent %s does not list PodSnapshot %s/%s uid %q as bound",
+			content.Name, snapshot.Namespace, snapshot.Name, snapshot.UID)
 	}
 	return content, nil
 }
@@ -989,8 +995,10 @@ func validatePodSnapshotContentForRestore(content *snapshotv1alpha1.PodSnapshotC
 // restores into. When the Pod carries no container map, the destination is the
 // captured container, which the PodSnapshot's spec names. That spec is set at
 // creation and immutable, so this works while the snapshot is still being
-// taken. It checks nothing else: the restore itself still runs the full
-// preflight, including the bound PodSnapshotContent.
+// taken. A PodSnapshot with no source pod names no container, so the bound
+// PodSnapshotContent is read for it. It checks nothing else: the restore
+// itself still runs the full preflight, including the bound
+// PodSnapshotContent.
 func (w *NodeController) RestoreDestinations(ctx context.Context, pod *corev1.Pod) ([]string, error) {
 	if _, declared := pod.Annotations[podcontract.RestoreFromGroupAnnotation]; declared {
 		if w.podGroups == nil {
@@ -1008,7 +1016,7 @@ func (w *NodeController) RestoreDestinations(ctx context.Context, pod *corev1.Po
 		if err != nil {
 			return nil, err
 		}
-		if source, err = singleTargetContainer(snapshot.Spec.Source.PodRef.Containers); err != nil {
+		if source, err = w.snapshotCapturedContainer(ctx, snapshot); err != nil {
 			return nil, err
 		}
 	}
@@ -1023,10 +1031,34 @@ func (w *NodeController) RestoreDestinations(ctx context.Context, pod *corev1.Po
 	return destinations, nil
 }
 
+// snapshotCapturedContainer returns the name of the container that the
+// checkpoint of a PodSnapshot holds. A PodSnapshot that took the checkpoint
+// names it in its spec. One that refers to a SharedSnapshot has no source pod,
+// so the name comes from the PodSnapshotContent it is bound to.
+func (w *NodeController) snapshotCapturedContainer(ctx context.Context, snapshot *snapshotv1alpha1.PodSnapshot) (string, error) {
+	if ref := snapshot.Spec.Source.PodRef; ref != nil {
+		return singleTargetContainer(ref.Containers)
+	}
+	key := client.ObjectKeyFromObject(snapshot)
+	contentName := strings.TrimSpace(ptr.Deref(snapshot.Status.BoundPodSnapshotContentName, ""))
+	if contentName == "" {
+		return "", fmt.Errorf("PodSnapshot %s has no source pod and is not bound to a PodSnapshotContent yet", key.String())
+	}
+	content := &snapshotv1alpha1.PodSnapshotContent{}
+	if err := w.client.Get(ctx, client.ObjectKey{Name: contentName}, content); err != nil {
+		return "", fmt.Errorf("get PodSnapshotContent %s of PodSnapshot %s: %w", contentName, key.String(), err)
+	}
+	return capturedContainer(content)
+}
+
 // validateRestoreTarget resolves the captured source and validates every
 // requested destination against the restore Pod.
 func validateRestoreTarget(pod *corev1.Pod, snapshot *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) (*restoreTarget, []podcontract.ContainerMapping, error) {
-	containerName, err := singleTargetContainer(content.Spec.Source.PodRef.Containers)
+	containerName, err := capturedContainer(content)
+	if err != nil {
+		return nil, nil, err
+	}
+	artifactUID, err := restoreArtifactUID(content)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1041,7 +1073,7 @@ func validateRestoreTarget(pod *corev1.Pod, snapshot *snapshotv1alpha1.PodSnapsh
 	}); err != nil {
 		return nil, nil, err
 	}
-	return &restoreTarget{SnapshotName: snapshot.Name, ContentUID: string(content.UID), SourceContainerName: containerName}, mappings, nil
+	return &restoreTarget{SnapshotName: snapshot.Name, ContentUID: artifactUID, SourceContainerName: containerName}, mappings, nil
 }
 
 // restoreSourceMessage names the source a restore reads, for the Pod event.
@@ -2093,7 +2125,7 @@ func (w *NodeController) enqueueContentUpdate(oldObj, newObj any) {
 	if oldOK && currentOK && old.UID == current.UID {
 		stoppedOwning := captureEligibleContent(old) && !captureEligibleContent(current)
 		settled := sourceCleanupRequired(old) && !sourceCleanupRequired(current)
-		if stoppedOwning || settled {
+		if (stoppedOwning || settled) && hasCaptureSource(current) {
 			w.enqueueCaptureForPod(current.Spec.PodSnapshotRef.Namespace, current.Spec.Source.PodRef.Name)
 		}
 	}
@@ -2102,7 +2134,7 @@ func (w *NodeController) enqueueContentUpdate(oldObj, newObj any) {
 // forgetContent releases an unstarted member's source and discards its
 // retained result. Cleanup uses the membership carried by the content.
 func (w *NodeController) forgetContent(obj any) {
-	if content, ok := contentFromInformerObj(obj); ok && content.Spec.PodGroup != nil {
+	if content, ok := contentFromInformerObj(obj); ok && content.Spec.PodGroup != nil && hasCaptureSource(content) {
 		w.checkpointGates.Delete(content.Name)
 		w.memberCapture.enqueueDeleted(content)
 		// Deletion may be the only event that wakes the next capture.

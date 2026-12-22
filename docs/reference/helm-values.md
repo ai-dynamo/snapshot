@@ -209,6 +209,17 @@ With `rbac.create`, the agent has `patch` on `PodSnapshotContent` for the
 source-cleanup finalizer. The grant stays when pod groups are off so the agent
 can finish recovery for a member that already started.
 
+With `rbac.create`, the chart also creates a ValidatingAdmissionPolicy and its
+binding, both named `<fullname>-agent-content-users`. The agent writes the
+checkpoint result to the status of a `PodSnapshotContent`. The policy refuses
+a status write from the agent's service account that changes
+`status.boundPodSnapshots` or `status.sharedSnapshots`. These two lists decide
+who can restore from the content, and only the operator writes them. With
+`rbac.create: false`, create an equal policy yourself, or the agent's service
+account can change the lists. The agent and the operator must then have
+different service accounts. With one shared account, the policy also refuses
+the list writes of the operator.
+
 With pod groups enabled and no external TLS settings, the operator issues the
 coordinator's certificate under a private CA. It writes three resources in
 the release namespace:
@@ -343,7 +354,7 @@ restarts the agent pod on each node.
 | `manageCgroupsMode` | `soft`                                 | CRIU cgroup mode: `ignore` / `soft` / `full` / `strict`.                                 |
 | `imageIoMode`       | `direct`                               | CRIU image I/O: `writeback` or `direct`.                                                 |
 | `rstSibling`        | `true`                                 | Restore as a sibling process (required for go-criu swrk mode).                           |
-| `mntnsCompatMode`   | `false`                                | Mount-namespace compatibility mode, applied during restore.                              |
+| `mntnsCompatMode`   | `false`                                | Mount-namespace compatibility mode for restore. A snapshot keeps the value set when it was checkpointed, so a change applies only to new snapshots. See [Troubleshoot Restores](../troubleshooting/restores.md#a-restore-fails-with-mnt-v2-failed-to-copy-sharing). |
 | `evasiveDevices`    | `true`                                 | Use any device path when the original is inaccessible.                                   |
 | `forceIrmap`        | `true`                                 | Force resolving inotify/fsnotify watch names.                                            |
 | `autoDedup`         | `false`                                | Auto-deduplicate memory pages.                                                           |

@@ -99,6 +99,7 @@ tests:
               - podgroupsnapshotcontents.nvidia.com
               - podgrouprestores.nvidia.com
               - snapshotstores.nvidia.com
+              - sharedsnapshots.nvidia.com
             verbs: ["get", "patch"]
 
   - it: lets the operator create and reconcile stores and name the cluster
@@ -131,3 +132,27 @@ tests:
             resources: ["namespaces"]
             resourceNames: ["kube-system"]
             verbs: ["get"]
+
+  - it: lets the operator resolve shared snapshots
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["sharedsnapshots"]
+            verbs: ["get", "list", "watch", "update", "patch"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["sharedsnapshots/status"]
+            verbs: ["get", "update", "patch"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["sharedsnapshots/finalizers"]
+            verbs: ["update"]

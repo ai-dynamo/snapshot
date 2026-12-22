@@ -34,6 +34,10 @@ commit-level history for each release is on its
 
 ### Added
 
+- Warmed-serving benchmarks compare io_uring restrictions and restored serving
+  across three model sizes. See [Serving Performance With io_uring Restrictions
+  and Restore](benchmarks/io-uring/REPORT.md).
+
 - vLLM with ModelExpress recipes, for one GPU and for eight GPUs: checkpoint
   vLLM without its model weights. A restored replica reloads them through
   ModelExpress, from a running replica over RDMA or from the model cache. See
@@ -42,6 +46,33 @@ commit-level history for each release is on its
 - Restore More Replicas: a section of Restore a Pod that scales the restored
   Deployment, so each new pod restores from the same snapshot. See
   [Restore More Replicas](docs/using-snapshot/restore.md#restore-more-replicas).
+
+- `SharedSnapshot` (short name `sharedsnap`) is a new cluster-scoped kind. With
+  it, a namespace or a cluster restores a snapshot that it did not take, with
+  no new checkpoint and no copy of the data. For a snapshot of the cluster, an
+  administrator names its `PodSnapshot` and the namespaces that can use it.
+  For a snapshot of another cluster, the administrator names a `SnapshotStore`
+  at the location of the snapshot, its artifact handle, and the namespaces
+  that can use it. A `PodSnapshot` in one of those namespaces names the
+  `SharedSnapshot` in `source.sharedSnapshotRef`, and a Pod restores from it
+  as from any other `PodSnapshot`. For a snapshot of another cluster, both
+  clusters need `operator.bindNewContents`, and the store of the cluster that
+  took the snapshot needs `reclaimPolicy: Retain`. **CRD change:** with
+  `crdUpgrade.enabled=false`, apply the new CRDs before the upgrade. With
+  `rbac.create: false`, add the `sharedsnapshots` rules to the role of the
+  operator, or the operator does not start. See
+  [Share Snapshots Across Namespaces and Clusters](docs/operate/share-snapshots.md).
+
+- With `rbac.create`, the chart creates a ValidatingAdmissionPolicy and its
+  binding, `<fullname>-agent-content-users`. The new
+  `status.boundPodSnapshots` of a `PodSnapshotContent` records which
+  `PodSnapshot` objects can restore from it, and only the operator writes it.
+  The policy refuses a status write from the agent's service account that
+  changes this list or `status.sharedSnapshots`. With `rbac.create: false`,
+  create an equal policy yourself. See
+  [Helm Values](docs/reference/helm-values.md). With `rbac.create`, the chart
+  does not render when the agent and the operator have the same service
+  account name, because the policy would then refuse writes from the operator.
 
 - The node agent emits a `LivenessProbeDuringCheckpoint` Warning event when
   the checkpointed container has a liveness probe. A probe that fails during
@@ -243,6 +274,11 @@ commit-level history for each release is on its
   longer fails the restore. The next agent on the node runs the attempt again.
   With a retry limit above 0, the attempt keeps its deadline. See
   [Restore Retry](docs/design/restore-retry/README.md#agent-restarts).
+- A deleted `PodSnapshot` no longer stays `Terminating` until its
+  `PodSnapshotContent` is gone. The operator starts the delete of the content
+  and removes the `PodSnapshot`. The content then removes the snapshot from
+  the store as before. A cleanup that cannot finish shows on the
+  `PodSnapshotContent` (#740).
 - `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` now limits
   the S3 restore batches of PageBroker as a whole, not of each restore. Restores
   that run at the same time share the slots, so raise the value if they slow
@@ -355,6 +391,13 @@ commit-level history for each release is on its
   When a container of a Pod restored before the upgrade starts again, the
   restore fails with a message that says to delete the Pod. See
   [Supported Upgrades](docs/operate/upgrade.md#supported-upgrades).
+- **Breaking for Go code that imports the `api` module:** three fields are
+  now pointers: `PodSnapshotSource.PodRef`,
+  `PodSnapshotContentSpec.PodSnapshotRef` and `PodSnapshotContentSpec.Source`.
+  A `PodSnapshot` can now name a `SharedSnapshot` and not a pod, and a
+  `PodSnapshotContent` for an imported snapshot has no source (#740). Check
+  each pointer for `nil` before you read it. The YAML of these objects does
+  not change, so objects in a cluster need no action on upgrade.
 
 ### Fixed
 
