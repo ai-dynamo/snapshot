@@ -183,11 +183,12 @@ func nodeCacheCandidate(cache *snapshotv1alpha1.SnapshotNodeCache, ready bool, n
 	return -1
 }
 
-// nodeCacheObservation is a single, per-request live read. Dispatch can reuse
-// it if that node is next in line; it is never retained between requests.
+// A candidate index belongs to this live cache version. Dispatch can reuse
+// it for the same node only within this reconciliation.
 type nodeCacheObservation struct {
-	node  *corev1.Node
-	cache *snapshotv1alpha1.SnapshotNodeCache
+	node      *corev1.Node
+	cache     *snapshotv1alpha1.SnapshotNodeCache
+	candidate int
 }
 
 func (r *SnapshotNodeCacheReconciler) considerNodeCache(ctx context.Context, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache, live bool) (nodeCacheObservation, error) {
@@ -238,7 +239,10 @@ func (r *SnapshotNodeCacheReconciler) refreshLiveNodeCache(ctx context.Context, 
 	if reservation, exists := r.activeGrants[cache.Name]; exists && reservation.resourceVersion != "" {
 		return nodeCacheObservation{}, r.retryNodeCacheGrant(ctx, node, cache, reservation)
 	}
-	if source := sourceIndex(cache.Spec.Snapshots); source >= 0 && !keepNodeCacheSource(cache, source, r.Now()) {
+	if source := sourceIndex(cache.Spec.Snapshots); source >= 0 {
+		if keepNodeCacheSource(cache, source, r.Now()) {
+			return nodeCacheObservation{}, nil
+		}
 		cache = cache.DeepCopy()
 		cache.Spec.Snapshots[source].Source = nil
 		if err := ctx.Err(); err != nil {
@@ -250,11 +254,10 @@ func (r *SnapshotNodeCacheReconciler) refreshLiveNodeCache(ctx context.Context, 
 		r.observeNodeCache(cache)
 		return nodeCacheObservation{}, nil
 	}
-	_, held := r.activeGrants[cache.Name]
-	eligible := !held && node != nil && nodeCacheCandidate(cache, ready, r.Now()) >= 0
-	r.waitForNodeCache(cache.Name, eligible)
-	if eligible {
-		return nodeCacheObservation{node: node, cache: cache}, nil
+	index := nodeCacheCandidate(cache, ready, r.Now())
+	r.waitForNodeCache(cache.Name, index >= 0)
+	if index >= 0 {
+		return nodeCacheObservation{node: node, cache: cache, candidate: index}, nil
 	}
 	return nodeCacheObservation{}, nil
 }
@@ -274,6 +277,9 @@ func (r *SnapshotNodeCacheReconciler) validateNodeCacheCandidate(ctx context.Con
 	if string(content.UID) != entry.ContentUID || !content.DeletionTimestamp.IsZero() || !snapshotv1alpha1.IsPodSnapshotContentSucceeded(&content) {
 		return false, nil
 	}
+	matches := func(policy *snapshotv1alpha1.SnapshotCachePolicy) bool {
+		return labels.SelectorFromSet(policy.Spec.NodeSelector).Matches(labels.Set(node.Labels)) && policySelectsSnapshot(policy, &snapshot)
+	}
 	for _, name := range entry.Policies {
 		var policy snapshotv1alpha1.SnapshotCachePolicy
 		if err := r.Get(ctx, client.ObjectKey{Name: name}, &policy); err != nil {
@@ -282,12 +288,24 @@ func (r *SnapshotNodeCacheReconciler) validateNodeCacheCandidate(ctx context.Con
 			}
 			return false, err
 		}
-		if labels.SelectorFromSet(policy.Spec.NodeSelector).Matches(labels.Set(node.Labels)) && policySelectsSnapshot(&policy, &snapshot) {
+		if matches(&policy) {
 			return true, nil
 		}
 	}
-	// Another alias or an overflow policy may still select this content.
-	// Only selection, with all its inputs, may decide to withdraw the copy.
+	// The only policy selecting this snapshot name may be unlisted.
+	// The listed policies can select the same content through other names.
+	if entry.UnlistedPolicyCount > 0 {
+		var policies snapshotv1alpha1.SnapshotCachePolicyList
+		if err := r.List(ctx, &policies); err != nil {
+			return false, err
+		}
+		for i := range policies.Items {
+			if matches(&policies.Items[i]) {
+				return true, nil
+			}
+		}
+	}
+	// Only selection can withdraw the copy. Another alias may still match.
 	return false, nil
 }
 
@@ -351,12 +369,9 @@ func (r *SnapshotNodeCacheReconciler) dispatchNodeCacheFills(ctx context.Context
 		if _, held := r.activeGrants[name]; held {
 			continue
 		}
-		var node *corev1.Node
-		var cache *snapshotv1alpha1.SnapshotNodeCache
-		var err error
-		if observed.cache != nil && observed.cache.Name == name {
-			node, cache = observed.node, observed.cache
-		} else {
+		node, cache, index := observed.node, observed.cache, observed.candidate
+		if cache == nil || cache.Name != name {
+			var err error
 			node, err = r.nodeCacheNode(ctx, name)
 			if err != nil {
 				retry(name)
@@ -376,16 +391,16 @@ func (r *SnapshotNodeCacheReconciler) dispatchNodeCacheFills(ctx context.Context
 				failures = append(failures, err)
 				continue
 			}
-		}
-		if r.observeNodeCache(cache) {
-			continue
-		}
-		if _, held := r.activeGrants[name]; held {
-			continue
-		}
-		index := nodeCacheCandidate(cache, node != nil && nodeIsReady(node), r.Now())
-		if index < 0 {
-			continue
+			if r.observeNodeCache(cache) {
+				continue
+			}
+			if _, held := r.activeGrants[name]; held {
+				continue
+			}
+			index = nodeCacheCandidate(cache, true, r.Now())
+			if index < 0 {
+				continue
+			}
 		}
 		updated, err := r.prepareNodeCacheGrant(ctx, node, cache, index)
 		if cancelled := ctx.Err(); cancelled != nil {

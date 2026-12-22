@@ -418,22 +418,21 @@ func cachePolicySelectionChanged() predicate.Predicate {
 	}}
 }
 
-// nodeCacheChanged ignores storage totals and routine fresh heartbeats.
-// The agent handles capacity and reports retry eligibility through the copy list.
+// Scheduling depends on which copies exist and their states. The agent
+// owns capacity, failure details and retry timing.
 func nodeCacheChanged(now func() time.Time) predicate.Predicate {
 	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			before, okBefore := e.ObjectOld.(*snapshotv1alpha1.SnapshotNodeCache)
 			after, okAfter := e.ObjectNew.(*snapshotv1alpha1.SnapshotNodeCache)
-			if !okBefore || !okAfter {
+			if !okBefore || !okAfter || before == nil || after == nil {
 				return true
 			}
-			beforeStatus, afterStatus := before.Status, after.Status
-			beforeStatus.UpdatedAt, afterStatus.UpdatedAt = nil, nil
-			beforeStatus.Used, afterStatus.Used = nil, nil
-			beforeStatus.MaxSize, afterStatus.MaxSize = nil, nil
+			sameCopy := func(a, b snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
+				return a.ContentUID == b.ContentUID && a.State == b.State
+			}
 			if before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.Spec, after.Spec) ||
-				!apiequality.Semantic.DeepEqual(beforeStatus, afterStatus) ||
+				!slices.EqualFunc(before.Status.Snapshots, after.Status.Snapshots, sameCopy) ||
 				!apiequality.Semantic.DeepEqual(before.DeletionTimestamp, after.DeletionTimestamp) {
 				return true
 			}

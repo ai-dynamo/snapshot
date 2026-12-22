@@ -300,6 +300,39 @@ func TestNodeCacheChangedDropsHeartbeats(t *testing.T) {
 		{name: "status at freshness boundary", before: func(o *snapshotv1alpha1.SnapshotNodeCache) {
 			o.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow.Add(-nodeCacheStatusMaxAge)}
 		}},
+		{name: "retry details only", after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			row := &o.Status.Snapshots[0]
+			row.Attempts = 1
+			row.Message = "store unavailable"
+			row.LastFailureTime = &metav1.Time{Time: nodeCacheNow}
+			row.LastTransitionTime = &metav1.Time{Time: nodeCacheNow}
+		}},
+		{name: "artifact and size only", before: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.Snapshots[0].State = snapshotv1alpha1.NodeCacheCopyReady
+		}, after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			row := &o.Status.Snapshots[0]
+			row.State = snapshotv1alpha1.NodeCacheCopyReady
+			row.ArtifactUID = "artifact"
+			row.Size = resource.NewQuantity(10, resource.BinarySI)
+		}},
+		{name: "failure reason only", before: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.Snapshots[0].State = snapshotv1alpha1.NodeCacheCopyFailed
+			o.Status.Snapshots[0].Reason = snapshotv1alpha1.NodeCacheCopySizeLimit
+		}, after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.Snapshots[0].State = snapshotv1alpha1.NodeCacheCopyFailed
+			o.Status.Snapshots[0].Reason = snapshotv1alpha1.NodeCacheCopyMissing
+		}},
+		{name: "same state with another content UID", after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.Snapshots[0].ContentUID = "uid-c2"
+		}, want: true},
+		{name: "fill starts", after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.Snapshots[0].State = snapshotv1alpha1.NodeCacheCopyFilling
+		}, want: true},
+		{name: "removal starts", before: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.Snapshots[0].State = snapshotv1alpha1.NodeCacheCopyReady
+		}, after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Status.Snapshots[0].State = snapshotv1alpha1.NodeCacheCopyRemoving
+		}, want: true},
 		{name: "copy state changes", after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
 			o.Status.Snapshots[0].State = snapshotv1alpha1.NodeCacheCopyReady
 		}, want: true},

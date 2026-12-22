@@ -50,6 +50,116 @@ func storedGrants(t *testing.T, cl client.Client) map[string]string {
 	return grants
 }
 
+// The displayed snapshot and the first four policy names are sorted independently.
+// A fifth policy can be the only one that selects the displayed snapshot.
+func TestSnapshotNodeCacheGrantWithUnlistedPolicy(t *testing.T) {
+	failure := errors.New("policy list unavailable")
+	for _, tc := range []struct {
+		name                               string
+		listedMatch, removeMatch, failList bool
+	}{
+		{name: "listed match", listedMatch: true},
+		{name: "only unlisted policy matches"},
+		{name: "unlisted policy removed", removeMatch: true},
+		{name: "policy list failed", failList: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := cacheNode("n1", nil)
+			first := boundSnapshot("team-a", "first", "c1", nil)
+			second := boundSnapshot("team-b", "second", "c1", nil)
+			content := readyContent("c1")
+			objects := []client.Object{&node, &first, &second, &content}
+			for i := range snapshotv1alpha1.NodeCacheMaxPolicies {
+				ns := "team-b"
+				if tc.listedMatch && i == 0 {
+					ns = "team-a"
+				}
+				policy := cachePolicy(fmt.Sprintf("policy-%d", i), nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: ns})
+				objects = append(objects, &policy)
+			}
+			extra := cachePolicy("policy-last", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"})
+			backing := nodeCacheClient(t, append(objects, &extra)...).Build()
+			r, q := nodeCacheWorker(t, backing, 1)
+			_, err := r.Reconcile(t.Context(), nodeCachePass)
+			require.NoError(t, err)
+			cache, err := getNodeCache(t, backing, "n1")
+			require.NoError(t, err)
+			require.Len(t, cache.Spec.Snapshots, 1)
+			entry := cache.Spec.Snapshots[0]
+			require.Equal(t, "first", entry.Name)
+			require.NotContains(t, entry.Policies, extra.Name)
+			require.EqualValues(t, 1, entry.UnlistedPolicyCount)
+			if tc.removeMatch {
+				require.NoError(t, backing.Delete(t.Context(), &extra))
+			}
+			cache.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow}
+			require.NoError(t, backing.Status().Update(t.Context(), cache))
+			lists := 0
+			r.Client = interceptor.NewClient(backing, interceptor.Funcs{
+				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					require.IsType(t, &snapshotv1alpha1.SnapshotCachePolicyList{}, list)
+					lists++
+					if tc.failList {
+						return failure
+					}
+					return cl.List(ctx, list, opts...)
+				},
+			})
+			_, err = r.Reconcile(t.Context(), nodeCacheRequest(nodeCacheSchedulingWork, "n1"))
+			if tc.failList {
+				require.ErrorIs(t, err, failure)
+			} else {
+				require.NoError(t, err)
+			}
+			if tc.listedMatch {
+				require.Zero(t, lists)
+			} else {
+				require.Equal(t, 1, lists)
+			}
+			if tc.removeMatch || tc.failList {
+				require.Empty(t, storedGrants(t, backing))
+				return
+			}
+			drainNodeCacheWork(t, r, q)
+			require.Equal(t, map[string]string{"n1": "uid-c1"}, storedGrants(t, backing))
+		})
+	}
+}
+
+func TestSnapshotNodeCacheObservedCandidateChecksFreshnessBeforeGrant(t *testing.T) {
+	for _, expired := range []bool{false, true} {
+		t.Run(fmt.Sprintf("expired-%t", expired), func(t *testing.T) {
+			objects := grantObjects(queuedNode{name: "a", statusAge: -1, states: map[string]snapshotv1alpha1.NodeCacheCopyState{"c1": snapshotv1alpha1.NodeCacheCopyReady}})
+			cl := nodeCacheClient(t, objects...).Build()
+			r := nodeCacheReconciler(cl, 1)
+			_, err := r.Reconcile(t.Context(), nodeCachePass)
+			require.NoError(t, err)
+			cache, err := getNodeCache(t, cl, "a")
+			require.NoError(t, err)
+			cache.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow}
+			require.NoError(t, cl.Status().Update(t.Context(), cache))
+			now := nodeCacheNow
+			r.Now = func() time.Time { return now }
+			r.Client = interceptor.NewClient(cl, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*snapshotv1alpha1.SnapshotCachePolicy); ok && expired {
+						now = nodeCacheNow.Add(6 * time.Minute)
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			_, err = r.Reconcile(t.Context(), nodeCacheRequest(nodeCacheSchedulingWork, "a"))
+			require.NoError(t, err)
+			if expired {
+				require.Equal(t, nodeCacheNow.Add(6*time.Minute), now)
+				require.Empty(t, storedGrants(t, cl))
+			} else {
+				require.Equal(t, map[string]string{"a": "uid-c2"}, storedGrants(t, cl))
+			}
+		})
+	}
+}
+
 func TestSnapshotNodeCacheCountsLiveGrantsAfterStaleReadAndRestart(t *testing.T) {
 	objects := grantObjects(queuedNode{name: "a", notReady: true}, queuedNode{name: "b"})
 	stale := nodeCacheClient(t, objects...).Build()
