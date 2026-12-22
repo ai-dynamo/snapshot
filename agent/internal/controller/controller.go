@@ -43,6 +43,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/coldstartstatus"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
@@ -151,6 +152,9 @@ type NodeController struct {
 	// records, and retryStatusStore keeps that status.
 	retryStatusQueue workqueue.TypedRateLimitingInterface[retrystatus.PodRef]
 	retryStatusStore retryStatusStore
+	// coldStartStatus keeps on each restore Pod which destinations the agent held
+	// for a cold start, where a restarted agent reads it back.
+	coldStartStatus *coldstartstatus.AnnotationStore
 
 	// stores reads the SnapshotStore informer initialized in Run.
 	stores  snapshotstore.Source
@@ -285,8 +289,12 @@ const (
 	controlVolumeOnDiskReason          = "ControlVolumeOnDisk"
 	restorePodFinalizer                = "snapshot/restore-protection"
 	restoreStatusFieldManager          = targetstatus.RestoreFieldManager
-	snapshotEventComponent             = "snapshot"
-	restoreSafetyRequeueInterval       = 30 * time.Second
+	// coldStartStatusFieldManager owns the cold start status annotation. It is not
+	// restoreStatusFieldManager, which owns the retry status annotation: an apply
+	// that leaves out an annotation of the same manager removes it.
+	coldStartStatusFieldManager  = "snapshot-agent-restore-cold-start"
+	snapshotEventComponent       = "snapshot"
+	restoreSafetyRequeueInterval = 30 * time.Second
 	// restoreStoreWaitTimeout is how long a restore in progress is retried
 	// while its store cannot be used.
 	restoreStoreWaitTimeout = 5 * time.Minute
@@ -371,6 +379,7 @@ func newDefaultController(
 		),
 		retryStatusQueue: newRetryStatusQueue(retryStatusRetryDelay),
 		retryStatusStore: retrystatus.NewAnnotationStore(clientset, restoreStatusFieldManager),
+		coldStartStatus:  coldstartstatus.NewAnnotationStore(clientset, coldStartStatusFieldManager),
 
 		restoreFn:               executor.Restore,
 		writeRestoreSentinelFn:  snapshotruntime.WriteRestoreSentinel,
@@ -615,6 +624,7 @@ func (w *NodeController) forgetRestorePod(obj interface{}) {
 	forgetPodContainers(&w.restoreAttemptRecords, pod.UID)
 	w.attemptSeeds.Delete(pod.UID)
 	w.retryStatusStore.Forget(pod.UID)
+	w.coldStartStatus.Forget(pod.UID)
 }
 
 // forgetPodContainers deletes every restoreContainerKey of one Pod.
@@ -781,6 +791,15 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		requeue = w.handleTerminalRestorePod(ctx, pod)
 		requeue = w.failLegacyRestoredPod(ctx, pod) || requeue
 		return
+	} else if mayRunOwnCommand(pod) {
+		// The agent recorded a cold start, and restarted before it wrote the
+		// result. The container may already run its own command, so the agent
+		// must not restore into it. This reads the record, not the condition.
+		// A restore that is still running does not reach this point, and the
+		// agent holds a finished result in memory (restoreCompletions) until it
+		// is written.
+		requeue = w.finishColdStartedPod(ctx, pod)
+		return
 	}
 	if pod.DeletionTimestamp != nil {
 		requeue = w.removeRestoreFinalizerWithEvent(ctx, pod)
@@ -800,6 +819,11 @@ func (w *NodeController) handleTerminalRestorePod(ctx context.Context, pod *core
 	eventType := corev1.EventTypeWarning
 	reason := restoreAlreadyFailedReason
 	message := condition.Message
+	// After a restart, finish the check of a cold start that it cut off. A Pod
+	// that is deleted does not wait for it.
+	if w.checkColdStartsAfterRestart(ctx, pod) && pod.DeletionTimestamp == nil {
+		return true
+	}
 
 	switch {
 	case isRestoreSucceeded(pod):
@@ -1146,7 +1170,7 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 	}
 	workers.Wait()
 
-	w.startPassColdStarts(ctx, pod, plan.artifact.SnapshotName, results)
+	w.startPassColdStarts(ctx, pod, results)
 	return w.recordRestoreResults(ctx, pod, plan.artifact, results)
 }
 
@@ -1912,26 +1936,14 @@ func (w *NodeController) applyFencedRestoredCondition(ctx context.Context, pod *
 	})
 }
 
-// applyUIDFencedRestoredCondition applies the condition only to the Pod that has
-// this UID. A Pod that was replaced under the same name is a different Pod, and
-// the write fails. Unlike applyFencedRestoredCondition, it does not fence the
-// resource version, which the kubelet changes all the time.
-func (w *NodeController) applyUIDFencedRestoredCondition(ctx context.Context, pod *corev1.Pod, status corev1.ConditionStatus, reason, message string) (*corev1.Pod, error) {
-	config := restoredConditionApply(pod, status, reason, message).WithUID(pod.UID)
-	return w.clientset.CoreV1().Pods(pod.Namespace).ApplyStatus(ctx, config, metav1.ApplyOptions{
-		FieldManager: restoreStatusFieldManager, Force: true,
-	})
-}
-
 // writeRestoreCompletion retries only the status write for a completed restore.
 func (w *NodeController) writeRestoreCompletion(ctx context.Context, current *corev1.Pod, completion restoreCompletion) error {
 	verdict := completion.verdict
 	var conflict error
 	for range restoreCompletionConflictLimit {
 		// The desired condition can already be in the API: a lost reply left it
-		// there, or a cold start published it before it wrote the trigger. In
-		// both cases the completion event was not emitted yet, because it
-		// follows the write that this pass did not make.
+		// there. The completion event was not emitted yet, because it follows
+		// the write that this pass did not make.
 		condition := findRestoredCondition(current)
 		if condition != nil && condition.Status == verdict.status && condition.Reason == verdict.reason && condition.Message == verdict.message {
 			w.restoreCompletions.Delete(completion.request.uid)
