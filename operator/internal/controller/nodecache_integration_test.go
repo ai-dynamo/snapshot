@@ -46,7 +46,7 @@ type nodeCacheAdmissionClient struct {
 }
 
 func (c *nodeCacheAdmissionClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
-	if cache, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok && sourceIndex(cache.Spec.Snapshots) >= 0 && c.rejected.CompareAndSwap(false, true) {
+	if cache, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok && cache.Spec.Source != nil && c.rejected.CompareAndSwap(false, true) {
 		return apierrors.NewForbidden(schema.GroupResource{Group: "nvidia.com", Resource: "snapshotnodecaches"}, cache.Name, fmt.Errorf("temporary admission rejection"))
 	}
 	return c.Client.Update(ctx, obj, opts...)
@@ -87,9 +87,7 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 				// even when the informer has not observed our grant or release yet.
 				&snapshotv1alpha1.SnapshotNodeCache{}: {Transform: func(obj any) (any, error) {
 					cache := obj.(*snapshotv1alpha1.SnapshotNodeCache)
-					for i := range cache.Spec.Snapshots {
-						cache.Spec.Snapshots[i].Source = nil
-					}
+					cache.Spec.Source = nil
 					return cache, nil
 				}},
 			}},
@@ -271,7 +269,7 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 
 	t.Run("a Ready node that reports gets a source until its copy is Ready", func(t *testing.T) {
 		hasSource := func(obj *snapshotv1alpha1.SnapshotNodeCache) bool {
-			return obj != nil && sourceIndex(obj.Spec.Snapshots) >= 0
+			return obj != nil && obj.Spec.Source != nil
 		}
 		ready := node("node-a", nil)
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-a"}, ready))

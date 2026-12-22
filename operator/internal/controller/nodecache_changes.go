@@ -172,11 +172,10 @@ func cacheNeedsSelection(before, after *api.SnapshotNodeCache) bool {
 
 // fillFinished reports whether the granted copy became Ready or Failed in this update.
 func fillFinished(before, after *api.SnapshotNodeCache) bool {
-	source := sourceIndex(after.Spec.Snapshots)
-	if source < 0 {
+	if after.Spec.Source == nil {
 		return false
 	}
-	uid := after.Spec.Snapshots[source].ContentUID
+	uid := after.Spec.Source.ContentUID
 	finished := func(row api.NodeCacheSnapshotStatus) bool {
 		return row.ContentUID == uid && (row.State == api.NodeCacheCopyReady || row.State == api.NodeCacheCopyFailed)
 	}

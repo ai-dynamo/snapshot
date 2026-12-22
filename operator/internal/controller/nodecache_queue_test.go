@@ -42,7 +42,7 @@ func (n queuedNode) objects() []client.Object {
 	}
 	for i := range cache.Spec.Snapshots {
 		if cache.Spec.Snapshots[i].ContentName == n.source {
-			cache.Spec.Snapshots[i].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: cache.Spec.Snapshots[i].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 		}
 	}
 	if n.statusAge >= 0 {
@@ -144,7 +144,7 @@ func TestSnapshotNodeCacheReconcilerQueuesTheFills(t *testing.T) {
 				cache, err := getNodeCache(t, cl, node.name)
 				require.NoError(t, err)
 				for _, entry := range cache.Spec.Snapshots {
-					if entry.Source != nil {
+					if cache.Spec.Source != nil && cache.Spec.Source.ContentUID == entry.ContentUID {
 						require.NotContains(t, got, node.name, "a node has at most one source")
 						got[node.name] = entry.ContentName
 					}
@@ -212,7 +212,7 @@ func TestSnapshotNodeCacheStateAndStatusCapacity(t *testing.T) {
 					if cache, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok {
 						cache.Spec.Snapshots = cache.Spec.Snapshots[:1]
 						if existing {
-							cache.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+							cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: cache.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 						}
 						if tc.state != "" {
 							cache.Status.Snapshots = append(cache.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{
@@ -237,7 +237,7 @@ func TestSnapshotNodeCacheStateAndStatusCapacity(t *testing.T) {
 				if existing {
 					want = tc.keepSource
 				}
-				assert.Equal(t, want, after.Spec.Snapshots[0].Source != nil)
+				assert.Equal(t, want, after.Spec.Source != nil)
 				assert.Equal(t, before.Status, after.Status, "the operator never changes agent status")
 			})
 		}

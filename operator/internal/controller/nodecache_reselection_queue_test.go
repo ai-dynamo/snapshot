@@ -30,8 +30,8 @@ func TestSnapshotNodeCacheQueueReselectsDuringRemoval(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, held.Spec.Snapshots, 2)
 			assert.Equal(t, "uid-c1", held.Spec.Snapshots[0].ContentUID)
-			assert.Nil(t, held.Spec.Snapshots[0].Source)
-			require.NotNil(t, held.Spec.Snapshots[1].Source)
+			require.NotNil(t, held.Spec.Source)
+			assert.Equal(t, "uid-c2", held.Spec.Source.ContentUID)
 			// Removing blocks only c1. Once its row is gone and c2 completes,
 			// c1 can fill on a pass after the confirmed release of c2.
 			held.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c2", State: snapshotv1alpha1.NodeCacheCopyReady}}
@@ -77,8 +77,8 @@ func TestSnapshotNodeCacheSelectionUsesOnlyLiveSources(t *testing.T) {
 					cache := obj.(*snapshotv1alpha1.SnapshotNodeCache)
 					if len(cache.Spec.Snapshots[0].Policies) == 1 && cache.Spec.Snapshots[0].Policies[0] == "p" && selectedSource == "" {
 						selectedSource = "none"
-						if i := sourceIndex(cache.Spec.Snapshots); i >= 0 {
-							selectedSource = cache.Spec.Snapshots[i].ContentName
+						if cache.Spec.Source != nil {
+							selectedSource = cache.Spec.Source.ContentUID
 						}
 					}
 					return live.Update(ctx, obj, opts...)
@@ -86,8 +86,8 @@ func TestSnapshotNodeCacheSelectionUsesOnlyLiveSources(t *testing.T) {
 				Create: func(ctx context.Context, _ client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 					selectedSource = "none"
 					cache := obj.(*snapshotv1alpha1.SnapshotNodeCache)
-					if i := sourceIndex(cache.Spec.Snapshots); i >= 0 {
-						selectedSource = cache.Spec.Snapshots[i].ContentName
+					if cache.Spec.Source != nil {
+						selectedSource = cache.Spec.Source.ContentUID
 					}
 					return live.Create(ctx, obj, opts...)
 				},
@@ -100,7 +100,7 @@ func TestSnapshotNodeCacheSelectionUsesOnlyLiveSources(t *testing.T) {
 			require.NoError(t, err)
 			wantSource := "none"
 			if liveSource == "c2" {
-				wantSource = "c2"
+				wantSource = "uid-c2"
 			}
 			require.Equal(t, wantSource, selectedSource, "selection preserves only the live source, including recreation")
 			stored, err := getNodeCache(t, live, "n1")

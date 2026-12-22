@@ -64,10 +64,14 @@ const (
 )
 
 // SnapshotNodeCacheSpec lists the copies that one node should hold.
+// +kubebuilder:validation:XValidation:rule="!has(self.source) || (has(self.snapshots) && self.snapshots.exists(s, s.contentUID == self.source.contentUID))",message="source must name a listed copy"
 type SnapshotNodeCacheSpec struct {
+	// Source is set while the node may fill one listed copy.
+	// +optional
+	Source *NodeCacheSource `json:"source,omitempty"`
+
 	// Snapshots lists the copies that the node should hold.
 	// +kubebuilder:validation:MaxItems=500
-	// +kubebuilder:validation:XValidation:rule="self.filter(s, has(s.source)).size() <= 1",message="at most one entry can have a source"
 	// +listType=map
 	// +listMapKey=contentUID
 	// +optional
@@ -115,14 +119,15 @@ type NodeCacheSnapshot struct {
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	UnlistedPolicyCount int32 `json:"unlistedPolicyCount,omitempty"`
-
-	// Source is set while the node may fill this copy.
-	// +optional
-	Source *NodeCacheSource `json:"source,omitempty"`
 }
 
-// NodeCacheSource says where a node fills a copy from.
+// NodeCacheSource grants permission to fill one copy.
 type NodeCacheSource struct {
+	// ContentUID identifies the selected copy to fill.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=36
+	ContentUID string `json:"contentUID"`
+
 	// From is where the copy comes from.
 	From NodeCacheSourceFrom `json:"from"`
 }
@@ -209,6 +214,7 @@ type NodeCacheSnapshotStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster
+// +kubebuilder:selectablefield:JSONPath=".spec.source.from"
 // +kubebuilder:printcolumn:name="Used",type="string",JSONPath=".status.used",description="Size in use"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 

@@ -31,11 +31,11 @@ const (
 // shouldKeepGrant reports whether a node keeps its fill slot. It keeps the slot while the
 // heartbeat is fresh and the copy is pending, filling, or not yet reported and has room.
 // Node readiness does not matter.
-func shouldKeepGrant(cache *snapshotv1alpha1.SnapshotNodeCache, source int, now time.Time) bool {
+func shouldKeepGrant(cache *snapshotv1alpha1.SnapshotNodeCache, now time.Time) bool {
 	if !statusIsFresh(&cache.Status, now) {
 		return false
 	}
-	uid := cache.Spec.Snapshots[source].ContentUID
+	uid := cache.Spec.Source.ContentUID
 	for _, row := range cache.Status.Snapshots {
 		if row.ContentUID == uid {
 			return row.State == snapshotv1alpha1.NodeCacheCopyPending || row.State == snapshotv1alpha1.NodeCacheCopyFilling
@@ -121,8 +121,8 @@ func (r *SnapshotNodeCacheReconciler) updateWaitingNodes(name string, eligible b
 func (r *SnapshotNodeCacheReconciler) countGrants(caches map[string]*snapshotv1alpha1.SnapshotNodeCache) map[string]nodeCacheGrant {
 	grants := make(map[string]nodeCacheGrant)
 	for _, cache := range caches {
-		if source := sourceIndex(cache.Spec.Snapshots); source >= 0 {
-			grants[cache.Name] = nodeCacheGrant{cacheUID: cache.UID, contentUID: cache.Spec.Snapshots[source].ContentUID}
+		if cache.Spec.Source != nil {
+			grants[cache.Name] = nodeCacheGrant{cacheUID: cache.UID, contentUID: cache.Spec.Source.ContentUID}
 		} else if previous, held := r.activeGrants[cache.Name]; held && previous.canStillApply(cache) {
 			grants[cache.Name] = previous
 		}
@@ -176,8 +176,8 @@ func (r *SnapshotNodeCacheReconciler) recountSlots(ctx context.Context) error {
 // observeGrant updates the slot state from a live cache: it records the grant, or releases
 // the slot if the grant is gone. Never pass an informer copy, which can be stale.
 func (r *SnapshotNodeCacheReconciler) observeGrant(cache *snapshotv1alpha1.SnapshotNodeCache) (released bool) {
-	if source := sourceIndex(cache.Spec.Snapshots); source >= 0 {
-		r.recordGrant(cache, source)
+	if cache.Spec.Source != nil {
+		r.recordGrant(cache)
 		return false
 	}
 	return r.releaseSlot(cache)
@@ -185,9 +185,9 @@ func (r *SnapshotNodeCacheReconciler) observeGrant(cache *snapshotv1alpha1.Snaps
 
 // recordGrant stores the grant that a live cache shows and removes the node from the
 // waiting list.
-func (r *SnapshotNodeCacheReconciler) recordGrant(cache *snapshotv1alpha1.SnapshotNodeCache, source int) {
+func (r *SnapshotNodeCacheReconciler) recordGrant(cache *snapshotv1alpha1.SnapshotNodeCache) {
 	previous, held := r.activeGrants[cache.Name]
-	uid := cache.Spec.Snapshots[source].ContentUID
+	uid := cache.Spec.Source.ContentUID
 	if !held || previous.cacheUID != cache.UID || previous.contentUID != uid {
 		// An unexpected grant means we must recount slots before granting more.
 		r.rebuildNeeded = true
@@ -232,7 +232,7 @@ func (r *SnapshotNodeCacheReconciler) clearNodeSchedulingState(name string) {
 // nextFillIndex returns the index of the next snapshot the node can fill, or -1 if no copy
 // can start. A running fill blocks the whole node.
 func nextFillIndex(cache *snapshotv1alpha1.SnapshotNodeCache, ready bool, now time.Time) int {
-	if !ready || !cache.DeletionTimestamp.IsZero() || !statusIsFresh(&cache.Status, now) || sourceIndex(cache.Spec.Snapshots) >= 0 {
+	if !ready || !cache.DeletionTimestamp.IsZero() || !statusIsFresh(&cache.Status, now) || cache.Spec.Source != nil {
 		return -1
 	}
 	states := make(map[string]snapshotv1alpha1.NodeCacheCopyState, len(cache.Status.Snapshots))
@@ -279,9 +279,9 @@ func (r *SnapshotNodeCacheReconciler) reconcileFillGrant(ctx context.Context, no
 	if previous, held := r.activeGrants[cache.Name]; held && previous.cacheUID != cache.UID {
 		r.enqueueNodeCache(nodeCacheRequest(nodeCacheNodeWork, cache.Name))
 	}
-	source := sourceIndex(cache.Spec.Snapshots)
-	if source >= 0 {
-		r.recordGrant(cache, source)
+	source := cache.Spec.Source
+	if source != nil {
+		r.recordGrant(cache)
 	} else if r.releaseSlot(cache) {
 		return nil
 	}
@@ -295,12 +295,12 @@ func (r *SnapshotNodeCacheReconciler) reconcileFillGrant(ctx context.Context, no
 	if reservation, exists := r.activeGrants[cache.Name]; exists && reservation.resourceVersion != "" {
 		return r.retryFillGrant(ctx, node, cache, reservation)
 	}
-	if source >= 0 {
-		if shouldKeepGrant(cache, source, r.Now()) {
+	if source != nil {
+		if shouldKeepGrant(cache, r.Now()) {
 			return nil
 		}
 		cache = cache.DeepCopy()
-		cache.Spec.Snapshots[source].Source = nil
+		cache.Spec.Source = nil
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -374,7 +374,7 @@ func (r *SnapshotNodeCacheReconciler) prepareFillGrant(ctx context.Context, node
 		return nil, nil
 	}
 	updated := cache.DeepCopy()
-	updated.Spec.Snapshots[index].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+	updated.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: updated.Spec.Snapshots[index].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 	// The heartbeat may have expired during validation.
 	if !statusIsFresh(&cache.Status, r.Now()) {
 		return nil, nil
@@ -466,7 +466,7 @@ func (r *SnapshotNodeCacheReconciler) readCandidate(ctx context.Context, name st
 	err := r.Get(ctx, key, &cached)
 	// Skip a node with a stale heartbeat without a live read. A new heartbeat queues it
 	// again. A node that shows a grant always gets the live read.
-	if err == nil && sourceIndex(cached.Spec.Snapshots) < 0 && !statusIsFresh(&cached.Status, r.Now()) {
+	if err == nil && cached.Spec.Source == nil && !statusIsFresh(&cached.Status, r.Now()) {
 		return nil, nil, -1, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -484,8 +484,8 @@ func (r *SnapshotNodeCacheReconciler) readCandidate(ctx context.Context, name st
 		}
 		return nil, nil, -1, err
 	}
-	if source := sourceIndex(cache.Spec.Snapshots); source >= 0 {
-		r.recordGrant(cache, source)
+	if cache.Spec.Source != nil {
+		r.recordGrant(cache)
 		return nil, nil, -1, nil
 	}
 	index := nextFillIndex(cache, node != nil && nodeIsReady(node), r.Now())

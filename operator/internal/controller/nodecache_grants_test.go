@@ -40,11 +40,8 @@ func storedGrants(t *testing.T, cl client.Client) map[string]string {
 	require.NoError(t, cl.List(t.Context(), &caches))
 	grants := map[string]string{}
 	for _, cache := range caches.Items {
-		for _, entry := range cache.Spec.Snapshots {
-			if entry.Source != nil {
-				require.NotContains(t, grants, cache.Name)
-				grants[cache.Name] = entry.ContentUID
-			}
+		if cache.Spec.Source != nil {
+			grants[cache.Name] = cache.Spec.Source.ContentUID
 		}
 	}
 	return grants
@@ -374,7 +371,7 @@ func TestSnapshotNodeCacheFailureOfOneNodeDoesNotBlockTheOthers(t *testing.T) {
 					// Both nodes need the second selected copy added to their spec.
 					cache.Spec.Snapshots = cache.Spec.Snapshots[:1]
 					if operation == "delete" && cache.Name == "n1" {
-						cache.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+						cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: cache.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 					}
 				}
 				if _, ok := obj.(*corev1.Node); ok && operation == "delete" && obj.GetName() == "n1" {
@@ -411,7 +408,8 @@ func TestSnapshotNodeCacheFailureOfOneNodeDoesNotBlockTheOthers(t *testing.T) {
 			require.NoError(t, err)
 			want := []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "first", "c1", "p"), cacheEntry("team-a", "second", "c2", "p")}
 			if operation == "update" {
-				want[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+				require.NotNil(t, second.Spec.Source)
+				require.Equal(t, "uid-c1", second.Spec.Source.ContentUID)
 			}
 			require.Equal(t, want, second.Spec.Snapshots)
 			if operation == "update" {
@@ -433,7 +431,7 @@ func TestSnapshotNodeCacheRejectedGrantAllowsProgress(t *testing.T) {
 					rejected = apierrors.NewInvalid(schema.GroupKind{Group: "nvidia.com", Kind: "SnapshotNodeCache"}, "a", field.ErrorList{field.Forbidden(field.NewPath("spec"), "grant refused")})
 				}
 				cl := nodeCacheClient(t, grantObjects(queuedNode{name: "d"}, queuedNode{name: "b"}, queuedNode{name: "a"}, queuedNode{name: "c"})...).WithInterceptorFuncs(interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-					if cache, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok && cache.Name == "a" && sourceIndex(cache.Spec.Snapshots) >= 0 {
+					if cache, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok && cache.Name == "a" && cache.Spec.Source != nil {
 						return rejected
 					}
 					return cl.Update(ctx, obj, opts...)

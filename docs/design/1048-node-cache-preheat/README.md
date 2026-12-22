@@ -95,8 +95,8 @@ A few terms first:
   on each node. It fills and removes the copies of its node and reports them.
 - **Source:** the coordinator's permission to fill one copy, naming where to
   copy from.
-- **Store limit:** the number of nodes that may fill from the snapshot store
-  at the same time.
+- **Store limit:** a best-effort limit on the number of nodes that fill from
+  snapshot stores at the same time.
 - **Size limit:** the largest total size of the copies on one node.
 
 ### How It Works
@@ -112,7 +112,7 @@ The following steps show how a node gets and uses a copy.
 2. The coordinator works out which copies each node should hold. It writes
    that list into the node cache object of each node.
 3. The coordinator lets a limited number of nodes fill at the same time. For
-   each of them, it writes a source into the entry of one copy.
+   each of them, it writes a source that names one copy.
 4. The cache controller records `Filling` in the status, then asks PageBroker
    to fill the copy.
 5. PageBroker downloads the snapshot from the snapshot store into a temporary
@@ -269,8 +269,9 @@ node cache and consume no tmpfs staging byte budget.
 There is no separate queue. The node cache objects are the queue, and the
 coordinator keeps nothing that it cannot read back from them.
 
-1. The coordinator counts every source against one store limit across all
-   snapshot stores. Below the limit, it picks a node with no source and no
+1. Before granting fills, the coordinator uses a field selector to list all
+   nodes with a Store source. It counts them against one limit across all
+   stores. Below the limit, it picks a node with no source and no
    `Filling` copy. The Node must be `Ready` and the cache controller must
    have written status in the last five minutes.
 2. It grants a source only to a selected copy with no status entry or with
@@ -279,10 +280,16 @@ coordinator keeps nothing that it cannot read back from them.
    retries. When the copy becomes `Ready` or `Failed`, the coordinator removes
    the source and can grant another fill.
 
+If Kubernetes applies a grant after the request times out, concurrent
+fills can temporarily exceed the store limit. When the coordinator sees
+that the count is at or above the limit, it waits for capacity before
+granting another fill.
+
 While a selected copy waits for a fill or retry, or a fill runs, the cache
 controller updates `status.updatedAt` at least once a minute. Idle nodes
 send no heartbeat. The coordinator withdraws the source if the status is
-more than five minutes old or the copy is no longer selected.
+more than five minutes old. When the coordinator removes a copy from the
+selection, it clears that copy's source in the same update.
 
 A cache controller that cannot read its node cache object for five minutes
 cancels its fill. Until it does, more nodes than the store limit can read
@@ -557,8 +564,9 @@ spec:
       contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
       contentName: snapcontent-3c9e2b74
       policies: [gpu-pool-a]
-      source:
-        from: Store
+  source:
+    contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
+    from: Store
 status:
   updatedAt: "2026-11-29T14:00:00Z"
   used: 157Gi
@@ -589,8 +597,9 @@ status:
 | `spec.snapshots[].contentName` | string, required | Name of the `PodSnapshotContent`. The cache controller reads it to fill the copy. |
 | `spec.snapshots[].policies` | list of string, 1 to 4 entries | Names of the policies that select this copy for the node, in name order. When more than 4 policies select it, the first 4. |
 | `spec.snapshots[].unlistedPolicyCount` | integer | Policies that select this copy beyond the 4 names. |
-| `spec.snapshots[].source` | object, on at most one entry | Set while the node may fill this copy. |
-| `spec.snapshots[].source.from` | enum, required | Where the copy comes from. The only value is `Store`. |
+| `spec.source` | object, optional | Set while the node may fill one selected copy. |
+| `spec.source.contentUID` | string, required | The content UID of a copy in `spec.snapshots`. |
+| `spec.source.from` | enum, required | Where the copy comes from. The only value is `Store`. |
 | `spec.unlistedSnapshotCount` | integer | Selected snapshots beyond the first 500 by namespace and name. They are not filled. |
 | `status.updatedAt` | time | When the cache controller last wrote the status. |
 | `status.used` | quantity | The size in use, as defined in [Fill](#fill). |
@@ -613,7 +622,7 @@ types use these new values:
 | Value | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `storage.nodeCache.maxSize` | quantity, such as `500Gi` | none | The size limit of the copies on each node. Without it, no node fills a copy. |
-| `storage.nodeCache.maxStoreFills` | integer, 1 or more | `2` | The store limit: the number of nodes that fill from the snapshot store at the same time. |
+| `storage.nodeCache.maxStoreFills` | integer, 1 or more | `2` | Best-effort limit on concurrent fills across all snapshot stores. |
 | `storage.nodeCache.fillTimeout` | duration, such as `2h` | `2h` | The longest time for one fill attempt. |
 
 The values apply only when `storage.nodeCache.enabled` is `true`. The number
@@ -750,8 +759,10 @@ for an S3 store:
   reports it as `Ready`.
 - Withdraw a selection during a fill. If publication wins the race, the
   controller removes the copy even after a restart.
-- With more selected nodes than the store limit, no more than the limit
-  fill at the same time.
+- With timely API responses and healthy agents, concurrent fills stay
+  within the store limit even when more nodes wait.
+- Apply a timed-out grant late. The coordinator waits until the number of
+  sources falls below the store limit before granting another fill.
 - A copy that does not fit within the size limit is `Failed` with the reason
   `SizeLimit`, and the other copies are not affected.
 - A copy that a restore reads is deleted only after that restore ends.

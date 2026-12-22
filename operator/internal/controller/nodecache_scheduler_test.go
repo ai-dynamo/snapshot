@@ -103,7 +103,7 @@ func TestNodeCacheEventsCoalesceStartupAndClassifyUpdates(t *testing.T) {
 		}(), nodeCacheNodeWork},
 		{"source only", cache, func() *snapshotv1alpha1.SnapshotNodeCache {
 			x := cache.DeepCopy()
-			x.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			x.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: x.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 			return x
 		}(), nodeCacheSchedulingWork},
 		{"desired copies", cache, func() *snapshotv1alpha1.SnapshotNodeCache { x := cache.DeepCopy(); x.Spec.Snapshots = nil; return x }(), nodeCacheSchedulingWork},
@@ -113,7 +113,7 @@ func TestNodeCacheEventsCoalesceStartupAndClassifyUpdates(t *testing.T) {
 		{"termination and source", cache, func() *snapshotv1alpha1.SnapshotNodeCache {
 			x := cache.DeepCopy()
 			x.DeletionTimestamp = &metav1.Time{Time: nodeCacheNow}
-			x.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			x.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: x.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 			return x
 		}(), nodeCacheNodeWork},
 		{"replacement and completion", cache, func() *snapshotv1alpha1.SnapshotNodeCache {
@@ -315,7 +315,7 @@ func TestSnapshotNodeCacheUncertainReservationSurvivesRebuildAndLateAcceptance(t
 			lost := apierrors.NewTimeoutError("reply lost", 1)
 			cl := interceptor.NewClient(backing, interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 				cache := obj.(*snapshotv1alpha1.SnapshotNodeCache)
-				if cache.Name == "a" && sourceIndex(cache.Spec.Snapshots) >= 0 {
+				if cache.Name == "a" && cache.Spec.Source != nil {
 					if delayed == nil {
 						delayed = cache.DeepCopy()
 						return lost
@@ -483,14 +483,14 @@ func TestSnapshotNodeCacheReplacementIgnoresOldEvents(t *testing.T) {
 	replacement := old.DeepCopy()
 	replacement.UID = "new"
 	replacement.ResourceVersion = ""
-	replacement.Spec.Snapshots[0].Source = nil
+	replacement.Spec.Source = nil
 	replacement.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyReady}, {ContentUID: "uid-c2", State: snapshotv1alpha1.NodeCacheCopyReady}}
 	require.NoError(t, cl.Create(t.Context(), replacement))
 	r.nodeCacheEvents().Update(t.Context(), event.UpdateEvent{ObjectOld: old, ObjectNew: replacement}, q)
 	drainNodeCacheWork(t, r, q)
 	require.Equal(t, map[string]string{"b": "uid-c1"}, storedGrants(t, cl))
 	released := old.DeepCopy()
-	released.Spec.Snapshots[0].Source = nil
+	released.Spec.Source = nil
 	r.nodeCacheEvents().Update(t.Context(), event.UpdateEvent{ObjectOld: old, ObjectNew: released}, q)
 	r.nodeCacheEvents().Update(t.Context(), event.UpdateEvent{ObjectOld: released, ObjectNew: old}, q)
 	drainNodeCacheWork(t, r, q)
@@ -508,7 +508,7 @@ func TestSnapshotNodeCacheFailedReleaseKeepsItsSlotUntilConfirmed(t *testing.T) 
 			lost := apierrors.NewTimeoutError("release reply lost", 1)
 			cl := interceptor.NewClient(backing, interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 				cache := obj.(*snapshotv1alpha1.SnapshotNodeCache)
-				if fail && cache.Name == "a" && sourceIndex(cache.Spec.Snapshots) < 0 {
+				if fail && cache.Name == "a" && cache.Spec.Source == nil {
 					if persist {
 						if err := cl.Update(ctx, obj, opts...); err != nil {
 							return err
@@ -850,7 +850,7 @@ func TestSnapshotNodeCacheLateGrantIsCountedBeforeDispatch(t *testing.T) {
 	// A previous leader's grant appears while the informer still shows Y eligible.
 	y, err := getNodeCache(t, live, "y")
 	require.NoError(t, err)
-	y.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+	y.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: y.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 	require.NoError(t, live.Update(t.Context(), y))
 	lists = 0
 	_, err = r.Reconcile(t.Context(), nodeCacheRequest(nodeCacheSchedulingWork, "y"))
@@ -1081,7 +1081,7 @@ func TestNodeCacheCountsWaitingSourceBeforeItsEvent(t *testing.T) {
 			// A delayed grant is visible before the worker processes its event.
 			a, err := getNodeCache(t, cl, "a")
 			require.NoError(t, err)
-			a.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			a.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: a.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 			require.NoError(t, cl.Update(ctx, a))
 			if age > 0 {
 				a.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow.Add(-age)}
@@ -1216,7 +1216,7 @@ func TestNodeCacheRecountPreservesQueuedWork(t *testing.T) {
 			require.NoError(t, backing.Update(ctx, b))
 			c, err := getNodeCache(t, backing, "c")
 			require.NoError(t, err)
-			c.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			c.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: c.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 			require.NoError(t, backing.Update(ctx, c))
 
 			var writes []string

@@ -359,7 +359,7 @@ func (r *SnapshotNodeCacheReconciler) updateNodeCache(ctx context.Context, name 
 	if !hasNode || (desired == nil && len(current.Status.Snapshots) == 0) {
 		return r.deleteNodeCache(ctx, current)
 	}
-	keepExistingFillGrant(spec.Snapshots, current.Spec.Snapshots)
+	keepExistingFillGrant(&spec, &current.Spec)
 	if !apiequality.Semantic.DeepEqual(spec, current.Spec) {
 		current.Spec = spec
 		if err := ctx.Err(); err != nil {
@@ -370,7 +370,7 @@ func (r *SnapshotNodeCacheReconciler) updateNodeCache(ctx context.Context, name 
 		}
 		released = r.observeGrant(current) || released
 	}
-	if released && sourceIndex(current.Spec.Snapshots) < 0 {
+	if released && current.Spec.Source == nil {
 		return nil, nil
 	}
 	return current, nil
@@ -407,27 +407,16 @@ func nodeIsReady(node *corev1.Node) bool {
 }
 
 // Keep a grant only if the node still needs the same content.
-func keepExistingFillGrant(desired, current []snapshotv1alpha1.NodeCacheSnapshot) {
-	i := sourceIndex(current)
-	if i < 0 {
+func keepExistingFillGrant(desired, current *snapshotv1alpha1.SnapshotNodeCacheSpec) {
+	if current.Source == nil {
 		return
 	}
-	for j := range desired {
-		if desired[j].ContentUID == current[i].ContentUID {
-			desired[j].Source = current[i].Source.DeepCopy()
+	for _, copy := range desired.Snapshots {
+		if copy.ContentUID == current.Source.ContentUID {
+			desired.Source = current.Source.DeepCopy()
 			return
 		}
 	}
-}
-
-// sourceIndex returns the index of the snapshot that holds the fill grant, or -1.
-func sourceIndex(snapshots []snapshotv1alpha1.NodeCacheSnapshot) int {
-	for i := range snapshots {
-		if snapshots[i].Source != nil {
-			return i
-		}
-	}
-	return -1
 }
 
 // TrimNodeForCache drops fields the controller does not use.
