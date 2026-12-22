@@ -76,23 +76,22 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 		kind = nodeCacheSelectionWork
 	}
 	budget := max(0, r.MaxStoreFills-len(r.activeGrants))
-	var observed nodeCacheObservation
 	var err error
 	switch kind {
 	case nodeCacheSelectionWork:
 		budget, err = r.reconcileAllNodes(ctx, rebuild, request)
 	case nodeCacheNodeWork:
-		observed, err = r.reconcileNamedNode(ctx, request.Name)
+		err = r.reconcileNamedNode(ctx, request.Name)
 		if apierrors.IsAlreadyExists(err) {
 			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
 	case nodeCacheSchedulingWork:
-		observed, err = r.refreshNodeScheduling(ctx, request.Name)
+		err = r.refreshNodeScheduling(ctx, request.Name)
 	case nodeCacheDispatchWork:
 		if !r.nextHolderCheck.IsZero() && !r.Now().Before(r.nextHolderCheck) {
 			r.nextHolderCheck = r.Now().Add(nodeCacheQueueInterval)
 			for _, name := range slices.Sorted(maps.Keys(r.activeGrants)) {
-				if _, failure := r.refreshNodeScheduling(ctx, name); failure != nil {
+				if failure := r.refreshNodeScheduling(ctx, name); failure != nil {
 					r.retryNodeCache(nodeCacheSchedulingWork, name)
 					err = errors.Join(err, failure)
 				}
@@ -104,8 +103,8 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 		return ctrl.Result{}, fmt.Errorf("unknown node cache work kind %q", request.Namespace)
 	}
 
-	// A slot released in this pass can be reused on the next pass.
-	err = errors.Join(err, r.dispatchFills(ctx, budget, observed, request))
+	// Limit writes to the slots free at entry. Releases fund the next request.
+	err = errors.Join(err, r.grantFreeSlots(ctx, budget, request))
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -123,26 +122,26 @@ func (r *SnapshotNodeCacheReconciler) getNode(ctx context.Context, name string) 
 	return node, nil
 }
 
-func (r *SnapshotNodeCacheReconciler) reconcileNamedNode(ctx context.Context, name string) (nodeCacheObservation, error) {
+func (r *SnapshotNodeCacheReconciler) reconcileNamedNode(ctx context.Context, name string) error {
 	node, err := r.getNode(ctx, name)
 	if err != nil {
-		return nodeCacheObservation{}, err
+		return err
 	}
 	var policies []preparedPolicy
 	if node != nil {
 		var all snapshotv1alpha1.SnapshotCachePolicyList
 		if err := r.List(ctx, &all); err != nil {
-			return nodeCacheObservation{}, err
+			return err
 		}
 		policies, err = r.loadMatchingPolicies(ctx, all.Items, []corev1.Node{*node})
 		if err != nil {
-			return nodeCacheObservation{}, err
+			return err
 		}
 	}
 	cache := &snapshotv1alpha1.SnapshotNodeCache{}
 	if err := r.Get(ctx, client.ObjectKey{Name: name}, cache); err != nil {
 		if client.IgnoreNotFound(err) != nil {
-			return nodeCacheObservation{}, err
+			return err
 		}
 		cache = nil
 	}
@@ -264,7 +263,7 @@ func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context, reb
 		if !known && desired == nil {
 			continue
 		}
-		if _, err := r.reconcileNode(ctx, name, node, cached, desired); err != nil {
+		if err := r.reconcileNode(ctx, name, node, cached, desired); err != nil {
 			if request != nodeCacheRequest(nodeCacheNodeWork, name) {
 				r.retryNodeCache(nodeCacheNodeWork, name)
 			}
@@ -276,19 +275,19 @@ func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context, reb
 
 func (r *SnapshotNodeCacheReconciler) reconcileNode(
 	ctx context.Context, name string, node *corev1.Node, cached *snapshotv1alpha1.SnapshotNodeCache, desired *snapshotv1alpha1.SnapshotNodeCacheSpec,
-) (nodeCacheObservation, error) {
+) error {
 	if err := ctx.Err(); err != nil {
-		return nodeCacheObservation{}, err
+		return err
 	}
 	// The selected snapshots have no source. Any grant forces a live check.
 	_, held := r.activeGrants[name]
 	if !held && node != nil && selectionUnchanged(cached, desired) {
 		r.updateWaitingNodes(name, nextFillIndex(cached, nodeIsReady(node), r.Now()) >= 0)
-		return nodeCacheObservation{}, nil
+		return nil
 	}
 	current, err := r.updateNodeCache(ctx, name, node != nil, desired)
 	if err != nil || current == nil {
-		return nodeCacheObservation{}, err
+		return err
 	}
 	return r.reconcileFillGrant(ctx, node, current)
 }

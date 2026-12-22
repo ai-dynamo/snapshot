@@ -166,17 +166,10 @@ func nextFillIndex(cache *snapshotv1alpha1.SnapshotNodeCache, ready bool, now ti
 	return -1
 }
 
-// The index is valid only for this cache version and this pass.
-type nodeCacheObservation struct {
-	node      *corev1.Node
-	cache     *snapshotv1alpha1.SnapshotNodeCache
-	candidate int
-}
-
-func (r *SnapshotNodeCacheReconciler) refreshNodeScheduling(ctx context.Context, name string) (nodeCacheObservation, error) {
+func (r *SnapshotNodeCacheReconciler) refreshNodeScheduling(ctx context.Context, name string) error {
 	node, err := r.getNode(ctx, name)
 	if err != nil {
-		return nodeCacheObservation{}, err
+		return err
 	}
 	cache := &snapshotv1alpha1.SnapshotNodeCache{}
 	// An informer can miss a new grant. Read it before assigning another slot.
@@ -184,51 +177,47 @@ func (r *SnapshotNodeCacheReconciler) refreshNodeScheduling(ctx context.Context,
 		if apierrors.IsNotFound(err) {
 			r.clearNodeSchedulingState(name)
 			r.enqueueNodeCache(nodeCacheRequest(nodeCacheNodeWork, name))
-			return nodeCacheObservation{}, nil
+			return nil
 		}
-		return nodeCacheObservation{}, err
+		return err
 	}
 	return r.reconcileFillGrant(ctx, node, cache)
 }
 
-func (r *SnapshotNodeCacheReconciler) reconcileFillGrant(ctx context.Context, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache) (nodeCacheObservation, error) {
+func (r *SnapshotNodeCacheReconciler) reconcileFillGrant(ctx context.Context, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache) error {
 	if previous, held := r.activeGrants[cache.Name]; held && previous.cacheUID != cache.UID {
 		r.enqueueNodeCache(nodeCacheRequest(nodeCacheNodeWork, cache.Name))
 	}
 	if r.updateGrantState(cache) {
-		return nodeCacheObservation{}, nil
+		return nil
 	}
 	if !cache.DeletionTimestamp.IsZero() {
-		return nodeCacheObservation{}, nil
+		return nil
 	}
 	ready := node != nil && nodeIsReady(node)
 	if node == nil {
 		r.enqueueNodeCache(nodeCacheRequest(nodeCacheNodeWork, cache.Name))
 	}
 	if reservation, exists := r.activeGrants[cache.Name]; exists && reservation.resourceVersion != "" {
-		return nodeCacheObservation{}, r.retryFillGrant(ctx, node, cache, reservation)
+		return r.retryFillGrant(ctx, node, cache, reservation)
 	}
 	if source := sourceIndex(cache.Spec.Snapshots); source >= 0 {
 		if shouldKeepGrant(cache, source, r.Now()) {
-			return nodeCacheObservation{}, nil
+			return nil
 		}
 		cache = cache.DeepCopy()
 		cache.Spec.Snapshots[source].Source = nil
 		if err := ctx.Err(); err != nil {
-			return nodeCacheObservation{}, err
+			return err
 		}
 		if err := r.Update(ctx, cache); err != nil {
-			return nodeCacheObservation{}, fmt.Errorf("release SnapshotNodeCache %s: %w", cache.Name, err)
+			return fmt.Errorf("release SnapshotNodeCache %s: %w", cache.Name, err)
 		}
 		r.updateGrantState(cache)
-		return nodeCacheObservation{}, nil
+		return nil
 	}
-	index := nextFillIndex(cache, ready, r.Now())
-	r.updateWaitingNodes(cache.Name, index >= 0)
-	if index >= 0 {
-		return nodeCacheObservation{node: node, cache: cache, candidate: index}, nil
-	}
-	return nodeCacheObservation{}, nil
+	r.updateWaitingNodes(cache.Name, nextFillIndex(cache, ready, r.Now()) >= 0)
+	return nil
 }
 
 func (r *SnapshotNodeCacheReconciler) validateFillCandidate(ctx context.Context, node *corev1.Node, entry *snapshotv1alpha1.NodeCacheSnapshot) (bool, error) {
@@ -333,93 +322,96 @@ func (r *SnapshotNodeCacheReconciler) popWaitingNode() string {
 	return name
 }
 
-func (r *SnapshotNodeCacheReconciler) dispatchFills(ctx context.Context, budget int, observed nodeCacheObservation, request reconcile.Request) error {
-	// The controller already retries the current request.
-	retry := func(name string) {
-		if nodeCacheRequest(nodeCacheSchedulingWork, name) != request {
-			r.retryNodeCache(nodeCacheSchedulingWork, name)
-		}
-	}
+func (r *SnapshotNodeCacheReconciler) grantFreeSlots(ctx context.Context, remaining int, request reconcile.Request) error {
 	var failures []error
-	for budget > 0 && !r.rebuildNeeded && len(r.waitingNodes) > 0 && len(r.activeGrants) < r.MaxStoreFills {
+	for remaining > 0 && !r.rebuildNeeded && len(r.activeGrants) < r.MaxStoreFills && len(r.waitingNodes) > 0 {
+		if ctx.Err() != nil {
+			break
+		}
 		name := r.popWaitingNode()
 		if _, held := r.activeGrants[name]; held {
 			continue
 		}
-		node, cache, index := observed.node, observed.cache, observed.candidate
-		if cache == nil || cache.Name != name {
-			// A cached source may still need counting. A fresh heartbeat wakes a skipped waiter.
-			var cached snapshotv1alpha1.SnapshotNodeCache
-			err := r.Get(ctx, client.ObjectKey{Name: name}, &cached)
-			if err == nil && sourceIndex(cached.Spec.Snapshots) < 0 && !statusIsFresh(&cached.Status, r.Now()) {
-				continue
+		node, cache, index, err := r.readCandidate(ctx, name)
+		if err == nil && cache != nil {
+			var spent bool
+			spent, err = r.grantSlot(ctx, node, cache, index)
+			if spent {
+				remaining--
 			}
-			if err := ctx.Err(); err != nil {
-				return errors.Join(append(failures, err)...)
-			}
-			node, err = r.getNode(ctx, name)
-			if err != nil {
-				retry(name)
-				failures = append(failures, err)
-				continue
-			}
-			if node == nil || !nodeIsReady(node) {
-				continue
-			}
-			cache = &snapshotv1alpha1.SnapshotNodeCache{}
-			if err := r.NonCacheReadClient.Get(ctx, client.ObjectKey{Name: name}, cache); err != nil {
-				if apierrors.IsNotFound(err) {
-					r.enqueueNodeCache(nodeCacheRequest(nodeCacheNodeWork, name))
-					continue
-				}
-				retry(name)
-				failures = append(failures, err)
-				continue
-			}
-			if r.updateGrantState(cache) {
-				continue
-			}
-			if _, held := r.activeGrants[name]; held {
-				continue
-			}
-			index = nextFillIndex(cache, true, r.Now())
-			if index < 0 {
-				continue
-			}
-		}
-		updated, err := r.prepareFillGrant(ctx, node, cache, index)
-		if cancelled := ctx.Err(); cancelled != nil {
-			return errors.Join(append(failures, err, cancelled)...)
 		}
 		if err != nil {
-			retry(name)
 			failures = append(failures, err)
-			continue
-		}
-		if updated == nil {
-			continue
-		}
-		r.activeGrants[name] = nodeCacheGrant{cacheUID: cache.UID, contentUID: cache.Spec.Snapshots[index].ContentUID, resourceVersion: cache.ResourceVersion}
-		r.scheduleGrantCheck()
-		err = r.Update(ctx, updated)
-		if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
-			delete(r.activeGrants, name)
-			r.scheduleGrantCheck()
-		} else {
-			budget--
-			if err == nil {
-				r.updateGrantState(updated)
-			} else {
-				// Keep the slot while Kubernetes may still accept the write.
-				err = errors.Join(err, r.confirmFillGrant(ctx, name))
+			// Controller-runtime already retries the current request.
+			if ctx.Err() == nil && nodeCacheRequest(nodeCacheSchedulingWork, name) != request {
+				r.retryNodeCache(nodeCacheSchedulingWork, name)
 			}
-		}
-		if err != nil {
-			retry(name)
-			failures = append(failures, fmt.Errorf("update SnapshotNodeCache %s: %w", name, err))
 		}
 	}
-	return errors.Join(failures...)
+	return errors.Join(append(failures, ctx.Err())...)
+}
+
+// A nil cache skips this node. The returned index belongs to this live cache version.
+func (r *SnapshotNodeCacheReconciler) readCandidate(ctx context.Context, name string) (*corev1.Node, *snapshotv1alpha1.SnapshotNodeCache, int, error) {
+	key := client.ObjectKey{Name: name}
+	var cached snapshotv1alpha1.SnapshotNodeCache
+	err := r.Get(ctx, key, &cached)
+	// A cached source may still need counting. A fresh heartbeat wakes a skipped waiter.
+	if err == nil && sourceIndex(cached.Spec.Snapshots) < 0 && !statusIsFresh(&cached.Status, r.Now()) {
+		return nil, nil, -1, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, -1, err
+	}
+	node, err := r.getNode(ctx, name)
+	if err != nil {
+		return nil, nil, -1, err
+	}
+	cache := &snapshotv1alpha1.SnapshotNodeCache{}
+	if err := r.NonCacheReadClient.Get(ctx, key, cache); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.enqueueNodeCache(nodeCacheRequest(nodeCacheNodeWork, name))
+			return nil, nil, -1, nil
+		}
+		return nil, nil, -1, err
+	}
+	if r.updateGrantState(cache) || r.rebuildNeeded {
+		return nil, nil, -1, nil
+	}
+	index := nextFillIndex(cache, node != nil && nodeIsReady(node), r.Now())
+	if index < 0 {
+		return nil, nil, -1, nil
+	}
+	return node, cache, index, nil
+}
+
+// A write spends this request's budget even if its reply is lost.
+func (r *SnapshotNodeCacheReconciler) grantSlot(ctx context.Context, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache, index int) (spent bool, err error) {
+	updated, err := r.prepareFillGrant(ctx, node, cache, index)
+	if ctx.Err() != nil || err != nil || updated == nil {
+		return false, err
+	}
+	name := cache.Name
+	r.activeGrants[name] = nodeCacheGrant{
+		cacheUID:        cache.UID,
+		contentUID:      cache.Spec.Snapshots[index].ContentUID,
+		resourceVersion: cache.ResourceVersion,
+	}
+	r.scheduleGrantCheck()
+	err = r.Update(ctx, updated)
+	if err == nil {
+		r.updateGrantState(updated)
+		return true, nil
+	}
+	rejected := apierrors.IsForbidden(err) || apierrors.IsInvalid(err)
+	if rejected {
+		delete(r.activeGrants, name)
+		r.scheduleGrantCheck()
+	} else {
+		// Kubernetes may still accept the write after a timeout.
+		err = errors.Join(err, r.confirmFillGrant(ctx, name))
+	}
+	return !rejected, fmt.Errorf("update SnapshotNodeCache %s: %w", name, err)
 }
 
 func (r *SnapshotNodeCacheReconciler) confirmFillGrant(ctx context.Context, name string) error {

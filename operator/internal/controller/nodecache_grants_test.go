@@ -126,7 +126,7 @@ func TestSnapshotNodeCacheGrantWithUnlistedPolicy(t *testing.T) {
 	}
 }
 
-func TestSnapshotNodeCacheObservedCandidateChecksFreshnessBeforeGrant(t *testing.T) {
+func TestSnapshotNodeCacheNamedCandidateChecksFreshnessBeforeGrant(t *testing.T) {
 	for _, expired := range []bool{false, true} {
 		t.Run(fmt.Sprintf("expired-%t", expired), func(t *testing.T) {
 			objects := grantObjects(queuedNode{name: "a", statusAge: -1, states: map[string]snapshotv1alpha1.NodeCacheCopyState{"c1": snapshotv1alpha1.NodeCacheCopyReady}})
@@ -815,4 +815,28 @@ func TestSnapshotNodeCacheCancelledGrantReturnsEarlierFailures(t *testing.T) {
 	require.Equal(t, []string{"a", "b"}, reads, "cancellation stops before the next node")
 	require.Equal(t, []string{"a"}, writes)
 	require.Empty(t, storedGrants(t, backing))
+}
+
+func TestNodeCacheConflictConsumesStartingBudgetEvenAfterRelease(t *testing.T) {
+	ctx := t.Context()
+	cl := nodeCacheClient(t, grantObjects(queuedNode{name: "a"}, queuedNode{name: "b"})...).Build()
+	conflict := apierrors.NewConflict(schema.GroupResource{Resource: "snapshotnodecaches"}, "a", errors.New("agent updated status"))
+	writer := interceptor.NewClient(cl, interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+		if obj.GetName() == "a" {
+			// A newer version lets the live confirmation release the reservation.
+			latest, err := getNodeCache(t, c, "a")
+			require.NoError(t, err)
+			latest.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow.Add(-time.Second)}
+			require.NoError(t, c.Status().Update(ctx, latest))
+			return conflict
+		}
+		return c.Update(ctx, obj, opts...)
+	}})
+	r := nodeCacheReconciler(writer, 1)
+	_, err := r.Reconcile(ctx, nodeCachePass)
+	require.ErrorIs(t, err, conflict)
+	require.Empty(t, storedGrants(t, cl))
+	_, err = r.Reconcile(ctx, nodeCacheDispatch)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"b": "uid-c1"}, storedGrants(t, cl))
 }
