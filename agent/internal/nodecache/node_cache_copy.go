@@ -16,6 +16,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
 	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -51,37 +52,50 @@ type cacheProbe struct {
 
 func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, expected []string, artifactUID string) cacheProbeResult {
 	result := cacheProbeResult{}
-	if artifactUID == "" {
-		// Stage 2 must find the directory of an imported content before this check.
-		artifactUID = s.ContentUID
+	resolve := func() error {
+		if s.ContentName == "" {
+			return errCacheUnavailable
+		}
+		content := &snapshotv1alpha1.PodSnapshotContent{}
+		readCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
+		defer cancel()
+		if err := c.client.Get(readCtx, client.ObjectKey{Name: s.ContentName}, content); err != nil {
+			return err
+		}
+		if string(content.UID) != s.ContentUID {
+			return errCacheInvalidCopy
+		}
+		uid, containers, err := cacheContentIdentity(content)
+		if err != nil || artifactUID != "" && artifactUID != uid {
+			return errCacheInvalidCopy
+		}
+		artifactUID, expected = uid, containers
+		return nil
 	}
+	// An unknown local UID may name an import. Resolve its physical directory
+	// before treating absence of any path as conclusive.
+	if artifactUID == "" {
+		if err := resolve(); err != nil {
+			result.err = err
+			return result
+		}
+	}
+	result.artifactUID = artifactUID
 	root, err := artifact.ResolveContentRoot(c.basePath, artifactUID)
 	if err != nil {
 		result.err = errCacheInvalidCopy
 		return result
 	}
-	// Check lexical ancestors before interpreting absence. A dangling root or
-	// ancestor symlink is an invalid target, not an empty destination.
 	result.absent, result.err = localcopy.DirectoryAbsent(root)
 	result.permissionDenied = errors.Is(result.err, os.ErrPermission)
 	if result.absent || result.err != nil {
 		return result
 	}
 	if expected == nil {
-		content := &snapshotv1alpha1.PodSnapshotContent{}
-		readCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
-		err := c.client.Get(readCtx, client.ObjectKey{Name: s.ContentName}, content)
-		cancel()
-		if err != nil {
+		if err := resolve(); err != nil {
 			result.err = err
 			return result
 		}
-		if string(content.UID) != s.ContentUID || len(content.Spec.Source.PodRef.Containers) == 0 {
-			result.err = errCacheInvalidCopy
-			return result
-		}
-		artifactUID = cacheArtifactUID(content)
-		expected = content.Spec.Source.PodRef.Containers
 	}
 	marker, err := os.Lstat(filepath.Join(root, managedCopyMarker))
 	if err != nil {
@@ -90,6 +104,20 @@ func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCac
 	if !marker.Mode().IsRegular() || marker.Size() != 0 {
 		result.err = errCacheInvalidCopy
 		return result
+	}
+	actual, err := cacheManagedContainers(root)
+	if err != nil {
+		return cacheInspectionFailure(root, result, err)
+	}
+	if len(actual) != len(expected) {
+		result.err = errCacheInvalidCopy
+		return result
+	}
+	for _, name := range expected {
+		if !actual[name] {
+			result.err = errCacheInvalidCopy
+			return result
+		}
 	}
 	result.artifactUID = artifactUID
 	seen := make(map[string]bool)
@@ -208,6 +236,9 @@ func (c *Controller) launchProbe(ctx context.Context, p *cacheProbe) {
 		default:
 			result = c.inspectCopy(probeCtx, p.snapshot, p.expected, p.artifactUID)
 		}
+		if p.recovery != nil && p.artifactUID != "" && (p.snapshot.ContentName == "" || apierrors.IsNotFound(result.err)) {
+			result = c.inspectOwnedCopy(probeCtx, p.artifactUID)
+		}
 		if probeCtx.Err() != nil {
 			result.err = probeCtx.Err()
 		}
@@ -234,5 +265,52 @@ func (c *Controller) queueReady(s snapshotv1alpha1.NodeCacheSnapshot, before *sn
 	if !filled {
 		change.selectedContentName = s.ContentName
 	}
-	c.changes[s.ContentUID] = change
+	c.queueChange(s.ContentUID, change)
+}
+
+// inspectOwnedCopy recovers only a managed root whose manifests establish the
+// recorded physical identity. It grants no permission to alter the tree.
+func (c *Controller) inspectOwnedCopy(ctx context.Context, uid string) cacheProbeResult {
+	root, err := artifact.ResolveContentRoot(c.basePath, uid)
+	if err != nil {
+		return cacheProbeResult{err: errCacheInvalidCopy}
+	}
+	absent, err := localcopy.DirectoryAbsent(root)
+	if absent || err != nil {
+		return cacheProbeResult{artifactUID: uid, absent: absent, err: err}
+	}
+	actual, err := cacheManagedContainers(root)
+	if err != nil {
+		return cacheProbeResult{err: err}
+	}
+	containers := make([]string, 0, len(actual))
+	for name := range actual {
+		containers = append(containers, name)
+	}
+	return c.inspectCopy(ctx, snapshotv1alpha1.NodeCacheSnapshot{}, containers, uid)
+}
+
+func cacheManagedContainers(root string) (map[string]bool, error) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) != 2 || entries[0].Name() != managedCopyMarker || entries[1].Name() != artifact.ContainersDirectoryName || !entries[1].IsDir() {
+		return nil, errCacheInvalidCopy
+	}
+	entries, err = os.ReadDir(filepath.Join(root, artifact.ContainersDirectoryName))
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) == 0 {
+		return nil, errCacheInvalidCopy
+	}
+	containers := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+			return nil, errCacheInvalidCopy
+		}
+		containers[entry.Name()] = true
+	}
+	return containers, nil
 }

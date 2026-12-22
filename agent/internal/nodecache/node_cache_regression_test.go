@@ -165,7 +165,7 @@ func TestCacheConfirmedStartWithdrawalRestoresHistory(t *testing.T) {
 					return err
 				}
 				row := cacheRow(result.(*snapshotv1alpha1.SnapshotNodeCache), "content-uid")
-				if row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending && row.LastFailureTime == nil && !revoked.Swap(true) {
+				if row != nil && row.State == snapshotv1alpha1.NodeCacheCopyFilling && !revoked.Swap(true) {
 					live := &snapshotv1alpha1.SnapshotNodeCache{}
 					if err := cl.Get(ctx, client.ObjectKey{Name: "node-a"}, live); err != nil {
 						return err
@@ -186,9 +186,19 @@ func TestCacheConfirmedStartWithdrawalRestoresHistory(t *testing.T) {
 				t.Fatal("start not persisted")
 			}
 			settled := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
-				return o.Spec.Snapshots[0].Source == nil && cacheRowsEqual(cacheRow(o, "content-uid"), previous)
+				row := cacheRow(o, "content-uid")
+				return o.Spec.Snapshots[0].Source == nil && row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending
 			})
-			assert.True(t, cacheRowsEqual(cacheRow(settled, "content-uid"), previous))
+			row := cacheRow(settled, "content-uid")
+			if previous == nil {
+				assert.Zero(t, row.Attempts)
+				assert.Nil(t, row.LastFailureTime)
+			} else {
+				assert.Equal(t, previous.Attempts, row.Attempts)
+				assert.True(t, previous.LastFailureTime.Equal(row.LastFailureTime))
+				assert.Equal(t, previous.Message, row.Message)
+			}
+			assert.NotNil(t, row.LastTransitionTime)
 			assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
 			h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
 				o.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
@@ -210,14 +220,20 @@ func TestCacheAttemptDeadlineStartsAfterStatusWrite(t *testing.T) {
 			h = newCacheHarness(t, obj, content, interceptor.Funcs{
 				SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, result client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 					row := cacheRow(result.(*snapshotv1alpha1.SnapshotNodeCache), "content-uid")
-					if delayAt == "start patch" && row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending && !delayed.Swap(true) {
+					if delayAt == "start patch" && row != nil && row.State == snapshotv1alpha1.NodeCacheCopyFilling && !delayed.Swap(true) {
 						h.clock.Step(3 * time.Second)
 					}
 					return cl.SubResource(sub).Patch(ctx, result, patch, opts...)
 				},
 				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
-					if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && delayAt == "content GET" && !delayed.Swap(true) {
-						h.clock.Step(3 * time.Second)
+					if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && delayAt == "content GET" {
+						live := &snapshotv1alpha1.SnapshotNodeCache{}
+						if err := cl.Get(ctx, client.ObjectKey{Name: "node-a"}, live); err != nil {
+							return err
+						}
+						if row := cacheRow(live, "content-uid"); row != nil && row.State == snapshotv1alpha1.NodeCacheCopyFilling && !delayed.Swap(true) {
+							h.clock.Step(3 * time.Second)
+						}
 					}
 					return cl.Get(ctx, key, result, opts...)
 				},
@@ -294,7 +310,7 @@ func TestCacheLostCommitRecoversWithoutSourceMetadata(t *testing.T) {
 	once.Do(func() { close(release) })
 	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 	assert.Positive(t, ready.Status.Used.Value())
-	assert.Equal(t, int32(1), contentReads.Load())
+	assert.Equal(t, int32(2), contentReads.Load())
 	var operations []string
 	for _, call := range h.broker.recorded() {
 		if call.operation != "delete" {
@@ -729,9 +745,9 @@ func unreadableCachePublication(t *testing.T, kind string, deleteSource bool) (*
 	unresolved := &snapshotv1alpha1.SnapshotNodeCache{}
 	require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, unresolved))
 	require.True(t, cacheRowsEqual(before, cacheRow(unresolved, "content-uid")), "an unreadable publication lost its durable start")
-	assert.Nil(t, cacheRow(unresolved, "content-uid").LastFailureTime)
+	assert.True(t, previous.LastFailureTime.Equal(cacheRow(unresolved, "content-uid").LastFailureTime))
 	assert.Equal(t, int32(1), cacheRow(unresolved, "content-uid").Attempts)
-	assert.Equal(t, int32(1), reads.Load(), "recovery must reuse saved identities")
+	assert.Equal(t, int32(2), reads.Load(), "one adoption read and one fill validation; recovery reuses both identities")
 	assert.Equal(t, []string{"clean", "stage", "commit", "abort"}, cacheOperations(h.broker))
 	return h, restore
 }
@@ -822,6 +838,8 @@ func TestCacheLostFailurePatchReplyKeepsEvent(t *testing.T) {
 				require.NotNil(t, row)
 				assert.Equal(t, prior+1, row.Attempts)
 				assert.Zero(t, row.LastFailureTime.Nanosecond())
+				require.NotNil(t, row.LastTransitionTime)
+				assert.True(t, row.LastFailureTime.Equal(row.LastTransitionTime), "failure and transition were persisted as one decision")
 				select {
 				case event := <-h.events:
 					assert.Equal(t, "CopyFailed", event.Reason)
@@ -983,6 +1001,8 @@ func TestCacheAbsentCopyDoesNotReadContent(t *testing.T) {
 		t.Run(map[bool]string{false: "content-present", true: "content-gone"}[contentGone], func(t *testing.T) {
 			obj, content := cacheFixture(true)
 			row := cachePending(obj.Spec.Snapshots[0], nil)
+			row.State = snapshotv1alpha1.NodeCacheCopyFilling
+			row.ArtifactUID = "content-uid"
 			row.Attempts = 2
 			obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
 			if contentGone {
@@ -1213,6 +1233,8 @@ func TestCachePermissionDenialRetainsUnfundedAndInterruptedCopies(t *testing.T) 
 			obj, content := cacheFixture(mode == "interrupted")
 			if mode == "interrupted" {
 				row := cachePending(obj.Spec.Snapshots[0], nil)
+				row.State = snapshotv1alpha1.NodeCacheCopyFilling
+				row.ArtifactUID = "content-uid"
 				row.Attempts = 2
 				obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
 			}
@@ -1322,7 +1344,9 @@ func TestCachePermissionFailurePreservesWithdrawalFromFillRequest(t *testing.T) 
 	h.stop()
 	stored := &snapshotv1alpha1.SnapshotNodeCache{}
 	require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, stored))
-	assert.Nil(t, cacheRow(stored, "content-uid"))
+	require.NotNil(t, cacheRow(stored, "content-uid"))
+	assert.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, cacheRow(stored, "content-uid").State)
+	assert.Zero(t, cacheRow(stored, "content-uid").Attempts)
 	assert.Nil(t, stored.Spec.Snapshots[0].Source)
 	assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
 	assert.Empty(t, h.events)
@@ -1409,7 +1433,12 @@ func TestCacheTransientAttemptReadsKeepRetryHistory(t *testing.T) {
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
 		switch result.(type) {
 		case *snapshotv1alpha1.PodSnapshotContent:
-			if !failed.Swap(true) {
+			live := &snapshotv1alpha1.SnapshotNodeCache{}
+			if err := cl.Get(ctx, client.ObjectKey{Name: "node-a"}, live); err != nil {
+				return err
+			}
+			row := cacheRow(live, "content-uid")
+			if row != nil && row.State == snapshotv1alpha1.NodeCacheCopyFilling && !failed.Swap(true) {
 				waiting.Store(true)
 				close(contentWaiting)
 				select {

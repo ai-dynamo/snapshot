@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
+	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	"github.com/ai-dynamo/snapshot/api/storage/coordination"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -17,6 +19,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
+
+// The physical UID must fit status.snapshots[].artifactUID.
+const cacheArtifactUIDMaxLength = 36
 
 type FillRequest struct {
 	TransactionID, ArtifactUID string
@@ -46,7 +51,7 @@ type cacheFill struct {
 	stop               context.Context
 	cacheUID           ktypes.UID
 	snapshot           snapshotv1alpha1.NodeCacheSnapshot
-	previous, started  *snapshotv1alpha1.NodeCacheSnapshotStatus
+	started            *snapshotv1alpha1.NodeCacheSnapshotStatus
 	transactionID      string
 	deadline           time.Time
 	freeBytes          uint64
@@ -189,6 +194,7 @@ func (c *Controller) runFill(ctx context.Context, f *cacheFill) cacheWorkResult 
 			lastAbortError = key
 		}
 		if f.stop.Err() != nil {
+			result.uncertain = true
 			return result
 		}
 		timer := c.clock.NewTimer(cacheRetryInterval)
@@ -196,6 +202,7 @@ func (c *Controller) runFill(ctx context.Context, f *cacheFill) cacheWorkResult 
 		case <-timer.C():
 		case <-f.stop.Done():
 			timer.Stop()
+			result.uncertain = true
 			return result
 		}
 		timer.Stop()
@@ -232,22 +239,15 @@ func (c *Controller) fillRequest(ctx context.Context, f *cacheFill) (FillRequest
 	if string(content.UID) != f.snapshot.ContentUID || !content.DeletionTimestamp.IsZero() || !snapshotv1alpha1.IsPodSnapshotContentSucceeded(content) {
 		return request, errCacheUnavailable
 	}
-	f.artifactUID = cacheArtifactUID(content)
-	request.ArtifactUID = f.artifactUID
-	if len(content.Spec.Source.PodRef.Containers) == 0 {
+	physicalUID, containers, identityErr := cacheContentIdentity(content)
+	if identityErr != nil || physicalUID != f.artifactUID {
 		return request, errCacheUnavailable
 	}
-	seen := make(map[string]bool)
-	for _, container := range content.Spec.Source.PodRef.Containers {
-		if container == "" || seen[container] {
-			return request, errCacheUnavailable
-		}
-		seen[container] = true
-	}
-	request.Containers = append([]string(nil), content.Spec.Source.PodRef.Containers...)
-	f.expectedContainers = append([]string(nil), request.Containers...)
+	request.ArtifactUID = physicalUID
+	request.Containers = append([]string(nil), containers...)
+	f.expectedContainers = append([]string(nil), containers...)
 	if content.Spec.Storage == nil {
-		if content.Status.Storage != nil {
+		if content.Status.Storage != nil || content.IsImported() {
 			return request, errCacheUnavailable
 		}
 		return request, nil
@@ -265,8 +265,8 @@ func (c *Controller) fillRequest(ctx context.Context, f *cacheFill) (FillRequest
 		}
 		publications[p.ContainerName] = p
 	}
-	for _, container := range content.Spec.Source.PodRef.Containers {
-		if err := coordination.ValidateBinding(content.Spec.Storage.StoreID, string(content.UID), container); err != nil {
+	for _, container := range containers {
+		if err := coordination.ValidateBinding(content.Spec.Storage.StoreID, physicalUID, container); err != nil {
 			return request, errCacheUnavailable
 		}
 		p, ok := publications[container]
@@ -279,14 +279,43 @@ func (c *Controller) fillRequest(ctx context.Context, f *cacheFill) (FillRequest
 	if len(publications) > 0 {
 		return request, errCacheUnavailable
 	}
+	f.expectedContainers = append([]string(nil), containers...)
+	request.ArtifactUID = f.artifactUID
 	request.Binding = content.Spec.Storage.DeepCopy()
 	return request, nil
 }
 
-// cacheArtifactUID returns the UID that names this content's cache directory.
-// An imported content will use the UID from its artifact handle.
-func cacheArtifactUID(content *snapshotv1alpha1.PodSnapshotContent) string {
-	return string(content.UID)
+// cacheContentIdentity shares import-handle validation with restore. The local
+// UID remains the row key; only the physical UID names a directory or transfer.
+func cacheContentIdentity(content *snapshotv1alpha1.PodSnapshotContent) (string, []string, error) {
+	uid, err := localcopy.ArtifactUID(content)
+	if err != nil || len(uid) > cacheArtifactUIDMaxLength {
+		return "", nil, errCacheInvalidCopy
+	}
+	if err := artifact.ValidatePathElement("artifact owner UID", uid); err != nil {
+		return "", nil, errCacheInvalidCopy
+	}
+	var containers []string
+	if content.IsImported() {
+		published, err := localcopy.ImportedArtifact(content)
+		if err != nil {
+			return "", nil, errCacheInvalidCopy
+		}
+		containers = []string{published.ContainerName}
+	} else {
+		containers = content.Spec.Source.PodRef.Containers
+	}
+	if len(containers) == 0 {
+		return "", nil, errCacheInvalidCopy
+	}
+	seen := make(map[string]bool, len(containers))
+	for _, name := range containers {
+		if artifact.ValidatePathElement("container", name) != nil || seen[name] {
+			return "", nil, errCacheInvalidCopy
+		}
+		seen[name] = true
+	}
+	return uid, containers, nil
 }
 
 func cacheSafeFailure(err error) error {
@@ -368,10 +397,13 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 				return
 			}
 			c.unresolved = nil
+			if recovery.fill.cacheUID != c.identity {
+				return
+			}
 			if r.inspection.err == nil && !r.inspection.absent {
-				c.queueReady(recovery.fill.snapshot, recovery.fill.started, r.inspection.artifactUID, r.inspection.size, !errors.Is(recovery.err, errCacheConflict))
-			} else if errors.Is(recovery.cause, errCacheWithdrawn) || !cacheGrantMatches(c.object, recovery.fill.snapshot) {
-				c.changes[recovery.fill.snapshot.ContentUID] = &cacheStatusChange{cacheUID: c.identity, before: recovery.fill.started, after: recovery.fill.previous}
+				c.queueReady(recovery.fill.snapshot, recovery.fill.started, r.inspection.artifactUID, r.inspection.size, recovery.fill.transactionID != "" && !errors.Is(recovery.err, errCacheConflict))
+			} else if errors.Is(recovery.cause, errCacheWithdrawn) || errors.Is(recovery.cause, errCacheShutdown) {
+				c.queueChange(recovery.fill.snapshot.ContentUID, &cacheStatusChange{cacheUID: c.identity, before: recovery.fill.started, after: cachePending(recovery.fill.snapshot, recovery.fill.started)})
 			} else {
 				c.queueFailure(recovery.fill.snapshot, recovery.fill.started, recovery.err, false)
 			}
@@ -392,8 +424,6 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 		c.probes[selected.ContentUID] = r.inspection
 		if r.inspection.err == nil && !r.inspection.absent {
 			c.queueReady(*selected, r.probe.before, r.inspection.artifactUID, r.inspection.size, false)
-		} else if !cacheProbeInconclusive(r.inspection) && r.probe.before != nil && r.probe.before.State == snapshotv1alpha1.NodeCacheCopyPending && r.probe.before.LastFailureTime == nil {
-			c.queueFailure(*selected, r.probe.before, errCacheInterrupted, false)
 		}
 	case cacheWorkFill:
 		if c.fill != r.fill {
@@ -412,9 +442,6 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 			log.FromContext(ctx).Info("Node cache fill ended", fields...)
 		}
 
-		if c.object == nil || c.identity != r.fill.cacheUID {
-			return
-		}
 		if r.uncertain {
 			// Preserve the durable start and recover only this UID. No new stage can
 			// begin until a conclusive inspection resolves its outcome.
@@ -423,20 +450,20 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 			c.unresolved = &r
 			return
 		}
+		if c.object == nil || c.identity != r.fill.cacheUID {
+			return
+		}
 		before := r.fill.started
 		if r.published {
 			c.queueReady(r.fill.snapshot, before, r.fill.artifactUID, r.size, !errors.Is(r.err, errCacheConflict))
 			return
 		}
-		if errors.Is(r.cause, errCacheShutdown) {
-			return
-		}
-		if errors.Is(r.cause, errCacheWithdrawn) || errors.Is(r.err, errCacheWithdrawn) {
-			c.changes[r.fill.snapshot.ContentUID] = &cacheStatusChange{cacheUID: c.identity, before: before, after: r.fill.previous}
+		if errors.Is(r.cause, errCacheShutdown) || errors.Is(r.cause, errCacheWithdrawn) || errors.Is(r.err, errCacheWithdrawn) {
+			c.queueChange(r.fill.snapshot.ContentUID, &cacheStatusChange{cacheUID: c.identity, before: before, after: cachePending(r.fill.snapshot, before)})
 			return
 		}
 		if errors.Is(r.err, errCacheSizeLimit) {
-			c.queueSizeRefusal(r.fill.snapshot, before, r.fill.previous, r.refusedFree)
+			c.queueSizeRefusal(r.fill.snapshot, before, cachePending(r.fill.snapshot, before), r.refusedFree)
 		} else {
 			c.queueFailure(r.fill.snapshot, before, r.err, false)
 		}

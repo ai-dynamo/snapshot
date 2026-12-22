@@ -89,7 +89,7 @@ spec:
           subPath: engine-0
       startupProbe:
         exec:
-          command: ["cat", "/snapshot-control/restore-complete"]
+          command: ["cat", "/tmp/snapshot-status/restore-complete"]
         timeoutSeconds: 1
         periodSeconds: 1
         failureThreshold: 1800
@@ -110,7 +110,7 @@ spec:
           subPath: engine-1
       startupProbe:
         exec:
-          command: ["cat", "/snapshot-control/restore-complete"]
+          command: ["cat", "/tmp/snapshot-status/restore-complete"]
         timeoutSeconds: 1
         periodSeconds: 1
         failureThreshold: 1800
@@ -145,9 +145,10 @@ startup probe, so the builder then replaces any existing startup probe with the
 canonical restore-completion gate while preserving workload liveness and
 readiness probes. Its failure threshold allows 1,800 consecutive one-second
 failures; if restoration exceeds that budget, kubelet kills the container, and
-the restore is lost (see restart policy below). A group target's budget is
-longer: see [Group Restore Targets](#group-restore-targets). The node agent
-always writes the sentinel but does not require or inspect the optional probe.
+the restore fails (see [Restoring Again](#restoring-again)). A group target's
+budget is longer: see [Group Restore Targets](#group-restore-targets). The node
+agent always writes the sentinel but does not require or inspect the optional
+probe.
 
 `Options.SeccompProfile` controls the localhost profile on restore destination
 containers only. The standard Snapshot Helm installation deploys
@@ -182,24 +183,77 @@ exists, container creation fails, and kubelet retries with a backoff of up to 5
 minutes.
 
 Probes belong to the workload. Kubernetes runs liveness and readiness probes
-from container start, while the restore is still running and nothing in the
-container answers them yet. A liveness probe that fails during that time kills
-the container and loses the restore. Either set `Options.EnableStartupGate`,
-which holds liveness and readiness back until `restore-complete` exists, or
-give liveness probes an `initialDelaySeconds` or `failureThreshold` that covers
-the longest restore you expect.
+from container start, while the restore is still running. A liveness probe
+that fails during that time kills the container and loses the restore. A
+readiness probe on the workload's own API can also pass too early: once CRIU
+has restored the process, its HTTP server may answer while the GPU state is
+still being restored, and requests then wait until the restore completes
+(about 3 seconds for a vLLM restore on DGX Spark). Either set
+`Options.EnableStartupGate`, which holds liveness and readiness back until
+`restore-complete` exists, or, for Pods built without the builder, gate
+readiness on the condition the node agent sets:
 
-Restore Pods are expected to use `restartPolicy: Never`. A Pod gets one restore:
-a container that starts again in the same Pod finds that restore already used,
-and its proxy exits with code 112. With `restartPolicy: Always` or `OnFailure`,
-as in a Deployment, the container then ends in `CrashLoopBackOff` once the
-restored workload exits. Delete the Pod to restore again.
+```yaml
+spec:
+  readinessGates:
+    - conditionType: nvidia.com/Restored
+```
+
+The readiness gate holds only readiness, not liveness. A Pod that uses it, or
+neither option, still needs liveness probes with an `initialDelaySeconds` or
+`failureThreshold` that covers the longest restore you expect. Only
+`Options.EnableStartupGate` holds back both.
+
+## Restoring Again
+
+This section applies to Pods with `nvidia.com/restore-from`. A group restore
+target is not restored again; see
+[Group Restore Targets](#group-restore-targets).
+
+A destination container that starts again after the Pod's restore ended is
+restored again from the same `PodSnapshot`, in the same Pod. This happens when
+the restored process exits under `restartPolicy: Always`, or exits with an error
+under `OnFailure`. It also happens under both when a restore fails and its
+container ends. Each start gets a new restore, with no limit, except in the
+cases that follow. To give a Pod one restore only, use `restartPolicy: Never`.
+
+The agent sets the `nvidia.com/Restored` condition back to `RestoreInProgress`,
+with a `RestoreRepeated` event that names the containers that started again.
+Other destinations keep their restored processes, and their
+`lifecycle.postRestore` action runs again.
+
+When a restore ends, the agent records the container that each destination was
+restored in, in the `nvidia.com/restore-container-ids` annotation. After an
+agent restart, the agent reads it to find the containers that started again.
+Do not set or change it.
+
+A restore again reads the same `PodSnapshot` and its `PodSnapshotContent`. A
+restore that fails before it reaches a destination container, for example
+because one of them was deleted, records no container and is not tried again.
+To restore that Pod, first correct the cause: the `PodSnapshot` that
+`nvidia.com/restore-from` names and its `PodSnapshotContent` must both exist.
+Then delete the Pod and create it again.
+
+A destination container is not restored again when a volume kept a file from
+the earlier container: its `lifecycle.postRestore` file, or, when a volume is
+mounted at `/tmp`, `restore-complete` or `restore-failed` in
+`/tmp/snapshot-status`. With the `postRestore` file, the restored process would
+resume before its restore ends. Before the agent restores a destination again,
+it looks for these files in the new container, for the `postRestore` file as
+the container's user. When a file is there, or when the agent cannot look for
+the `postRestore` file, the agent writes `restore-failed` in the container and
+sets `nvidia.com/Restored` to `False`. With the restore proxy, the container
+exits with code 112. Without the proxy, it keeps its own command. After a
+failed restore, the `postRestore` file does not stop the restore of the next
+container, unless a volume still keeps it from an earlier container. To restore
+such a Pod again, see
+[A Restarted Container Exits with Code 112 and `Restored` Turns `False`](../troubleshooting/restores.md#a-restarted-container-exits-with-code-112-and-restored-turns-false).
 
 ## Cold start
 
 The agent can ask the proxy to give up on the restore and run the container's
 own command in its place, by writing an empty `cold-start` file in the
-container's control directory (`/snapshot-control`). The proxy checks for it
+container's `/tmp/snapshot-status` directory. The proxy checks for it
 before `restore-complete` and `restore-failed`, so it wins over both. It removes
 the file, so a restarted container does not find it, then replaces itself with
 the command that follows the `--`, looked up in the container's `PATH`. That
@@ -214,8 +268,11 @@ nothing.
 
 The proxy reserves these exit codes:
 
-- 112 (`RestoreNotRepeatableExitCode`): the Pod's one restore is used up. The
-  restore failed, or an earlier container in the Pod already used it.
+- 112 (`RestoreNotRepeatableExitCode`): the restore failed, the agent did not
+  restore the container again ([Restoring Again](#restoring-again)), or the
+  proxy found a restore sentinel in `/tmp/snapshot-status` when it started. A
+  sentinel is there at start only when a volume mounted at `/tmp` kept it from
+  an earlier container.
 - 113 (`RestoreProxyErrorExitCode`): the proxy could not follow the restored
   process. On a cold start: there was no command after the `--`, or the proxy
   could not remove the `cold-start` file.
@@ -226,6 +283,14 @@ The proxy reserves these exit codes:
 
 Every other exit code is the restored workload's own, or, after a cold start,
 the command's own, or 128 plus the number of the signal that ended it.
+
+## Restore Retries
+
+With a retry limit above 0, the agent can retry a failed attempt in the same
+container. The startup gate's budget, and any liveness probe delay, must cover
+every attempt and the waits between them. A container that stops during an
+attempt ends the restore. How retries work is in
+[Restore Retry](../design/restore-retry/README.md).
 
 ## Nodes Without the Restore Proxy
 
@@ -248,8 +313,10 @@ Without the proxy:
   workload; the liveness probe is what notices.
 - Signals reach the inert command, not the workload. When the Pod is deleted,
   the workload gets no `SIGTERM`; it is killed at the end of the grace period.
-- After a failed restore, the agent kills the container. If it starts again, it
-  runs the inert command and is not restored. Delete the Pod to restore again.
+- After a failed restore, the agent kills the container. A container that
+  starts again is restored again, as described in
+  [Restoring Again](#restoring-again). A container that is not restored again
+  keeps its inert command until its liveness probe ends it.
 - The proxy's exit codes, 112, 113, 126 and 127, do not apply, and there is no
   cold start.
 

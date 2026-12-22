@@ -6,7 +6,8 @@ include $(REPO_HACK_DIR)/tools.mk
 
 .DEFAULT_GOAL := build
 
-.PHONY: build go-build cuinterpose-build cuinterpose-test cuda-checkpoint-helper test test-go test-integration test-pagebroker tidy lint fmt pagebroker-generate pagebroker-check-generated
+.PHONY: build go-build cuinterpose-build cuinterpose-test cuda-checkpoint-helper test test-go test-integration test-pagebroker tidy lint fmt pagebroker-generate pagebroker-check-generated \
+        cgrouphold-generate cgrouphold-check-generated
 
 PROTOC_GEN_GO := $(TOOLS_BIN_DIR)/protoc-gen-go
 CUDA_ROOT ?= /usr/local/cuda
@@ -34,7 +35,7 @@ cuda-checkpoint-helper:
 test: test-go
 
 test-go:
-	go test ./...
+	go test -race ./...
 
 # The status writer's API-server tests also run on macOS. The controller's
 # integration tests compile against the Linux container runtime.
@@ -64,6 +65,18 @@ pagebroker-generate: protoc $(PROTOC_GEN_GO)
 
 pagebroker-check-generated: pagebroker-generate
 	git diff --exit-code -- internal/pagebroker/pagebroker.pb.go
+
+# The BPF object of internal/cgrouphold and its Go bindings are committed, so
+# that a Go build needs neither clang nor Docker. This compiles them again, in
+# the cgrouphold-generate stage of the Dockerfile, and always on one platform,
+# so that the object does not depend on the machine that generates it.
+cgrouphold-generate:
+	docker buildx build --platform linux/amd64 --target cgrouphold-export \
+		--build-context api=../api --build-context coordinator=../coordinator \
+		--output type=local,dest=internal/cgrouphold .
+
+cgrouphold-check-generated: cgrouphold-generate
+	git diff --exit-code -- internal/cgrouphold/hold_bpfel.go internal/cgrouphold/hold_bpfel.o
 
 
 $(PROTOC_GEN_GO): go.mod
