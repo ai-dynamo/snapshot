@@ -171,6 +171,7 @@ func TestCacheImportedPublicationRecoveryUsesDurablePhysicalUID(t *testing.T) {
 	h.stop()
 	require.NoError(t, h.client.Delete(t.Context(), content))
 	require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))
+	withdrawCacheGrant(live)
 	live.Spec.Snapshots = nil
 	recovered := make(chan *snapshotv1alpha1.SnapshotNodeCache, 1)
 	next := newCacheHarness(t, live, nil, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, result client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {

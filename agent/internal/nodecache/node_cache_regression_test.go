@@ -49,7 +49,7 @@ func TestCacheInspectionFailureDoesNotStarveGrantedUID(t *testing.T) {
 			bad := *obj.Spec.Snapshots[0].DeepCopy()
 			bad.ContentUID = "bad"
 			bad.ContentName = "bad"
-			bad.Source = nil
+
 			obj.Spec.Snapshots = append([]snapshotv1alpha1.NodeCacheSnapshot{bad}, obj.Spec.Snapshots...)
 			var allow atomic.Bool
 			var badReads, cacheReads atomic.Int32
@@ -170,7 +170,7 @@ func TestCacheConfirmedStartWithdrawalRestoresHistory(t *testing.T) {
 					if err := cl.Get(ctx, client.ObjectKey{Name: "node-a"}, live); err != nil {
 						return err
 					}
-					live.Spec.Snapshots[0].Source = nil
+					withdrawCacheGrant(live)
 					if err := cl.Update(ctx, live); err != nil {
 						return err
 					}
@@ -187,7 +187,7 @@ func TestCacheConfirmedStartWithdrawalRestoresHistory(t *testing.T) {
 			}
 			settled := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
 				row := cacheRow(o, "content-uid")
-				return o.Spec.Snapshots[0].Source == nil && row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending
+				return o.Spec.Source == nil && row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending
 			})
 			row := cacheRow(settled, "content-uid")
 			if previous == nil {
@@ -201,7 +201,7 @@ func TestCacheConfirmedStartWithdrawalRestoresHistory(t *testing.T) {
 			assert.NotNil(t, row.LastTransitionTime)
 			assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
 			h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
-				o.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+				grantCacheCopy(o, 0)
 			})
 			h.call("stage")
 			h.call("commit")
@@ -299,7 +299,7 @@ func TestCacheLostCommitRecoversWithoutSourceMetadata(t *testing.T) {
 		t.Fatal("Commit did not start")
 	}
 	require.NoError(t, h.client.Delete(context.Background(), content))
-	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots = nil })
+	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { withdrawCacheGrant(o); o.Spec.Snapshots = nil })
 	once.Do(func() { close(release) })
 	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 	assert.Positive(t, ready.Status.Used.Value())
@@ -607,7 +607,7 @@ func TestCacheSlowInspectionsDoNotStarveGrantedUID(t *testing.T) {
 		t.Fatal("first optional inspection did not start")
 	}
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
-		o.Spec.Snapshots[2].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+		grantCacheCopy(o, 2)
 	})
 	release.Do(func() { close(grantSet) })
 	select {
@@ -711,7 +711,7 @@ func unreadableCachePublication(t *testing.T, kind string, deleteSource bool) (*
 	if deleteSource {
 		require.NoError(t, h.client.Delete(context.Background(), content))
 	}
-	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots = nil })
+	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { withdrawCacheGrant(o); o.Spec.Snapshots = nil })
 	select {
 	case <-cancelled:
 	case <-time.After(10 * time.Second):
@@ -922,7 +922,7 @@ func TestCacheStaleGrantProbeRechecksPlacedCopy(t *testing.T) {
 	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	h.tick(time.Minute)
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
-		o.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+		grantCacheCopy(o, 0)
 	})
 	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 	assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
@@ -933,7 +933,7 @@ func TestCacheCommitAllowanceIncludesConcurrentAdoption(t *testing.T) {
 	other := *obj.Spec.Snapshots[0].DeepCopy()
 	other.ContentUID = "adopted"
 	other.ContentName = "adopted"
-	other.Source = nil
+
 	obj.Spec.Snapshots = append(obj.Spec.Snapshots, other)
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 	otherContent := content.DeepCopy()
@@ -1226,7 +1226,7 @@ func TestCachePermissionDenialRetainsUnfundedAndInterruptedCopies(t *testing.T) 
 			restore()
 			if mode == "grant-after-optional-denial" {
 				h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
-					o.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+					grantCacheCopy(o, 0)
 				})
 			} else {
 				h.tick(5 * time.Second)
@@ -1299,7 +1299,7 @@ func TestCachePermissionFailurePreservesWithdrawalFromFillRequest(t *testing.T) 
 				live := &snapshotv1alpha1.SnapshotNodeCache{}
 				err := cl.Get(ctx, client.ObjectKey{Name: "node-a"}, live)
 				if err == nil {
-					live.Spec.Snapshots[0].Source = nil
+					withdrawCacheGrant(live)
 					err = cl.Update(ctx, live)
 				}
 				withdrawn <- err
@@ -1323,22 +1323,22 @@ func TestCachePermissionFailurePreservesWithdrawalFromFillRequest(t *testing.T) 
 	require.NotNil(t, cacheRow(stored, "content-uid"))
 	assert.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, cacheRow(stored, "content-uid").State)
 	assert.Zero(t, cacheRow(stored, "content-uid").Attempts)
-	assert.Nil(t, stored.Spec.Snapshots[0].Source)
+	assert.Nil(t, stored.Spec.Source)
 	assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
 	assert.Empty(t, h.events)
 }
 
-func TestCacheGrantValidationRejectsAmbiguousSources(t *testing.T) {
-	for _, mode := range []string{"multiple", "unsupported"} {
+func TestCacheRequiresSelectedStoreGrant(t *testing.T) {
+	for _, mode := range []string{"missing", "unlisted", "unsupported"} {
 		t.Run(mode, func(t *testing.T) {
 			obj, content := cacheFixture(true)
-			if mode == "multiple" {
-				second := *obj.Spec.Snapshots[0].DeepCopy()
-				second.ContentUID = "second"
-				second.ContentName = "second"
-				obj.Spec.Snapshots = append(obj.Spec.Snapshots, second)
-			} else {
-				obj.Spec.Snapshots[0].Source.From = "Unsupported"
+			switch mode {
+			case "missing":
+				withdrawCacheGrant(obj)
+			case "unlisted":
+				obj.Spec.Source.ContentUID = "other"
+			case "unsupported":
+				obj.Spec.Source.From = "Unsupported"
 			}
 			h, witness := cachePermissionHarness(t, obj, content)
 			h.start()
@@ -1387,7 +1387,7 @@ func TestCacheGrantContentIdentityChangeCancelsFill(t *testing.T) {
 				release()
 				t.Fatal("changed grant identity did not cancel the original fill")
 			}
-			h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots[0].Source = nil })
+			h.edit(withdrawCacheGrant)
 			release()
 			h.call("abort")
 			waitCachePermissionInspection(t, h, witness, "grant-identity")
@@ -1494,6 +1494,7 @@ func TestCacheRetiresOnlyObsoleteFailureKeys(t *testing.T) {
 		require.Len(t, c.lastLogged, 2)
 		require.Contains(t, c.lastLogged, "probe/"+uid)
 	}
+	withdrawCacheGrant(c.object)
 	c.object.Spec.Snapshots = nil
 	c.retireFailures(false)
 	require.Equal(t, map[string]string{"read": failure.Error()}, c.lastLogged)
