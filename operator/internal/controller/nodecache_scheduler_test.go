@@ -22,6 +22,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/priorityqueue"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 )
 
@@ -159,6 +160,82 @@ func TestNodeCacheEventsCoalesceStartupAndClassifyUpdates(t *testing.T) {
 			_, err := r.Reconcile(t.Context(), got)
 			require.NoError(t, err)
 			require.Equal(t, tc.kind == nodeCacheNodeWork, policyReads > 0)
+		})
+	}
+}
+
+func TestNodeCachePrioritizesFinishedFills(t *testing.T) {
+	for _, state := range []snapshotv1alpha1.NodeCacheCopyState{snapshotv1alpha1.NodeCacheCopyReady, snapshotv1alpha1.NodeCacheCopyFailed} {
+		t.Run(string(state), func(t *testing.T) {
+			ctx := t.Context()
+			holder := queuedNode{name: "a", source: "c1", states: map[string]snapshotv1alpha1.NodeCacheCopyState{
+				"c1": snapshotv1alpha1.NodeCacheCopyFilling, "c2": snapshotv1alpha1.NodeCacheCopyReady,
+			}}
+			cl := nodeCacheClient(t, grantObjects(holder, queuedNode{name: "b"}, queuedNode{name: "c"})...).Build()
+			r := nodeCacheReconciler(cl, 1)
+			q := priorityqueue.New[ctrl.Request](t.Name())
+			t.Cleanup(q.ShutDown)
+			r.workQueue = q
+			q.Add(nodeCachePass)
+			drainNodeCacheWork(t, r, q)
+			require.Equal(t, map[string]string{"a": "uid-c1"}, storedGrants(t, cl))
+
+			// A completion must also promote a scheduling request already in the queue.
+			h := r.nodeCacheEvents()
+			for _, name := range []string{"b", "c"} {
+				node := cacheNode(name, nil)
+				h.Create(ctx, event.CreateEvent{Object: &node}, q)
+			}
+			q.Add(nodeCacheRequest(nodeCacheSchedulingWork, "a"))
+			before, err := getNodeCache(t, cl, "a")
+			require.NoError(t, err)
+			after := before.DeepCopy()
+			after.Status.Snapshots[0].State = state
+			require.NoError(t, cl.Status().Update(ctx, after))
+			h.Update(ctx, event.UpdateEvent{ObjectOld: before, ObjectNew: after}, q)
+			require.Equal(t, 3, q.Len())
+			require.NoError(t, runNextSelection(t, r, q))
+			require.Empty(t, storedGrants(t, cl), "release the slot before the pending selections")
+			require.NoError(t, runNextSelection(t, r, q))
+			require.Equal(t, map[string]string{"b": "uid-c1"}, storedGrants(t, cl))
+			drainNodeCacheWork(t, r, q)
+			require.Equal(t, map[string]string{"b": "uid-c1"}, storedGrants(t, cl))
+		})
+	}
+}
+
+func TestNodeCacheOrdinaryUpdatesKeepQueueOrder(t *testing.T) {
+	const (
+		filling = snapshotv1alpha1.NodeCacheCopyFilling
+		pending = snapshotv1alpha1.NodeCacheCopyPending
+		ready   = snapshotv1alpha1.NodeCacheCopyReady
+	)
+	for _, tc := range []struct {
+		name, source         string
+		before, after, other snapshotv1alpha1.NodeCacheCopyState
+	}{
+		{"fill starts", "c1", pending, filling, pending},
+		{"retry", "c1", filling, pending, pending},
+		{"another copy finishes", "c2", pending, ready, filling},
+		{"no grant", "", filling, ready, pending},
+		{"granted copy already finished", "c2", pending, filling, ready},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := priorityqueue.New[ctrl.Request](t.Name())
+			t.Cleanup(q.ShutDown)
+			first := nodeCacheRequest(nodeCacheNodeWork, "first")
+			q.Add(first)
+			node := queuedNode{name: "a", source: tc.source, states: map[string]snapshotv1alpha1.NodeCacheCopyState{"c1": tc.before, "c2": tc.other}}
+			before := node.objects()[1].(*snapshotv1alpha1.SnapshotNodeCache)
+			after := before.DeepCopy()
+			after.ResourceVersion = "2"
+			after.Status.Snapshots[0].State = tc.after
+			r := nodeCacheReconciler(nil, 1)
+			r.nodeCacheEvents().Update(t.Context(), event.UpdateEvent{ObjectOld: before, ObjectNew: after}, q)
+			require.Equal(t, 2, q.Len())
+			got, _ := q.Get()
+			q.Done(got)
+			require.Equal(t, first, got)
 		})
 	}
 }

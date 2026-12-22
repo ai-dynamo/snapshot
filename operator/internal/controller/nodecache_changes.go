@@ -16,6 +16,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/controller/priorityqueue"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -131,21 +132,47 @@ func (r *SnapshotNodeCacheReconciler) onNodeCacheChange(before, after *api.Snaps
 		q.Add(nodeCachePass)
 		return
 	}
-	// New caches already have a selection. A missing old object on update needs a recheck.
-	kind := nodeCacheNodeWork
+	// A new cache already has a selection. An update missing its old object needs a recheck.
 	if created {
-		kind = nodeCacheSchedulingWork
-	} else if before != nil && after != nil {
-		cleanupFinished := len(before.Status.Snapshots) > 0 && len(after.Status.Snapshots) == 0 && len(after.Spec.Snapshots) == 0
-		sameCache := before.UID == after.UID && apiequality.Semantic.DeepEqual(before.DeletionTimestamp, after.DeletionTimestamp)
-		if sameCache && !cleanupFinished {
-			if !r.schedulingChanged(before, after) {
-				return
-			}
-			kind = nodeCacheSchedulingWork
-		}
+		q.Add(nodeCacheRequest(nodeCacheSchedulingWork, cache.Name))
+		return
 	}
-	q.Add(nodeCacheRequest(kind, cache.Name))
+	if cacheNeedsSelection(before, after) {
+		q.Add(nodeCacheRequest(nodeCacheNodeWork, cache.Name))
+		return
+	}
+	if !r.schedulingChanged(before, after) {
+		return
+	}
+
+	// Let the worker release the slot ahead of queued policy changes.
+	req := nodeCacheRequest(nodeCacheSchedulingWork, cache.Name)
+	if pq, ok := q.(priorityqueue.PriorityQueue[reconcile.Request]); ok && fillFinished(before, after) {
+		const finishedFillPriority = 1
+		pq.AddWithOpts(priorityqueue.AddOpts{Priority: new(finishedFillPriority)}, req)
+		return
+	}
+	q.Add(req)
+}
+
+func cacheNeedsSelection(before, after *api.SnapshotNodeCache) bool {
+	if before == nil || after == nil {
+		return true
+	}
+	cleanupFinished := len(before.Status.Snapshots) > 0 && len(after.Status.Snapshots) == 0 && len(after.Spec.Snapshots) == 0
+	return cleanupFinished || before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.DeletionTimestamp, after.DeletionTimestamp)
+}
+
+func fillFinished(before, after *api.SnapshotNodeCache) bool {
+	source := sourceIndex(after.Spec.Snapshots)
+	if source < 0 {
+		return false
+	}
+	uid := after.Spec.Snapshots[source].ContentUID
+	finished := func(row api.NodeCacheSnapshotStatus) bool {
+		return row.ContentUID == uid && (row.State == api.NodeCacheCopyReady || row.State == api.NodeCacheCopyFailed)
+	}
+	return slices.ContainsFunc(after.Status.Snapshots, finished) && !slices.ContainsFunc(before.Status.Snapshots, finished)
 }
 
 // Ignore storage totals, retry details and heartbeats that keep a node fresh.
