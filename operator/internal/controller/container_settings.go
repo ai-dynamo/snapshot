@@ -19,3 +19,18 @@ func copyContainerSettings(in []snapshotv1alpha1.ContainerSnapshotConfig) []snap
 	}
 	return out
 }
+
+// restoreSettings returns the container settings that a restore uses. A
+// checkpoint readiness probe applies only when the checkpoint is taken, so it
+// is left out. A container that has no other setting is left out with it.
+func restoreSettings(in []snapshotv1alpha1.ContainerSnapshotConfig) []snapshotv1alpha1.ContainerSnapshotConfig {
+	var out []snapshotv1alpha1.ContainerSnapshotConfig
+	for _, settings := range in {
+		settings.CheckpointReadinessProbe = nil
+		if settings == (snapshotv1alpha1.ContainerSnapshotConfig{Name: settings.Name}) {
+			continue
+		}
+		out = append(out, settings)
+	}
+	return out
+}

@@ -57,10 +57,10 @@ commit-level history for each release is on its
   `SharedSnapshot` in `source.sharedSnapshotRef`, and a Pod restores from it
   as from any other `PodSnapshot`. For a snapshot of another cluster, both
   clusters need `operator.bindNewContents`, and the store of the cluster that
-  took the snapshot needs `reclaimPolicy: Retain`. **CRD change:** install
-  the new CRDs before the upgrade. With `rbac.create: false`, add the
-  `sharedsnapshots` rules to the role of the operator, or the operator does
-  not start. See
+  took the snapshot needs `reclaimPolicy: Retain`. **CRD change:** with
+  `crdUpgrade.enabled=false`, apply the new CRDs before the upgrade. With
+  `rbac.create: false`, add the `sharedsnapshots` rules to the role of the
+  operator, or the operator does not start. See
   [Share Snapshots Across Namespaces and Clusters](docs/operate/share-snapshots.md).
 
 - With `rbac.create`, the chart creates a ValidatingAdmissionPolicy and its

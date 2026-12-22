@@ -435,8 +435,10 @@ func contentUsability(
 		return notUsable("records no artifact handle")
 	case content.Status.Storage != nil && !sameArtifacts(content.Status.Storage.Artifacts, artifacts):
 		return notUsable("records other artifact handles")
-	// The comparison treats a list that is absent as an empty one.
-	case !apiequality.Semantic.DeepEqual(content.Spec.Containers, shared.Spec.Containers):
+	// Content that took the checkpoint can hold a checkpoint readiness probe,
+	// which a SharedSnapshot cannot set. A restore does not use the probe, so
+	// the comparison leaves it out. A list that is absent equals an empty one.
+	case !apiequality.Semantic.DeepEqual(restoreSettings(content.Spec.Containers), restoreSettings(shared.Spec.Containers)):
 		return &sharedSnapshotPending{
 			reason: ReasonContainerSettingsDiffer,
 			message: fmt.Sprintf("spec.containers differs from the container settings of PodSnapshotContent %q, "+
