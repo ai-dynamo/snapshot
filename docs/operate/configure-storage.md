@@ -347,7 +347,8 @@ The examples use `/mnt/nvme/snapshot-cache` as the directory.
 ### Manage Copies with Policies
 
 Set `storage.nodeCache.enabled: true` and a positive `maxSize`, such as `100Gi`,
-to enable managed copies. `maxSize` limits the total Ready bytes on each node.
+to enable managed copies. `maxSize` limits the total Ready and Removing bytes on
+each node.
 
 **Before you apply the first policy**, remove all manually placed copies from
 the local cache on each selected node. Do the same before adding a node to a
@@ -384,7 +385,8 @@ Label the intended nodes with `snapshot-cache=true`. Without a policy, Snapshot
 fills no copies. Check `kubectl get snapshotnodecaches` and inspect the object
 with the node's name. Its status lists Ready copies, bytes used and failures.
 Each Ready row records its directory UID in `status.snapshots[].artifactUID`.
-For current contents, this equals `contentUID`.
+For native content, this equals `contentUID`. Imported content can use a
+different directory UID.
 `CopyReady`, `CopyFailed`, `CopyRemoved` and `CopyMissing` Events name the result.
 A transient fill failure retries after 1 minute, then 5 minutes, up to three
 attempts. `SizeLimit` spends no attempt and clears when space becomes available.
@@ -398,9 +400,11 @@ This cancels a running fill and resets attempts for all copies on that node.
 If a policy still selects the node, the coordinator recreates the object.
 The agent then recovers complete managed copies without downloading them again.
 
-When the last policy stops selecting a copy, Snapshot removes it after
-readers finish. This also applies if PageBroker publishes the copy while
-the policy changes. The original stays in the snapshot store.
+When the last policy stops selecting a copy, Snapshot writes `Removing` and
+removes the copy after readers finish. Reselection before that write keeps the
+copy. After the write, cleanup continues even if the policy selects it again.
+This also applies if PageBroker publishes the copy while the policy changes.
+The original stays in the snapshot store.
 To clear managed copies, delete the policies and wait for removal before
 you disable the cache or unset `maxSize`. Either setting stops cleanup and
 leaves the remaining files on disk.
@@ -417,11 +421,12 @@ If the cache object changes during a deletion, Snapshot excludes the copy
 until it can confirm the result of the deletion. A restart during
 removal resumes cleanup under `.delete/<uid>`, even without its manifest.
 PageBroker first renames the whole copy out of `artifacts/` on the same
-filesystem. It reports success only when the renamed tree is gone. Ready bytes
-stay charged until cleanup completes, then reselection can grant a fresh fill.
+filesystem. It reports success only when the renamed tree is gone. Removing
+bytes stay charged until cleanup completes and the status row clears. A selected
+copy can then fill again.
 These recovery rules cover process restarts, not sudden loss of node power.
-An unverifiable pre-existing Pending tree still under `artifacts/` needs an
-administrator to verify its identity before cleanup.
+Snapshot leaves unverifiable trees under `artifacts/` untouched. Verify their
+identity before manual cleanup.
 
 Bound PVC and S3 content uses its published descriptor. Existing unbound content
 can fill from the configured default PVC if it is mounted; an unbound S3 source

@@ -56,18 +56,31 @@ The operator owns `spec`; the node agent owns `status`. Each list holds up to
 | `spec.snapshots[].unlistedPolicyCount` | int32 | Additional selecting policies. |
 | `spec.snapshots[].source.from` | string | `Store` while this node may fill the copy; otherwise absent. |
 | `spec.unlistedSnapshotCount` | int32 | Selected copies beyond the list limit; these are not filled. |
-| `status.updatedAt` | timestamp | Last agent status write. |
-| `status.used`, `.maxSize` | quantity | Accounted Ready bytes and configured limit. |
+| `status.updatedAt` | timestamp | Last agent status write. Refreshed each minute while copies wait in Pending or fill. |
+| `status.used`, `.maxSize` | quantity | Accounted Ready and Removing bytes, and configured limit. Shared directories count once per logical copy. |
 | `status.snapshots` | list | Tracked copies, keyed by `contentUID`. |
 | `status.snapshots[].namespace`, `.name` | string | Display alias of the copy. |
 | `status.snapshots[].contentUID` | string | Content UID of the copy. |
-| `status.snapshots[].artifactUID` | string | Optional UID of the directory of a Ready copy; currently the content UID. |
-| `status.snapshots[].state` | string | `Pending`, `Ready` or `Failed`. |
+| `status.snapshots[].artifactUID` | string | Optional physical directory UID. Native copies use the content UID; imports use the UID in the artifact handle. |
+| `status.snapshots[].state` | string | `Pending` waits for a fill or retry. `Filling` marks an admitted attempt. `Ready` can serve while selected. `Removing` authorizes cleanup. `Failed` stops automatic attempts. |
 | `status.snapshots[].reason` | string | For Failed: `SizeLimit`, `RetriesExhausted` or `Missing`. |
 | `status.snapshots[].message` | string | Last failure; limited to 256 characters. |
 | `status.snapshots[].attempts` | int32 | Failed attempts, from zero to three. |
-| `status.snapshots[].lastFailureTime` | timestamp | Time of the last failed attempt. |
-| `status.snapshots[].size` | quantity | Size recorded for a Ready copy. |
+| `status.snapshots[].lastTransitionTime` | timestamp | Time of row creation or the last state change. Older rows can omit it. |
+| `status.snapshots[].lastFailureTime` | timestamp | Time of the last failed attempt; sets the retry deadline. |
+| `status.snapshots[].size` | quantity | Bytes counted while Ready or Removing. |
+
+Rows and selections use the local `PodSnapshotContent` UID. The agent saves a
+resolved `artifactUID` before filling. It retains that UID after a `Missing`
+report to identify any remaining files.
+
+`Pending` retries one minute after the first failure and five minutes after the
+second. The third failure gives `Failed` with `RetriesExhausted`. Cancellation
+and `SizeLimit` do not add an attempt.
+
+Withdrawal stops new restores from using the copy. After `Removing` is
+confirmed, cleanup continues through reselection and restart. Its bytes stay
+counted until cleanup completes and the row is removed.
 
 ### PodSnapshot
 

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy/testutil"
@@ -375,7 +376,7 @@ func TestCacheWaitsForStoreSyncWithoutSpendingAnAttempt(t *testing.T) {
 	assert.Empty(t, stored.Status.Snapshots)
 	assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
 	broker.ready.Store(true)
-	h.clock.Step(time.Second)
+	h.clock.Step(5 * time.Second)
 	h.call("stage")
 	h.call("commit")
 	h.status(cacheHasState(api.NodeCacheCopyReady))
@@ -460,5 +461,63 @@ func TestPageBrokerResolutionCancellationThroughController(t *testing.T) {
 		t.Fatal("withdrawal did not cancel resolution")
 	}
 	h.call("abort")
-	h.status(func(o *api.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
+	settled := h.status(cacheHasState(api.NodeCacheCopyPending))
+	assert.Zero(t, cacheRow(settled, "content-uid").Attempts)
+	assert.Nil(t, cacheRow(settled, "content-uid").LastFailureTime)
+	assert.Len(t, settled.Spec.Snapshots, 1)
+}
+
+func TestPageBrokerImportedFillUsesPersistedPhysicalIdentity(t *testing.T) {
+	obj, content := cacheFixture(true)
+	content.Spec.Source = nil
+	content.Spec.Storage.SnapshotStoreName = "source"
+	content.Status.Storage.Artifacts[0].ArtifactHandle = "artifacts/physical-uid/containers/main"
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	requests := make(chan *pb.Request, 8)
+	starts := make(chan *api.SnapshotNodeCache, 1)
+	socket := cacheBrokerSocket(t, func(request *pb.Request) (*pb.Response, error) {
+		select {
+		case requests <- request:
+		default:
+			return nil, errors.New("unexpected repeated broker request")
+		}
+		switch {
+		case request.GetCleanNodeCacheFills() != nil:
+			return &pb.Response{Result: &pb.Response_CleanNodeCacheFillsComplete{CleanNodeCacheFillsComplete: &pb.CleanNodeCacheFillsComplete{}}}, nil
+		case request.GetFillNodeCache() != nil:
+			live := &api.SnapshotNodeCache{}
+			if err := h.client.Get(t.Context(), client.ObjectKey{Name: "node-a"}, live); err != nil {
+				return nil, err
+			}
+			select {
+			case starts <- live:
+			default:
+				return nil, errors.New("duplicate fill")
+			}
+			return &pb.Response{Result: &pb.Response_FillNodeCacheComplete{FillNodeCacheComplete: &pb.FillNodeCacheComplete{SizeBytes: 27}}}, nil
+		case request.GetCommit() != nil:
+			return &pb.Response{Result: &pb.Response_CommitComplete{CommitComplete: &pb.CommitComplete{}}}, nil
+		}
+		return nil, errors.New("unexpected broker operation")
+	})
+	h.controller.broker = &PageBroker{Client: socket, Resolver: adapterResolver(t, false)}
+	h.start()
+	ready := h.status(cacheHasState(api.NodeCacheCopyReady))
+	require.NotNil(t, cacheBrokerRequest(t, requests, "clean").GetCleanNodeCacheFills())
+	request := cacheBrokerRequest(t, requests, "fill")
+	require.NotNil(t, request.GetFillNodeCache())
+	require.NotNil(t, cacheBrokerRequest(t, requests, "commit").GetCommit())
+	assert.Equal(t, "physical-uid", request.GetFillNodeCache().ContentUid)
+	assert.Equal(t, "artifacts/physical-uid/containers/main", request.GetFillNodeCache().Sources[0].Artifact.ArtifactHandle)
+	select {
+	case started := <-starts:
+		row := cacheRow(started, "content-uid")
+		require.NotNil(t, row)
+		assert.Equal(t, api.NodeCacheCopyFilling, row.State)
+		assert.Equal(t, "physical-uid", row.ArtifactUID)
+	case <-time.After(10 * time.Second):
+		t.Fatal("adapter did not observe its confirmed Filling row")
+	}
+	assert.Equal(t, "physical-uid", cacheRow(ready, "content-uid").ArtifactUID)
+	assert.Equal(t, int64(27), ready.Status.Used.Value())
 }
