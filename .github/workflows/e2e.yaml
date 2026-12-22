@@ -198,6 +198,16 @@ jobs:
           path: ${{ runner.temp }}/gpu-e2e*-junit.xml
           if-no-files-found: warn
 
+      # kubectl's own reason for a dropped vCluster API tunnel, and the
+      # supervisor's restart lines. The per-connection lines are noise.
+      - name: Print vCluster port-forward log
+        if: ${{ failure() }}
+        timeout-minutes: 1
+        run: |
+          set +e
+          grep -v 'Handling connection for' \
+            "${GITHUB_WORKSPACE}/.snapshot-e2e-vcluster-port-forward.log" | tail -n 300
+
       - name: Cleanup e2e vCluster
         if: ${{ always() }}
         uses: ./.github/actions/e2e-vcluster-down
@@ -377,6 +387,16 @@ jobs:
             --all-containers --tail=-1 --prefix > "${out}/s3-store.log"
           kubectl get snapshotstores,podsnapshots,podsnapshotcontents -A -o yaml > "${out}/snapshots.yaml"
           echo "DIAGNOSTICS_DIR=${out}" >> "$GITHUB_ENV"
+
+      # kubectl's own reason for a dropped vCluster API tunnel, and the
+      # supervisor's restart lines. The per-connection lines are noise.
+      - name: Print vCluster port-forward log
+        if: ${{ failure() }}
+        timeout-minutes: 1
+        run: |
+          set +e
+          grep -v 'Handling connection for' \
+            "${GITHUB_WORKSPACE}/.snapshot-e2e-vcluster-port-forward.log" | tail -n 300
 
       - name: Upload S3 store test results
         if: ${{ !cancelled() }}
