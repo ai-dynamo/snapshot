@@ -1726,7 +1726,8 @@ def test_orphan_sweep_reclaims_uid_root(
         snap.create_artifact_staging_file(
             config, source_node, orphan_uid, origin_cluster_id=snap.cluster_id()
         )
-        assert snap.artifact_root_exists(config, source_node, orphan_uid)
+        # No exists check: the sweep can remove the directory before it runs.
+        # The create raises if it fails, so the directory did exist.
         snap.wait_for_artifact_root_absent(
             config, source_node, orphan_uid, timeout=60
         )

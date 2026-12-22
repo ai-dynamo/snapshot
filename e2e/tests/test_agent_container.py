@@ -43,8 +43,13 @@ def test_agent_pod_exec_names_the_agent_container(monkeypatch, call):
         calls.append((namespace, pod, container))
         return f"{k8s.PAYLOAD_MARKER}\n"
 
+    def exec_argv(namespace, pod, argv, *, container=None, timeout=60):
+        calls.append((namespace, pod, container))
+        return ""
+
     monkeypatch.setattr(lifecycle, "checkpoint_agent_pod", lambda *_: "agent-pod")
     monkeypatch.setattr(k8s, "exec_command", exec_command)
+    monkeypatch.setattr(k8s, "exec_argv", exec_argv)
 
     call()
 
