@@ -57,7 +57,7 @@ func cacheEntry(namespace, name, content string, policies ...string) snapshotv1a
 	}
 }
 
-func TestSelectNodeCacheCopies(t *testing.T) {
+func TestSelectNodeSnapshots(t *testing.T) {
 	poolA := map[string]string{"pool": "a"}
 	inTeamA := snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"}
 	notReady := readyContent("not-ready")
@@ -212,7 +212,7 @@ func TestSelectNodeCacheCopies(t *testing.T) {
 			lists := map[string][]snapshotv1alpha1.NodeCacheSnapshot{}
 			for i := range tc.nodes {
 				node := &tc.nodes[i]
-				selection := selectNodeCopies(node, policies)
+				selection := selectNodeSnapshots(node, policies)
 				if selection == nil {
 					continue
 				}
@@ -224,7 +224,7 @@ func TestSelectNodeCacheCopies(t *testing.T) {
 	}
 }
 
-func TestSelectNodeCacheCopiesCountsWhatItDoesNotList(t *testing.T) {
+func TestSelectNodeSnapshotsCountsWhatItDoesNotList(t *testing.T) {
 	var policies []snapshotv1alpha1.SnapshotCachePolicy
 	for i := range snapshotv1alpha1.NodeCacheMaxPolicies + 2 {
 		policies = append(policies, cachePolicy(fmt.Sprintf("policy-%d", i), nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"}))
@@ -238,7 +238,7 @@ func TestSelectNodeCacheCopiesCountsWhatItDoesNotList(t *testing.T) {
 	}
 
 	node := cacheNode("n1", nil)
-	selection := selectNodeCopies(&node, preparePolicies(policies, []corev1.Node{node}, snapshots, contents))
+	selection := selectNodeSnapshots(&node, preparePolicies(policies, []corev1.Node{node}, snapshots, contents))
 	require.NotNil(t, selection)
 	require.Len(t, selection.Snapshots, snapshotv1alpha1.NodeCacheMaxSnapshots)
 	assert.EqualValues(t, 3, selection.UnlistedSnapshotCount)
@@ -248,7 +248,7 @@ func TestSelectNodeCacheCopiesCountsWhatItDoesNotList(t *testing.T) {
 	assert.EqualValues(t, 2, selection.Snapshots[0].UnlistedPolicyCount)
 }
 
-func TestSelectNodeCacheCopiesKeepsAliasAfterPolicyCap(t *testing.T) {
+func TestSelectNodeSnapshotsKeepsAliasAfterPolicyCap(t *testing.T) {
 	for _, count := range []int{snapshotv1alpha1.NodeCacheMaxPolicies, snapshotv1alpha1.NodeCacheMaxPolicies + 2} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			var policies []snapshotv1alpha1.SnapshotCachePolicy
@@ -264,7 +264,7 @@ func TestSelectNodeCacheCopiesKeepsAliasAfterPolicyCap(t *testing.T) {
 			prepared := preparePolicies(policies, []corev1.Node{node}, []snapshotv1alpha1.PodSnapshot{
 				boundSnapshot("team-b", "late", "content", nil), boundSnapshot("team-a", "early", "content", nil),
 			}, []snapshotv1alpha1.PodSnapshotContent{readyContent("content")})
-			got := selectNodeCopies(&node, prepared)
+			got := selectNodeSnapshots(&node, prepared)
 			require.NotNil(t, got)
 			require.Len(t, got.Snapshots, 1)
 			row := got.Snapshots[0]
@@ -277,7 +277,7 @@ func TestSelectNodeCacheCopiesKeepsAliasAfterPolicyCap(t *testing.T) {
 	}
 }
 
-func TestNodeCopiesStayIndependentAcrossNodes(t *testing.T) {
+func TestSnapshotSelectionsAreIndependentAcrossNodes(t *testing.T) {
 	nodes := []corev1.Node{cacheNode("a", map[string]string{"pool": "a"}), cacheNode("b", nil)}
 	rule := snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"}
 	policies := []snapshotv1alpha1.SnapshotCachePolicy{
@@ -288,12 +288,12 @@ func TestNodeCopiesStayIndependentAcrossNodes(t *testing.T) {
 	snapshots := []snapshotv1alpha1.PodSnapshot{boundSnapshot("team-a", "model", "c", nil)}
 	prepared := preparePolicies(policies, nodes, snapshots, []snapshotv1alpha1.PodSnapshotContent{readyContent("c")})
 	require.Len(t, prepared, 2)
-	a := selectNodeCopies(&nodes[0], prepared)
+	a := selectNodeSnapshots(&nodes[0], prepared)
 	require.NotNil(t, a)
 	require.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "model", "c", "first", "shared")}, a.Snapshots)
 	a.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
 	a.Snapshots[0].Policies[0] = "changed"
-	b := selectNodeCopies(&nodes[1], prepared)
+	b := selectNodeSnapshots(&nodes[1], prepared)
 	require.NotNil(t, b)
 	require.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "model", "c", "shared")}, b.Snapshots)
 }

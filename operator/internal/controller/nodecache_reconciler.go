@@ -44,7 +44,7 @@ func nodeCacheRequest(kind, name string) reconcile.Request {
 	return reconcile.Request{NamespacedName: types.NamespacedName{Namespace: kind, Name: name}}
 }
 
-// SnapshotNodeCacheReconciler selects copies and grants fill slots.
+// SnapshotNodeCacheReconciler selects snapshots and grants fill slots.
 type SnapshotNodeCacheReconciler struct {
 	client.Client
 	// NonCacheReadClient reads grants directly from Kubernetes.
@@ -191,12 +191,12 @@ func (r *SnapshotNodeCacheReconciler) reconcileNodes(ctx context.Context, inputs
 	return observed, errors.Join(failures...)
 }
 
-// Reconcile the node's copies before deciding whether it can fill one.
+// Select snapshots for the node before deciding whether to grant a fill.
 func (r *SnapshotNodeCacheReconciler) reconcileNode(
 	ctx context.Context, name string, node *corev1.Node,
 	caches map[string]*snapshotv1alpha1.SnapshotNodeCache, policies []preparedPolicy, needsLive bool,
 ) (nodeCacheObservation, error) {
-	desired := selectNodeCopies(node, policies)
+	desired := selectNodeSnapshots(node, policies)
 	cached := caches[name]
 	if caches != nil && cached == nil && desired == nil {
 		return nodeCacheObservation{}, nil
@@ -208,7 +208,7 @@ func (r *SnapshotNodeCacheReconciler) reconcileNode(
 			return nodeCacheObservation{}, err
 		}
 	}
-	// The desired copies have no source. Any grant forces a live check.
+	// The selected snapshots have no source. Any grant forces a live check.
 	_, held := r.activeGrants[name]
 	if !held && cached != nil && cached.ResourceVersion != "" && node != nil && (desired != nil || len(cached.Status.Snapshots) > 0) {
 		var spec snapshotv1alpha1.SnapshotNodeCacheSpec
@@ -277,7 +277,7 @@ func (r *SnapshotNodeCacheReconciler) updateNodeCache(ctx context.Context, name 
 		r.updateGrantState(latest)
 		return latest, nil
 	}
-	preserveNodeCacheSource(spec.Snapshots, current.Spec.Snapshots)
+	keepExistingFillGrant(spec.Snapshots, current.Spec.Snapshots)
 	if !apiequality.Semantic.DeepEqual(spec, current.Spec) {
 		current.Spec = spec
 		if err := ctx.Err(); err != nil {
@@ -304,7 +304,7 @@ func nodeIsReady(node *corev1.Node) bool {
 }
 
 // Keep a grant only if the node still needs the same content.
-func preserveNodeCacheSource(desired, current []snapshotv1alpha1.NodeCacheSnapshot) {
+func keepExistingFillGrant(desired, current []snapshotv1alpha1.NodeCacheSnapshot) {
 	i := sourceIndex(current)
 	if i < 0 {
 		return
