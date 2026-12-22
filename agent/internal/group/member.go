@@ -23,17 +23,19 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
+	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/coordinator"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 )
 
 // The barriers of an attempt, in the order its members pass them. A capture
-// passes Admitted and NetFreeze, a restore every other one. SNEP-324's resume
-// barrier, which comes before CUDA Checkpoint's resume phase, joins them once
-// the agent runs that phase.
+// passes Admitted, NetFreeze and NetHeld, a restore Admitted, SocketsRestored
+// and Release. SNEP-324's resume barrier, which comes before CUDA Checkpoint's
+// resume phase, joins them once the agent runs that phase.
 const (
 	Admitted        = "admitted"
 	NetFreeze       = "net-freeze"
+	NetHeld         = "net-held"
 	SocketsRestored = "sockets-restored"
 	Release         = "release"
 )
@@ -42,6 +44,8 @@ const (
 // admit.<rank> in the snapshot namespace. Encoding one twice gives the same
 // bytes, so publishing it again is harmless.
 type Admission struct {
+	// Protocol catches a node agent replaced after the operator checked its Pod.
+	Protocol string `json:"protocol,omitempty"`
 	// PodIP is the member's Pod IP now.
 	PodIP netip.Addr `json:"podIP"`
 	// PodUID and Containers are set at capture: the UID of the member's Pod
@@ -135,42 +139,28 @@ func (m *Member) Admit(ctx context.Context, own Admission) error {
 	if !own.PodIP.Is4() {
 		return fmt.Errorf("the Pod's IP %s is not an IPv4 address, which a pod group needs", own.PodIP)
 	}
+	own.Protocol = snapshotv1alpha1.PodGroupProtocolVersion
 	value, err := json.Marshal(own)
 	if err != nil {
 		return err
 	}
-	if err := m.agent.Insert(ctx, admitKey(m.Rank()), value); err != nil {
-		return fmt.Errorf("publish the admission: %w", err)
-	}
-	meta := m.session.Meta()
-	// The session ends at the latest DeadlineSlack past its deadline, so a wait
-	// that long returns with how the session ended, rather than racing the
-	// coordinator's DeadlineExceeded.
-	wait := max(time.Until(meta.Deadline)+coordinator.DeadlineSlack, time.Second)
-	admissions := make([]Admission, len(meta.Members))
-	g, gctx := errgroup.WithContext(ctx)
-	// With the watch of the session's end and a wait of the member's relay, two
-	// waits at once stay within the four watches that a member's share of the
-	// bucket's consumers allows, as session.MaxConsumersPerMember sizes it.
-	g.SetLimit(2)
-	for rank := range admissions {
-		g.Go(func() error {
-			value, err := m.agent.Get(gctx, admitKey(rank), wait)
-			if err != nil {
-				return fmt.Errorf("read the admission of rank %d: %w", rank, err)
-			}
-			decoder := json.NewDecoder(bytes.NewReader(value))
-			decoder.DisallowUnknownFields()
-			if err := decoder.Decode(&admissions[rank]); err != nil {
-				return fmt.Errorf("decode the admission of rank %d: %w", rank, err)
-			}
-			return nil
-		})
-	}
-	if err := g.Wait(); err != nil {
+	values, err := m.exchange(ctx, admitKey, "admission", value)
+	if err != nil {
 		return err
 	}
+	admissions := make([]Admission, len(values))
+	for rank, value := range values {
+		decoder := json.NewDecoder(bytes.NewReader(value))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&admissions[rank]); err != nil {
+			return fmt.Errorf("decode the admission of rank %d: %w", rank, err)
+		}
+	}
+	meta := m.session.Meta()
 	for rank, a := range admissions {
+		if a.Protocol != own.Protocol {
+			return fmt.Errorf("member %s uses group protocol %q, expected %q", meta.Members[rank].ID, a.Protocol, own.Protocol)
+		}
 		if a.CaptureID != own.CaptureID {
 			return fmt.Errorf("member %s restores capture %q, but member %s restores capture %q",
 				m.id, own.CaptureID, meta.Members[rank].ID, a.CaptureID)
@@ -178,6 +168,50 @@ func (m *Member) Admit(ctx context.Context, own Admission) error {
 	}
 	m.admissions = admissions
 	return nil
+}
+
+// exchange publishes own under key(rank), which what names, and returns the
+// value that every member published under its own, by rank, once every member
+// has. Publishing the same value again is harmless.
+func (m *Member) exchange(ctx context.Context, key func(rank int) string, what string, own []byte) ([][]byte, error) {
+	if err := m.agent.Insert(ctx, key(m.Rank()), own); err != nil {
+		return nil, fmt.Errorf("publish the %s: %w", what, err)
+	}
+	meta := m.session.Meta()
+	// The session ends at the latest DeadlineSlack past its deadline, so a wait
+	// that long returns with how the session ended, rather than racing the
+	// coordinator's DeadlineExceeded.
+	wait := max(time.Until(meta.Deadline)+coordinator.DeadlineSlack, time.Second)
+	values := make([][]byte, len(meta.Members))
+	g, gctx := errgroup.WithContext(ctx)
+	// With the watch of the session's end and a wait of the member's relay, two
+	// waits at once stay within the four watches that a member's share of the
+	// bucket's consumers allows, as session.MaxConsumersPerMember sizes it.
+	g.SetLimit(2)
+	for rank := range values {
+		g.Go(func() error {
+			value, err := m.agent.Get(gctx, key(rank), wait)
+			if err != nil {
+				return fmt.Errorf("read the %s of rank %d: %w", what, rank, err)
+			}
+			values[rank] = value
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
+// ExchangeConnections publishes own, what this member's restore tells the
+// other members of its TCP connections, under connections.<rank> in the
+// snapshot namespace, and returns what every member published, by rank, once
+// every member has. A restore calls it once its checkpoint is on the node,
+// which is after the admitted barrier, so a failure fails the attempt for
+// every member. Encoding own twice must give the same bytes.
+func (m *Member) ExchangeConnections(ctx context.Context, own []byte) ([][]byte, error) {
+	return m.exchange(ctx, connectionsKey, "connections", own)
 }
 
 // Admissions returns every member's admission, by rank, once Admit has
@@ -315,3 +349,5 @@ func (m *Member) WaitForEnd(ctx context.Context) error {
 }
 
 func admitKey(rank int) string { return "admit." + strconv.Itoa(rank) }
+
+func connectionsKey(rank int) string { return "connections." + strconv.Itoa(rank) }

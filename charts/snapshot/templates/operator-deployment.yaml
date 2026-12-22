@@ -65,10 +65,16 @@ spec:
         - name: manager
           image: "{{ .Values.image.operator.repository }}:{{ .Values.image.operator.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.operator.pullPolicy }}
-          # Artifact cleanup removes CRIU files created as root on the shared PVC.
           securityContext:
+            {{- if or (eq .Values.storage.type "pvc") .Values.storage.pvc.claimNames }}
+            # Artifact cleanup removes root-owned CRIU files from checkpoint PVCs.
             runAsUser: 0
             runAsGroup: 0
+            {{- else }}
+            runAsUser: 65532
+            runAsGroup: 65532
+            runAsNonRoot: true
+            {{- end }}
             allowPrivilegeEscalation: false
             capabilities:
               drop:

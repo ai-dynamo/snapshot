@@ -45,10 +45,22 @@ func (f *fakeEnqueuer) EnqueueDeleteContent(name string, uid types.UID) {
 	f.calls = append(f.calls, deleteContentCall{name: name, uid: uid})
 }
 
+// checkpointSource is the source of test content that took a checkpoint.
+// Content with no source is imported content.
+func checkpointSource() *snapshotv1alpha1.PodSnapshotContentSource {
+	return &snapshotv1alpha1.PodSnapshotContentSource{
+		PodRef:   snapshotv1alpha1.PodReference{Name: "source", Containers: []string{"main"}},
+		NodeName: "node-a",
+	}
+}
+
 func TestSnapshotContentReconcilerAddsFinalizer(t *testing.T) {
-	content := &snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{
-		Name: "content", UID: types.UID("uid-1"), ResourceVersion: "1", Finalizers: []string{"example.com/other"},
-	}}
+	content := &snapshotv1alpha1.PodSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "content", UID: types.UID("uid-1"), ResourceVersion: "1", Finalizers: []string{"example.com/other"},
+		},
+		Spec: snapshotv1alpha1.PodSnapshotContentSpec{Source: checkpointSource()},
+	}
 	kubeClient := ctrlfake.NewClientBuilder().WithScheme(snapshotContentTestScheme(t)).WithObjects(content).Build()
 	enqueuer := &fakeEnqueuer{}
 	_, err := reconcileSnapshotContent(context.Background(), kubeClient, enqueuer, ctrl.Request{NamespacedName: client.ObjectKey{Name: content.Name}})
@@ -62,11 +74,54 @@ func TestSnapshotContentReconcilerAddsFinalizer(t *testing.T) {
 		"the origin is written for a new content")
 }
 
-func TestSnapshotContentReconcilerNoopWhenFinalizerAlreadyPresent(t *testing.T) {
+// Imported content created no directory in the store, so the operator prepares
+// no cleanup for it.
+func TestSnapshotContentReconcilerLeavesImportedContentAlone(t *testing.T) {
 	content := &snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{
-		Name: "content", UID: types.UID("uid-2"), ResourceVersion: "1",
+		Name: "imported", UID: types.UID("uid-imported"), ResourceVersion: "1", Finalizers: []string{"example.com/other"},
+	}}
+	require.True(t, content.IsImported())
+	kubeClient := ctrlfake.NewClientBuilder().WithScheme(snapshotContentTestScheme(t)).WithObjects(content).Build()
+	enqueuer := &fakeEnqueuer{}
+
+	_, err := reconcileSnapshotContent(context.Background(), kubeClient, enqueuer, ctrl.Request{NamespacedName: client.ObjectKey{Name: content.Name}})
+	require.NoError(t, err)
+
+	current := &snapshotv1alpha1.PodSnapshotContent{}
+	require.NoError(t, kubeClient.Get(context.Background(), client.ObjectKey{Name: content.Name}, current))
+	assert.Equal(t, []string{"example.com/other"}, current.Finalizers, "imported content gets no cleanup finalizer")
+	assert.Equal(t, "1", current.ResourceVersion, "imported content is not written")
+	assert.Empty(t, enqueuer.origins, "imported content gets no origin")
+	assert.Empty(t, enqueuer.calls)
+}
+
+// Imported content with the cleanup finalizer goes to the cleanup work, which
+// releases it. The finalizer does not hold its deletion forever.
+func TestSnapshotContentReconcilerEnqueuesDeleteOfImportedContentWithFinalizer(t *testing.T) {
+	now := metav1.Now()
+	content := &snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{
+		Name: "imported", UID: types.UID("uid-imported"), ResourceVersion: "1", DeletionTimestamp: &now,
 		Finalizers: []string{maintenance.PodSnapshotContentArtifactCleanupFinalizer},
 	}}
+	require.True(t, content.IsImported())
+	kubeClient := ctrlfake.NewClientBuilder().WithScheme(snapshotContentTestScheme(t)).WithObjects(content).Build()
+	enqueuer := &fakeEnqueuer{}
+
+	_, err := reconcileSnapshotContent(context.Background(), kubeClient, enqueuer, ctrl.Request{NamespacedName: client.ObjectKey{Name: content.Name}})
+	require.NoError(t, err)
+
+	assert.Equal(t, []deleteContentCall{{name: "imported", uid: types.UID("uid-imported")}}, enqueuer.calls)
+	assert.Empty(t, enqueuer.origins)
+}
+
+func TestSnapshotContentReconcilerNoopWhenFinalizerAlreadyPresent(t *testing.T) {
+	content := &snapshotv1alpha1.PodSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "content", UID: types.UID("uid-2"), ResourceVersion: "1",
+			Finalizers: []string{maintenance.PodSnapshotContentArtifactCleanupFinalizer},
+		},
+		Spec: snapshotv1alpha1.PodSnapshotContentSpec{Source: checkpointSource()},
+	}
 	kubeClient := ctrlfake.NewClientBuilder().WithScheme(snapshotContentTestScheme(t)).WithObjects(content).Build()
 	enqueuer := &fakeEnqueuer{}
 	_, err := reconcileSnapshotContent(context.Background(), kubeClient, enqueuer, ctrl.Request{NamespacedName: client.ObjectKey{Name: content.Name}})
