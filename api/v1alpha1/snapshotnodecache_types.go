@@ -34,15 +34,19 @@ type NodeCacheSourceFrom string
 const NodeCacheSourceFromStore NodeCacheSourceFrom = "Store"
 
 // NodeCacheCopyState is the state of one copy on a node.
-// +kubebuilder:validation:Enum=Pending;Ready;Failed
+// +kubebuilder:validation:Enum=Pending;Filling;Ready;Removing;Failed
 type NodeCacheCopyState string
 
 const (
-	// NodeCacheCopyPending means the copy is not on the node yet.
+	// NodeCacheCopyPending means the copy is waiting for a fill or retry.
 	NodeCacheCopyPending NodeCacheCopyState = "Pending"
-	// NodeCacheCopyReady means the copy is on the node and a restore can read it.
+	// NodeCacheCopyFilling means a fill attempt has started.
+	NodeCacheCopyFilling NodeCacheCopyState = "Filling"
+	// NodeCacheCopyReady means a restore can use the copy while it is selected.
 	NodeCacheCopyReady NodeCacheCopyState = "Ready"
-	// NodeCacheCopyFailed means the node does not try to fill the copy.
+	// NodeCacheCopyRemoving means removal has started, even if the copy is selected again.
+	NodeCacheCopyRemoving NodeCacheCopyState = "Removing"
+	// NodeCacheCopyFailed means the node has stopped automatic fill attempts.
 	NodeCacheCopyFailed NodeCacheCopyState = "Failed"
 )
 
@@ -129,7 +133,7 @@ type SnapshotNodeCacheStatus struct {
 	// +optional
 	UpdatedAt *metav1.Time `json:"updatedAt,omitempty"`
 
-	// Used is the total size of the Ready copies.
+	// Used is the total size of Ready and Removing copies.
 	// +optional
 	Used *resource.Quantity `json:"used,omitempty"`
 
@@ -164,7 +168,7 @@ type NodeCacheSnapshotStatus struct {
 	ContentUID string `json:"contentUID"`
 
 	// ArtifactUID is the UID that names the directory of the copy. It equals
-	// contentUID, except for an imported content. Set when the copy is Ready.
+	// contentUID, except for an imported content. Set for Ready and Removing copies.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=36
 	// +optional
@@ -172,6 +176,11 @@ type NodeCacheSnapshotStatus struct {
 
 	// State is the state of the copy.
 	State NodeCacheCopyState `json:"state"`
+
+	// LastTransitionTime records when the copy entered its current state.
+	// Heartbeats and other updates to the same state leave it unchanged.
+	// +optional
+	LastTransitionTime *metav1.Time `json:"lastTransitionTime,omitempty"`
 
 	// Reason says why the copy is Failed.
 	// +optional
