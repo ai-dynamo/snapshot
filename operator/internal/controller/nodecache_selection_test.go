@@ -74,12 +74,20 @@ func TestSelectNodeCacheCopies(t *testing.T) {
 		want      map[string][]snapshotv1alpha1.NodeCacheSnapshot
 	}{
 		{
-			name:      "a policy selects the nodes with every label",
+			name:      "a policy first matches after several nonmatching nodes",
 			policies:  []snapshotv1alpha1.SnapshotCachePolicy{cachePolicy("p", poolA, inTeamA)},
-			nodes:     []corev1.Node{cacheNode("n1", poolA), cacheNode("n2", map[string]string{"pool": "b"}), cacheNode("n3", nil)},
+			nodes:     []corev1.Node{cacheNode("n2", map[string]string{"pool": "b"}), cacheNode("n3", nil), cacheNode("n1", poolA)},
 			snapshots: []snapshotv1alpha1.PodSnapshot{boundSnapshot("team-a", "llm", "c1", nil)},
 			contents:  []snapshotv1alpha1.PodSnapshotContent{readyContent("c1")},
 			want:      map[string][]snapshotv1alpha1.NodeCacheSnapshot{"n1": {cacheEntry("team-a", "llm", "c1", "p")}},
+		},
+		{
+			name:      "a policy matching no nodes leaves them unselected",
+			policies:  []snapshotv1alpha1.SnapshotCachePolicy{cachePolicy("p", poolA, inTeamA)},
+			nodes:     []corev1.Node{cacheNode("n1", nil), cacheNode("n2", map[string]string{"pool": "b"})},
+			snapshots: []snapshotv1alpha1.PodSnapshot{boundSnapshot("team-a", "llm", "c1", nil)},
+			contents:  []snapshotv1alpha1.PodSnapshotContent{readyContent("c1")},
+			want:      map[string][]snapshotv1alpha1.NodeCacheSnapshot{},
 		},
 		{
 			name:      "a policy without a node selector selects every node",
@@ -155,8 +163,8 @@ func TestSelectNodeCacheCopies(t *testing.T) {
 		{
 			name:     "a namespace without snapshots still selects matching nodes",
 			policies: []snapshotv1alpha1.SnapshotCachePolicy{cachePolicy("p", poolA, inTeamA)},
-			nodes:    []corev1.Node{cacheNode("n1", poolA), cacheNode("n2", nil)},
-			want:     map[string][]snapshotv1alpha1.NodeCacheSnapshot{"n1": nil},
+			nodes:    []corev1.Node{cacheNode("n1", poolA), cacheNode("n2", nil), cacheNode("n3", poolA)},
+			want:     map[string][]snapshotv1alpha1.NodeCacheSnapshot{"n1": nil, "n3": nil},
 		},
 		{
 			name:     "two snapshots on one content give one copy under the first of them",

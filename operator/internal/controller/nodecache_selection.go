@@ -50,12 +50,15 @@ func selectNodeCacheCopies(
 	byNode := map[string]map[types.UID]*selectedCopy{}
 	for i := range policies {
 		policy := &policies[i]
-		copies := policyCopies(policy, snapshots, usable)
+		var copies map[types.UID]selectedCopy
 		nodeSelector := labels.SelectorFromSet(policy.Spec.NodeSelector)
 		for j := range nodes {
 			node := &nodes[j]
 			if !nodeSelector.Matches(labels.Set(node.Labels)) {
 				continue
+			}
+			if copies == nil {
+				copies = policyCopies(policy, snapshots, usable)
 			}
 			selected := byNode[node.Name]
 			if selected == nil {
