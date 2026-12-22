@@ -6,6 +6,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -243,12 +244,13 @@ func TestNodeCacheOrdinaryUpdatesKeepQueueOrder(t *testing.T) {
 func TestSnapshotNodeCacheCompletionUsesOnlyNamedReadsWithoutWatchEcho(t *testing.T) {
 	objects := grantObjects(queuedNode{name: "a", states: map[string]snapshotv1alpha1.NodeCacheCopyState{"c2": snapshotv1alpha1.NodeCacheCopyFailed}}, queuedNode{name: "b"}, queuedNode{name: "c"})
 	backing := nodeCacheClient(t, objects...).Build()
-	lists, liveGets, cachedCacheGets := 0, 0, 0
+	lists, liveGets := 0, 0
+	var cachedCacheGets []string
 	var writes []string
 	cached := interceptor.NewClient(backing, interceptor.Funcs{
 		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok {
-				cachedCacheGets++
+				cachedCacheGets = append(cachedCacheGets, key.Name)
 			}
 			return cl.Get(ctx, key, obj, opts...)
 		},
@@ -282,13 +284,13 @@ func TestSnapshotNodeCacheCompletionUsesOnlyNamedReadsWithoutWatchEcho(t *testin
 	after := before.DeepCopy()
 	after.Status.Snapshots = append(after.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyReady})
 	require.NoError(t, backing.Status().Update(t.Context(), after))
-	lists, liveGets, cachedCacheGets = 0, 0, 0
+	lists, liveGets, cachedCacheGets = 0, 0, nil
 	writes = nil
 	r.nodeCacheEvents().Update(t.Context(), event.UpdateEvent{ObjectOld: before, ObjectNew: after}, q)
 	drainNodeCacheWork(t, r, q)
 	require.Equal(t, map[string]string{"b": "uid-c1"}, storedGrants(t, backing))
 	require.Zero(t, lists, "completion and internal follow-ups must not list any resource")
-	require.Zero(t, cachedCacheGets, "routine scheduling reads the cache object live once, without a discarded informer GET")
+	require.Equal(t, []string{"b"}, cachedCacheGets, "only the waiting candidate needs a heartbeat check")
 	require.Equal(t, []string{"a", "b"}, writes)
 	require.LessOrEqual(t, liveGets, 3, "read work must stay bounded independently of unrelated nodes")
 	// Deliver delayed source events in reverse order. Dequeue must use current state.
@@ -982,4 +984,126 @@ func TestNodeCacheGrantRechecksBindingAfterSelection(t *testing.T) {
 	require.Empty(t, storedGrants(t, backing))
 	drainNodeCacheWork(t, r, q)
 	require.Equal(t, map[string]string{"a": "uid-c2"}, storedGrants(t, backing))
+}
+
+func completeNodeCacheCopy(t *testing.T, cl client.Client, name, uid string) (*snapshotv1alpha1.SnapshotNodeCache, *snapshotv1alpha1.SnapshotNodeCache) {
+	t.Helper()
+	before, err := getNodeCache(t, cl, name)
+	require.NoError(t, err)
+	after := before.DeepCopy()
+	after.Status.Snapshots = append(after.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: uid, State: snapshotv1alpha1.NodeCacheCopyReady})
+	require.NoError(t, cl.Status().Update(t.Context(), after))
+	return before, after
+}
+
+func TestNodeCacheCountsWaitingSourceBeforeItsEvent(t *testing.T) {
+	for _, age := range []time.Duration{0, 6 * time.Minute} {
+		t.Run(age.String(), func(t *testing.T) {
+			ctx := t.Context()
+			cl := nodeCacheClient(t, grantObjects(queuedNode{name: "a"}, queuedNode{name: "b"}, queuedNode{name: "h", source: "c1"})...).Build()
+			r, q := nodeCacheWorker(t, cl, 1)
+			_, err := r.Reconcile(ctx, nodeCachePass)
+			require.NoError(t, err)
+			drainNodeCacheWork(t, r, q)
+			require.Equal(t, map[string]string{"h": "uid-c1"}, storedGrants(t, cl))
+			completeNodeCacheCopy(t, cl, "h", "uid-c1")
+			_, err = r.Reconcile(ctx, nodeCacheRequest(nodeCacheSchedulingWork, "h"))
+			require.NoError(t, err)
+			require.Empty(t, storedGrants(t, cl))
+
+			// A delayed grant is visible before the worker processes its event.
+			a, err := getNodeCache(t, cl, "a")
+			require.NoError(t, err)
+			a.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			require.NoError(t, cl.Update(ctx, a))
+			if age > 0 {
+				a.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow.Add(-age)}
+				require.NoError(t, cl.Status().Update(ctx, a))
+			}
+			require.NoError(t, runNextSelection(t, r, q))
+			require.Equal(t, map[string]string{"a": "uid-c1"}, storedGrants(t, cl))
+		})
+	}
+}
+
+func TestNodeCacheDispatchSkipsStaleWaitersUntilHeartbeat(t *testing.T) {
+	ctx := t.Context()
+	const count = 32
+	nodes := []queuedNode{{name: "holder", source: "c1", states: map[string]snapshotv1alpha1.NodeCacheCopyState{"c2": snapshotv1alpha1.NodeCacheCopyReady}}, {name: "z"}}
+	for i := range count {
+		nodes = append(nodes, queuedNode{name: fmt.Sprintf("w%02d", i)})
+	}
+	cl := nodeCacheClient(t, grantObjects(nodes...)...).Build()
+	var cached, live []string
+	countReads := func(names *[]string) client.Client {
+		return interceptor.NewClient(cl, interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok {
+				*names = append(*names, key.Name)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		}})
+	}
+	r, q := nodeCacheWorker(t, countReads(&cached), 1)
+	r.NonCacheReadClient = countReads(&live)
+	_, err := r.Reconcile(ctx, nodeCachePass)
+	require.NoError(t, err)
+	drainNodeCacheWork(t, r, q)
+	now := nodeCacheNow.Add(6 * time.Minute)
+	r.Now = func() time.Time { return now }
+	refresh := func(name string) (*snapshotv1alpha1.SnapshotNodeCache, *snapshotv1alpha1.SnapshotNodeCache) {
+		before, err := getNodeCache(t, cl, name)
+		require.NoError(t, err)
+		after := before.DeepCopy()
+		after.Status.UpdatedAt = &metav1.Time{Time: now}
+		require.NoError(t, cl.Status().Update(ctx, after))
+		return before, after
+	}
+	refresh("z")
+	completeNodeCacheCopy(t, cl, "holder", "uid-c1")
+	_, err = r.Reconcile(ctx, nodeCacheRequest(nodeCacheSchedulingWork, "holder"))
+	require.NoError(t, err)
+	require.Empty(t, storedGrants(t, cl))
+	cached, live = nil, nil
+	_, err = r.Reconcile(ctx, nodeCacheDispatch)
+	require.NoError(t, err)
+	require.Len(t, cached, count+1)
+	require.Equal(t, []string{"z"}, live)
+	require.Equal(t, map[string]string{"z": "uid-c1"}, storedGrants(t, cl))
+	drainNodeCacheWork(t, r, q)
+
+	before, after := refresh("w00")
+	r.nodeCacheEvents().Update(ctx, event.UpdateEvent{ObjectOld: before, ObjectNew: after}, q)
+	drainNodeCacheWork(t, r, q)
+	before, after = completeNodeCacheCopy(t, cl, "z", "uid-c1")
+	r.nodeCacheEvents().Update(ctx, event.UpdateEvent{ObjectOld: before, ObjectNew: after}, q)
+	drainNodeCacheWork(t, r, q)
+	require.Equal(t, map[string]string{"w00": "uid-c1"}, storedGrants(t, cl))
+}
+
+func TestNodeCacheDispatchFallsBackToLiveRead(t *testing.T) {
+	for _, failure := range []error{apierrors.NewNotFound(schema.GroupResource{Resource: "snapshotnodecaches"}, "a"), errors.New("informer unavailable")} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			cl := nodeCacheClient(t, grantObjects(queuedNode{name: "a"})...).Build()
+			cached, live := 0, 0
+			reader := func(fail bool) client.Client {
+				return interceptor.NewClient(cl, interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok {
+						if fail {
+							cached++
+							return failure
+						}
+						live++
+					}
+					return c.Get(ctx, key, obj, opts...)
+				}})
+			}
+			r := nodeCacheReconciler(reader(true), 1)
+			r.NonCacheReadClient = reader(false)
+			_, err := r.Reconcile(t.Context(), nodeCachePass)
+			require.NoError(t, err)
+			require.Equal(t, 1, cached)
+			require.Equal(t, 1, live)
+			require.Equal(t, map[string]string{"a": "uid-c1"}, storedGrants(t, cl))
+		})
+	}
 }

@@ -331,7 +331,15 @@ func (r *SnapshotNodeCacheReconciler) dispatchFills(ctx context.Context, budget 
 		}
 		node, cache, index := observed.node, observed.cache, observed.candidate
 		if cache == nil || cache.Name != name {
-			var err error
+			// A cached source may still need counting. A fresh heartbeat wakes a skipped waiter.
+			var cached snapshotv1alpha1.SnapshotNodeCache
+			err := r.Get(ctx, client.ObjectKey{Name: name}, &cached)
+			if err == nil && sourceIndex(cached.Spec.Snapshots) < 0 && !statusIsFresh(&cached.Status, r.Now()) {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return errors.Join(append(failures, err)...)
+			}
 			node, err = r.getNode(ctx, name)
 			if err != nil {
 				retry(name)
