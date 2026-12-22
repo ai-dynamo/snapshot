@@ -74,6 +74,15 @@ func TestNodeCacheEventsCoalesceStartupAndClassifyUpdates(t *testing.T) {
 	require.NoError(t, err)
 	node := cacheNode("all-nodes", nil)
 	cache := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "all-nodes", UID: "first"}, Spec: snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "first", "c1", "p")}}}
+	policyReads = 0
+	h.Create(t.Context(), event.CreateEvent{Object: cache}, q)
+	require.NoError(t, runNodeCacheBatch(t, r, q))
+	require.Zero(t, policyReads, "a new cache needs scheduling only")
+
+	h.Delete(t.Context(), event.DeleteEvent{Object: cache}, q)
+	require.NoError(t, runNodeCacheBatch(t, r, q))
+	require.Equal(t, 1, policyReads, "deleting the cache must recheck selection")
+
 	for _, tc := range []struct {
 		name          string
 		before, after client.Object
@@ -299,7 +308,7 @@ func TestSnapshotNodeCacheTimerChecksOnlyHoldersAndDoesNotPostpone(t *testing.T)
 	require.NoError(t, err)
 	fresh := a.DeepCopy()
 	fresh.Status.UpdatedAt = &metav1.Time{Time: now}
-	require.False(t, nodeCacheChanged(r.Now).Update(event.UpdateEvent{ObjectOld: a, ObjectNew: fresh}))
+	require.False(t, queuesNodeCacheUpdate(t, r, a, fresh))
 	require.NoError(t, backing.Status().Update(t.Context(), fresh))
 	now = now.Add(time.Minute)
 	names = nil
@@ -374,7 +383,7 @@ func TestSnapshotNodeCacheCacheReplacementAlwaysWakes(t *testing.T) {
 	before := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "n", UID: types.UID("old")}}
 	after := before.DeepCopy()
 	after.UID = "new"
-	assert.True(t, nodeCacheChanged(func() time.Time { return nodeCacheNow }).Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after}))
+	assert.True(t, queuesNodeCacheUpdate(t, &SnapshotNodeCacheReconciler{}, before, after))
 }
 
 func TestSnapshotNodeCacheReplacementIgnoresOldEvents(t *testing.T) {

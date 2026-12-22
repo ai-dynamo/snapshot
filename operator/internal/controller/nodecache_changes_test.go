@@ -238,3 +238,31 @@ func TestNodeCacheBatchReusesBindingsAndRetriesOnlyFailedNode(t *testing.T) {
 		require.Equal(t, []api.NodeCacheSnapshot{cacheEntry("team-a", "model", "c", "p")}, cache.Spec.Snapshots)
 	}
 }
+
+func TestNodeCacheBatchUpdatesCopiesWhenOnlyContentChanges(t *testing.T) {
+	ctx := t.Context()
+	policy := cachePolicy("p", nil, api.CachePolicySnapshot{Namespace: "team-a"})
+	node := cacheNode("n", nil)
+	content := readyContent("content")
+	snapshot := boundSnapshot("team-a", "model", content.Name, nil)
+	cl := nodeCacheClient(t, &policy, &node, &snapshot).Build()
+	r := reselectionReconciler(cl)
+	_, err := r.Reconcile(ctx, nodeCachePass)
+	require.NoError(t, err)
+	q := batchQueue(t)
+	h := r.nodeCacheEvents()
+	require.NoError(t, cl.Create(ctx, &content))
+	h.Create(ctx, event.CreateEvent{Object: &content}, q)
+	require.NoError(t, runNodeCacheBatch(t, r, q))
+	cache, err := getNodeCache(t, cl, node.Name)
+	require.NoError(t, err)
+	require.Len(t, cache.Spec.Snapshots, 1)
+	require.Equal(t, string(content.UID), cache.Spec.Snapshots[0].ContentUID)
+
+	require.NoError(t, cl.Delete(ctx, &content))
+	h.Delete(ctx, event.DeleteEvent{Object: &content}, q)
+	require.NoError(t, runNodeCacheBatch(t, r, q))
+	cache, err = getNodeCache(t, cl, node.Name)
+	require.NoError(t, err)
+	require.Empty(t, cache.Spec.Snapshots)
+}

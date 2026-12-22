@@ -18,11 +18,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -152,12 +152,11 @@ func TestNodeSelectionChangedPassesLabelAndReadyChanges(t *testing.T) {
 	relabeled := before.DeepCopy()
 	relabeled.Labels = map[string]string{"pool": "b"}
 
-	changed := nodeSelectionChanged()
-	assert.False(t, changed.Update(event.UpdateEvent{ObjectOld: &before, ObjectNew: statusOnly}))
-	assert.True(t, changed.Update(event.UpdateEvent{ObjectOld: &before, ObjectNew: relabeled}))
-	assert.True(t, changed.Update(event.UpdateEvent{ObjectOld: &before, ObjectNew: notReady}))
-	assert.True(t, changed.Create(event.CreateEvent{Object: &before}))
-	assert.True(t, changed.Delete(event.DeleteEvent{Object: &before}))
+	r := &SnapshotNodeCacheReconciler{}
+	assert.False(t, queuesNodeCacheUpdate(t, r, &before, statusOnly))
+	assert.True(t, queuesNodeCacheUpdate(t, r, &before, relabeled))
+	assert.True(t, queuesNodeCacheUpdate(t, r, &before, notReady))
+	assertNodeCacheSelectionEventDefaults(t, &before)
 }
 
 func TestTrimNodeForCacheKeepsTheNameLabelsAndReadyCondition(t *testing.T) {
@@ -389,18 +388,14 @@ func TestNodeCacheChangedDropsHeartbeats(t *testing.T) {
 				tc.after(after)
 			}
 			savedBefore, savedAfter := before.DeepCopy(), after.DeepCopy()
-			changed := nodeCacheChanged(func() time.Time { return nodeCacheNow })
-			assert.Equal(t, tc.want, changed.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after}))
-			assert.Equal(t, savedBefore, before, "predicate must not modify the old cached object")
-			assert.Equal(t, savedAfter, after, "predicate must not modify the new cached object")
+			r := &SnapshotNodeCacheReconciler{Now: func() time.Time { return nodeCacheNow }}
+			assert.Equal(t, tc.want, queuesNodeCacheUpdate(t, r, before, after))
+			assert.Equal(t, savedBefore, before, "handler must not modify the old cached object")
+			assert.Equal(t, savedAfter, after, "handler must not modify the new cached object")
 		})
 	}
-	changed := nodeCacheChanged(func() time.Time { return nodeCacheNow })
 	saved := fresh.DeepCopy()
-	assert.True(t, changed.Create(event.CreateEvent{Object: fresh}))
-	assert.True(t, changed.Delete(event.DeleteEvent{Object: fresh}))
-	assert.True(t, changed.Update(event.UpdateEvent{ObjectOld: &corev1.Node{}, ObjectNew: fresh}))
-	assert.True(t, changed.Update(event.UpdateEvent{ObjectOld: fresh, ObjectNew: &corev1.Node{}}))
+	assertNodeCacheSelectionEventDefaults(t, fresh)
 	assert.Equal(t, saved, fresh)
 }
 
@@ -543,14 +538,37 @@ func TestSnapshotNodeCacheRequiredListFailureNeverWrites(t *testing.T) {
 	}
 }
 
-func assertNodeCacheSelectionEventDefaults(t *testing.T, changed predicate.Predicate, obj client.Object) {
+func queuesNodeCacheUpdate(t *testing.T, r *SnapshotNodeCacheReconciler, before, after client.Object) bool {
 	t.Helper()
-	assert.True(t, changed.Create(event.CreateEvent{Object: obj}))
-	assert.True(t, changed.Delete(event.DeleteEvent{Object: obj}))
-	assert.True(t, changed.Generic(event.GenericEvent{Object: obj}))
-	assert.True(t, changed.Update(event.UpdateEvent{ObjectOld: &corev1.Node{}, ObjectNew: obj}))
-	assert.True(t, changed.Update(event.UpdateEvent{ObjectOld: obj, ObjectNew: &corev1.Node{}}))
-	assert.True(t, changed.Update(event.UpdateEvent{ObjectNew: obj}))
+	q := batchQueue(t)
+	r.nodeCacheEvents().Update(t.Context(), event.UpdateEvent{ObjectOld: before, ObjectNew: after}, q)
+	return q.Len() > 0
+}
+
+func assertNodeCacheSelectionEventDefaults(t *testing.T, obj client.Object) {
+	t.Helper()
+	r := &SnapshotNodeCacheReconciler{}
+	h := r.nodeCacheEvents()
+	q := batchQueue(t)
+	expect := func(want ctrl.Request) {
+		t.Helper()
+		require.Equal(t, 1, q.Len())
+		req, stopped := q.Get()
+		require.False(t, stopped)
+		q.Done(req)
+		require.Equal(t, want, req)
+	}
+	h.Create(t.Context(), event.CreateEvent{Object: obj}, q)
+	expect(nodeCacheBatch)
+	h.Delete(t.Context(), event.DeleteEvent{Object: obj}, q)
+	expect(nodeCacheBatch)
+	h.Generic(t.Context(), event.GenericEvent{Object: obj}, q)
+	expect(nodeCachePass)
+	assert.True(t, queuesNodeCacheUpdate(t, r, nil, obj))
+	if _, isNode := obj.(*corev1.Node); !isNode {
+		assert.True(t, queuesNodeCacheUpdate(t, r, &corev1.Node{}, obj))
+		assert.True(t, queuesNodeCacheUpdate(t, r, obj, &corev1.Node{}))
+	}
 }
 
 func TestSnapshotSelectionChanged(t *testing.T) {
@@ -589,10 +607,10 @@ func TestSnapshotSelectionChanged(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := base.DeepCopy(), base.DeepCopy()
 			tc.change(a, b)
-			assert.Equal(t, tc.want, snapshotSelectionChanged().Update(event.UpdateEvent{ObjectOld: a, ObjectNew: b}))
+			assert.Equal(t, tc.want, queuesNodeCacheUpdate(t, &SnapshotNodeCacheReconciler{}, a, b))
 		})
 	}
-	assertNodeCacheSelectionEventDefaults(t, snapshotSelectionChanged(), &base)
+	assertNodeCacheSelectionEventDefaults(t, &base)
 }
 
 func TestContentSelectionChanged(t *testing.T) {
@@ -644,10 +662,10 @@ func TestContentSelectionChanged(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := base.DeepCopy(), base.DeepCopy()
 			tc.change(a, b)
-			assert.Equal(t, tc.want, contentSelectionChanged().Update(event.UpdateEvent{ObjectOld: a, ObjectNew: b}))
+			assert.Equal(t, tc.want, queuesNodeCacheUpdate(t, &SnapshotNodeCacheReconciler{}, a, b))
 		})
 	}
-	assertNodeCacheSelectionEventDefaults(t, contentSelectionChanged(), &base)
+	assertNodeCacheSelectionEventDefaults(t, &base)
 }
 
 func TestCachePolicySelectionChanged(t *testing.T) {
@@ -682,8 +700,8 @@ func TestCachePolicySelectionChanged(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := base.DeepCopy(), base.DeepCopy()
 			tc.change(b)
-			assert.Equal(t, tc.want, cachePolicySelectionChanged().Update(event.UpdateEvent{ObjectOld: a, ObjectNew: b}))
+			assert.Equal(t, tc.want, queuesNodeCacheUpdate(t, &SnapshotNodeCacheReconciler{}, a, b))
 		})
 	}
-	assertNodeCacheSelectionEventDefaults(t, cachePolicySelectionChanged(), &base)
+	assertNodeCacheSelectionEventDefaults(t, &base)
 }

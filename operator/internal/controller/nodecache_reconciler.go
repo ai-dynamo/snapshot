@@ -20,8 +20,6 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/event"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -98,7 +96,7 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 				batch = changes
 			}
 		}
-		inputs, readErr := r.loadInputs(ctx, batch, rebuild)
+		inputs, readErr := r.loadReconcileInputs(ctx, batch, rebuild)
 		if readErr != nil {
 			if kind == nodeCacheBatch.Namespace {
 				r.pending.restoreBatch(batch)
@@ -326,79 +324,6 @@ func sourceIndex(snapshots []snapshotv1alpha1.NodeCacheSnapshot) int {
 		}
 	}
 	return -1
-}
-
-// snapshotSelectionChanged tracks identity, labels and the bound content.
-func snapshotSelectionChanged() predicate.Predicate {
-	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
-		before, okBefore := e.ObjectOld.(*snapshotv1alpha1.PodSnapshot)
-		after, okAfter := e.ObjectNew.(*snapshotv1alpha1.PodSnapshot)
-		if !okBefore || !okAfter || before == nil || after == nil {
-			return true
-		}
-		return before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.Labels, after.Labels) || !apiequality.Semantic.DeepEqual(before.Status.BoundPodSnapshotContentName, after.Status.BoundPodSnapshotContentName)
-	}}
-}
-
-// contentSelectionChanged tracks whether the selected content remains usable.
-func contentSelectionChanged() predicate.Predicate {
-	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
-		before, okBefore := e.ObjectOld.(*snapshotv1alpha1.PodSnapshotContent)
-		after, okAfter := e.ObjectNew.(*snapshotv1alpha1.PodSnapshotContent)
-		if !okBefore || !okAfter || before == nil || after == nil {
-			return true
-		}
-		return before.UID != after.UID || snapshotv1alpha1.IsPodSnapshotContentSucceeded(before) != snapshotv1alpha1.IsPodSnapshotContentSucceeded(after) || before.DeletionTimestamp.IsZero() != after.DeletionTimestamp.IsZero()
-	}}
-}
-
-// cachePolicySelectionChanged ignores policy metadata that selection never reads.
-func cachePolicySelectionChanged() predicate.Predicate {
-	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
-		before, okBefore := e.ObjectOld.(*snapshotv1alpha1.SnapshotCachePolicy)
-		after, okAfter := e.ObjectNew.(*snapshotv1alpha1.SnapshotCachePolicy)
-		if !okBefore || !okAfter || before == nil || after == nil {
-			return true
-		}
-		return before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.Spec, after.Spec)
-	}}
-}
-
-// The agent handles storage limits and retry timing. Skip those updates.
-func nodeCacheChanged(now func() time.Time) predicate.Predicate {
-	return predicate.Funcs{
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			before, okBefore := e.ObjectOld.(*snapshotv1alpha1.SnapshotNodeCache)
-			after, okAfter := e.ObjectNew.(*snapshotv1alpha1.SnapshotNodeCache)
-			if !okBefore || !okAfter || before == nil || after == nil {
-				return true
-			}
-			sameCopy := func(a, b snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
-				return a.ContentUID == b.ContentUID && a.State == b.State
-			}
-			if before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.Spec, after.Spec) ||
-				!slices.EqualFunc(before.Status.Snapshots, after.Status.Snapshots, sameCopy) ||
-				!apiequality.Semantic.DeepEqual(before.DeletionTimestamp, after.DeletionTimestamp) {
-				return true
-			}
-			at := now()
-			return !statusIsFresh(&before.Status, at) && statusIsFresh(&after.Status, at)
-		},
-	}
-}
-
-// Labels determine selection. Readiness determines whether a fill can start.
-func nodeSelectionChanged() predicate.Predicate {
-	return predicate.Funcs{
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			before, okBefore := e.ObjectOld.(*corev1.Node)
-			after, okAfter := e.ObjectNew.(*corev1.Node)
-			if !okBefore || !okAfter {
-				return true
-			}
-			return before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.Labels, after.Labels) || nodeIsReady(before) != nodeIsReady(after)
-		},
-	}
 }
 
 // TrimNodeForCache drops fields the controller does not use.
