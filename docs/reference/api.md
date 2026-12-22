@@ -54,7 +54,9 @@ The operator owns `spec`; the node agent owns `status`. Each list holds up to
 | `spec.snapshots[].contentName`, `.contentUID` | string | Immutable source content identity. |
 | `spec.snapshots[].policies` | []string | Up to four selecting policy names. |
 | `spec.snapshots[].unlistedPolicyCount` | int32 | Additional selecting policies. |
-| `spec.snapshots[].source.from` | string | `Store` while this node may fill the copy; otherwise absent. |
+| `spec.source` | object | Only this field authorizes a fill. Absent while the node has no grant. |
+| `spec.source.contentUID` | string | Content UID of the listed copy the node may fill. |
+| `spec.source.from` | string | `Store` to read from the snapshot store. |
 | `spec.unlistedSnapshotCount` | int32 | Selected copies beyond the list limit; these are not filled. |
 | `status.updatedAt` | timestamp | Last agent status write. Refreshed each minute while copies wait in Pending or fill. |
 | `status.used`, `.maxSize` | quantity | Accounted Ready and Removing bytes, and configured limit. Shared directories count once per logical copy. |

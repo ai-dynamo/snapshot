@@ -46,7 +46,7 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 | `storage.nodeCache.path`                  | `/var/lib/snapshot/cache` | Absolute, normalized path of the directory on the node, and not `/`. The same path is used on every node that runs the agent.                                                                  |
 | `storage.nodeCache.createIfMissing`       | `true`                    | Create the directory, empty, on a node that does not have it. With `false`, the agent Pod does not start on such a node.                                                                                  |
 | `storage.nodeCache.maxSize` | unset | Positive size in whole bytes per node. Enables policy fills when the cache is enabled; omit for manual copies only. |
-| `storage.nodeCache.maxStoreFills` | `2` | Positive maximum number of fills across the installation. Used only with `maxSize`. |
+| `storage.nodeCache.maxStoreFills` | `2` | Positive best-effort limit on concurrent fills across all nodes and stores. Used only with `maxSize`. |
 | `storage.nodeCache.fillTimeout` | `2h` | Positive time allowed for one fill, including source resolution. Used only with `maxSize`. |
 | `storage.s3.endpoint`                     | `""`                      | Required with `storage.type: s3`. S3-compatible endpoint, an absolute http(s) URL.                                                                                                                        |
 | `storage.s3.region`                       | `""`                      | Required with `storage.type: s3`. Bucket region.                                                                                                                                                          |

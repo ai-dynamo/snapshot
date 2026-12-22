@@ -362,9 +362,13 @@ PageBroker reserves `.fill/` and `.delete/` under the cache root. It adds
 In managed mode, restores use only selected copies that the agent reports
 as `Ready`. Other restores read the snapshot store.
 
-A fill has a `fillTimeout` of `2h`. `maxStoreFills` defaults to `2` and limits
-fills across all nodes of the installation. A size must be whole bytes; a
-timeout must be positive and fit within 4,294,967,295 seconds.
+The default `fillTimeout` is `2h`. Set the size in whole bytes and the timeout
+to a positive duration of at most 4,294,967,295 seconds.
+
+`maxStoreFills` sets a best-effort limit on concurrent fills across all nodes
+and stores. The default is `2`. A delayed grant or a disconnected agent can
+temporarily cause more fills. The operator waits for a free slot when it
+sees that the count has reached or exceeded the limit.
 
 Create a policy after you install the cache CRDs and upgrade all components:
 

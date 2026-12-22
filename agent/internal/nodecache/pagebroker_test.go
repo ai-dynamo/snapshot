@@ -454,7 +454,7 @@ func TestPageBrokerResolutionCancellationThroughController(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("adapter did not start resolving")
 	}
-	h.edit(func(o *api.SnapshotNodeCache) { o.Spec.Snapshots[0].Source = nil })
+	h.edit(withdrawCacheGrant)
 	select {
 	case <-cancelled:
 	case <-time.After(5 * time.Second):
