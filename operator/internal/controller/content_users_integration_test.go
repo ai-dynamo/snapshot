@@ -36,7 +36,10 @@ import (
 // against an API server.
 func TestContentIsDeletedWithItsLastUserAgainstAnAPIServer(t *testing.T) {
 	var defs []*apiextensionsv1.CustomResourceDefinition
-	for _, def := range []string{crds.PodSnapshotCRD(), crds.PodSnapshotContentCRD(), crds.SnapshotStoreCRD()} {
+	// The check for the last user lists SharedSnapshots, so its CRD is installed.
+	for _, def := range []string{
+		crds.PodSnapshotCRD(), crds.PodSnapshotContentCRD(), crds.SnapshotStoreCRD(), crds.SharedSnapshotCRD(),
+	} {
 		var crd apiextensionsv1.CustomResourceDefinition
 		require.NoError(t, yaml.Unmarshal([]byte(def), &crd))
 		defs = append(defs, &crd)
