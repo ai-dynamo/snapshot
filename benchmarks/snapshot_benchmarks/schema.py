@@ -264,6 +264,9 @@ class RunResult:
     agent_log_phases: AgentLogPhases | None = None
     restore_attempts: list[RestoreTiming] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    outcome: str = "passed"
+    first_responses: list[dict[str, Any]] = field(default_factory=list)
+    first_response_controls: dict[str, Any] | None = None
 
     def to_json_dict(self) -> dict[str, Any]:
         """Serializes to a plain JSON-able dict, including the derived

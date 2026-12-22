@@ -23,7 +23,7 @@ from uuid import uuid4
 os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import BackgroundTasks, FastAPI
 from pydantic import BaseModel, Field
 from vllm import SamplingParams
 from vllm.engine.arg_utils import AsyncEngineArgs
@@ -66,16 +66,40 @@ async def generate_text(
         return text
 
 
-async def serve_api(engine: AsyncLLM, restored_text: str) -> None:
+async def serve_api(
+    engine: AsyncLLM, restored_text: str, *, cold_timeout: float | None = None
+) -> None:
     app = FastAPI()
+    response_sent = (
+        asyncio.get_running_loop().create_future() if cold_timeout is not None else None
+    )
+    api_ready = False
+
+    def record_ready() -> None:
+        nonlocal api_ready
+        if not api_ready:
+            mark("application_ready")
+            api_ready = True
+
+    async def finish_cold_response() -> None:
+        if response_sent is not None and not response_sent.done():
+            response_sent.set_result(None)
+            server.should_exit = True
 
     @app.post("/generate")
-    async def generate(request: GenerateRequest) -> dict[str, str]:
+    async def generate(
+        request: GenerateRequest, background_tasks: BackgroundTasks
+    ) -> dict[str, str]:
+        # A request can arrive before the startup polling loop observes the
+        # listener. Record readiness before this first response in either case.
+        record_ready()
         text = await generate_text(
             engine,
             request.prompt,
             f"request-{uuid4().hex}",
         )
+        if response_sent is not None:
+            background_tasks.add_task(finish_cold_response)
         return {
             "text": text,
             **({"checkpoint_token": benchmark_token} if benchmark_token else {}),
@@ -94,6 +118,36 @@ async def serve_api(engine: AsyncLLM, restored_text: str) -> None:
             await server_task
             raise RuntimeError("API stopped before startup")
         await asyncio.sleep(0.1)
+
+    record_ready()
+    if response_sent is not None:
+        try:
+            done, _ = await asyncio.wait(
+                (response_sent, server_task),
+                timeout=cold_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if response_sent not in done:
+                if server_task in done:
+                    await server_task
+                    raise RuntimeError(
+                        "The cold listener stopped before sending a response"
+                    )
+                raise TimeoutError("The cold listener did not send a successful response")
+
+            # Let the server close its sockets before checkpointing.
+            try:
+                await asyncio.wait_for(server_task, timeout=10)
+            except TimeoutError as error:
+                raise RuntimeError(
+                    "The cold listener did not shut down after responding"
+                ) from error
+        finally:
+            response_sent.cancel()
+            if not server_task.done():
+                server_task.cancel()
+                await asyncio.gather(server_task, return_exceptions=True)
+        return
 
     RESTORE_READY.write_text(
         restored_text + "\n",
@@ -124,11 +178,17 @@ async def main() -> None:
 
     text = await generate_text(
         engine,
-        "Reply with one word: ready",
+        "The capital city of Germany is" if globals().get("benchmark_first_response", False) else "Reply with one word: ready",
         "snapshot-preflight",
     )
     print(f"vLLM pre-checkpoint output={text!r}", flush=True)
     mark("first_inference_complete")
+    # Close the cold listener before the semantic checks and checkpoint.
+    if globals().get("benchmark_first_response", False):
+        await serve_api(
+            engine, "", cold_timeout=globals()["benchmark_first_response_timeout"]
+        )
+
     if benchmark_token:
         for prompt, expected in [
             ("The capital city of France is", "paris"),
