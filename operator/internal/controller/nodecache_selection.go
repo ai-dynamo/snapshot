@@ -20,13 +20,14 @@ type selectedSnapshot struct {
 	contentName string
 }
 
+// preparedPolicy is a policy with its selector compiled and its snapshots resolved.
 type preparedPolicy struct {
 	name      string
 	selector  labels.Selector
 	snapshots map[types.UID]selectedSnapshot
 }
 
-// Skip snapshot and content reads if no policy selects a remaining node.
+// policiesForNodes returns the policies that select at least one of the nodes.
 func policiesForNodes(policies []snapshotv1alpha1.SnapshotCachePolicy, nodes []corev1.Node) []snapshotv1alpha1.SnapshotCachePolicy {
 	var matching []snapshotv1alpha1.SnapshotCachePolicy
 	for i := range policies {
@@ -110,6 +111,8 @@ func selectNodeSnapshots(node *corev1.Node, policies []preparedPolicy) *snapshot
 	return spec
 }
 
+// selectPolicySnapshots returns the usable contents that the policy selects, by content UID.
+// If several snapshots share a content, it keeps the first name.
 func selectPolicySnapshots(
 	policy *snapshotv1alpha1.SnapshotCachePolicy,
 	snapshots []snapshotv1alpha1.PodSnapshot,
@@ -135,6 +138,8 @@ func selectPolicySnapshots(
 	return selected
 }
 
+// policySelectsSnapshot reports whether an entry of the policy matches the namespace, name
+// and labels of the snapshot.
 func policySelectsSnapshot(policy *snapshotv1alpha1.SnapshotCachePolicy, snapshot *snapshotv1alpha1.PodSnapshot) bool {
 	for i := range policy.Spec.Snapshots {
 		entry := &policy.Spec.Snapshots[i]
@@ -151,6 +156,8 @@ func policySelectsSnapshot(policy *snapshotv1alpha1.SnapshotCachePolicy, snapsho
 	return false
 }
 
+// sortAndLimitSnapshots sorts the entries by name and keeps the first NodeCacheMaxSnapshots.
+// It counts the rest in UnlistedSnapshotCount.
 func sortAndLimitSnapshots(spec *snapshotv1alpha1.SnapshotNodeCacheSpec) {
 	entries := spec.Snapshots
 	slices.SortFunc(entries, func(a, b snapshotv1alpha1.NodeCacheSnapshot) int {

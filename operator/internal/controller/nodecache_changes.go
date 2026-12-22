@@ -42,6 +42,7 @@ func (r *SnapshotNodeCacheReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		})).Complete(r)
 }
 
+// nodeCacheEvents maps a change of a watched object to the nodes it affects.
 // Handlers only read the informer cache. The worker uses current state for every write.
 func (r *SnapshotNodeCacheReconciler) nodeCacheEvents() handler.EventHandler {
 	handle := func(ctx context.Context, before, after client.Object, q nodeCacheQueue) {
@@ -110,6 +111,7 @@ func (r *SnapshotNodeCacheReconciler) nodeCacheEvents() handler.EventHandler {
 	}
 }
 
+// onNodeChange queues selection for a node that is new, deleted or relabeled.
 func onNodeChange(before, after *corev1.Node, q nodeCacheQueue) {
 	if before != nil && after != nil && before.UID == after.UID && apiequality.Semantic.DeepEqual(before.Labels, after.Labels) {
 		return
@@ -119,13 +121,15 @@ func onNodeChange(before, after *corev1.Node, q nodeCacheQueue) {
 	}
 }
 
+// onNodeCacheChange queues selection for the node of the cache.
 func onNodeCacheChange(before, after *api.SnapshotNodeCache, q nodeCacheQueue) {
 	if cache := cmp.Or(after, before); cache != nil {
 		q.Add(nodeCacheRequest(nodeCacheNodeWork, cache.Name))
 	}
 }
 
-// Include the old selector so nodes that lost the policy can withdraw their copies.
+// onPolicyChange queues the nodes that the policy selects or selected. It includes the old
+// selector so nodes that lost the policy can withdraw their copies.
 func (r *SnapshotNodeCacheReconciler) onPolicyChange(ctx context.Context, before, after *api.SnapshotCachePolicy, q nodeCacheQueue) error {
 	if before != nil && after != nil && before.UID == after.UID && apiequality.Semantic.DeepEqual(before.Spec, after.Spec) {
 		return nil
@@ -140,6 +144,8 @@ func (r *SnapshotNodeCacheReconciler) onPolicyChange(ctx context.Context, before
 	return r.enqueueMatchingNodes(ctx, selectors, q)
 }
 
+// onSnapshotChange queues the nodes of every policy that selects the changed snapshot. A
+// content change counts for every snapshot bound to it.
 func (r *SnapshotNodeCacheReconciler) onSnapshotChange(ctx context.Context, before, after client.Object, q nodeCacheQueue) error {
 	old, _ := before.(*api.PodSnapshot)
 	snapshot, _ := after.(*api.PodSnapshot)
@@ -188,6 +194,7 @@ func (r *SnapshotNodeCacheReconciler) onSnapshotChange(ctx context.Context, befo
 	return r.enqueueMatchingNodes(ctx, selectors, q)
 }
 
+// enqueueMatchingNodes queues selection for every node that matches one of the selectors.
 func (r *SnapshotNodeCacheReconciler) enqueueMatchingNodes(ctx context.Context, selectors []labels.Selector, q nodeCacheQueue) error {
 	if len(selectors) == 0 {
 		return nil

@@ -58,6 +58,7 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	return ctrl.Result{}, err
 }
 
+// getNode returns nil if the node does not exist.
 func (r *SnapshotNodeCacheReconciler) getNode(ctx context.Context, name string) (*corev1.Node, error) {
 	node := &corev1.Node{}
 	if err := r.Get(ctx, client.ObjectKey{Name: name}, node); err != nil {
@@ -66,6 +67,7 @@ func (r *SnapshotNodeCacheReconciler) getNode(ctx context.Context, name string) 
 	return node, nil
 }
 
+// reconcileNamedNode runs selection for one node. The node or its cache can be missing.
 func (r *SnapshotNodeCacheReconciler) reconcileNamedNode(ctx context.Context, name string) error {
 	node, err := r.getNode(ctx, name)
 	if err != nil {
@@ -92,7 +94,8 @@ func (r *SnapshotNodeCacheReconciler) reconcileNamedNode(ctx context.Context, na
 	return r.reconcileNode(ctx, name, node, cache, policies)
 }
 
-// Skip both snapshot lists if no policy selects any of these nodes.
+// loadMatchingPolicies returns the policies that select at least one of the nodes, with
+// their snapshots resolved. It lists snapshots and contents only if a policy matches.
 func (r *SnapshotNodeCacheReconciler) loadMatchingPolicies(ctx context.Context, all []snapshotv1alpha1.SnapshotCachePolicy, nodes []corev1.Node) ([]preparedPolicy, error) {
 	matching := policiesForNodes(all, nodes)
 	if len(matching) == 0 {
@@ -109,6 +112,7 @@ func (r *SnapshotNodeCacheReconciler) loadMatchingPolicies(ctx context.Context, 
 	return preparePolicies(matching, snapshots.Items, contents.Items), nil
 }
 
+// loadNodeCaches lists the SnapshotNodeCaches from the informer, by name.
 func (r *SnapshotNodeCacheReconciler) loadNodeCaches(ctx context.Context) (map[string]*snapshotv1alpha1.SnapshotNodeCache, error) {
 	var list snapshotv1alpha1.SnapshotNodeCacheList
 	if err := r.List(ctx, &list); err != nil {
@@ -122,6 +126,7 @@ func (r *SnapshotNodeCacheReconciler) loadNodeCaches(ctx context.Context) (map[s
 	return caches, nil
 }
 
+// reconcileAllNodes runs selection for every node and for every cache whose node is gone.
 func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context) error {
 	var all snapshotv1alpha1.SnapshotCachePolicyList
 	if err := r.List(ctx, &all); err != nil {
@@ -151,7 +156,7 @@ func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context) err
 		}
 	}
 
-	// Keep orphaned names so the worker can delete their caches.
+	// Keep caches whose node is gone so the loop below deletes them.
 	nodes := make(map[string]*corev1.Node, len(list.Items))
 	for name := range caches {
 		nodes[name] = nil
@@ -172,6 +177,8 @@ func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context) err
 	return errors.Join(failures...)
 }
 
+// reconcileNode creates, updates or deletes one node's cache to match the selection.
+// A nil node means the node is gone.
 func (r *SnapshotNodeCacheReconciler) reconcileNode(
 	ctx context.Context, name string, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache, policies []preparedPolicy,
 ) error {
@@ -215,6 +222,7 @@ func keepExistingFillGrant(desired, current []snapshotv1alpha1.NodeCacheSnapshot
 	}
 }
 
+// sourceIndex returns the index of the snapshot that holds the fill grant, or -1.
 func sourceIndex(snapshots []snapshotv1alpha1.NodeCacheSnapshot) int {
 	for i := range snapshots {
 		if snapshots[i].Source != nil {
