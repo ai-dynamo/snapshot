@@ -88,17 +88,6 @@ spec:
                       minItems: 1
                       type: array
                       x-kubernetes-list-type: set
-                    source:
-                      description: Source is set while the node may fill this copy.
-                      properties:
-                        from:
-                          description: From is where the copy comes from.
-                          enum:
-                          - Store
-                          type: string
-                      required:
-                      - from
-                      type: object
                     unlistedPolicyCount:
                       description: |-
                         UnlistedPolicyCount counts the policies that select this copy beyond
@@ -118,9 +107,23 @@ spec:
                 x-kubernetes-list-map-keys:
                 - contentUID
                 x-kubernetes-list-type: map
-                x-kubernetes-validations:
-                - message: at most one entry can have a source
-                  rule: self.filter(s, has(s.source)).size() <= 1
+              source:
+                description: Source is set while the node may fill one listed copy.
+                properties:
+                  contentUID:
+                    description: ContentUID identifies the selected copy to fill.
+                    maxLength: 36
+                    minLength: 1
+                    type: string
+                  from:
+                    description: From is where the copy comes from.
+                    enum:
+                    - Store
+                    type: string
+                required:
+                - contentUID
+                - from
+                type: object
               unlistedSnapshotCount:
                 description: |-
                   UnlistedSnapshotCount counts the selected snapshots beyond the listed
@@ -129,6 +132,10 @@ spec:
                 minimum: 0
                 type: integer
             type: object
+            x-kubernetes-validations:
+            - message: source must name a listed copy
+              rule: '!has(self.source) || (has(self.snapshots) && self.snapshots.exists(s,
+                s.contentUID == self.source.contentUID))'
           status:
             description: SnapshotNodeCacheStatus reports the copies of one node.
             properties:
@@ -237,6 +244,8 @@ spec:
                 x-kubernetes-int-or-string: true
             type: object
         type: object
+    selectableFields:
+    - jsonPath: .spec.source.from
     served: true
     storage: true
     subresources:
