@@ -358,6 +358,13 @@ commit-level history for each release is on its
 
 ### Fixed
 
+- The node agent no longer registers its NRI restore-proxy plugin on container
+  runtimes that drop container `args` adjustments when the runtime reports a
+  version string without a leading `v` (such as Bottlerocket `containerd`
+  `2.1.8+bottlerocket`) or an unknown NRI version. When the NRI version cannot
+  be inferred, the agent now falls back to parsing the `containerd` or `cri-o`
+  version string and disables the restore proxy if the runtime is too old or
+  unrecognized (#1530).
 - Checkpoint errors now identify whether the agent failed to read security
   labels or update the manifest after a successful CRIU dump. See
   [Checkpoint troubleshooting](docs/troubleshooting/checkpoints.md#reading-security-labels-from-the-dump).

@@ -206,8 +206,6 @@ func (p *Plugin) Configure(_ context.Context, _, runtime, version string) (api.E
 	drops, unknown := dropsArgs(nriVersion, runtime, version)
 	if drops {
 		if unknown {
-			p.log.Info("Warning: unrecognized container runtime version; disabling the restore proxy and falling back to no-proxy restores",
-				"runtime", runtime, "version", version, "nri_version", nriVersion)
 			return 0, fmt.Errorf("container runtime %s/%s has unknown NRI version %q; "+
 				"falling back without the restore proxy (requires NRI %s or newer: containerd 2.2 or CRI-O 1.34 or newer)",
 				runtime, version, nriVersion, argsNRIVersion)

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/containerd/nri/pkg/api"
-	"github.com/go-logr/logr/funcr"
 	"github.com/go-logr/logr/testr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -470,20 +469,14 @@ func TestConfigure(t *testing.T) {
 		assert.Zero(t, events)
 	})
 
-	t.Run("unknown runtime logs a warning and falls back without the proxy", func(t *testing.T) {
+	t.Run("unknown runtime is refused and falls back without the proxy", func(t *testing.T) {
 		p, _ := testPlugin(t, &fakeRestorer{})
-		var logs []string
-		p.log = funcr.New(func(prefix, args string) {
-			logs = append(logs, prefix+" "+args)
-		}, funcr.Options{})
 		p.runtimeNRIVersion = func() string { return "" }
 
 		_, err := p.Configure(context.Background(), "", "custom-runtime", "1.0.0-custom")
 
 		require.Error(t, err)
-		require.Len(t, logs, 1)
-		assert.Contains(t, logs[0], "Warning")
-		assert.Contains(t, logs[0], "custom-runtime")
-		assert.Contains(t, logs[0], "1.0.0-custom")
+		assert.Contains(t, err.Error(), "custom-runtime/1.0.0-custom")
+		assert.Contains(t, err.Error(), "unknown NRI version")
 	})
 }
