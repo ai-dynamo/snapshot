@@ -11,6 +11,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -346,6 +348,218 @@ func TestColdStartStateNeedsEveryPart(t *testing.T) {
 			state := tc.change(full)
 			assert.False(t, state.canColdStart())
 			assert.Equal(t, tc.wantBlockedReason, state.blockedReason())
+		})
+	}
+}
+
+// A pending destination is not a result yet, so a pass that is not over does
+// not list it as held. The verdict table below covers the messages.
+func TestTallyDoesNotListARestoredOrPendingDestinationAsHeld(t *testing.T) {
+	tally := tallyRestoreResults([]restoreResult{
+		{destination: "a", state: restoreResultFailed, reason: "boom", coldStart: coldStartTask{pid: 11}},
+		{destination: "b", state: restoreResultSucceeded, coldStart: coldStartTask{pid: 13}},
+		{destination: "c", state: restoreResultPending, coldStart: coldStartTask{pid: 14}},
+	})
+
+	assert.Equal(t, []string{"a"}, tally.coldStarted)
+	assert.Equal(t, []string{"a"}, tally.failed, "a held destination is still a failed one")
+}
+
+func TestVerdictEndsWithTheFallbackSentenceWhenADestinationColdStarts(t *testing.T) {
+	cases := []struct {
+		name        string
+		results     []restoreResult
+		wantReason  string
+		wantMessage string
+	}{
+		{
+			name:       "one destination, failed",
+			results:    []restoreResult{{destination: "main", state: restoreResultFailed, reason: "boom", coldStart: coldStartTask{pid: 1}}},
+			wantReason: podcontract.RestoreReasonFailed,
+			wantMessage: "Restore failed for all 1 destination container(s) from PodSnapshot snap: main: boom. " +
+				"Falling back to the container command.",
+		},
+		{
+			name:       "one destination, refused",
+			results:    []restoreResult{{destination: "main", state: restoreResultIncompatible, reason: "gpu-count", coldStart: coldStartTask{pid: 1}}},
+			wantReason: podcontract.RestoreReasonIncompatible,
+			wantMessage: "Refused restore; this node cannot run the checkpoint: gpu-count. " +
+				"Falling back to the container command.",
+		},
+		{
+			name: "one restored and one cold starts",
+			results: []restoreResult{
+				{destination: "a", state: restoreResultSucceeded},
+				{destination: "b", state: restoreResultFailed, reason: "boom", coldStart: coldStartTask{pid: 2}},
+			},
+			wantReason: podcontract.RestoreReasonPartiallySucceeded,
+			wantMessage: "Restored 1 of 2 destination containers from PodSnapshot snap; not restored: b: boom. " +
+				"Falling back to the container command for b.",
+		},
+		{
+			name: "one cold starts and one cannot",
+			results: []restoreResult{
+				{destination: "a", state: restoreResultFailed, reason: "changed", coldStart: coldStartTask{pid: 0}},
+				{destination: "b", state: restoreResultFailed, reason: "boom", coldStart: coldStartTask{pid: 2}},
+			},
+			wantReason: podcontract.RestoreReasonFailed,
+			wantMessage: "Restore failed for all 2 destination container(s) from PodSnapshot snap: a: changed; b: boom. " +
+				"Falling back to the container command for b.",
+		},
+		{
+			name: "two cold start",
+			results: []restoreResult{
+				{destination: "a", state: restoreResultFailed, reason: "x", coldStart: coldStartTask{pid: 1}},
+				{destination: "b", state: restoreResultIncompatible, reason: "y", coldStart: coldStartTask{pid: 2}},
+			},
+			wantReason: podcontract.RestoreReasonFailed,
+			wantMessage: "Restore failed for 1 destination container(s) and refused 1 incompatible destination(s) " +
+				"from PodSnapshot snap: a: x. Falling back to the container command for a, b.",
+		},
+		{
+			name: "a destination that restored is never held",
+			results: []restoreResult{
+				{destination: "a", state: restoreResultSucceeded, coldStart: coldStartTask{pid: 3}},
+				{destination: "b", state: restoreResultFailed, reason: "boom"},
+			},
+			wantReason:  podcontract.RestoreReasonPartiallySucceeded,
+			wantMessage: "Restored 1 of 2 destination containers from PodSnapshot snap; not restored: b: boom",
+		},
+		{
+			// The pass is not over: no terminal message.
+			name: "a destination is still pending",
+			results: []restoreResult{
+				{destination: "a", state: restoreResultFailed, reason: "x", coldStart: coldStartTask{pid: 1}},
+				{destination: "b", state: restoreResultPending},
+			},
+			wantReason:  podcontract.RestoreReasonInProgress,
+			wantMessage: "Restore from PodSnapshot snap remains in progress: 0 succeeded, 1 failed, 1 pending (b)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			verdict := tallyRestoreResults(tc.results).verdict("snap")
+			assert.Equal(t, tc.wantReason, verdict.reason)
+			assert.Equal(t, tc.wantMessage, verdict.message)
+		})
+	}
+}
+
+func TestWithFallbackSentenceDoesNotRepeatAFinalPeriod(t *testing.T) {
+	assert.Equal(t, "It failed. Falling back to the container command.",
+		withFallbackSentence("It failed.", []string{"main"}, 1))
+	assert.Equal(t, "It failed. Falling back to the container command for b.",
+		withFallbackSentence("It failed", []string{"b"}, 2))
+}
+
+func TestWithFallbackFailedSentence(t *testing.T) {
+	assert.Equal(t,
+		"It failed. Fallback could not be prepared: no space left.",
+		withFallbackFailedSentence("It failed", []coldStartFailure{{destination: "main", cause: "no space left."}}, 1))
+	assert.Equal(t,
+		"It failed. Fallback could not be prepared for a: x; b: y.",
+		withFallbackFailedSentence("It failed.", []coldStartFailure{{destination: "a", cause: "x"}, {destination: "b", cause: "y"}}, 2))
+}
+
+func coldStartTestPod() *corev1.Pod {
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "restore-pod", Namespace: "ns", UID: "uid-1"}}
+}
+
+// requestColdStartTestController returns a Pod and a controller whose write of
+// the cold-start file is write.
+func requestColdStartTestController(t *testing.T, write func(pid int, name string, contents []byte) error) (*corev1.Pod, *NodeController) {
+	t.Helper()
+	pod := coldStartTestPod()
+	w := makeTestController(t, pod)
+	w.writeRestoreSentinelFn = write
+	return pod, w
+}
+
+// eventMessages returns the messages of the Pod's events by reason.
+func eventMessages(t *testing.T, w *NodeController) map[string][]string {
+	t.Helper()
+	events, err := w.clientset.CoreV1().Events("ns").List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	byReason := map[string][]string{}
+	for _, event := range events.Items {
+		byReason[event.Reason] = append(byReason[event.Reason], event.Message)
+	}
+	return byReason
+}
+
+func TestRequestColdStartWritesAnEmptyFileOnceToTheCheckedProxy(t *testing.T) {
+	var gotPID int
+	var gotName string
+	var gotContents []byte
+	calls := 0
+	pod, w := requestColdStartTestController(t, func(pid int, name string, contents []byte) error {
+		calls++
+		gotPID, gotName, gotContents = pid, name, contents
+		return nil
+	})
+
+	require.NoError(t, w.requestColdStart(context.Background(), pod, "main", 4242, "the checkpoint is missing"))
+
+	assert.Equal(t, 1, calls)
+	assert.Equal(t, 4242, gotPID)
+	assert.Equal(t, podcontract.ColdStartFile, gotName)
+	assert.Empty(t, gotContents)
+	events := eventMessages(t, w)
+	assert.Equal(t, []string{
+		"Restore of container main failed: the checkpoint is missing. Starting the container's own command in place.",
+	}, events[coldStartRequestedReason])
+	assert.Empty(t, events[coldStartNotPossibleReason])
+}
+
+func TestRequestColdStartReportsAFailedWriteAndDoesNotRetry(t *testing.T) {
+	writeErr := errors.New("no space left on device")
+	calls := 0
+	pod, w := requestColdStartTestController(t, func(int, string, []byte) error {
+		calls++
+		return writeErr
+	})
+
+	err := w.requestColdStart(context.Background(), pod, "main", 4242, "the checkpoint is missing")
+
+	require.ErrorIs(t, err, writeErr)
+	assert.Equal(t, 1, calls, "the agent writes once, as it does for the other control files")
+	events := eventMessages(t, w)
+	assert.Empty(t, events[coldStartRequestedReason])
+	assert.Equal(t, []string{
+		"Cold start of container main is not possible: write the cold-start request: no space left on device",
+	}, events[coldStartNotPossibleReason])
+}
+
+func TestReportColdStartBlockedSaysWhyOnlyForAPodThatAsked(t *testing.T) {
+	untouched := &executor.RestoreFailure{Step: executor.StepReadManifest}
+	cases := []struct {
+		name  string
+		state coldStartState
+		want  []string
+	}{
+		{
+			name:  "asked, and the restore changed the container",
+			state: coldStartState{optedIn: true, failure: &executor.RestoreFailure{Step: executor.StepMountBundle, ContainerChanged: true}},
+			want: []string{
+				"Cold start of container main is not possible: the restore changed the container while mounting agent bundle into placeholder",
+			},
+		},
+		{
+			name:  "asked, and the proxy is not there",
+			state: coldStartState{optedIn: true, failure: untouched, proxyErr: errors.New("no proxy")},
+			want:  []string{"Cold start of container main is not possible: the restore proxy is not available: no proxy"},
+		},
+		{name: "asked, and it can", state: coldStartState{optedIn: true, failure: untouched, proxyPID: 100}},
+		{name: "did not ask", state: coldStartState{optedIn: false}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := coldStartTestPod()
+			w := makeTestController(t, pod)
+
+			w.reportColdStartBlocked(context.Background(), pod, "main", tc.state)
+
+			assert.Equal(t, tc.want, eventMessages(t, w)[coldStartNotPossibleReason])
 		})
 	}
 }

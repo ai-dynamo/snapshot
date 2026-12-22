@@ -26,6 +26,7 @@ const (
 	KindPodGroupSnapshotContent = "PodGroupSnapshotContent"
 	KindPodGroupRestore         = "PodGroupRestore"
 	KindSnapshotStore           = "SnapshotStore"
+	KindSharedSnapshot          = "SharedSnapshot"
 )
 
 func AddToScheme(s *runtime.Scheme) error {
@@ -39,6 +40,7 @@ func AddToScheme(s *runtime.Scheme) error {
 		&SnapshotStore{}, &SnapshotStoreList{},
 		&SnapshotCachePolicy{}, &SnapshotCachePolicyList{},
 		&SnapshotNodeCache{}, &SnapshotNodeCacheList{},
+		&SharedSnapshot{}, &SharedSnapshotList{},
 	)
 	metav1.AddToGroupVersion(s, SchemeGroupVersion)
 	return nil

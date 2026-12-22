@@ -124,6 +124,11 @@ bucket instead, set `storage.type: s3`.
 > `storage.type` also has an `oci` value that is reserved for future use. It is
 > not supported today.
 
+With `storage.type: s3` and an empty `storage.pvc.claimNames`, the operator
+manager runs as a non-root user. See
+[Install on OpenShift](../get-started/installation.md#install-on-openshift)
+for the operator manager's user and group settings.
+
 ### S3 Requirements
 
 - `storage.type: s3` requires `operator.bindNewContents: true`, because S3 has no
@@ -976,6 +981,9 @@ The operator also keeps every directory that has a `.retained` file, whatever
 the policy. To keep a snapshot that was bound before the upgrade, create the
 file yourself, and do not remove it before the content is deleted.
 
+A snapshot that another cluster imports needs `Retain`; see
+[Share Snapshots Across Namespaces and Clusters](share-snapshots.md).
+
 With `Delete`, a deletion removes the artifacts that the content records, and a
 later sweep removes the rest of the directory. Sweeps run every
 `operator.artifactCleanup.scanInterval`, 10 minutes by default. A sweep removes
@@ -992,7 +1000,8 @@ Several clusters can use one location. Every snapshot directory has a file
 sweeps only its own directories. The credentials of each cluster can still read
 and delete the snapshots of the others, so share a store only between clusters
 that trust each other. The directories of a cluster that you destroyed stay
-until you remove them.
+until you remove them. To restore a snapshot in a cluster that did not take
+it, see [Share Snapshots Across Namespaces and Clusters](share-snapshots.md).
 
 A store can lie inside another store, for example `team-a` and `team-a/prod`.
 Each store keeps its snapshots in its own `artifacts` directory. The operator
@@ -1009,6 +1018,15 @@ rules, the stores fail after the upgrade. Create them yourself:
   and `patch`; `snapshotstores/finalizers` with `update`; `get` and `patch` on
   the CRD `snapshotstores.nvidia.com`; and `get` on the namespace
   `kube-system`, whose UID is the cluster ID.
+- **Operator, cluster-wide, for `SharedSnapshot`:** `sharedsnapshots` with
+  `get`, `list`, `watch`, `update` and `patch`; `sharedsnapshots/status` with
+  `get`, `update` and `patch`; and `sharedsnapshots/finalizers` with `update`.
+  When `crdUpgrade.enabled` is `true`, which is the default, also grant `get`
+  and `patch` on the CRD `sharedsnapshots.nvidia.com`. The `crd-installer`
+  init container uses them to apply the CRD. The operator watches
+  `SharedSnapshot` objects in every installation. Without these rules, it does
+  not start. See
+  [Share Snapshots Across Namespaces and Clusters](share-snapshots.md).
 - **Operator, in the Snapshot namespace:** `get`, `list` and `watch` on Secrets
   and ConfigMaps.
 - **Agent, cluster-wide:** `get`, `list` and `watch` on `snapshotstores`, and
