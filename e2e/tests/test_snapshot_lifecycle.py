@@ -2327,7 +2327,7 @@ def cold_start_status(config: k8s.E2EConfig, pod: str) -> dict[str, Any]:
     return json.loads(raw) if raw else {}
 
 
-def running_container_id(config: k8s.E2EConfig, pod: str, container: str) -> str:
+def container_id_in(config: k8s.E2EConfig, pod: str, container: str) -> str:
     for status in k8s.read_pod(config.namespace, pod).status.container_statuses or []:
         if status.name == container:
             return status.container_id.split("://", 1)[-1]
@@ -2355,7 +2355,7 @@ def assert_cold_start_recorded(
     for destination in destinations:
         entry = status[destination]
         assert entry["state"] in states, entry
-        assert entry["containerID"] == running_container_id(config, pod, destination), entry
+        assert entry["containerID"] == container_id_in(config, pod, destination), entry
         assert entry.get("refused", False) is refused, entry
         assert entry["podUID"] == pod_uid, entry
 
@@ -2767,7 +2767,7 @@ def plant_cold_start_record(
     record = {
         destination: {
             "state": "held",
-            "containerID": running_container_id(config, pod, destination),
+            "containerID": container_id_in(config, pod, destination),
             "podUID": uid,
             **({"refused": True} if refused else {}),
         }
