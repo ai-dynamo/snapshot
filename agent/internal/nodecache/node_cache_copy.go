@@ -27,6 +27,7 @@ import (
 const managedCopyMarker = ".snapshot-managed"
 
 type cacheProbeResult struct {
+	contentName      string
 	artifactUID      string
 	permissionDenied bool
 	attemptChecked   bool
@@ -37,17 +38,16 @@ type cacheProbeResult struct {
 	retryAt          time.Time
 }
 type cacheProbe struct {
-	artifactUID  string
-	attempt      bool
-	missing      *cacheMiss
-	unselected   bool
-	detachedOnly bool
-	recovery     *cacheWorkResult
-	expected     []string
-	cacheUID     ktypes.UID
-	snapshot     snapshotv1alpha1.NodeCacheSnapshot
-	before       *snapshotv1alpha1.NodeCacheSnapshotStatus
-	cancel       context.CancelFunc
+	artifactUID string
+	attempt     bool
+	missing     *cacheMiss
+	detached    *cacheDetached
+	recovery    *cacheWorkResult
+	expected    []string
+	cacheUID    ktypes.UID
+	snapshot    snapshotv1alpha1.NodeCacheSnapshot
+	before      *snapshotv1alpha1.NodeCacheSnapshotStatus
+	cancel      context.CancelFunc
 }
 
 func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, expected []string, artifactUID string) cacheProbeResult {
@@ -218,7 +218,11 @@ func (c *Controller) startProbe(ctx context.Context, s snapshotv1alpha1.NodeCach
 	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *s.DeepCopy(), before: row.DeepCopy(), attempt: attempt})
 }
 func (c *Controller) startRecoveryProbe(ctx context.Context, recovery *cacheWorkResult) {
-	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *recovery.fill.snapshot.DeepCopy(), recovery: recovery, expected: append([]string(nil), recovery.fill.expectedContainers...), artifactUID: recovery.fill.artifactUID})
+	snapshot := *recovery.fill.snapshot.DeepCopy()
+	if cacheSelection(c.object, snapshot.ContentUID) == nil {
+		snapshot.ContentName = ""
+	}
+	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: snapshot, recovery: recovery, expected: append([]string(nil), recovery.fill.expectedContainers...), artifactUID: recovery.fill.artifactUID})
 }
 func (c *Controller) launchProbe(ctx context.Context, p *cacheProbe) {
 	probeCtx, cancel := context.WithCancel(ctx)
@@ -227,17 +231,15 @@ func (c *Controller) launchProbe(ctx context.Context, p *cacheProbe) {
 	go func() {
 		var result cacheProbeResult
 		switch {
-		case p.detachedOnly:
+		case p.detached != nil:
 			result.absent, result.err = c.detachedCopyAbsent(p.artifactUID)
 		case p.missing != nil:
 			result = c.inspectMissing(probeCtx, p)
-		case p.unselected:
-			result = c.inspectWithdrawnCopy(probeCtx, p.artifactUID)
 		default:
 			result = c.inspectCopy(probeCtx, p.snapshot, p.expected, p.artifactUID)
 		}
 		if p.recovery != nil && p.artifactUID != "" && (p.snapshot.ContentName == "" || apierrors.IsNotFound(result.err)) {
-			result = c.inspectOwnedCopy(probeCtx, p.artifactUID)
+			result = c.inspectWithdrawnCopy(probeCtx, p.artifactUID)
 		}
 		if probeCtx.Err() != nil {
 			result.err = probeCtx.Err()
@@ -262,7 +264,7 @@ func (c *Controller) queueReady(s snapshotv1alpha1.NodeCacheSnapshot, before *sn
 		event = eventCopyReady
 	}
 	change := &cacheStatusChange{cacheUID: c.identity, before: before.DeepCopy(), after: row, event: event}
-	if !filled {
+	if !filled && cacheSelection(c.object, s.ContentUID) != nil {
 		change.selectedContentName = s.ContentName
 	}
 	c.queueChange(s.ContentUID, change)

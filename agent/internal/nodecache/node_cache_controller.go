@@ -56,9 +56,7 @@ type Controller struct {
 	restore            *cacheRestoreState
 	removals           map[string]*cacheRemoval
 	activeRemoval      *cacheRemoval
-	unresolvedDeletes  map[string]string
-	detachedChecks     map[string]cacheProbeResult
-	unselectedChecks   map[string]cacheProbeResult
+	detached           map[string]*cacheDetached
 	lastLogged         map[string]string
 	statusSlot         chan struct{}
 	unresolved         *cacheWorkResult
@@ -116,7 +114,6 @@ func New(cfg Config, clk clock.WithTicker, live client.Client, dynamicClient dyn
 		probes:           make(map[string]cacheProbeResult),
 		changes:          make(map[string]*cacheStatusChange),
 		removals:         make(map[string]*cacheRemoval),
-		unselectedChecks: make(map[string]cacheProbeResult),
 	}
 	agent.restore = &cacheRestoreState{entries: make(map[string]localcopy.Decision), misses: make(map[string]cacheMiss), notify: agent.notify}
 	return agent
@@ -270,13 +267,9 @@ func (c *Controller) installObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
 		if c.fill != nil && !cacheGrantMatches(obj, c.fill.snapshot) {
 			c.fill.cancel(errCacheWithdrawn)
 		}
-		for uid := range c.unselectedChecks {
-			if cacheSelection(obj, uid) != nil || cacheRow(obj, uid) == nil {
-				delete(c.unselectedChecks, uid)
-			}
-		}
-		for uid := range c.probes {
-			if cacheSelection(obj, uid) == nil || c.removalExcluded(uid) {
+		for uid, probe := range c.probes {
+			selected := cacheSelection(obj, uid)
+			if selected == nil || selected.ContentName != probe.contentName || c.removalExcluded(uid) {
 				delete(c.probes, uid)
 			}
 		}
@@ -300,16 +293,11 @@ func (c *Controller) resetObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
 	c.probes = make(map[string]cacheProbeResult)
 	c.changes = make(map[string]*cacheStatusChange)
 	for uid, removal := range c.removals {
-		if removal.uncertain && !removal.done {
-			if c.unresolvedDeletes == nil {
-				c.unresolvedDeletes = make(map[string]string)
-			}
-			c.unresolvedDeletes[uid] = cacheRowArtifactUID(removal.before)
+		if removal.uncertain {
+			c.rememberDetached(uid, cacheRowArtifactUID(removal.before))
 		}
 	}
 	c.removals = make(map[string]*cacheRemoval)
-	c.unselectedChecks = make(map[string]cacheProbeResult)
-	c.detachedChecks = make(map[string]cacheProbeResult)
 }
 
 func (c *Controller) reconcile(ctx context.Context) {
@@ -342,8 +330,7 @@ func (c *Controller) reconcile(ctx context.Context) {
 			return
 		}
 		delete(c.changes, uid)
-		if change.removal != nil {
-			delete(c.removals, uid)
+		if change.after == nil {
 			delete(c.probes, uid)
 		}
 		if change.missing != nil {
@@ -386,7 +373,6 @@ func (c *Controller) reconcile(ctx context.Context) {
 	}
 	c.inspectUnresolvedDeletes(ctx, now)
 	c.reconcileMisses(ctx)
-	c.inspectUnselectedCopy(ctx, now)
 	c.inspectSelectedCopy(ctx, now)
 }
 
@@ -464,7 +450,7 @@ func (c *Controller) prepareCacheFill(ctx context.Context, now time.Time) bool {
 		delete(c.probes, granted.ContentUID)
 	}
 	if free == 0 {
-		c.queueSizeRefusal(*granted, row, row, free)
+		c.queueFailure(*granted, row, errCacheSizeLimit, true)
 		return true
 	}
 	started := cachePending(*granted, row)
@@ -485,7 +471,7 @@ func (c *Controller) inspectSelectedCopy(ctx context.Context, now time.Time) {
 	if c.fill == nil && c.unresolved == nil {
 		for i := range c.object.Status.Snapshots {
 			row := &c.object.Status.Snapshots[i]
-			if row.State != snapshotv1alpha1.NodeCacheCopyFilling || c.changes[row.ContentUID] != nil {
+			if (row.State != snapshotv1alpha1.NodeCacheCopyFilling && !(row.Reason == snapshotv1alpha1.NodeCacheCopyMissing && cacheSelection(c.object, row.ContentUID) == nil)) || c.changes[row.ContentUID] != nil {
 				continue
 			}
 			snapshot := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: row.ContentUID, Namespace: row.Namespace, Name: row.Name}
@@ -640,12 +626,10 @@ func (c *Controller) nextReadTime(now time.Time) time.Time {
 		earlier(now.Add(cacheRetryInterval))
 	}
 	for _, removal := range c.removals {
-		if !removal.done {
-			if !now.Before(removal.next) {
-				earlier(now.Add(cacheRetryInterval))
-			} else {
-				earlier(removal.next)
-			}
+		if !now.Before(removal.next) {
+			earlier(now.Add(cacheRetryInterval))
+		} else {
+			earlier(removal.next)
 		}
 	}
 	if at, ok := c.restore.nextMissTime(); ok {
@@ -656,13 +640,8 @@ func (c *Controller) nextReadTime(now time.Time) time.Time {
 		}
 	}
 
-	for _, probe := range c.detachedChecks {
-		earlier(probe.retryAt)
-	}
-	for _, probe := range c.unselectedChecks {
-		if cacheProbeInconclusive(probe) {
-			earlier(probe.retryAt)
-		}
+	for _, cleanup := range c.detached {
+		earlier(cleanup.next)
 	}
 
 	return next
@@ -707,7 +686,7 @@ func (c *Controller) retireFailures(reset bool) {
 			continue
 		}
 		current := c.object != nil && (cacheSelection(c.object, uid) != nil || cacheRow(c.object, uid) != nil)
-		_, pendingDelete := c.unresolvedDeletes[uid]
+		_, pendingDelete := c.detached[uid]
 		deletion := (kind == "delete" || kind == "probe") && (pendingDelete || c.activeRemoval != nil && c.activeRemoval.uid == uid)
 		if !deletion && (reset || !current && c.changes[uid] == nil && c.removals[uid] == nil) {
 			delete(c.lastLogged, key)

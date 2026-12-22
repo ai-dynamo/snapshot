@@ -185,6 +185,12 @@ func TestCacheImportedPublicationRecoveryUsesDurablePhysicalUID(t *testing.T) {
 		return err
 	}})
 	next.controller.basePath = h.controller.basePath
+	next.broker.delete = func(_ context.Context, _, uid string) error {
+		if uid != "physical-uid" {
+			return errors.New("refusing to delete another physical identity")
+		}
+		return os.RemoveAll(filepath.Join(next.controller.basePath, "artifacts", "physical-uid"))
+	}
 	next.start()
 	select {
 	case ready := <-recovered:
@@ -193,6 +199,10 @@ func TestCacheImportedPublicationRecoveryUsesDurablePhysicalUID(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("durable imported publication was not recovered")
 	}
+	assert.Equal(t, "physical-uid", next.call("delete").uid)
+	removed := next.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
+	assert.True(t, removed.Status.Used.IsZero())
+	require.NoDirExists(t, filepath.Join(next.controller.basePath, "artifacts", "physical-uid"))
 	assert.NotContains(t, cacheOperations(next.broker), "stage")
 	data, err := os.ReadFile(filepath.Join(unrelated, "unrelated"))
 	require.NoError(t, err)

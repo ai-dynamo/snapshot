@@ -725,7 +725,7 @@ func TestNodeCachePublicationAfterWithdrawalRetainsOwnership(t *testing.T) {
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots = nil })
 	once.Do(func() { close(release) })
 	assert.Equal(t, "content-uid", h.call("delete").uid)
-	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyRemoving))
 	assert.Empty(t, ready.Spec.Snapshots)
 	assert.Equal(t, int64(10), ready.Status.Used.Value())
 	finish.Do(func() { close(removed) })

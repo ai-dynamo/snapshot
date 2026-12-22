@@ -73,9 +73,9 @@ type cacheCapacity struct {
 }
 
 type cacheWorkResult struct {
+	owners               map[string]cacheProbeResult
+	refusalFree          uint64
 	removal              *cacheRemoval
-	removalAccepted      bool
-	refusedFree          uint64
 	kind                 cacheWorkKind
 	fill                 *cacheFill
 	probe                *cacheProbe
@@ -118,7 +118,7 @@ func (c *Controller) startFill(ctx context.Context, fill *cacheFill) {
 }
 
 func (c *Controller) runFill(ctx context.Context, f *cacheFill) cacheWorkResult {
-	result := cacheWorkResult{refusedFree: f.freeBytes}
+	result := cacheWorkResult{refusalFree: f.freeBytes}
 	staged := false
 	request, err := c.fillRequest(ctx, f)
 	if f.invalid && !errors.Is(err, errCacheWithdrawn) {
@@ -143,7 +143,7 @@ func (c *Controller) runFill(ctx context.Context, f *cacheFill) cacheWorkResult 
 			if limit.err != nil {
 				err = limit.err
 			} else if result.size > limit.free {
-				result.refusedFree = limit.free
+				result.refusalFree = limit.free
 				err = errCacheSizeLimit
 			}
 		case <-ctx.Done():
@@ -329,6 +329,9 @@ func cacheSafeFailure(err error) error {
 
 func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 	r.inspection.at = c.clock.Now()
+	if r.probe != nil {
+		r.inspection.contentName = r.probe.snapshot.ContentName
+	}
 	switch r.kind {
 	case cacheWorkRemove:
 		c.acceptRemoval(ctx, r)
@@ -356,15 +359,14 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 			inspectionErr = r.inspection.err
 		}
 		c.logFailure(ctx, "probe/"+r.probe.snapshot.ContentUID, inspectionErr, "contentUID", r.probe.snapshot.ContentUID)
-		if r.probe.detachedOnly {
+		if r.probe.detached != nil {
 			uid := r.probe.snapshot.ContentUID
-			if r.inspection.err == nil && r.inspection.absent {
-				delete(c.unresolvedDeletes, uid)
-				delete(c.detachedChecks, uid)
-				delete(c.probes, uid)
-			} else {
-				r.inspection.retryAt = r.inspection.at.Add(cacheProbeRetryInterval)
-				c.detachedChecks[uid] = r.inspection
+			if c.detached[uid] == r.probe.detached {
+				if r.inspection.err == nil && r.inspection.absent {
+					delete(c.detached, uid)
+				} else {
+					r.probe.detached.next = c.clock.Now().Add(cacheProbeRetryInterval)
+				}
 			}
 			return
 		}
@@ -374,22 +376,6 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 		}
 		if cacheProbeInconclusive(r.inspection) {
 			r.inspection.retryAt = r.inspection.at.Add(cacheProbeRetryInterval)
-		}
-		if r.probe.unselected {
-			uid := r.probe.snapshot.ContentUID
-			if cacheSelection(c.object, uid) != nil || !cacheRowsEqual(cacheRow(c.object, uid), r.probe.before) {
-				return
-			}
-			c.unselectedChecks[uid] = r.inspection
-			if r.inspection.err != nil {
-				return
-			}
-			if r.inspection.absent {
-				c.changes[uid] = &cacheStatusChange{cacheUID: c.identity, before: r.probe.before}
-			} else {
-				c.removals[uid] = &cacheRemoval{cacheUID: c.identity, uid: uid, before: r.probe.before}
-			}
-			return
 		}
 		if recovery := r.probe.recovery; recovery != nil {
 			if cacheProbeInconclusive(r.inspection) {
@@ -402,6 +388,9 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 			}
 			if r.inspection.err == nil && !r.inspection.absent {
 				c.queueReady(recovery.fill.snapshot, recovery.fill.started, r.inspection.artifactUID, r.inspection.size, recovery.fill.transactionID != "" && !errors.Is(recovery.err, errCacheConflict))
+			} else if recovery.fill.started.Reason == snapshotv1alpha1.NodeCacheCopyMissing && cacheSelection(c.object, recovery.fill.snapshot.ContentUID) == nil {
+				// Absence settles withdrawal without a second missing/failure charge.
+				c.queueChange(recovery.fill.snapshot.ContentUID, &cacheStatusChange{cacheUID: c.identity, before: recovery.fill.started, withdrawn: true})
 			} else if errors.Is(recovery.cause, errCacheWithdrawn) || errors.Is(recovery.cause, errCacheShutdown) {
 				c.queueChange(recovery.fill.snapshot.ContentUID, &cacheStatusChange{cacheUID: c.identity, before: recovery.fill.started, after: cachePending(recovery.fill.snapshot, recovery.fill.started)})
 			} else {
@@ -463,7 +452,10 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 			return
 		}
 		if errors.Is(r.err, errCacheSizeLimit) {
-			c.queueSizeRefusal(r.fill.snapshot, before, cachePending(r.fill.snapshot, before), r.refusedFree)
+			c.queueFailure(r.fill.snapshot, before, errCacheSizeLimit, true)
+			if change := c.changes[r.fill.snapshot.ContentUID]; change != nil {
+				change.refusalFree = &r.refusalFree
+			}
 		} else {
 			c.queueFailure(r.fill.snapshot, before, r.err, false)
 		}

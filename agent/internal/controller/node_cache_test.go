@@ -32,7 +32,7 @@ import (
 const nodeCacheTestContainer = "main"
 
 func nodeCacheTarget() *restoreTarget {
-	return &restoreTarget{SnapshotName: "snap", ContentUID: "content-uid", SourceContainerName: nodeCacheTestContainer}
+	return &restoreTarget{SnapshotName: "snap", LocalContentUID: "content-uid", ContentUID: "content-uid", SourceContainerName: nodeCacheTestContainer}
 }
 
 // nodeCacheController returns a controller with the node cache on, and content
@@ -237,9 +237,13 @@ func TestNodeCacheSettingReachesTheController(t *testing.T) {
 type nodeCacheTestAccess struct {
 	decision localcopy.Decision
 	missing  []localcopy.Decision
+	lookups  []string
 }
 
-func (a *nodeCacheTestAccess) Lookup(string) localcopy.Decision { return a.decision }
+func (a *nodeCacheTestAccess) Lookup(uid string) localcopy.Decision {
+	a.lookups = append(a.lookups, uid)
+	return a.decision
+}
 func (a *nodeCacheTestAccess) ReportMissing(d localcopy.Decision, _ string) {
 	a.missing = append(a.missing, d)
 }
@@ -249,7 +253,7 @@ func TestResolveRestoreArtifactUsesManagedCacheDecision(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			w, content := nodeCacheController(t)
 			w.config.PageBroker.RestoreMode = "staged"
-			access := &nodeCacheTestAccess{decision: localcopy.Decision{Synced: true, Selected: true, Tracked: true, Ready: true, CacheUID: "cache", ContentUID: "content-uid", ContentName: "content", Version: 3}}
+			access := &nodeCacheTestAccess{decision: localcopy.Decision{Synced: true, Selected: true, Tracked: true, Ready: true, CacheUID: "cache", ArtifactUID: "content-uid", ContentUID: "content-uid", ContentName: "content", Version: 3}}
 			w.artifacts.nodeCacheAccess = access
 			wantMiss := ""
 			if mode != "missing" {
@@ -294,4 +298,27 @@ func TestResolveRestoreArtifactUsesManagedCacheDecision(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResolveImportedManagedNodeCacheUsesLocalLookupAndPhysicalPath(t *testing.T) {
+	w, _ := nodeCacheController(t)
+	content := importedContent("imported")
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	target, _, err := validateRestoreTarget(pod, sharedSnapshotUser(content.Name), content)
+	require.NoError(t, err)
+	access := &nodeCacheTestAccess{decision: localcopy.Decision{Synced: true, Selected: true, Tracked: true, Ready: true, ContentUID: "imported-uid", ArtifactUID: "origin-uid", ContentName: "imported"}}
+	w.artifacts.nodeCacheAccess = access
+	path := testutil.WriteNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, "origin-uid", "origin-uid", "main")
+	cached, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod", target, content)
+	require.NoError(t, err)
+	require.True(t, cached.NodeCache)
+	assert.Equal(t, path, cached.Path)
+	assert.Equal(t, "origin-uid", cached.ContentUID)
+	assert.Equal(t, []string{"imported-uid"}, access.lookups)
+	require.NoError(t, os.RemoveAll(path))
+	missing, reason := w.artifacts.resolveNodeCacheArtifact("pod", target)
+	assert.Nil(t, missing)
+	assert.Equal(t, "this node holds no copy", reason)
+	assert.Equal(t, []localcopy.Decision{access.decision}, access.missing)
+	assert.Equal(t, []string{"imported-uid", "imported-uid"}, access.lookups)
 }

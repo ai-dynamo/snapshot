@@ -70,7 +70,7 @@ func (w restoreArtifacts) resolveRestoreArtifact(
 // resolveNodeCacheArtifact looks for a copy in the node cache. It never fails
 // a restore: an absent or unusable copy is reported as a miss.
 func (w restoreArtifacts) resolveNodeCacheArtifact(podKey string, target *restoreTarget) (*restoreArtifact, string) {
-	copy, miss := localcopy.ForRestore(w.log, podKey, w.nodeCacheBasePath, target.ContentUID, target.SourceContainerName, w.nodeCacheAccess)
+	copy, miss := localcopy.ForRestore(w.log, podKey, w.nodeCacheBasePath, target.LocalContentUID, target.ContentUID, target.SourceContainerName, w.nodeCacheAccess)
 	if copy == nil {
 		return nil, miss
 	}

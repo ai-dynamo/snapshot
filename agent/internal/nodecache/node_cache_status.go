@@ -34,10 +34,8 @@ const (
 type cacheStatusChange struct {
 	missing             *cacheMiss
 	missingRetry        bool
-	removal             *cacheRemoval
 	releaseCapacity     bool
-	refusedFree         *uint64
-	retryRow            *snapshotv1alpha1.NodeCacheSnapshotStatus
+	withdrawn           bool
 	selectedContentName string
 	refusalFree         *uint64
 	cacheUID            ktypes.UID
@@ -113,7 +111,7 @@ func cacheRowsEqual(a, b *snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
 func cacheUsed(obj *snapshotv1alpha1.SnapshotNodeCache) (resource.Quantity, error) {
 	used := resource.MustParse("0")
 	for _, row := range obj.Status.Snapshots {
-		if row.State != snapshotv1alpha1.NodeCacheCopyReady {
+		if row.State != snapshotv1alpha1.NodeCacheCopyReady && row.State != snapshotv1alpha1.NodeCacheCopyRemoving {
 			continue
 		}
 		if row.Size == nil {
@@ -161,7 +159,7 @@ func cacheNormalize(obj *snapshotv1alpha1.SnapshotNodeCache, limit resource.Quan
 	obj.Status.MaxSize = &maxSize
 	for i := range obj.Status.Snapshots {
 		row := &obj.Status.Snapshots[i]
-		if row.State != snapshotv1alpha1.NodeCacheCopyReady && row.State != snapshotv1alpha1.NodeCacheCopyFilling {
+		if row.State != snapshotv1alpha1.NodeCacheCopyReady && row.State != snapshotv1alpha1.NodeCacheCopyFilling && row.State != snapshotv1alpha1.NodeCacheCopyRemoving && row.Reason != snapshotv1alpha1.NodeCacheCopyMissing {
 			row.ArtifactUID = ""
 		}
 		if selected := cacheSelection(obj, row.ContentUID); selected != nil {
@@ -193,13 +191,6 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 		if change.missing != nil && change.missingRetry && cacheRowsEqual(actual, change.before) {
 			return true, false
 		}
-		if change.refusedFree != nil {
-			if free, err := cacheFreeBytes(live, c.maxSize); err == nil && free > *change.refusedFree {
-				change.after = change.retryRow.DeepCopy()
-				change.event = ""
-				change.refusedFree = nil
-			}
-		}
 		confirmed := cacheRowsEqual(actual, change.after)
 		if change.refusalFree != nil {
 			free, err := cacheFreeBytes(live, c.maxSize)
@@ -208,7 +199,16 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 			}
 			if free > *change.refusalFree {
 				if !confirmed {
-					c.object = live
+					if cacheRowsEqual(actual, change.before) && actual != nil && actual.State == snapshotv1alpha1.NodeCacheCopyFilling {
+						// Capacity changed while Stage was in flight. Settle its
+						// confirmed start before admitting another transfer.
+						pending := actual.DeepCopy()
+						pending.State = snapshotv1alpha1.NodeCacheCopyPending
+						pending.ArtifactUID, pending.Size = "", nil
+						change.after = c.transitionRow(actual, pending)
+						change.refusalFree, change.event = nil, ""
+						continue
+					}
 					return true, false
 				}
 				change.before, change.after, change.event = change.after, nil, ""
@@ -226,6 +226,9 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 
 		}
 		if !confirmed {
+			if change.withdrawn && cacheSelection(live, uid) != nil {
+				return true, false
+			}
 			if !cacheRowsEqual(actual, change.before) {
 				return true, false
 			}
@@ -347,14 +350,6 @@ func (c *Controller) queueFailure(s snapshotv1alpha1.NodeCacheSnapshot, before *
 	}
 	c.queueChange(s.ContentUID, change)
 	c.nextRead = c.clock.Now()
-}
-
-// queueSizeRefusal keeps the allowance and original retry row with the refusal.
-func (c *Controller) queueSizeRefusal(s snapshotv1alpha1.NodeCacheSnapshot, before, previous *snapshotv1alpha1.NodeCacheSnapshotStatus, free uint64) {
-	c.queueFailure(s, before, errCacheSizeLimit, true)
-	change := c.changes[s.ContentUID]
-	change.refusedFree = &free
-	change.retryRow = previous.DeepCopy()
 }
 
 func (c *Controller) emitCacheEvent(ctx context.Context, obj *snapshotv1alpha1.SnapshotNodeCache, change *cacheStatusChange) {

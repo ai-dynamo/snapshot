@@ -199,6 +199,8 @@ type restoreArtifact struct {
 
 type restoreTarget struct {
 	SnapshotName string
+	// LocalContentUID keys selection and status in the managed node cache.
+	LocalContentUID string
 	// ContentUID is the UID of the content that took the checkpoint. It names
 	// the artifact in the snapshot store, in the node cache and in the
 	// checkpoint manifest. Imported content did not take the checkpoint, so
@@ -1028,7 +1030,7 @@ func validateRestoreTarget(pod *corev1.Pod, snapshot *snapshotv1alpha1.PodSnapsh
 	}); err != nil {
 		return nil, nil, err
 	}
-	return &restoreTarget{SnapshotName: snapshot.Name, ContentUID: artifactUID, SourceContainerName: containerName}, mappings, nil
+	return &restoreTarget{SnapshotName: snapshot.Name, LocalContentUID: string(content.UID), ContentUID: artifactUID, SourceContainerName: containerName}, mappings, nil
 }
 
 // restoreSourceMessage names the source a restore reads, for the Pod event.
