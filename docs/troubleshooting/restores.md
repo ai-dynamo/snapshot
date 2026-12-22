@@ -209,6 +209,54 @@ the same notification again. It must accept repeated notifications safely.
 The agent preserves success if a status write sent before the deadline lands
 as the deadline passes.
 
+## A Restore Fails with `mnt-v2: Failed to copy sharing`
+
+CRIU could not restore the mount sharing of a GPU device bind mount, such as
+`/dev/nvidia0`. This was seen on RKE2 nodes where the source Pod and the
+restore Pod use `runtimeClassName: nvidia`. The restore fails at the
+[restoring with CRIU](#restoring-with-criu) step. To confirm, read the agent
+log on the restore Pod's node:
+
+```bash
+node=$(kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.spec.nodeName}')
+agent=$(kubectl get pods -n <snapshot-ns> -l app.kubernetes.io/component=snapshot-agent \
+  --field-selector spec.nodeName=$node -o name)
+kubectl logs $agent -n <snapshot-ns> -c agent | grep -F 'mnt-v2: Failed to copy sharing'
+```
+
+Set `config.criu.mntnsCompatMode` to `true`, wait for the agent pods to
+restart, then checkpoint the source Pod again and restore from the new
+snapshot. A snapshot keeps the `mntnsCompatMode` value that was set when it was
+checkpointed, and a restore uses that value. Changing the Helm value does not
+change how an existing snapshot restores, so a restore of an older snapshot
+fails in the same way. To keep the values of your current install, see
+[Upgrade Snapshot](../operate/upgrade.md):
+
+```bash
+helm upgrade snapshot oci://ghcr.io/ai-dynamo/snapshot/snapshot \
+  --version <installed-version> \
+  --namespace <snapshot-ns> \
+  --reset-then-reuse-values \
+  --set config.criu.mntnsCompatMode=true
+```
+
+## A Restore from an Imported Snapshot Logs Another `content_uid`
+
+For a snapshot that a `SharedSnapshot` imported, the node agent logs the UID
+from the artifact handle as `content_uid`. The handle has the form
+`artifacts/<uid>/containers/<container>`. This UID belongs to the content in
+the cluster that took the snapshot. It is not the UID of the
+`PodSnapshotContent` in this cluster. The agent also compares the manifest of
+the snapshot with this UID.
+
+To find the log lines of such a restore, read the handle of the content:
+
+```bash
+kubectl get podsnapshotcontent <name> -o jsonpath='{.status.storage.artifacts[0].artifactHandle}'
+```
+
+See [Share Snapshots Across Namespaces and Clusters](../operate/share-snapshots.md).
+
 ## Restore Fails at a Step
 
 ### resolving checkpoint artifact
@@ -570,7 +618,8 @@ Otherwise investigate the listed processes or a nested mount before retrying.
 - An AppArmor profile CRIU cannot apply
 
 Look past CRIU's nonfatal probes, such as the TUN message above, to the final
-errors in the agent log. Check the restore pod against the
+errors in the agent log. For `mnt-v2: Failed to copy sharing`, see
+[A Restore Fails with `mnt-v2: Failed to copy sharing`](#a-restore-fails-with-mnt-v2-failed-to-copy-sharing). Check the restore pod against the
 [supported frameworks](../using-snapshot/README.md).
 
 ### restoring CUDA state

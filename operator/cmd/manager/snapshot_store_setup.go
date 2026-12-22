@@ -66,3 +66,14 @@ func mustAddDefaultSnapshotStoreCreator(mgr ctrl.Manager, name string, cfg stora
 		os.Exit(1)
 	}
 }
+
+// mustSetupSharedSnapshotController adds the SharedSnapshot controller to the
+// manager and exits on an error. It fills the clients of the reconciler.
+func mustSetupSharedSnapshotController(mgr ctrl.Manager, reconciler *controller.SharedSnapshotReconciler) {
+	reconciler.Client = mgr.GetClient()
+	reconciler.APIReader = mgr.GetAPIReader()
+	if err := reconciler.SetupWithManager(mgr); err != nil {
+		ctrl.Log.Error(err, "unable to set up SharedSnapshot controller")
+		os.Exit(1)
+	}
+}
