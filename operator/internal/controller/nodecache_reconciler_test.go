@@ -56,8 +56,8 @@ func TestSnapshotNodeCacheReconcilerCreatesAndUpdatesTheList(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "first", "c1", "p")}, cache.Spec.Snapshots)
 
-	// A source that an entry already has stays when the list grows.
-	cache.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+	// The same copy keeps its grant when the list grows.
+	cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: cache.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 	require.NoError(t, cl.Update(t.Context(), cache))
 	second := boundSnapshot("team-a", "second", "c2", nil)
 	require.NoError(t, cl.Create(t.Context(), &second))
@@ -66,9 +66,9 @@ func TestSnapshotNodeCacheReconcilerCreatesAndUpdatesTheList(t *testing.T) {
 
 	cache, err = getNodeCache(t, cl, "n1")
 	require.NoError(t, err)
-	withSource := cacheEntry("team-a", "first", "c1", "p")
-	withSource.Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
-	assert.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{withSource, cacheEntry("team-a", "second", "c2", "p")}, cache.Spec.Snapshots)
+	require.NotNil(t, cache.Spec.Source)
+	assert.Equal(t, "uid-c1", cache.Spec.Source.ContentUID)
+	assert.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "first", "c1", "p"), cacheEntry("team-a", "second", "c2", "p")}, cache.Spec.Snapshots)
 }
 
 func TestSnapshotNodeCacheReconcilerKeepsTheObjectUntilTheNodeRemovedItsCopies(t *testing.T) {
@@ -214,7 +214,7 @@ func TestSnapshotNodeCacheAliasesPreserveSourceAndStatus(t *testing.T) {
 	require.NoError(t, err)
 	stored, err := getNodeCache(t, cl, "n1")
 	require.NoError(t, err)
-	stored.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+	stored.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: stored.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 	require.NoError(t, cl.Update(t.Context(), stored))
 	stored.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyPending}}
 	require.NoError(t, cl.Status().Update(t.Context(), stored))
@@ -225,13 +225,15 @@ func TestSnapshotNodeCacheAliasesPreserveSourceAndStatus(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, stored.Spec.Snapshots, 1)
 	assert.Equal(t, "second", stored.Spec.Snapshots[0].Name)
-	require.NotNil(t, stored.Spec.Snapshots[0].Source)
+	require.NotNil(t, stored.Spec.Source)
+	require.Equal(t, "uid-c1", stored.Spec.Source.ContentUID)
 	require.NoError(t, cl.Delete(t.Context(), &second))
 	_, err = reconciler.Reconcile(t.Context(), nodeCachePass)
 	require.NoError(t, err)
 	stored, err = getNodeCache(t, cl, "n1")
 	require.NoError(t, err)
 	assert.Empty(t, stored.Spec.Snapshots)
+	assert.Nil(t, stored.Spec.Source)
 	require.Len(t, stored.Status.Snapshots, 1)
 }
 
@@ -246,7 +248,7 @@ func TestSnapshotNodeCacheContentReplacementLosesOldSource(t *testing.T) {
 	require.NoError(t, err)
 	stored, err := getNodeCache(t, cl, "n1")
 	require.NoError(t, err)
-	stored.Spec.Snapshots[0].Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
+	stored.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: stored.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 	require.NoError(t, cl.Update(t.Context(), stored))
 	require.NoError(t, cl.Delete(t.Context(), &content))
 	replacement := readyContent("c1")
@@ -259,7 +261,7 @@ func TestSnapshotNodeCacheContentReplacementLosesOldSource(t *testing.T) {
 	require.Len(t, stored.Spec.Snapshots, 1)
 	assert.Equal(t, "first", stored.Spec.Snapshots[0].Name)
 	assert.Equal(t, "uid-replacement", stored.Spec.Snapshots[0].ContentUID)
-	assert.Nil(t, stored.Spec.Snapshots[0].Source)
+	assert.Nil(t, stored.Spec.Source)
 }
 
 func TestSnapshotNodeCacheIdleNeedsOnlyPolicyAndCacheLists(t *testing.T) {
@@ -322,8 +324,8 @@ func TestSnapshotNodeCacheNoPoliciesFinishesWithdrawal(t *testing.T) {
 		t.Run(string(state), func(t *testing.T) {
 			node := cacheNode("n1", nil)
 			entry := cacheEntry("team-a", "first", "c1", "p")
-			entry.Source = &snapshotv1alpha1.NodeCacheSource{From: snapshotv1alpha1.NodeCacheSourceFromStore}
 			cache := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "n1", UID: "cache-uid"}, Spec: snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: []snapshotv1alpha1.NodeCacheSnapshot{entry}}, Status: snapshotv1alpha1.SnapshotNodeCacheStatus{Snapshots: []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: state}}}}
+			cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: entry.ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 			var lists []client.ObjectList
 			cl := nodeCacheClient(t, &node, cache).WithInterceptorFuncs(interceptor.Funcs{
 				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
@@ -340,6 +342,7 @@ func TestSnapshotNodeCacheNoPoliciesFinishesWithdrawal(t *testing.T) {
 			require.NoError(t, err)
 			stored, err := getNodeCache(t, cl, "n1")
 			require.NoError(t, err)
+			require.Nil(t, stored.Spec.Source)
 			require.Len(t, lists, 3)
 			require.IsType(t, &snapshotv1alpha1.SnapshotCachePolicyList{}, lists[0])
 			require.IsType(t, &snapshotv1alpha1.SnapshotNodeCacheList{}, lists[1])

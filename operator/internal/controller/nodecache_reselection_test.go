@@ -82,7 +82,7 @@ func TestSnapshotNodeCacheReselectionKeepsCapAndOverflow(t *testing.T) {
 	require.Equal(t, int32(1), stored.Spec.UnlistedSnapshotCount)
 	require.Equal(t, "uid-copy-000", stored.Spec.Snapshots[0].ContentUID)
 	require.Equal(t, "uid-copy-499", stored.Spec.Snapshots[499].ContentUID)
-	require.Nil(t, stored.Spec.Snapshots[0].Source)
+	require.Nil(t, stored.Spec.Source)
 	require.Len(t, stored.Status.Snapshots, 1)
 	// A same-name replacement has no removal history from the previous UID.
 	require.NoError(t, cl.Delete(t.Context(), stored))
