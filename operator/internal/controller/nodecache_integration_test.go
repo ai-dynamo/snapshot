@@ -110,8 +110,8 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 	require.NoError(t, cl.Create(ctx, node("node-b", nil)))
 
 	content := contentFor("snapcontent-warm", "default", "store-v1-"+strings.Repeat("a", 64))
-	content.Spec.PodSnapshotRef = snapshotv1alpha1.PodSnapshotReference{Namespace: "team-a", Name: "llm-warm"}
-	content.Spec.Source = snapshotv1alpha1.PodSnapshotContentSource{
+	content.Spec.PodSnapshotRef = &snapshotv1alpha1.PodSnapshotReference{Namespace: "team-a", Name: "llm-warm"}
+	content.Spec.Source = &snapshotv1alpha1.PodSnapshotContentSource{
 		NodeName: "node-b", PodRef: snapshotv1alpha1.PodReference{Name: "source", Containers: []string{"main"}},
 	}
 	content.Spec.Storage.ReclaimPolicy = snapshotv1alpha1.ReclaimPolicyDelete
@@ -119,7 +119,7 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 	snapshot := &snapshotv1alpha1.PodSnapshot{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "llm-warm"},
 		Spec: snapshotv1alpha1.PodSnapshotSpec{Source: snapshotv1alpha1.PodSnapshotSource{
-			PodRef: snapshotv1alpha1.PodReference{Name: "source", Containers: []string{"main"}},
+			PodRef: &snapshotv1alpha1.PodReference{Name: "source", Containers: []string{"main"}},
 		}},
 	}
 	require.NoError(t, cl.Create(ctx, snapshot))

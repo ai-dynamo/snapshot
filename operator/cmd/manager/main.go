@@ -222,6 +222,14 @@ func main() {
 		os.Exit(1)
 	}
 
+	// The maintenance queue reaches the stores, so it also checks the
+	// artifact of an imported snapshot.
+	mustSetupSharedSnapshotController(mgr, &controller.SharedSnapshotReconciler{
+		Artifacts:        maintenanceQueue,
+		DefaultStoreName: *defaultSnapshotStore,
+		BindingEnabled:   *bindNewContents,
+	})
+
 	snapshotJobReconciler := &controller.SnapshotJobReconciler{
 		Client:                  mgr.GetClient(),
 		NonCacheReadClient:      mgr.GetAPIReader(),

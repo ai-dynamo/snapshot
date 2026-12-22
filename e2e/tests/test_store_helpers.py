@@ -158,14 +158,23 @@ def test_the_cpu_store_job_requires_every_store_test() -> None:
         for name in value.split(",")
     }
 
-    assert required == function_names(ROOT / "e2e" / "tests" / "test_snapshot_stores.py")
+    tests = ROOT / "e2e" / "tests"
+    files = (
+        "test_snapshot_stores.py",
+        "test_shared_snapshot_import.py",
+        "test_shared_snapshot_namespaces.py",
+    )
+    assert required == {name for file in files for name in function_names(tests / file)}
 
 
 def test_the_s3_job_requires_tests_that_exist() -> None:
     script = step_script(WORKFLOWS / "e2e.yaml", "e2e-s3-stores", "Run snapshot store tests over S3")
     required = set(re.search(r'REQUIRED_TESTS="([^"]+)"', script).group(1).split(","))
 
-    assert required == {"test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore"}
+    assert required == {
+        "test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore",
+        "test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows",
+    }
     assert required <= defined_tests()
 
 
@@ -347,7 +356,7 @@ def test_read_file_returns_a_json_file_as_written(monkeypatch) -> None:
     monkeypatch.setattr(
         stores.k8s,
         "exec_command",
-        lambda namespace, pod, command, *, container=None: f"{stores.k8s.PAYLOAD_MARKER}\n{text}",
+        lambda namespace, pod, command, *, container=None, shell=None: f"{stores.k8s.PAYLOAD_MARKER}\n{text}",
     )
 
     assert stores.read_file(CONFIG, "node", "/x/.origin") == text

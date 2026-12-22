@@ -5,6 +5,7 @@ package podcontract
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -47,6 +48,13 @@ const (
 	// The claim names the only attempt that may act or report on the Pod.
 	RestoreGroupUIDAnnotation = "nvidia.com/restore-group-uid"
 
+	// RestoreContainerIDsAnnotation records, when a Pod's restore ends, the
+	// container each destination was restored in. Its value is a
+	// comma-separated list of destination=container-ID pairs, and is empty
+	// when the restore ended before it reached any destination. Only the
+	// Snapshot agent writes it.
+	RestoreContainerIDsAnnotation = "nvidia.com/restore-container-ids"
+
 	// SkipCompatCheckAnnotation disables compatibility checks for one restore.
 	SkipCompatCheckAnnotation = "nvidia.com/snapshot-skip-compat-check"
 
@@ -76,10 +84,14 @@ const (
 	// Deprecated: use SnapshotControlDirEnv instead.
 	LegacySnapshotControlDirEnv = "DYN_SNAPSHOT_CONTROL_DIR"
 
-	// ReadyForSnapshotFile is written by the workload when the model is loaded
-	// and the workload is ready for capture. The source Pod's kubelet readiness
-	// probe observes it through the control volume.
+	// ReadyForSnapshotFile is written by the workload in StatusDirPath when
+	// the model is loaded and the workload is ready for capture. The source
+	// Pod's kubelet readiness probe observes it there.
 	ReadyForSnapshotFile = "ready-for-snapshot"
+
+	// ReadyForSnapshotPath is ReadyForSnapshotFile as the source container sees
+	// it.
+	ReadyForSnapshotPath = StatusDirPath + "/" + ReadyForSnapshotFile
 
 	// CUDAJobFileName is the stable name under which the
 	// cuda-checkpoint-helper launch-job wrapper persists the CUDA checkpoint job
@@ -111,21 +123,29 @@ const (
 	// release.
 	LegacyRestoreStandbyModeEnv = "DYN_SNAPSHOT_RESTORE_STANDBY"
 
-	// RestoreCompleteFile is written by the Snapshot agent when restore has
-	// completed and the workload may resume. Its contents are key=value lines
-	// built by FormatRestoreComplete; workloads that only gate on the file's
-	// existence may ignore them.
+	// StatusDirPath is the directory, in a container's own root filesystem,
+	// that holds the files that tell the status of checkpoint and restore:
+	// ReadyForSnapshotFile in a source container, and RestoreCompleteFile,
+	// RestoreFailedFile and ColdStartFile in a destination container. It is
+	// for Snapshot's files only; the checkpoint leaves it out. A container that
+	// starts again gets a new root filesystem, and with it no status file.
+	StatusDirPath = "/tmp/snapshot-status"
+
+	// RestoreCompleteFile is written by the Snapshot agent in
+	// StatusDirPath when restore has completed and the workload may
+	// resume. Its contents are key=value lines built by FormatRestoreComplete;
+	// workloads that only gate on the file's existence may ignore them.
 	RestoreCompleteFile = "restore-complete"
 
-	// RestoreFailedFile is written by the Snapshot agent before it kills a
-	// destination container whose restore failed. The failing container never
-	// acts on it; a later container in the same Pod reads it as proof that the
-	// Pod's one restore was already used.
+	// RestoreFailedFile is written by the Snapshot agent in StatusDirPath
+	// before it kills a destination container whose restore failed. The failing
+	// container never acts on it.
 	RestoreFailedFile = "restore-failed"
 
-	// ColdStartFile is an empty file the Snapshot agent writes to tell a
-	// destination container's restore proxy to give up on the restore and run
-	// the container's own command in its place (an in-place cold start).
+	// ColdStartFile is an empty file the Snapshot agent writes in
+	// StatusDirPath to tell a destination container's restore proxy to
+	// give up on the restore and run the container's own command in its place
+	// (an in-place cold start).
 	ColdStartFile = "cold-start"
 
 	// RefreshEnvironmentFile is written by the Snapshot agent before it
@@ -166,8 +186,9 @@ const (
 )
 
 // IsReservedControlFile reports whether name is a file that Snapshot or its
-// helpers write in the snapshot-control volume. A workload's post-restore file
-// action must not name one: writing it would act as Snapshot's own signal.
+// helpers write in the snapshot-control volume or in StatusDirPath.
+// A workload's post-restore file action must not name one: writing it would
+// act as Snapshot's own signal.
 func IsReservedControlFile(name string) bool {
 	switch name {
 	case RestoreCompleteFile, RestoreFailedFile, ColdStartFile, RefreshEnvironmentFile,
@@ -182,9 +203,9 @@ func IsReservedControlFile(name string) bool {
 // a cold start (see ColdStartFile) the proxy has become the container's own
 // command, so its code is that command's own.
 const (
-	// RestoreNotRepeatableExitCode means this Pod's one restore is spent: the
-	// proxy found RestoreCompleteFile or RestoreFailedFile at start, left by an
-	// earlier container, or RestoreFailedFile appeared while it waited.
+	// RestoreNotRepeatableExitCode means the proxy found RestoreCompleteFile or
+	// RestoreFailedFile at start, which only a volume mounted at /tmp keeps from
+	// an earlier container, or RestoreFailedFile appeared while it waited.
 	RestoreNotRepeatableExitCode = 112
 
 	// RestoreProxyErrorExitCode means the proxy could not follow the restored
@@ -388,6 +409,36 @@ func validateRestoreContainerName(role, name string) error {
 		return fmt.Errorf("invalid restore %s container %q: %s", role, name, strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// FormatRestoreContainerIDs renders ids, destination to container ID, as the
+// value of RestoreContainerIDsAnnotation.
+func FormatRestoreContainerIDs(ids map[string]string) string {
+	pairs := make([]string, 0, len(ids))
+	for destination, containerID := range ids {
+		pairs = append(pairs, destination+"="+containerID)
+	}
+	sort.Strings(pairs)
+	return strings.Join(pairs, ",")
+}
+
+// RestoreContainerIDsFromAnnotations reads RestoreContainerIDsAnnotation and
+// reports whether the Pod has it. Anyone who can update the Pod can rewrite
+// it, so an entry that does not parse is skipped rather than failing the Pod.
+func RestoreContainerIDsFromAnnotations(annotations map[string]string) (map[string]string, bool) {
+	raw, ok := annotations[RestoreContainerIDsAnnotation]
+	if !ok {
+		return nil, false
+	}
+	ids := map[string]string{}
+	for _, pair := range strings.Split(raw, ",") {
+		destination, containerID, found := strings.Cut(strings.TrimSpace(pair), "=")
+		if !found || destination == "" || containerID == "" {
+			continue
+		}
+		ids[destination] = containerID
+	}
+	return ids, true
 }
 
 // SkipCompatCheckFromAnnotations reports whether compatibility checks are disabled.

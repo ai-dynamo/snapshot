@@ -33,25 +33,29 @@ def cpu_only_mode() -> bool:
     return bool_env("SNAPSHOT_E2E_CPU_ONLY")
 
 
-def require_single_cpu_node() -> None:
+def pod_groups_mode() -> bool:
+    return bool_env("SNAPSHOT_E2E_POD_GROUPS")
+
+
+def require_cpu_nodes(count: int) -> None:
     nodes = client.CoreV1Api().list_node().items
-    if len(nodes) != 1:
-        raise ValueError("CPU-only E2E requires exactly one Kubernetes node")
-    node = nodes[0]
-    ready = any(
-        c.type == "Ready" and c.status == "True" for c in node.status.conditions or []
-    )
-    if node.spec.unschedulable or not ready:
-        raise ValueError("CPU-only E2E requires a ready, schedulable node")
-    # CPU workloads declare no tolerations for blocking node taints. A Ready
-    # node can still leave every source/restore pod Pending.
-    blocking = [
-        f"{taint.key}={taint.value or ''}:{taint.effect}"
-        for taint in node.spec.taints or []
-        if taint.effect in ("NoSchedule", "NoExecute")
-    ]
-    if blocking:
-        raise ValueError(f"CPU-only E2E node has blocking taints: {', '.join(blocking)}")
+    if len(nodes) != count:
+        expected = "one Kubernetes node" if count == 1 else f"{count} Kubernetes nodes"
+        raise ValueError(f"CPU-only E2E requires exactly {expected}")
+    for node in nodes:
+        ready = any(
+            c.type == "Ready" and c.status == "True" for c in node.status.conditions or []
+        )
+        if node.spec.unschedulable or not ready:
+            raise ValueError("CPU-only E2E requires every node to be ready and schedulable")
+        # CPU workloads declare no tolerations for blocking node taints.
+        blocking = [
+            f"{taint.key}={taint.value or ''}:{taint.effect}"
+            for taint in node.spec.taints or []
+            if taint.effect in ("NoSchedule", "NoExecute")
+        ]
+        if blocking:
+            raise ValueError(f"CPU-only E2E node has blocking taints: {', '.join(blocking)}")
 
 
 @dataclass(frozen=True)
@@ -65,14 +69,20 @@ class E2EConfig:
     multi_store: bool = False
     extra_pvc_name: str = "snapshot-pvc-extra"
     default_store_name: str = "default"
+    pod_groups: bool = False
 
     @property
     def pvc_access_mode(self) -> str:
-        return "ReadWriteOnce" if self.cpu_only else "ReadWriteMany"
+        return "ReadWriteOnce" if self.cpu_only and not self.pod_groups else "ReadWriteMany"
+
+    def check_cpu_nodes(self) -> None:
+        if self.cpu_only:
+            require_cpu_nodes(2 if self.pod_groups else 1)
 
     @classmethod
-    def from_env(cls) -> "E2EConfig":
-        mode = os.environ.get("SNAPSHOT_E2E_MODE", "direct")
+    def from_env(cls, *, mode: str | None = None) -> "E2EConfig":
+        if mode is None:
+            mode = os.environ.get("SNAPSHOT_E2E_MODE", "direct")
         cpu_only = cpu_only_mode()
         if cpu_only and mode != "direct":
             raise ValueError("CPU-only E2E requires direct mode")
@@ -94,13 +104,13 @@ class E2EConfig:
                 "SNAPSHOT_E2E_EXTRA_PVC_NAME", "snapshot-pvc-extra"
             ),
             default_store_name=os.environ.get("SNAPSHOT_E2E_DEFAULT_STORE_NAME", "default"),
+            pod_groups=pod_groups_mode(),
         )
 
 
 def configure(config: E2EConfig) -> None:
     load_config(config.kubeconfig, None)
-    if config.cpu_only:
-        require_single_cpu_node()
+    config.check_cpu_nodes()
 
 
 def read_namespace(name: str) -> client.V1Namespace:
@@ -160,6 +170,23 @@ def apply_configmap(namespace: str, body: dict[str, Any]) -> client.V1ConfigMap:
         existing = api.read_namespaced_config_map(name=name, namespace=namespace)
         body["metadata"]["resourceVersion"] = existing.metadata.resource_version
         return api.replace_namespaced_config_map(name=name, namespace=namespace, body=body)
+
+
+def ensure_secret(namespace: str, name: str, data: dict[str, str]) -> None:
+    """Create the Secret unless it exists.
+
+    An existing Secret keeps its value: a Pod restored from a checkpoint keeps
+    the value its source read, so replacing it could split the two.
+    """
+    body = client.V1Secret(
+        metadata=client.V1ObjectMeta(name=name, namespace=namespace),
+        string_data=data,
+    )
+    try:
+        client.CoreV1Api().create_namespaced_secret(namespace=namespace, body=body)
+    except ApiException as exc:
+        if exc.status != 409:
+            raise
 
 
 def read_pod(namespace: str, name: str) -> client.V1Pod:
@@ -338,12 +365,13 @@ def exec_command(
     command: str,
     *,
     container: str | None = None,
+    shell: tuple[str, ...] = ("/bin/bash", "-lc"),
 ) -> str:
     return stream(
         client.CoreV1Api().connect_get_namespaced_pod_exec,
         pod,
         namespace,
-        command=["/bin/bash", "-lc", command],
+        command=[*shell, command],
         container=container,
         stderr=True,
         stdin=False,
@@ -405,6 +433,7 @@ def exec_payload(
     command: str,
     *,
     container: str | None = None,
+    shell: tuple[str, ...] = ("/bin/bash", "-lc"),
 ) -> str:
     """Exec output with whatever the login shell printed first dropped.
 
@@ -413,7 +442,7 @@ def exec_payload(
     matching a substring in it.
     """
     output = exec_command(
-        namespace, pod, f"echo {PAYLOAD_MARKER}; {command}", container=container
+        namespace, pod, f"echo {PAYLOAD_MARKER}; {command}", container=container, shell=shell
     )
     _, marker, payload = output.partition(PAYLOAD_MARKER)
     if not marker:

@@ -70,6 +70,9 @@ navigation:
           - page: vLLM
             path: ../docs/using-snapshot/supported-frameworks/vllm.md
             slug: vllm
+          - page: vLLM with ModelExpress
+            path: ../docs/using-snapshot/supported-frameworks/vllm-modelexpress.md
+            slug: vllm-modelexpress
           - page: SGLang
             path: ../docs/using-snapshot/supported-frameworks/sglang.md
             slug: sglang
@@ -91,6 +94,9 @@ navigation:
   - section: Operate
     slug: operate
     contents:
+      - page: Deploy Model Revisions With Argo CD
+        path: ../docs/operate/argocd.md
+        slug: argocd
       - page: Configure Storage
         path: ../docs/operate/configure-storage.md
         slug: configure-storage

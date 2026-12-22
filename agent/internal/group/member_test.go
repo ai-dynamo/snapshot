@@ -22,6 +22,7 @@ import (
 	"k8s.io/utils/clock"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
+	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/coordinator"
 	"github.com/ai-dynamo/snapshot/coordinator/coordinatortest"
 	"github.com/ai-dynamo/snapshot/coordinator/server"
@@ -38,7 +39,8 @@ func TestAdmissionGathersEveryMember(t *testing.T) {
 	admissions := make([]Admission, 3)
 	for rank := range admissions {
 		admissions[rank] = Admission{
-			PodIP: netip.MustParseAddr(fmt.Sprintf("10.1.0.%d", rank+1)), PodUID: fmt.Sprintf("pod-%d", rank),
+			Protocol: snapshotv1alpha1.PodGroupProtocolVersion,
+			PodIP:    netip.MustParseAddr(fmt.Sprintf("10.1.0.%d", rank+1)), PodUID: fmt.Sprintf("pod-%d", rank),
 			Containers: []string{"main"}, CaptureID: "capture-1",
 		}
 	}
@@ -57,6 +59,56 @@ func TestAdmissionGathersEveryMember(t *testing.T) {
 	require.ErrorContains(t, err, "the capture had 2 members, the restore has 3")
 
 	each(t, members, func(ctx context.Context, m *Member) error { return m.Leave(ctx) })
+}
+
+// Every member gets what every member published, by rank, also a member that
+// publishes nothing, and one that publishes again.
+func TestExchangeConnectionsGathersEveryMember(t *testing.T) {
+	members := joinAll(t, 3)
+	published := [][]byte{[]byte(`{"candidates":["10.0.0.1:40000>10.0.0.2:7000"]}`), []byte(`{}`), []byte(`{"listenPorts":[7000]}`)}
+	got := make([][][]byte, len(members))
+	each(t, members, func(ctx context.Context, m *Member) error {
+		var err error
+		got[m.Rank()], err = m.ExchangeConnections(ctx, published[m.Rank()])
+		return err
+	})
+	for rank := range members {
+		require.Equal(t, published, got[rank], "what rank %d read", rank)
+	}
+	again, err := members[0].ExchangeConnections(within(t), published[0])
+	require.NoError(t, err)
+	require.Equal(t, published, again)
+
+	each(t, members, func(ctx context.Context, m *Member) error { return m.Leave(ctx) })
+}
+
+// A member whose peer never publishes learns how the attempt ended.
+func TestExchangeConnectionsEndsWithTheAttempt(t *testing.T) {
+	members := joinAll(t, 2)
+	failed := make(chan error, 1)
+	go func() {
+		_, err := members[0].ExchangeConnections(within(t), []byte(`{}`))
+		failed <- err
+	}()
+	require.NoError(t, members[1].Fail(within(t)))
+	err := <-failed
+	// The peer can fail before this member publishes or while it reads, so
+	// the step that learns of it differs. How the attempt ended does not.
+	require.ErrorIs(t, err, &session.AbortError{Reason: session.ReasonRefused})
+}
+
+func TestAdmissionRefusesIncompatibleAgents(t *testing.T) {
+	for _, value := range []string{
+		`{"podIP":"10.1.0.2"}`,
+		`{"podIP":"10.1.0.2","protocol":"v1"}`,
+		`{"podIP":"10.1.0.2","protocol":"v2"}`,
+	} {
+		members := joinAll(t, 2)
+		require.NoError(t, members[1].agent.Insert(within(t), admitKey(1), []byte(value)))
+		err := members[0].Admit(within(t), Admission{PodIP: netip.MustParseAddr("10.1.0.1")})
+		require.ErrorContains(t, err, "member member-1 uses group protocol")
+		require.Empty(t, members[0].Admissions())
+	}
 }
 
 func TestAdmissionRefusesMembersRestoringDifferentCaptures(t *testing.T) {
@@ -352,7 +404,7 @@ func (s *countingStore) Get(_ context.Context, _ string, wait time.Duration) ([]
 	s.mu.Lock()
 	s.waiting--
 	s.mu.Unlock()
-	return []byte(`{"podIP":"10.1.0.2"}`), nil
+	return json.Marshal(Admission{Protocol: snapshotv1alpha1.PodGroupProtocolVersion, PodIP: netip.MustParseAddr("10.1.0.2")})
 }
 
 func within(t *testing.T) context.Context {

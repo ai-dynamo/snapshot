@@ -101,7 +101,9 @@ The following items are under way.
   [#946](https://github.com/ai-dynamo/snapshot/issues/946)).
 - **Faster restores with ModelExpress (vLLM).** Running replicas hand model
   weights to new replicas over the network, so a new replica restores faster
-  from a smaller snapshot
+  from a smaller snapshot. The first recipes, for one GPU and for eight GPUs,
+  are in
+  [Prepare a vLLM Workload with ModelExpress](using-snapshot/supported-frameworks/vllm-modelexpress.md)
   ([#927](https://github.com/ai-dynamo/snapshot/issues/927)).
 - **Node-local copies.** A restore reads a copy of the snapshot on the node's
   fast local storage, such as NVMe, when there is one, and reads the snapshot
@@ -156,9 +158,8 @@ These items are planned. Scope and order may shift as Q4 work lands.
   [#521](https://github.com/ai-dynamo/snapshot/issues/521)).
 - **Node-local store.** Keep snapshots on each node's own disk, with no shared
   store ([#1007](https://github.com/ai-dynamo/snapshot/issues/1007)).
-- **More guides.** Walkthroughs for llm-d, Argo CD, vCluster, and DGX Spark
+- **More guides.** Walkthroughs for llm-d, vCluster, and DGX Spark
   ([#990](https://github.com/ai-dynamo/snapshot/issues/990),
-  [#654](https://github.com/ai-dynamo/snapshot/issues/654),
   [#840](https://github.com/ai-dynamo/snapshot/issues/840),
   [#624](https://github.com/ai-dynamo/snapshot/issues/624); some are good first
   issues).

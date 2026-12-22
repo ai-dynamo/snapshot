@@ -68,6 +68,9 @@ tests:
           path: spec.template.spec.containers[0].securityContext.runAsUser
           value: 0
       - equal:
+          path: spec.template.spec.containers[0].securityContext.runAsGroup
+          value: 0
+      - equal:
           path: spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation
           value: false
       - equal:
@@ -83,6 +86,42 @@ tests:
       - equal:
           path: spec.template.spec.containers[0].resources.limits.memory
           value: 256Mi
+
+  - it: runs the manager as non-root when S3 is the only storage backend
+    set:
+      storage.type: s3
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: region-1
+      storage.s3.bucket: snapshots
+      operator.bindNewContents: true
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.runAsUser
+          value: 65532
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.runAsGroup
+          value: 65532
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.runAsNonRoot
+          value: true
+
+  - it: runs the manager as root with an S3 default store and mounted PVC claims
+    set:
+      storage.type: s3
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: region-1
+      storage.s3.bucket: snapshots
+      operator.bindNewContents: true
+      storage.pvc.claimNames: [snapshot-pvc]
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.runAsUser
+          value: 0
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.runAsGroup
+          value: 0
+      - notExists:
+          path: spec.template.spec.containers[0].securityContext.runAsNonRoot
 
   - it: omits the manager seccomp profile for the OpenShift anyuid SCC
     set:

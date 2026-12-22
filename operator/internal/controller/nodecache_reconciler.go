@@ -293,7 +293,7 @@ func (r *SnapshotNodeCacheReconciler) selectNodeCache(ctx context.Context, name 
 // applyNodeCacheSpec reports whether its returned object is already live, so
 // source handling can reuse that read or write response within this decision.
 func (r *SnapshotNodeCacheReconciler) applyNodeCacheSpec(ctx context.Context, cached *snapshotv1alpha1.SnapshotNodeCache, desired snapshotv1alpha1.SnapshotNodeCacheSpec, selected, hasNode bool) (*snapshotv1alpha1.SnapshotNodeCache, bool, error) {
-	preview := deferNodeCacheReselection(*desired.DeepCopy(), cached)
+	preview := *desired.DeepCopy()
 	preserveNodeCacheSource(preview.Snapshots, cached.Spec.Snapshots)
 	if cached.ResourceVersion != "" && hasNode && (selected || len(cached.Status.Snapshots) > 0) && apiequality.Semantic.DeepEqual(preview, cached.Spec) {
 		return cached, false, nil
@@ -342,7 +342,7 @@ func (r *SnapshotNodeCacheReconciler) applyNodeCacheSpec(ctx context.Context, ca
 		r.observeNodeCache(latest)
 		return latest, true, nil
 	}
-	spec := deferNodeCacheReselection(*desired.DeepCopy(), current)
+	spec := *desired.DeepCopy()
 	preserveNodeCacheSource(spec.Snapshots, current.Spec.Snapshots)
 	if !apiequality.Semantic.DeepEqual(spec, current.Spec) {
 		current.Spec = spec
@@ -372,31 +372,6 @@ func nodeIsReady(node *corev1.Node) bool {
 // deferNodeCacheReselection preserves withdrawal while the agent resolves a
 // Ready copy or interrupted start. A failed attempt in backoff does not hold
 // reselection. Filtering keeps the existing cap and overflow count.
-func deferNodeCacheReselection(desired snapshotv1alpha1.SnapshotNodeCacheSpec, current *snapshotv1alpha1.SnapshotNodeCache) snapshotv1alpha1.SnapshotNodeCacheSpec {
-	selected := make(map[string]bool, len(current.Spec.Snapshots))
-	for _, entry := range current.Spec.Snapshots {
-		selected[entry.ContentUID] = true
-	}
-	removing := make(map[string]bool)
-	for _, row := range current.Status.Snapshots {
-		if !selected[row.ContentUID] && (row.State == snapshotv1alpha1.NodeCacheCopyReady || row.State == snapshotv1alpha1.NodeCacheCopyPending && row.LastFailureTime == nil) {
-			removing[row.ContentUID] = true
-		}
-	}
-	entries := desired.Snapshots[:0]
-	for _, entry := range desired.Snapshots {
-		if !removing[entry.ContentUID] {
-			entries = append(entries, entry)
-		}
-	}
-	if len(entries) == 0 {
-		entries = nil
-	}
-	desired.Snapshots = entries
-	return desired
-}
-
-// preserveNodeCacheSource keeps the one grant only while its content UID stays selected.
 func preserveNodeCacheSource(desired, current []snapshotv1alpha1.NodeCacheSnapshot) {
 	i := sourceIndex(current)
 	if i < 0 {

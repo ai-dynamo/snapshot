@@ -36,10 +36,13 @@ Snapshot currently focuses on inference cold-start; further use cases are on the
   restore of such a snapshot into a Pod without `hostUsers: false` fails in
   CRIU, which cannot join the restore Pod's network namespace from the source
   Pod's user namespace.
-- A Pod gets one restore. If a restored container starts again, for example
-  under `restartPolicy: Always` after the restored process exits, it ends in
-  `CrashLoopBackOff`. Delete the Pod to restore again. Retrying a restore in
-  the same Pod is on the [roadmap](../roadmap.md).
+- A restored container that starts again is restored again each time, with no
+  limit. A restore that always fails repeats at each start, at kubelet's
+  restart back-off. To give a Pod one restore only, use `restartPolicy: Never`.
+  A container that starts
+  again and finds its `lifecycle.postRestore` file or an earlier restore
+  result, such as on a volume, is not restored again. See
+  [Restoring Again](../reference/restore-pod-contract.md#restoring-again).
 - Several Snapshot installations whose clusters share nodes, such as vCluster
   tenants, work only when each sets `daemonset.nriHostNamespace` to its own host
   namespace. An installation with it empty acts on every restore Pod on its
@@ -51,6 +54,16 @@ Snapshot currently focuses on inference cold-start; further use cases are on the
   supports a platform token service behind a private CA for uploads and
   cleanup only. Restores cannot reach such a service. A credential endpoint
   set with `storage.s3.credentialEndpoint` is not affected.
+- Grouped TCP checkpointing needs distinct IPv4 Pod addresses. The node agent
+  refuses `hostNetwork` members when `config.criu.tcpEstablished` is enabled
+  (the default), even if the application can reconnect. If the initial
+  scan finds only one end of a connection, the checkpoint can succeed.
+  The application must reconnect after restore. If the scan selects both
+  ends and a dump loses either end, the group checkpoint fails.
+  While the agent holds a connection's traffic, a short `TCP_USER_TIMEOUT` on that
+  connection can expire and close it. The image check then fails the group
+  attempt. See
+  [Holding the Source Container's Traffic](../troubleshooting/checkpoints.md#holding-the-source-containers-traffic).
 
 ## GPU Device Selection and Restore Paths
 

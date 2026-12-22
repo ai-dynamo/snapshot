@@ -124,6 +124,12 @@ container runtime and its security rules. Set these values when you install:
   SCC, and the operator uses `anyuid`. With pod groups enabled, the coordinator
   uses `restricted-v2` and gets its user ID from the namespace's range.
 
+The operator manager runs as UID/GID `65532` with `runAsNonRoot: true`
+when `storage.type` is other than `pvc` and `storage.pvc.claimNames` is empty.
+It runs as UID/GID `0` when `storage.type` is `pvc` or
+`storage.pvc.claimNames` lists one or more claims.
+It needs root in those cases to remove root-owned CRIU files.
+
 The chart creates these SCC permissions only while `rbac.create` is `true`, the
 default. If you set it to `false`, grant the agent and the operator permission
 to use their SCCs yourself.

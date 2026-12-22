@@ -79,7 +79,7 @@ func newCaptureGroup() *captureGroup {
 		podName := fmt.Sprintf("worker-%d", rank)
 		podUID := types.UID(podName + "-uid")
 		g.group.Spec.Members = append(g.group.Spec.Members, snapshotv1alpha1.PodGroupSnapshotMember{
-			ID: id, Source: snapshotv1alpha1.PodSnapshotSource{PodRef: snapshotv1alpha1.PodReference{Name: podName, UID: podUID, Containers: []string{"main"}}},
+			ID: id, Source: snapshotv1alpha1.PodSnapshotSource{PodRef: &snapshotv1alpha1.PodReference{Name: podName, UID: podUID, Containers: []string{"main"}}},
 		})
 		g.group.Status.Members = append(g.group.Status.Members, snapshotv1alpha1.PodGroupSnapshotMemberStatus{
 			ID: id, Rank: int32(rank),
@@ -100,7 +100,7 @@ func newCaptureGroup() *captureGroup {
 		g.group.Status.Members[rank].PodSnapshot = &snapshotv1alpha1.ObjectIdentity{Name: snap.Name, UID: snap.UID}
 		g.snaps = append(g.snaps, snap)
 		content := makeWorkOrder("content-"+id, "node-a", id)
-		content.Spec.PodSnapshotRef = snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: snap.UID}
+		content.Spec.PodSnapshotRef = &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: snap.UID}
 		content.Spec.Source.PodRef = snapshotv1alpha1.PodReference{Name: podName, UID: podUID, Containers: []string{"main"}}
 		content.Spec.PodGroup = snap.Spec.PodGroup.DeepCopy()
 		snap.Status.BoundPodSnapshotContentName = ptr.To(content.Name)
@@ -295,6 +295,27 @@ func TestGroupCheckpointPassesTheDumpRetryBudget(t *testing.T) {
 	require.NotNil(t, failed)
 	assert.Contains(t, failed.Message, "dump failed")
 	assert.Equal(t, 1, calls)
+}
+
+// See SNEP-999, Starting each restore without an earlier result.
+func TestGroupCheckpointPassesThePostRestoreFile(t *testing.T) {
+	g := newCaptureGroup()
+	g.contents[0].Spec.Containers = []snapshotv1alpha1.ContainerSnapshotConfig{{
+		Name: "main",
+		Lifecycle: &snapshotv1alpha1.SnapshotLifecycle{PostRestore: &snapshotv1alpha1.PostRestoreAction{
+			PostRestoreHandler: snapshotv1alpha1.PostRestoreHandler{File: &snapshotv1alpha1.ControlFileAction{Path: "/run/app/resume"}},
+		}},
+	}}
+	var got string
+	h := newCaptureHarness(t, g, withAttemptSession(captureGroupUID))
+	h.setup().checkpointMember = func(_ context.Context, params CheckpointParams) (executor.CheckpointResult, error) {
+		got = params.PostRestoreFile
+		return executor.CheckpointResult{}, errors.New("dump failed")
+	}
+
+	h.step()
+	h.capture(g.contents[0].Name)
+	assert.Equal(t, "/run/app/resume", got)
 }
 
 // See SNEP-324, Group checkpoint.
