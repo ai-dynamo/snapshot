@@ -15,8 +15,8 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -58,6 +58,7 @@ type SnapshotNodeCacheReconciler struct {
 	// Now returns the time that the age of a node's status is measured from.
 	Now func() time.Time
 
+	pending         pendingNodeCacheChanges
 	activeGrants    map[string]nodeCacheGrant
 	waitingNodes    []string
 	nextHolderCheck time.Time
@@ -80,13 +81,14 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 	var observed nodeCacheObservation
 	var err error
 	if r.activeGrants == nil || r.rebuildNeeded {
+		r.pending.take()
 		var view nodeCacheSelectionView
 		view, err = r.readNodeCacheSelection(ctx, true)
 		if err == nil {
 			r.rebuildNodeCacheQueue(view.caches.Items)
 			budget = max(0, r.MaxStoreFills-len(r.activeGrants))
 			r.rebuildingQueue = true
-			err = r.applyNodeCacheSelection(ctx, &view)
+			_, err = r.applyNodeCacheSelection(ctx, &view, nil, request)
 			r.rebuildingQueue = false
 			slices.Sort(r.waitingNodes)
 			r.waitingNodes = slices.Compact(r.waitingNodes)
@@ -94,16 +96,34 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 	} else {
 		budget = max(0, r.MaxStoreFills-len(r.activeGrants))
 		switch request.Namespace {
+		case nodeCacheBatch.Namespace:
+			batch := r.pending.take()
+			if batch == nil {
+				return ctrl.Result{}, nil
+			}
+			view, readErr := r.readNodeCacheBatch(ctx, batch)
+			if readErr != nil {
+				r.pending.restore(batch)
+				return ctrl.Result{}, readErr
+			}
+			observed, err = r.applyNodeCacheSelection(ctx, &view, batch.scheduling, request)
 		case nodeCacheSelectionWork:
+			r.pending.take()
 			var view nodeCacheSelectionView
 			view, err = r.readNodeCacheSelection(ctx, false)
 			if err == nil {
-				err = r.applyNodeCacheSelection(ctx, &view)
+				_, err = r.applyNodeCacheSelection(ctx, &view, nil, request)
 			} else {
 				return ctrl.Result{}, err
 			}
 		case nodeCacheNodeWork:
-			observed, err = r.selectNodeCache(ctx, request.Name)
+			batch := newNodeCacheChanges()
+			batch.nodes.Insert(request.Name)
+			view, readErr := r.readNodeCacheBatch(ctx, batch)
+			if readErr != nil {
+				return ctrl.Result{}, readErr
+			}
+			observed, err = r.applyNodeCacheSelection(ctx, &view, nil, request)
 		case nodeCacheSchedulingWork:
 			observed, err = r.refreshNodeCache(ctx, request.Name)
 		case nodeCacheDispatchWork:
@@ -134,16 +154,6 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 		return ctrl.Result{RequeueAfter: max(time.Nanosecond, r.nextHolderCheck.Sub(r.Now()))}, nil
 	}
 	return ctrl.Result{}, nil
-}
-
-// nodeCacheSelectionView exists only for one selection decision. No selection
-// inputs or reverse indexes are retained between reconciliations.
-type nodeCacheSelectionView struct {
-	policies  snapshotv1alpha1.SnapshotCachePolicyList
-	nodes     corev1.NodeList
-	snapshots snapshotv1alpha1.PodSnapshotList
-	contents  snapshotv1alpha1.PodSnapshotContentList
-	caches    snapshotv1alpha1.SnapshotNodeCacheList
 }
 
 func (r *SnapshotNodeCacheReconciler) readNodeCacheSelection(ctx context.Context, live bool) (nodeCacheSelectionView, error) {
@@ -190,88 +200,84 @@ func (r *SnapshotNodeCacheReconciler) readNodeCacheSelection(ctx context.Context
 	return view, err
 }
 
-func (r *SnapshotNodeCacheReconciler) applyNodeCacheSelection(ctx context.Context, view *nodeCacheSelectionView) error {
+func (r *SnapshotNodeCacheReconciler) applyNodeCacheSelection(ctx context.Context, view *nodeCacheSelectionView, scheduling sets.Set[string], request ctrl.Request) (nodeCacheObservation, error) {
 	selected := selectNodeCacheCopies(view.policies.Items, view.nodes.Items, view.snapshots.Items, view.contents.Items)
 	nodes := make(map[string]*corev1.Node, len(view.nodes.Items))
 	for i := range view.nodes.Items {
 		nodes[view.nodes.Items[i].Name] = &view.nodes.Items[i]
 	}
-	// A bootstrap can observe an object before its informer does. Keep known
-	// scheduling names in this comparison until the cache catches up.
-	known := append(slices.Clone(r.waitingNodes), slices.Sorted(maps.Keys(r.activeGrants))...)
-	seen := make(map[string]bool, len(view.caches.Items))
+	var observed nodeCacheObservation
 	var failures []error
-	apply := func(cache *snapshotv1alpha1.SnapshotNodeCache) {
-		if seen[cache.Name] {
-			return
+	// Each affected name enters the selection path once. Consume overlapping
+	// scheduling events here, before handling the scheduling-only names.
+	apply := func(cache *snapshotv1alpha1.SnapshotNodeCache, err error) {
+		name := cache.Name
+		node := nodes[name]
+		spec, isSelected := selected[name]
+		delete(selected, name)
+		var current *snapshotv1alpha1.SnapshotNodeCache
+		var live bool
+		if err == nil {
+			current, live, err = r.applyNodeCacheSpec(ctx, cache, spec, isSelected, node != nil)
 		}
-		seen[cache.Name] = true
-		node := nodes[cache.Name]
-		spec, isSelected := selected[cache.Name]
-		delete(selected, cache.Name)
-		current, live, err := r.applyNodeCacheSpec(ctx, cache, spec, isSelected, node != nil)
 		if err == nil && current != nil {
-			_, err = r.considerNodeCache(ctx, node, current, live)
+			if scheduling.Has(name) && !live {
+				observed, err = r.refreshNodeCache(ctx, name)
+			} else {
+				observed, err = r.considerNodeCache(ctx, node, current, live)
+			}
 		}
+		scheduling.Delete(name)
 		if err != nil {
-			r.retryNodeCache(nodeCacheNodeWork, cache.Name)
+			if request != nodeCacheRequest(nodeCacheNodeWork, name) {
+				r.retryNodeCache(nodeCacheNodeWork, name)
+			}
 			failures = append(failures, err)
 		}
 	}
-	for i := range view.caches.Items {
-		apply(&view.caches.Items[i])
-	}
-	for _, name := range known {
-		apply(&snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}})
-	}
-	for _, name := range slices.Sorted(maps.Keys(selected)) {
-		apply(&snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}})
-	}
-	return errors.Join(failures...)
-}
-
-func (r *SnapshotNodeCacheReconciler) selectNodeCache(ctx context.Context, name string) (nodeCacheObservation, error) {
-	var policies snapshotv1alpha1.SnapshotCachePolicyList
-	if err := r.List(ctx, &policies); err != nil {
-		return nodeCacheObservation{}, err
-	}
-	node, err := r.nodeCacheNode(ctx, name)
-	if err != nil {
-		return nodeCacheObservation{}, err
-	}
-	var snapshots snapshotv1alpha1.PodSnapshotList
-	var contents snapshotv1alpha1.PodSnapshotContentList
-	var matchingPolicies []snapshotv1alpha1.SnapshotCachePolicy
-	if node != nil {
-		for _, policy := range policies.Items {
-			if labels.SelectorFromSet(policy.Spec.NodeSelector).Matches(labels.Set(node.Labels)) {
-				matchingPolicies = append(matchingPolicies, policy)
+	if view.scope == nil {
+		// A live bootstrap can see caches before the informers do.
+		known := append(slices.Clone(r.waitingNodes), slices.Sorted(maps.Keys(r.activeGrants))...)
+		seen := sets.New[string]()
+		for i := range view.caches.Items {
+			cache := &view.caches.Items[i]
+			seen.Insert(cache.Name)
+			apply(cache, nil)
+		}
+		for _, name := range known {
+			if !seen.Has(name) {
+				seen.Insert(name)
+				apply(&snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}}, nil)
 			}
 		}
+		for _, name := range slices.Sorted(maps.Keys(selected)) {
+			apply(&snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}}, nil)
+		}
+		return nodeCacheObservation{}, errors.Join(failures...)
 	}
-	if len(matchingPolicies) > 0 {
-		if err := r.List(ctx, &snapshots); err != nil {
+	for _, name := range sets.List(view.scope) {
+		if err := ctx.Err(); err != nil {
 			return nodeCacheObservation{}, err
 		}
-		if err := r.List(ctx, &contents); err != nil {
+		cache := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		err := view.nodeErrors[name]
+		if err == nil {
+			err = client.IgnoreNotFound(r.Get(ctx, client.ObjectKey{Name: name}, cache))
+		}
+		apply(cache, err)
+	}
+	for _, name := range sets.List(scheduling) {
+		if err := ctx.Err(); err != nil {
 			return nodeCacheObservation{}, err
 		}
+		var err error
+		observed, err = r.refreshNodeCache(ctx, name)
+		if err != nil {
+			r.retryNodeCache(nodeCacheSchedulingWork, name)
+			failures = append(failures, err)
+		}
 	}
-	var nodes []corev1.Node
-	if node != nil {
-		nodes = []corev1.Node{*node}
-	}
-	selection := selectNodeCacheCopies(matchingPolicies, nodes, snapshots.Items, contents.Items)
-	spec, selected := selection[name]
-	cached := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}}
-	if err := r.Get(ctx, client.ObjectKey{Name: name}, cached); client.IgnoreNotFound(err) != nil {
-		return nodeCacheObservation{}, err
-	}
-	current, live, err := r.applyNodeCacheSpec(ctx, cached, spec, selected, node != nil)
-	if err != nil || current == nil {
-		return nodeCacheObservation{}, err
-	}
-	return r.considerNodeCache(ctx, node, current, live)
+	return observed, errors.Join(failures...)
 }
 
 // applyNodeCacheSpec reports whether its returned object is already live, so
