@@ -21,11 +21,11 @@ type Access interface {
 
 // Decision is an immutable, comparable observation of one managed copy.
 type Decision struct {
-	Synced                             bool
-	CacheUID                           ktypes.UID
-	ContentUID, ContentName            string
-	Selected, Tracked, Ready, Removing bool
-	Version                            uint64
+	Synced                               bool
+	CacheUID                             ktypes.UID
+	ContentUID, ContentName, ArtifactUID string
+	Selected, Tracked, Ready, Removing   bool
+	Version                              uint64
 }
 
 // ArtifactAbsent confirms a missing container path without following links.
@@ -38,24 +38,24 @@ func ArtifactAbsent(basePath, uid, container string) (bool, error) {
 }
 
 // ForRestore looks for one local copy and returns a safe store-fallback reason.
-func ForRestore(log logr.Logger, podKey, basePath, uid, container string, access Access) (*Copy, string) {
+func ForRestore(log logr.Logger, podKey, basePath, contentUID, artifactUID, container string, access Access) (*Copy, string) {
 	if basePath == "" {
 		return nil, ""
 	}
 	var decision Decision
 	if access != nil {
-		decision = access.Lookup(uid)
+		decision = access.Lookup(contentUID)
 		if !decision.Synced {
 			return nil, "node cache state is not available"
 		}
 		if decision.Removing {
 			return nil, "the copy on this node is being removed"
 		}
-		if !decision.Selected || !decision.Tracked || !decision.Ready {
+		if !decision.Selected || !decision.Tracked || !decision.Ready || decision.ContentUID != contentUID || decision.ArtifactUID != artifactUID {
 			return nil, "this node holds no copy"
 		}
 	}
-	copy, err := Read(basePath, uid, container)
+	copy, err := Read(basePath, artifactUID, container)
 	if err == nil {
 		return &copy, ""
 	}
@@ -69,7 +69,7 @@ func ForRestore(log logr.Logger, podKey, basePath, uid, container string, access
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		if access != nil {
-			if absent, checkErr := ArtifactAbsent(basePath, uid, container); checkErr == nil && absent {
+			if absent, checkErr := ArtifactAbsent(basePath, artifactUID, container); checkErr == nil && absent {
 				access.ReportMissing(decision, container)
 			}
 		}

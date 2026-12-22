@@ -137,10 +137,10 @@ spec:
                                           Path is an absolute, clean path inside the container: no empty, "." or
                                           ".." parts and no trailing slash, so two paths name the same file only
                                           if they are equal. Any path the container's user can reach works,
-                                          volumes included, except the files Snapshot itself writes in the
-                                          snapshot-control volume. A file on a volume that outlives the Pod stays
-                                          there for the next checkpoint or restore unless the application
-                                          removes it.
+                                          volumes included, except the files Snapshot itself writes in
+                                          /tmp/snapshot-status or the snapshot-control volume. A file on a volume
+                                          that outlives the Pod stays there for the next checkpoint or restore
+                                          unless the application removes it.
                                         maxLength: 4096
                                         minLength: 2
                                         type: string
@@ -237,10 +237,10 @@ spec:
                                               Path is an absolute, clean path inside the container: no empty, "." or
                                               ".." parts and no trailing slash, so two paths name the same file only
                                               if they are equal. Any path the container's user can reach works,
-                                              volumes included, except the files Snapshot itself writes in the
-                                              snapshot-control volume. A file on a volume that outlives the Pod stays
-                                              there for the next checkpoint or restore unless the application
-                                              removes it.
+                                              volumes included, except the files Snapshot itself writes in
+                                              /tmp/snapshot-status or the snapshot-control volume. A file on a volume
+                                              that outlives the Pod stays there for the next checkpoint or restore
+                                              unless the application removes it.
                                             maxLength: 4096
                                             minLength: 2
                                             type: string
@@ -366,18 +366,37 @@ spec:
                           - containers
                           - name
                           type: object
-                      required:
-                      - podRef
+                        sharedSnapshotRef:
+                          description: |-
+                            SharedSnapshotRef names a SharedSnapshot. The PodSnapshot checkpoints no
+                            pod. The operator binds it to the snapshot of the SharedSnapshot when
+                            that object allows the namespace of the PodSnapshot.
+                          properties:
+                            name:
+                              description: Name of the SharedSnapshot.
+                              maxLength: 253
+                              minLength: 1
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                              type: string
+                          required:
+                          - name
+                          type: object
                       type: object
+                      x-kubernetes-validations:
+                      - message: exactly one of podRef and sharedSnapshotRef is required
+                        rule: has(self.podRef) != has(self.sharedSnapshotRef)
                   required:
                   - id
                   - source
                   type: object
                   x-kubernetes-validations:
+                  - message: a member requires source.podRef
+                    rule: has(self.source.podRef)
                   - message: podSnapshotTemplate.containers must name containers in
                       source.podRef.containers
                     rule: '!has(self.podSnapshotTemplate) || !has(self.podSnapshotTemplate.containers)
-                      || self.podSnapshotTemplate.containers.all(c, c.name in self.source.podRef.containers)'
+                      || !has(self.source.podRef) || self.podSnapshotTemplate.containers.all(c,
+                      c.name in self.source.podRef.containers)'
                 maxItems: 256
                 minItems: 1
                 type: array

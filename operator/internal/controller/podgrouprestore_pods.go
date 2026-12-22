@@ -404,9 +404,13 @@ func resolveCapturedContainer(
 		return "", client.IgnoreNotFound(err)
 	}
 	membership := content.Spec.PodGroup
-	containers := content.Spec.Source.PodRef.Containers
 	if content.UID != binding.UID || membership == nil || membership.Name != source.content.Name ||
-		membership.UID != source.content.UID || membership.MemberID != memberID || len(containers) != 1 {
+		membership.UID != source.content.UID || membership.MemberID != memberID {
+		return "", nil
+	}
+	// A group member always has a source: the API allows podGroup only with one.
+	containers := content.Spec.Source.PodRef.Containers
+	if len(containers) != 1 {
 		return "", nil
 	}
 	return containers[0], nil

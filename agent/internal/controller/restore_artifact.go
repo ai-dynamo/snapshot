@@ -20,6 +20,21 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
+// capturedContainer returns the name of the container that the checkpoint of
+// the content holds. Content that took the checkpoint names it in
+// spec.source. Imported content has no source: the container is the one that
+// its published artifact names.
+func capturedContainer(content *snapshotv1alpha1.PodSnapshotContent) (string, error) {
+	if !content.IsImported() {
+		return singleTargetContainer(content.Spec.Source.PodRef.Containers)
+	}
+	published, err := localcopy.ImportedArtifact(content)
+	if err != nil {
+		return "", err
+	}
+	return published.ContainerName, nil
+}
+
 // restoreArtifacts selects a checkpoint in the node cache or snapshot store.
 type restoreArtifacts struct {
 	storage *storeAccess
@@ -55,7 +70,7 @@ func (w restoreArtifacts) resolveRestoreArtifact(
 // resolveNodeCacheArtifact looks for a copy in the node cache. It never fails
 // a restore: an absent or unusable copy is reported as a miss.
 func (w restoreArtifacts) resolveNodeCacheArtifact(podKey string, target *restoreTarget) (*restoreArtifact, string) {
-	copy, miss := localcopy.ForRestore(w.log, podKey, w.nodeCacheBasePath, target.ContentUID, target.SourceContainerName, w.nodeCacheAccess)
+	copy, miss := localcopy.ForRestore(w.log, podKey, w.nodeCacheBasePath, target.LocalContentUID, target.ContentUID, target.SourceContainerName, w.nodeCacheAccess)
 	if copy == nil {
 		return nil, miss
 	}

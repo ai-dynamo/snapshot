@@ -6,9 +6,19 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
+)
+
+const (
+	// coldStartRequestedReason is the event for a cold start request.
+	coldStartRequestedReason = "ColdStartRequested"
+	// coldStartNotPossibleReason is the event for a cold start that cannot happen.
+	coldStartNotPossibleReason = "ColdStartNotPossible"
 )
 
 // coldStartable reports whether the container of a failed restore can run its
@@ -117,3 +127,94 @@ func (op *restoreOperation) newColdStartState(ctx context.Context, policy podcon
 	state.proxyPID, state.proxyErr = op.coldStartTarget(ctx)
 	return state
 }
+
+// fallbackSentence ends the condition message when a destination cold starts.
+// After an agent restart, it is how the agent finds the Pod. It names the
+// destinations only when the Pod has several.
+const fallbackSentence = "Falling back to the container command"
+
+// endSentence ends message with one period. A message ends with the text of a
+// cause, such as an error from CRIU or the runtime, and that text may or may
+// not end with a period.
+func endSentence(message string) string {
+	return strings.TrimSuffix(message, ".") + "."
+}
+
+// withFallbackSentence ends message with the fallback sentence.
+func withFallbackSentence(message string, coldStarted []string, total int) string {
+	sentence := fallbackSentence
+	if total > 1 {
+		sentence += " for " + strings.Join(coldStarted, ", ")
+	}
+	return endSentence(message) + " " + sentence + "."
+}
+
+// fallbackFailedSentence ends the message when a cold start could not start.
+const fallbackFailedSentence = "Fallback could not be prepared"
+
+// coldStartFailure is a destination whose cold start could not start.
+type coldStartFailure struct {
+	destination string
+	cause       string
+}
+
+// withFallbackFailedSentence ends message with the failure sentence and the
+// cause of each destination. With one destination the cause follows a colon.
+// With several, each cause follows the name of its destination.
+func withFallbackFailedSentence(message string, failures []coldStartFailure, total int) string {
+	sentence := fallbackFailedSentence + ":"
+	if total > 1 {
+		sentence = fallbackFailedSentence + " for"
+	}
+	causes := make([]string, len(failures))
+	for i, failure := range failures {
+		causes[i] = strings.TrimSuffix(failure.cause, ".")
+		if total > 1 {
+			causes[i] = failure.destination + ": " + causes[i]
+		}
+	}
+	return endSentence(message) + " " + sentence + " " + strings.Join(causes, "; ") + "."
+}
+
+// requestColdStart writes the cold-start file of one destination, once. There is
+// no node-path fallback, because no proxy reads the file there. When the write
+// fails, the caller ends the destination the old way.
+func (w *NodeController) requestColdStart(ctx context.Context, pod *corev1.Pod, destination string, proxyPID int, failure string) error {
+	if err := w.writeRestoreSentinelFn(proxyPID, podcontract.ColdStartFile, nil); err != nil {
+		err = fmt.Errorf("write the cold-start request: %w", err)
+		w.log.Error(err, "Failed to request the cold start",
+			"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "destination", destination, "proxy_pid", proxyPID)
+		w.reportColdStartNotPossible(ctx, pod, destination, err.Error())
+		return err
+	}
+	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, coldStartRequestedReason,
+		fmt.Sprintf("Restore of container %s failed: %s. Starting the container's own command in place.", destination, failure))
+	return nil
+}
+
+// reportColdStartBlocked says why a cold start is not possible. Only a Pod that
+// asked gets the event.
+func (w *NodeController) reportColdStartBlocked(ctx context.Context, pod *corev1.Pod, destination string, state coldStartState) {
+	if !state.optedIn || state.canColdStart() {
+		return
+	}
+	w.reportColdStartNotPossible(ctx, pod, destination, state.blockedReason())
+}
+
+func (w *NodeController) reportColdStartNotPossible(ctx context.Context, pod *corev1.Pod, destination, reason string) {
+	w.log.Info("Cold start is not possible",
+		"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "destination", destination, "reason", reason)
+	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, coldStartNotPossibleReason,
+		fmt.Sprintf("Cold start of container %s is not possible: %s", destination, reason))
+}
+
+// coldStartTask is the cold start of one destination.
+type coldStartTask struct {
+	// pid is the restore proxy to write the trigger to. 0 means not held.
+	pid int
+	// failure is why the cold start could not start.
+	failure string
+}
+
+// held reports whether the destination waits for a cold start.
+func (t coldStartTask) held() bool { return t.pid != 0 }

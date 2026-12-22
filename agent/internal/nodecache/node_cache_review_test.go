@@ -147,6 +147,8 @@ func TestCacheMissingAppliedPatchLostReplyEmitsOnce(t *testing.T) {
 func TestCacheRemovalRecoversWithdrawnPendingPublication(t *testing.T) {
 	obj, _ := cacheFixture(false)
 	row := cachePending(obj.Spec.Snapshots[0], nil)
+	row.State = snapshotv1alpha1.NodeCacheCopyFilling
+	row.ArtifactUID = row.ContentUID
 	obj.Spec.Snapshots = nil
 	obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
 	h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
@@ -156,7 +158,7 @@ func TestCacheRemovalRecoversWithdrawnPendingPublication(t *testing.T) {
 	sentinel := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "manual", "manual", "main")
 	excluded := make(chan string, 1)
 	h.broker.delete = func(context.Context, string, string) error {
-		_, miss := localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "main", h.controller.RestoreAccess())
+		_, miss := localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 		excluded <- miss
 		return os.RemoveAll(root)
 	}
@@ -191,7 +193,7 @@ func TestCacheRemovalDanglingContainerLinkIsNotMissing(t *testing.T) {
 	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "absent"), path))
 	h.start()
 	h.call("clean")
-	_, _ = localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "main", h.controller.RestoreAccess())
+	_, _ = localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 	addMissingCheckBarrier(t, h, "barrier-link")
 	waitMissingCheckBarrier(t, reads, "barrier-link")
 	current := &snapshotv1alpha1.SnapshotNodeCache{}
@@ -206,6 +208,8 @@ func TestCachePendingRemovalKeepsProofAcrossRetriesAndReselection(t *testing.T) 
 			obj, _ := cacheFixture(false)
 			selected := obj.Spec.Snapshots[0]
 			row := cachePending(selected, nil)
+			row.State = snapshotv1alpha1.NodeCacheCopyFilling
+			row.ArtifactUID = row.ContentUID
 			obj.Spec.Snapshots = nil
 			obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
 			h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
@@ -234,7 +238,7 @@ func TestCachePendingRemovalKeepsProofAcrossRetriesAndReselection(t *testing.T) 
 			current := &snapshotv1alpha1.SnapshotNodeCache{}
 			require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, current))
 			require.NotNil(t, cacheRow(current, "content-uid"))
-			assert.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, cacheRow(current, "content-uid").State)
+			assert.Equal(t, snapshotv1alpha1.NodeCacheCopyRemoving, cacheRow(current, "content-uid").State)
 			h.retryCall("delete")
 			h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
 			h.event("CopyRemoved")
@@ -250,9 +254,12 @@ func TestCachePendingRemovalRejectsUnsafeOrUnrelatedTrees(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			obj, _ := cacheFixture(false)
 			row := cachePending(obj.Spec.Snapshots[0], nil)
+			row.State = snapshotv1alpha1.NodeCacheCopyFilling
+			row.ArtifactUID = row.ContentUID
 			obj.Spec.Snapshots = nil
 			other := *row.DeepCopy()
 			other.ContentUID = "other"
+			other.ArtifactUID = "other"
 			other.State = snapshotv1alpha1.NodeCacheCopyReady
 			other.Size = resource.NewQuantity(1, resource.BinarySI)
 			obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row, other}
@@ -344,7 +351,7 @@ func TestCacheUncertainCommitDoesNotBlockOtherRemoval(t *testing.T) {
 	row := cacheRow(cleaned, "content-uid")
 	require.NotNil(t, row)
 	assert.Zero(t, row.Attempts)
-	assert.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, row.State)
+	assert.Equal(t, snapshotv1alpha1.NodeCacheCopyFilling, row.State)
 	var stages int
 	for _, call := range h.broker.recorded() {
 		if call.operation == "stage" {
@@ -370,8 +377,7 @@ func TestCacheReadyRemovalRestartsWhileReaderStaysBusy(t *testing.T) {
 	h.start()
 	h.call("delete")
 	h.restoreMiss("the copy on this node is being removed")
-	// C1/C2 keep this absence persisted when policy selects the Ready UID again.
-	// The new agent therefore needs no process-local removal history.
+	// The confirmed Removing row survives reselection without process-local approval.
 	restarted := restartCacheHarness(t, h)
 	var busy atomic.Bool
 	busy.Store(true)
@@ -399,6 +405,8 @@ func TestCacheReadyRemovalRestartsWhileReaderStaysBusy(t *testing.T) {
 func TestCachePendingRemovalSecondRestartRetainsLostIdentityEvidence(t *testing.T) {
 	obj, _ := cacheFixture(false)
 	row := cachePending(obj.Spec.Snapshots[0], nil)
+	row.State = snapshotv1alpha1.NodeCacheCopyFilling
+	row.ArtifactUID = row.ContentUID
 	obj.Spec.Snapshots = nil
 	obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
 	reads := make(chan string, 8)
@@ -432,8 +440,8 @@ func TestCachePendingRemovalSecondRestartRetainsLostIdentityEvidence(t *testing.
 	stored := &snapshotv1alpha1.SnapshotNodeCache{}
 	require.NoError(t, restarted.client.Get(restarted.queryContext, client.ObjectKey{Name: "node-a"}, stored))
 	require.NotNil(t, cacheRow(stored, "content-uid"))
-	assert.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, cacheRow(stored, "content-uid").State)
-	assert.Equal(t, []string{"clean"}, cacheOperations(restarted.broker))
+	assert.Equal(t, snapshotv1alpha1.NodeCacheCopyRemoving, cacheRow(stored, "content-uid").State)
+	assert.Equal(t, []string{"clean", "delete"}, cacheOperations(restarted.broker))
 	require.DirExists(t, path)
 }
 
@@ -443,6 +451,8 @@ func TestCacheWithdrawnPendingHoldSurvivesReaderBusyRestart(t *testing.T) {
 			obj, content := cacheFixture(false)
 			selected := obj.Spec.Snapshots[0]
 			row := cachePending(selected, nil)
+			row.State = snapshotv1alpha1.NodeCacheCopyFilling
+			row.ArtifactUID = row.ContentUID
 			row.Attempts = 2
 			obj.Spec.Snapshots = nil
 			obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
@@ -488,8 +498,8 @@ func TestCacheWithdrawnPendingHoldSurvivesReaderBusyRestart(t *testing.T) {
 				require.NoError(t, active.client.Get(active.queryContext, client.ObjectKey{Name: "node-a"}, held))
 				assert.Empty(t, held.Spec.Snapshots)
 				require.NotNil(t, cacheRow(held, "content-uid"))
-				assert.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, cacheRow(held, "content-uid").State)
-				assert.Equal(t, int32(2), cacheRow(held, "content-uid").Attempts)
+				assert.Equal(t, snapshotv1alpha1.NodeCacheCopyRemoving, cacheRow(held, "content-uid").State)
+				assert.Zero(t, cacheRow(held, "content-uid").Attempts, "verified publication settled the failed fill history")
 				for _, call := range active.broker.recorded() {
 					assert.NotEqual(t, "stage", call.operation)
 				}
@@ -554,7 +564,7 @@ func TestCacheUnreadablePublicationCompletesRemoval(t *testing.T) {
 				}
 				restore()
 				h.tick(5 * time.Second)
-				ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+				ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyRemoving))
 				assert.Positive(t, ready.Status.Used.Value())
 				select {
 				case <-busy:
@@ -566,7 +576,7 @@ func TestCacheUnreadablePublicationCompletesRemoval(t *testing.T) {
 				held := &snapshotv1alpha1.SnapshotNodeCache{}
 				require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, held))
 				require.NotNil(t, cacheRow(held, "content-uid"))
-				assert.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, cacheRow(held, "content-uid").State)
+				assert.Equal(t, snapshotv1alpha1.NodeCacheCopyRemoving, cacheRow(held, "content-uid").State)
 				assert.Zero(t, held.Status.Used.Cmp(*ready.Status.Used))
 				allow.Store(true)
 				h.retryCall("delete")
@@ -613,6 +623,8 @@ func TestCacheRemovalSecondRestartResumesDetachedCopy(t *testing.T) {
 			obj, content := cacheReadyFixture()
 			if !ready {
 				obj.Status.Snapshots[0] = *cachePending(obj.Spec.Snapshots[0], nil)
+				obj.Status.Snapshots[0].State = snapshotv1alpha1.NodeCacheCopyFilling
+				obj.Status.Snapshots[0].ArtifactUID = "content-uid"
 			}
 			obj.Spec.Snapshots = nil
 			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
@@ -670,6 +682,8 @@ func TestCacheWithdrawnPendingRejectsUnsafeDetachedPaths(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			obj, _ := cacheFixture(false)
 			row := cachePending(obj.Spec.Snapshots[0], nil)
+			row.State = snapshotv1alpha1.NodeCacheCopyFilling
+			row.ArtifactUID = row.ContentUID
 			obj.Spec.Snapshots = nil
 			obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
 			reads := make(chan string, 8)

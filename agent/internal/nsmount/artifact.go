@@ -10,10 +10,6 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 )
 
-const (
-	containersDirectory = "containers"
-)
-
 // ResolveArtifactPath returns the checkpoint artifact path owned by one
 // PodSnapshotContent and captured container. All variable components must be
 // single safe path elements.
@@ -35,7 +31,7 @@ func ResolveContainersPath(basePath, contentUID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(root, containersDirectory), nil
+	return filepath.Join(root, artifact.ContainersDirectoryName), nil
 }
 
 // validateArtifactSource accepts a checkpoint artifact from the snapshot store

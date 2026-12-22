@@ -7,16 +7,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
 
-	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/google/uuid"
@@ -132,6 +131,7 @@ func (c *Controller) publishRestoreView() {
 			entry.Synced = true
 			entry.CacheUID = c.identity
 			entry.ContentUID = row.ContentUID
+			entry.ArtifactUID = cacheRowArtifactUID(&row)
 			entry.Tracked = true
 			entry.Ready = row.State == snapshotv1alpha1.NodeCacheCopyReady
 			entry.Removing = !entry.Selected || c.removalExcluded(row.ContentUID)
@@ -150,7 +150,7 @@ func (c *Controller) publishRestoreView() {
 	for uid := range c.removals {
 		exclude(uid)
 	}
-	for uid := range c.unresolvedDeletes {
+	for uid := range c.detached {
 		exclude(uid)
 	}
 	if c.activeRemoval != nil {
@@ -176,17 +176,53 @@ func (c *Controller) publishRestoreView() {
 }
 
 func (c *Controller) removalExcluded(uid string) bool {
-	return c.removals[uid] != nil || c.activeRemoval != nil && c.activeRemoval.uid == uid || c.unresolvedDeletes[uid] != ""
+	if c.removals[uid] != nil || c.activeRemoval != nil && c.activeRemoval.uid == uid || c.detached[uid] != nil {
+		return true
+	}
+	physicalUID := ""
+	if c.object != nil {
+		if row := cacheRow(c.object, uid); row != nil {
+			if row.State == snapshotv1alpha1.NodeCacheCopyRemoving {
+				return true
+			}
+			physicalUID = cacheRowArtifactUID(row)
+		}
+	}
+	if physicalUID == "" {
+		physicalUID = c.probes[uid].artifactUID
+	}
+	if c.activeRemoval != nil && physicalUID != "" && cacheRowArtifactUID(c.activeRemoval.before) == physicalUID {
+		return true
+	}
+	for _, pending := range c.detached {
+		if physicalUID != "" && pending.artifactUID == physicalUID {
+			return true
+		}
+	}
+	return false
 }
 
 type cacheRemoval struct {
-	cacheUID       ktypes.UID
-	uid            string
-	before         *snapshotv1alpha1.NodeCacheSnapshotStatus
-	accepted, done bool
-	uncertain      bool
-	retries        int
-	next           time.Time
+	cacheUID  ktypes.UID
+	uid       string
+	before    *snapshotv1alpha1.NodeCacheSnapshotStatus
+	uncertain bool
+	retries   int
+	next      time.Time
+}
+
+type cacheDetached struct {
+	artifactUID string
+	next        time.Time
+}
+
+func (c *Controller) rememberDetached(uid, physicalUID string) {
+	if c.detached == nil {
+		c.detached = make(map[string]*cacheDetached)
+	}
+	if c.detached[uid] == nil {
+		c.detached[uid] = &cacheDetached{artifactUID: physicalUID}
+	}
 }
 
 func (c *Controller) reconcileRemovals(ctx context.Context) {
@@ -197,29 +233,40 @@ func (c *Controller) reconcileRemovals(ctx context.Context) {
 	var best *cacheRemoval
 	for i := range c.object.Status.Snapshots {
 		row := &c.object.Status.Snapshots[i]
-		removal := c.removals[row.ContentUID]
-		if removal == nil && cacheSelection(c.object, row.ContentUID) != nil {
+		selected := cacheSelection(c.object, row.ContentUID) != nil
+		if selected && row.State != snapshotv1alpha1.NodeCacheCopyRemoving {
 			continue
 		}
-		if c.fill != nil && c.fill.snapshot.ContentUID == row.ContentUID || c.unresolved != nil && c.unresolved.fill.snapshot.ContentUID == row.ContentUID {
+		if c.fill != nil && c.fill.snapshot.ContentUID == row.ContentUID || c.unresolved != nil && c.unresolved.fill.snapshot.ContentUID == row.ContentUID || c.changes[row.ContentUID] != nil {
 			continue
 		}
-		if _, pending := c.changes[row.ContentUID]; pending {
+		switch row.State {
+		case snapshotv1alpha1.NodeCacheCopyFilling:
+			// The shared recovery worker must resolve publication first.
 			continue
-		}
-		if removal == nil && row.State != snapshotv1alpha1.NodeCacheCopyReady {
-			// A withdrawn interrupted start needs an inspection before removal.
-			// Schedule that work after grant admission, using the shared disk slot.
-			if row.State != snapshotv1alpha1.NodeCacheCopyPending || row.LastFailureTime != nil {
-				c.changes[row.ContentUID] = &cacheStatusChange{cacheUID: c.identity, before: row.DeepCopy()}
+		case snapshotv1alpha1.NodeCacheCopyReady:
+			after := row.DeepCopy()
+			after.State = snapshotv1alpha1.NodeCacheCopyRemoving
+			after.ArtifactUID = cacheRowArtifactUID(row)
+			c.queueChange(row.ContentUID, &cacheStatusChange{cacheUID: c.identity, before: row.DeepCopy(), after: after, withdrawn: true})
+			continue
+		case snapshotv1alpha1.NodeCacheCopyRemoving:
+		default:
+			if row.Reason == snapshotv1alpha1.NodeCacheCopyMissing {
+				continue // Shared recovery verifies a partly present publication.
 			}
+			c.queueChange(row.ContentUID, &cacheStatusChange{cacheUID: c.identity, before: row.DeepCopy(), withdrawn: true})
 			continue
 		}
+		removal := c.removals[row.ContentUID]
 		if removal == nil {
+			// Replacement objects cannot accumulate an unbounded cleanup ledger.
+			if len(c.removals)+len(c.detached) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
+				continue
+			}
 			removal = &cacheRemoval{cacheUID: c.identity, uid: row.ContentUID, before: row.DeepCopy()}
-			c.removals[row.ContentUID] = removal
 		}
-		if !removal.done && !now.Before(removal.next) && (best == nil || removal.next.Before(best.next) || removal.next.Equal(best.next) && removal.uid < best.uid) {
+		if !now.Before(removal.next) && (best == nil || removal.next.Before(best.next) || removal.next.Equal(best.next) && removal.uid < best.uid) {
 			best = removal
 		}
 	}
@@ -227,28 +274,31 @@ func (c *Controller) reconcileRemovals(ctx context.Context) {
 		return
 	}
 	removal := best
+	c.removals[removal.uid] = removal
 	c.activeRemoval = removal
-	c.publishRestoreView()
-	accepted, uncertain := removal.accepted, removal.uncertain
+	uncertain := removal.uncertain
+	// Reuse immutable, validated publication identities from this selection pass.
+	// A retry re-resolves unknown owners against its new live API snapshot.
+	owners := make(map[string]cacheProbeResult)
+	if removal.retries == 0 {
+		for uid, probe := range c.probes {
+			owners[uid] = probe
+		}
+	}
 	go func() {
-		result := cacheWorkResult{kind: cacheWorkRemove, removal: removal}
+		result := cacheWorkResult{kind: cacheWorkRemove, removal: removal, owners: owners}
 		live, err := c.liveObject(ctx)
-		if err == nil && live.UID == removal.cacheUID && live.DeletionTimestamp.IsZero() && cacheRowsEqual(cacheRow(live, removal.uid), removal.before) && (accepted || cacheSelection(live, removal.uid) == nil) {
-			result.removalAccepted = true
+		if err == nil && live.UID == removal.cacheUID && live.DeletionTimestamp.IsZero() && cacheRowsEqual(cacheRow(live, removal.uid), removal.before) && removal.before.State == snapshotv1alpha1.NodeCacheCopyRemoving {
 			deleteCtx, cancel := context.WithTimeout(ctx, cacheBrokerCallTimeout)
-			shared := cacheDirectoryShared(live, removal.uid, cacheRowArtifactUID(removal.before))
-			if !shared {
+			shared, shareErr := c.cacheDirectoryShared(deleteCtx, live, removal.uid, cacheRowArtifactUID(removal.before), owners)
+			err = shareErr
+			if err == nil && !shared {
 				err = c.broker.Delete(deleteCtx, uuid.NewString(), cacheRowArtifactUID(removal.before))
-			} else if uncertain {
-				// A lost reply may have left detached bytes. Let managed recovery
-				// finish those without authorizing deletion of a shared publication.
+			} else if err == nil && uncertain {
 				var absent bool
 				absent, err = c.detachedCopyAbsent(cacheRowArtifactUID(removal.before))
 				if err == nil && !absent {
 					err = errCacheUnavailable
-				}
-				if err == nil {
-					err = deleteCtx.Err()
 				}
 			}
 			cancel()
@@ -263,168 +313,76 @@ func (c *Controller) reconcileRemovals(ctx context.Context) {
 	}()
 }
 
-// Inspect unseen withdrawn starts before retrying the oldest inconclusive check.
-// Ready-copy deletion runs independently of this bounded disk worker.
-func (c *Controller) inspectUnselectedCopy(ctx context.Context, now time.Time) {
-	if c.probe != nil {
-		return
-	}
-	var retry *snapshotv1alpha1.NodeCacheSnapshotStatus
-	var retryAt time.Time
-	for i := range c.object.Status.Snapshots {
-		row := &c.object.Status.Snapshots[i]
-		if row.State != snapshotv1alpha1.NodeCacheCopyPending || row.LastFailureTime != nil || cacheSelection(c.object, row.ContentUID) != nil || c.removalExcluded(row.ContentUID) {
-			continue
-		}
-		if c.fill != nil && c.fill.snapshot.ContentUID == row.ContentUID || c.unresolved != nil && c.unresolved.fill.snapshot.ContentUID == row.ContentUID || c.changes[row.ContentUID] != nil {
-			continue
-		}
-		checked, ok := c.unselectedChecks[row.ContentUID]
-		if !ok {
-			c.startUnselectedProbe(ctx, row)
-			return
-		}
-		if cacheProbeInconclusive(checked) && !now.Before(checked.retryAt) && (retry == nil || checked.retryAt.Before(retryAt) || checked.retryAt.Equal(retryAt) && row.ContentUID < retry.ContentUID) {
-			retry = row
-			retryAt = checked.retryAt
-		}
-	}
-	if retry != nil {
-		c.startUnselectedProbe(ctx, retry)
-	}
-}
-
-func (c *Controller) acceptRemoval(ctx context.Context, r cacheWorkResult) {
-	if c.activeRemoval != r.removal {
+func (c *Controller) acceptRemoval(ctx context.Context, result cacheWorkResult) {
+	if c.activeRemoval != result.removal {
 		return
 	}
 	c.activeRemoval = nil
-	removal := r.removal
+	removal := result.removal
 	var safe error
-	if r.err != nil {
-		safe = fmt.Errorf("%s (%T)", cacheSafeFailure(r.err), r.err)
+	if result.err != nil {
+		safe = fmt.Errorf("%s (%T)", cacheSafeFailure(result.err), result.err)
 	}
 	c.logFailure(ctx, "delete/"+removal.uid, safe, "contentUID", removal.uid)
-	removal.uncertain = removal.uncertain || r.removalAccepted && r.err != nil && !errors.Is(r.err, errCacheCopyInUse)
-	if c.object == nil || c.identity != r.removal.cacheUID {
-		if r.err == nil {
-			delete(c.unresolvedDeletes, removal.uid)
-			delete(c.detachedChecks, removal.uid)
+	removal.uncertain = removal.uncertain || result.err != nil && !errors.Is(result.err, errCacheWithdrawn) && !errors.Is(result.err, errCacheCopyInUse)
+	if c.object == nil || c.identity != removal.cacheUID {
+		if result.err == nil {
+			delete(c.detached, removal.uid)
 		} else if removal.uncertain {
-			if c.unresolvedDeletes == nil {
-				c.unresolvedDeletes = make(map[string]string)
-			}
-			c.unresolvedDeletes[r.removal.uid] = cacheRowArtifactUID(removal.before)
+			c.rememberDetached(removal.uid, cacheRowArtifactUID(removal.before))
 		}
-		delete(c.probes, r.removal.uid)
-		c.nextRead = c.clock.Now()
 		return
 	}
-	if !r.removalAccepted && errors.Is(r.err, errCacheWithdrawn) {
+	for uid, owner := range result.owners {
+		selected := cacheSelection(c.object, uid)
+		if selected != nil && selected.ContentName == owner.contentName && c.probes[uid].artifactUID == "" {
+			// Metadata alone does not prove a local copy. The normal async probe
+			// still verifies its marker, manifests and size before adoption.
+			owner.err = errCacheUnavailable
+			owner.retryAt = c.clock.Now()
+			c.probes[uid] = owner
+		}
+	}
+	if errors.Is(result.err, errCacheWithdrawn) {
 		if removal.uncertain {
-			if c.unresolvedDeletes == nil {
-				c.unresolvedDeletes = make(map[string]string)
-			}
-			c.unresolvedDeletes[removal.uid] = cacheRowArtifactUID(removal.before)
+			c.rememberDetached(removal.uid, cacheRowArtifactUID(removal.before))
 		}
 		delete(c.removals, removal.uid)
 		return
 	}
-	removal.accepted = removal.accepted || r.removalAccepted
-	if r.err != nil {
+	if result.err != nil {
 		removal.retries++
 		removal.next = c.clock.Now().Add(time.Duration(min(removal.retries, 30)) * cacheRetryInterval)
 		return
 	}
-	removal.uncertain = false
-	removal.done = true
+	delete(c.removals, removal.uid)
 	log.FromContext(ctx).Info("Node cache removal ended", "contentUID", removal.uid)
-	c.changes[removal.uid] = &cacheStatusChange{cacheUID: c.identity, before: removal.before, removal: removal, event: eventCopyRemoved, releaseCapacity: removal.before.State == snapshotv1alpha1.NodeCacheCopyReady}
+	c.queueChange(removal.uid, &cacheStatusChange{cacheUID: c.identity, before: removal.before.DeepCopy(), event: eventCopyRemoved, releaseCapacity: true})
 }
 
 // This check establishes local identity for removal only. The names on disk
 // cannot prove which containers the original content was expected to contain.
 func (c *Controller) inspectWithdrawnCopy(ctx context.Context, uid string) cacheProbeResult {
-	result := cacheProbeResult{}
-	root, err := artifact.ResolveContentRoot(c.basePath, uid)
-	if err != nil {
-		result.err = errCacheInvalidCopy
-		return result
-	}
-	// A detached tree records an already authorized removal. Its manifest may
-	// have been unlinked, so do not require published-copy identity there.
+	result := cacheProbeResult{artifactUID: uid}
+	// A detached tree is not a publication. Only a confirmed Removing row
+	// authorizes its cleanup; Filling recovery must keep waiting.
 	detachedAbsent, err := c.detachedCopyAbsent(uid)
-	if err != nil {
-		result.err = err
+	if err != nil || !detachedAbsent {
+		result.err = errCacheUnavailable
 		return result
 	}
-	if err := ctx.Err(); err != nil {
-		result.err = err
-		return result
-	}
-	result.absent, result.err = localcopy.DirectoryAbsent(root)
-	if !detachedAbsent && result.err == nil {
-		if !result.absent {
-			result.err = errCacheUnavailable // Preserve both sides of a conflict.
-		}
-		result.absent = false
-		return result
-	}
-	if result.absent && result.err == nil && detachedAbsent {
-		// A broker that survived the agent can rename between the two probes.
-		// Confirm both paths are absent after observing publication absence.
-		result.absent, result.err = c.detachedCopyAbsent(uid)
-		return result
-	}
-	if result.absent || result.err != nil {
-		return result
-	}
-	containers, err := nsmount.ResolveContainersPath(c.basePath, uid)
-	if err != nil {
-		result.err = errCacheInvalidCopy
-		return result
-	}
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		result.err = err
-		return result
-	}
-	// ReadDir sorts the marker before containers. inspectCopy checks its type and size.
-	if len(entries) != 2 || entries[0].Name() != managedCopyMarker ||
-		entries[1].Name() != filepath.Base(containers) || !entries[1].IsDir() {
-		result.err = errCacheInvalidCopy
-		return result
-	}
-	entries, err = os.ReadDir(containers)
-	if err != nil {
-		result.err = err
-		return result
-	}
-	if len(entries) == 0 {
-		result.err = errCacheInvalidCopy
-		return result
-	}
-	names := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			result.err = err
-			return result
-		}
-		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
-			result.err = errCacheInvalidCopy
-			return result
-		}
-		names = append(names, entry.Name())
-	}
-	result = c.inspectCopy(ctx, snapshotv1alpha1.NodeCacheSnapshot{}, names, uid)
+	result = c.inspectOwnedCopy(ctx, uid)
 	if result.absent && result.err == nil {
+		// A surviving broker can rename between the two probes. Confirm the
+		// private path is absent after observing publication absence.
 		result.absent, result.err = c.detachedCopyAbsent(uid)
+		if result.err == nil && !result.absent {
+			result.err = errCacheUnavailable
+		}
 	}
 	return result
 }
-func (c *Controller) startUnselectedProbe(ctx context.Context, row *snapshotv1alpha1.NodeCacheSnapshotStatus) {
-	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, before: row.DeepCopy(), artifactUID: cacheRowArtifactUID(row), snapshot: snapshotv1alpha1.NodeCacheSnapshot{ContentUID: row.ContentUID}, unselected: true})
-}
+
 func (c *Controller) reconcileMisses(ctx context.Context) {
 	if c.probe != nil {
 		return
@@ -469,12 +427,12 @@ func (c *Controller) acceptMissing(ctx context.Context, p *cacheProbe, result ca
 	}
 	log.FromContext(ctx).Info("Missing node cache copy confirmed", "contentUID", miss.decision.ContentUID)
 	row := p.before.DeepCopy()
-	row.ArtifactUID = ""
+	row.ArtifactUID = cacheRowArtifactUID(p.before)
 	row.State = snapshotv1alpha1.NodeCacheCopyFailed
 	row.Reason = snapshotv1alpha1.NodeCacheCopyMissing
 	row.Size = nil
 	row.Message = "a restore found no local copy"
-	c.changes[row.ContentUID] = &cacheStatusChange{cacheUID: c.identity, before: p.before, after: row, missing: &miss, selectedContentName: miss.decision.ContentName, event: eventCopyMissing, releaseCapacity: true}
+	c.queueChange(row.ContentUID, &cacheStatusChange{cacheUID: c.identity, before: p.before, after: row, missing: &miss, selectedContentName: miss.decision.ContentName, event: eventCopyMissing, releaseCapacity: true})
 }
 
 // Only the reserved UID path is inspected. A replacement object never grants
@@ -490,22 +448,17 @@ func (c *Controller) inspectUnresolvedDeletes(ctx context.Context, now time.Time
 	if c.probe != nil {
 		return
 	}
-	for uid, artifactUID := range c.unresolvedDeletes {
-		if c.activeRemoval != nil && c.activeRemoval.uid == uid {
+	for uid, cleanup := range c.detached {
+		if c.activeRemoval != nil && c.activeRemoval.uid == uid || now.Before(cleanup.next) {
 			continue
 		}
-		if checked := c.detachedChecks[uid]; now.Before(checked.retryAt) {
-			continue
-		}
-		c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: snapshotv1alpha1.NodeCacheSnapshot{ContentUID: uid}, artifactUID: artifactUID, detachedOnly: true})
+		c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: snapshotv1alpha1.NodeCacheSnapshot{ContentUID: uid}, artifactUID: cleanup.artifactUID, detached: cleanup})
 		return
 	}
 }
 
 // The row owns the path after its content disappears. Older rows used the
 // content UID implicitly and remain removable during the transition.
-// For a Failed/Missing row this fallback is correct only while the UIDs are equal;
-// Stage 2 must retain the directory UID of a partly present copy.
 func cacheRowArtifactUID(row *snapshotv1alpha1.NodeCacheSnapshotStatus) string {
 	if row.ArtifactUID != "" {
 		return row.ArtifactUID
@@ -513,20 +466,43 @@ func cacheRowArtifactUID(row *snapshotv1alpha1.NodeCacheSnapshotStatus) string {
 	return row.ContentUID
 }
 
-// Stage 1 uses the selected content UID when no directory was recorded. Stage 2
-// replaces that fallback with the artifact UID helper applied to its content.
-func cacheDirectoryShared(obj *snapshotv1alpha1.SnapshotNodeCache, contentUID, artifactUID string) bool {
+// Resolve every possible selected owner before authorizing removal. Unknown
+// identities block deletion rather than treating the local UID as a directory.
+func (c *Controller) cacheDirectoryShared(ctx context.Context, obj *snapshotv1alpha1.SnapshotNodeCache, contentUID, physicalUID string, owners map[string]cacheProbeResult) (bool, error) {
 	for _, selected := range obj.Spec.Snapshots {
 		if selected.ContentUID == contentUID {
 			continue
 		}
-		directoryUID := selected.ContentUID
-		if row := cacheRow(obj, selected.ContentUID); row != nil {
-			directoryUID = cacheRowArtifactUID(row)
+		// Matching the selected local UID is sufficient to preserve a path,
+		// including a native selection that has not acquired a row yet.
+		if selected.ContentUID == physicalUID {
+			return true, nil
 		}
-		if directoryUID == artifactUID {
-			return true
+		uid := ""
+		if row := cacheRow(obj, selected.ContentUID); row != nil {
+			uid = row.ArtifactUID
+		}
+		if cached := owners[selected.ContentUID]; uid == "" && cached.contentName == selected.ContentName {
+			uid = cached.artifactUID
+		}
+		if uid == "" {
+			content := &snapshotv1alpha1.PodSnapshotContent{}
+			if err := c.client.Get(ctx, client.ObjectKey{Name: selected.ContentName}, content); err != nil {
+				return false, err
+			}
+			if string(content.UID) != selected.ContentUID || !content.DeletionTimestamp.IsZero() || !snapshotv1alpha1.IsPodSnapshotContentSucceeded(content) {
+				return false, errCacheUnavailable
+			}
+			var err error
+			uid, _, err = cacheContentIdentity(content)
+			if err != nil {
+				return false, err
+			}
+		}
+		owners[selected.ContentUID] = cacheProbeResult{contentName: selected.ContentName, artifactUID: uid}
+		if uid == physicalUID {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
