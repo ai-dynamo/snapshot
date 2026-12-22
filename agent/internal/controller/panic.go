@@ -103,11 +103,17 @@ func (w *NodeController) failRestoreAfterPanic(ctx context.Context, key client.O
 	if pod == nil {
 		return
 	}
-	// Marked handled first: a failed status write must not leave the key
-	// eligible for redelivery into the same panic.
-	w.markRestoreHandled(pod)
+	// Kept first: a failed status write must not leave the key eligible for
+	// redelivery into the same panic.
+	w.keepRestoreRecord(pod, nil)
+	// The cached Pod can be stale, so the record is fenced on its UID only.
+	unfenced := pod.DeepCopy()
+	unfenced.ResourceVersion = ""
 	for attempt := range panicStatusRetries {
-		_, err := w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonFailed, cause.Error())
+		_, err := w.writeRestoreRecord(ctx, unfenced, nil)
+		if err == nil {
+			_, err = w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonFailed, cause.Error())
+		}
 		if err == nil {
 			return
 		}

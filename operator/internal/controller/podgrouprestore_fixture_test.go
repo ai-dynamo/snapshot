@@ -44,7 +44,7 @@ func newRestoreFixture(t *testing.T, ids []string, options ...restoreFixtureOpti
 			ObjectMeta: metav1.ObjectMeta{Name: "content-" + id, UID: types.UID("content-uid-" + id)},
 			Spec: snapshotv1alpha1.PodSnapshotContentSpec{
 				PodGroup: groupContentMembership(record, id),
-				Source: snapshotv1alpha1.PodSnapshotContentSource{
+				Source: &snapshotv1alpha1.PodSnapshotContentSource{
 					PodRef: snapshotv1alpha1.PodReference{Containers: []string{"main"}},
 				},
 			},
@@ -84,7 +84,7 @@ func withRunningRestorePods(t *testing.T, f *restoreFixture, ids []string) {
 			Name: pod.Name, UID: pod.UID, MemberID: id, Claimed: true,
 			ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
 		})
-		agent := testNodeAgent(pod.Spec.NodeName, true, ptr.To("v1"))
+		agent := testNodeAgent(pod.Spec.NodeName, true, ptr.To(podGroupProtocolVersion))
 		f.pods = append(f.pods, pod)
 		f.agents = append(f.agents, agent)
 	}

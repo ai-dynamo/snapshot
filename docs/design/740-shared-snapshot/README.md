@@ -102,6 +102,9 @@ like the one it tested.
 7. **Changes to `SnapshotJob` and `snapshotctl`.** Both keep checkpointing a
    pod. Neither creates a `SharedSnapshot` or a `PodSnapshot` that refers to
    one.
+8. **A read-only store.** An import names a `SnapshotStore` that is `Ready`,
+   and a store is `Ready` only after the operator wrote a test object to it.
+   A store for restore only is a possible later addition.
 
 ## Proposal
 
@@ -195,9 +198,17 @@ a restore in the development cluster.
   bound. An admin removes that access by deleting the `PodSnapshot`. The one
   exception is a content whose status is lost, see
   [Which PodSnapshots a Content Lists](#which-podsnapshots-a-content-lists).
-- **Cluster sharing depends on SNEP-248.** Without its ownership marker and
-  retain setting, the maintenance of one cluster deletes the data of another.
-  Import is implemented after SNEP-248.
+- **Cluster sharing depends on SNEP-248.** Its ownership marker and retain
+  setting keep the maintenance of one cluster from deleting the data of
+  another. Both clusters must have store binding turned on, see
+  [Dependencies](#dependencies).
+- **The importing cluster can write to the shared location.** A store is
+  `Ready` only after the operator wrote a test object to it. The credentials
+  of the importing cluster can therefore also change and delete the data.
+  Import a snapshot only between clusters that trust each other.
+- **The namespace list of a store does not limit sharing.** A `SharedSnapshot`
+  can open a snapshot to a namespace that `allowedNamespaces` of its store does
+  not admit, see [Security](#security).
 - **Component versions can differ between clusters.** An artifact written by one
   release is read by another, as in a restore after an upgrade in one cluster.
   The importing cluster must run the same Snapshot release as the cluster that
@@ -216,9 +227,10 @@ The operator binds it in these steps:
 2. Look for a content that already lists the `PodSnapshot` by UID. If one
    exists, go to step 7.
 3. Read the `SharedSnapshot`. Wait while it is not `Ready`.
-4. Check the namespace of the `PodSnapshot` against `allowedNamespaces`. If it
-   does not match, the `PodSnapshot` stays not `Ready` with a reason that says
-   so.
+4. Check the namespace of the `PodSnapshot` against `allowedNamespaces` of the
+   `SharedSnapshot`. If it does not match, the `PodSnapshot` stays not `Ready`
+   with a reason that says so. The operator does not check `allowedNamespaces`
+   of the `SnapshotStore`, see [Security](#security).
 5. Check that the content named in `SharedSnapshot.status.contentName` is
    `Ready` and is not being deleted.
 6. Add the `PodSnapshot` to `status.boundPodSnapshots` of the content.
@@ -275,9 +287,11 @@ any other. `spec.snapshotRef` of the content keeps recording which `PodSnapshot`
 asked for the checkpoint. It is a record of the past and can name a
 `PodSnapshot` that no longer exists. No component uses it to decide who can
 restore from the content, who is bound to it, or when it is deleted. Those
-decisions read the two lists. The one remaining reader is the agent during a
-checkpoint, which takes the namespace of the source pod from it. That value is
-fixed when the content is created and stays correct.
+decisions read the two lists. Two readers remain, and both belong to the
+checkpoint. The agent takes the namespace of the source pod from it. The
+operator copies it into the `.origin` file of SNEP-248, as the `PodSnapshot`
+that created the directory. That value is fixed when the content is created and
+stays correct.
 
 ### Sharing a Snapshot Within a Cluster
 
@@ -306,13 +320,17 @@ it names.
 A `SharedSnapshot` with `source.storage` describes an artifact that the cluster
 has no object for. The admin names a `SnapshotStore` of this cluster, as
 defined by SNEP-248, that points at the location the snapshot was written to.
-The admin copies the artifact handles from
-`status.storage.artifacts` of the content in the cluster that took the snapshot.
-The operator:
+For an S3 store, that is the same bucket and prefix. For a PVC store, that is
+the same directory of the same volume. The admin copies the artifact handles
+from `status.storage.artifacts` of the content in the cluster that took the
+snapshot. A handle is relative to the location of the store, so it is valid in
+both clusters. The operator:
 
 1. Reads the named `SnapshotStore` and takes the store identity from its
-   status. If the store does not exist or is not `Ready`, the `SharedSnapshot`
-   is not `Ready` and names the reason.
+   status. If the store does not exist, is not `Ready`, or is being deleted,
+   the `SharedSnapshot` is not `Ready` and names the reason. An import has no
+   namespace, and the operator does not check `allowedNamespaces` of the
+   store.
 2. Looks for a content that already refers to the same store and handles. If
    one exists, it uses that content. Otherwise it derives the name of a new
    content from the store identity and the handles, so that two imports of the
@@ -320,18 +338,21 @@ The operator:
 3. Records the name of the content in `SharedSnapshot.status.contentName`.
 4. Creates the content if it is new, with `spec.storage` and
    `spec.containers`, and without `spec.snapshotRef` and `spec.source`.
-   `spec.storage` records the store and its store identity, as for any content.
+   `spec.storage` records the store and its store identity, as for any content,
+   and `reclaimPolicy: Retain`. The content has no artifact cleanup finalizer,
+   see [Lifetime and Deletion](#lifetime-and-deletion).
 5. Writes `status.storage` with the handles and adds the `SharedSnapshot` to
    `status.sharedSnapshots`.
-6. Checks, through the store access of the `SnapshotStore`, that the manifest
-   of each artifact exists in the store. If one is missing, the content
-   and the `SharedSnapshot` are not `Ready` and name the reason. The operator
-   checks again with backoff.
+6. Checks, through the store access of the `SnapshotStore`, that the
+   publication of each artifact handle exists in the store. If one is missing,
+   the content and the `SharedSnapshot` are not `Ready` and name the reason.
+   The operator checks again with backoff.
 7. Marks the content `Ready` and marks the `SharedSnapshot` `Ready`.
 
-`Ready` on an imported content means that the operator found the manifest of
-each artifact in the store. It does not mean that the artifact can be restored
-on a given node. The compatibility checks run at restore, as for any snapshot.
+`Ready` on an imported content means that the operator found the publication of
+each artifact handle in the store. It does not mean that the artifact can be
+restored on a given node. The compatibility checks run at restore, as for any
+snapshot.
 
 An imported content has no source pod and no node. The agent does not
 checkpoint for it. A content that the operator created for a `SharedSnapshot`
@@ -347,7 +368,8 @@ uses that content only when its `containers` equal those saved on the content.
 Otherwise it is not `Ready` and says that the settings differ.
 
 Legacy content, which has no `spec.storage`, can be shared within a cluster. It
-cannot be imported, because it has no artifact handle to copy.
+cannot be imported, because it has no artifact handle to copy. Content that a
+cluster creates while store binding is off is legacy content.
 
 An import also recovers a snapshot whose content was deleted while its data was
 retained. This works in another cluster and in the cluster that took the
@@ -368,12 +390,15 @@ content it is bound to. Two checks change:
   recorded in the artifact manifest equals the UID of the content. This check
   guards against a restore from data that belongs to another content. A shared
   content is the one that took the checkpoint, and the check is unchanged. An
-  imported content has a different UID than the one in the manifest, and the
-  agent skips this comparison for it. It still checks the container name in the
-  manifest. For an import, the identity of the artifact is the store and the
-  artifact handle. The agent passes both to PageBroker, as for any content.
-  PageBroker refuses a handle from another store, and a publication that does
-  not match its handle. These existing checks apply to an import unchanged.
+  imported content has a different UID than the one in the manifest. For it,
+  the agent takes the UID from the artifact handle, which has the form
+  `artifacts/<uid>/containers/<container>`, and compares the manifest with that
+  UID. The lookup in the node cache uses the same UID. The agent still checks
+  the container name in the manifest. For an import, the identity of the
+  artifact is the store and the artifact handle. The agent passes both to
+  PageBroker, as for any content. PageBroker refuses a handle from another
+  store, and a publication that does not match its handle. These existing
+  checks apply to an import unchanged.
 
 The compatibility checks read the artifact manifest and do not change. A restore
 in another cluster is refused on an incompatible node for the same reasons as in
@@ -386,8 +411,9 @@ the checkpoint. An imported content carries `SharedSnapshot.spec.containers`.
 ### Lifetime and Deletion
 
 The operator deletes a content when both `status.boundPodSnapshots` and
-`status.sharedSnapshots` are empty. Deleting the content deletes the artifact
-through the existing cleanup finalizer.
+`status.sharedSnapshots` are empty. Deleting the content starts the cleanup of
+SNEP-248, which deletes or keeps the artifact as the `reclaimPolicy` of the
+content says.
 
 - **Deleting a `PodSnapshot`.** The operator removes it from
   `status.boundPodSnapshots`. If both lists are then empty, the operator deletes
@@ -425,20 +451,25 @@ deletes the content with a precondition on its resource version, so a binding
 that landed first makes the delete fail and the operator evaluates again. The
 operator does not bind a `PodSnapshot` to a content that is being deleted.
 
-Deleting an imported content removes no data. The cleanup of SNEP-248 deletes
-the artifact handles that a content records, and the handles of an imported
-content point at a directory that another content created. Two rules of
-SNEP-248 keep that directory:
+Deleting an imported content removes no data and writes nothing to the store.
+The operator treats an imported content differently from one that took a
+checkpoint:
 
-- If another cluster created the directory, its `.origin` file names that
-  cluster, and the cleanup skips the directory.
-- If this cluster created the directory and retained it, its `.retained` file
-  is present, and the cleanup keeps the directory.
+- It does not add the artifact cleanup finalizer, so no cleanup runs when the
+  content is deleted.
+- It does not write an `.origin` file. That file records the cluster and the
+  `PodSnapshot` that created a directory, and an imported content created no
+  directory.
+- It records `reclaimPolicy: Retain`, whatever the policy of the store is.
 
-For an imported content, the cleanup must read both files in the directory of
-each handle, and not in a directory named after the UID of the content.
-Protection against the orphan sweep, and retention in the cluster that took the
-snapshot, also come from SNEP-248, see [Dependencies](#dependencies).
+The cleanup of SNEP-248 gives a second protection. It deletes an artifact
+handle only when the handle is below the directory named after the UID of the
+content. The handles of an imported content are below the directory of the
+content that took the checkpoint, and the cleanup does not delete them.
+
+The data of an imported snapshot is kept or deleted only by the cluster that
+took it. Protection against the orphan sweep, and retention in that cluster,
+come from SNEP-248, see [Dependencies](#dependencies).
 
 ### API
 
@@ -454,6 +485,7 @@ metadata:
   name: llama-stable
 spec:
   allowedNamespaces:
+    from: List
     names: [serving-a, serving-b]
   source:
     podSnapshotRef:
@@ -466,9 +498,7 @@ status:
     status: "True"
 ```
 
-The following example imports a snapshot that another cluster took. It selects
-the allowed namespaces by label, which is the second field of
-`allowedNamespaces`.
+The following example imports a snapshot that another cluster took.
 
 ```yaml
 apiVersion: nvidia.com/v1alpha1
@@ -477,9 +507,8 @@ metadata:
   name: llama-stable
 spec:
   allowedNamespaces:
-    selector:
-      matchLabels:
-        team: serving
+    from: List
+    names: [serving-a, serving-b]
   source:
     storage:
       snapshotStoreName: shared-store
@@ -499,13 +528,20 @@ The following table lists the fields of `SharedSnapshot`.
 
 | Field | Description |
 | --- | --- |
-| `spec.allowedNamespaces` | Required. A struct with two fields, of which at least one is set. `names` is a list of namespace names, and is the basic form. `selector` is a label selector on namespaces, for a set of namespaces that changes over time. When both are set, a namespace is allowed if it matches either one. Mutable. An empty selector is rejected. |
+| `spec.allowedNamespaces` | Required, mutable. The same type as `allowedNamespaces` of a `SnapshotStore`. `from` is `All` for every namespace, or `List` for the namespaces in `names`. `names` has at most 64 entries and is allowed only with `from: List`. With `from: List`, an absent or empty `names` allows no namespace. |
 | `spec.source` | Required, immutable. Exactly one of `podSnapshotRef` and `storage`. |
 | `spec.source.podSnapshotRef` | The namespace and name of a `PodSnapshot` in this cluster. |
 | `spec.source.storage` | `snapshotStoreName` and `artifacts`. `snapshotStoreName` names a `SnapshotStore` of this cluster, and an empty value selects the default store, as in SNEP-248. `artifacts` has the same shape as `status.storage.artifacts` of a content. |
-| `spec.containers` | Optional, immutable, only with `source.storage`. The container settings a restore applies, with the same shape as `PodSnapshot.spec.containers`. |
+| `spec.containers` | Optional, immutable, only with `source.storage`. The container settings a restore applies, with the same shape as `PodSnapshot.spec.containers`. `checkpointReadinessProbe` is not allowed, because a `SharedSnapshot` does not checkpoint a pod. |
 | `status.contentName` | The content this object resolves to. Written by the operator. |
 | `status.conditions` | `Ready`. |
+
+`allowedNamespaces` uses the type that SNEP-248 defines for a `SnapshotStore`,
+so the two kinds describe namespaces the same way. One difference remains. The
+field is optional on a store, where an absent value admits every namespace. It
+is required on a `SharedSnapshot`, so that an admin always states who can use
+the snapshot. A label selector on namespaces is a possible later addition, as a
+third value of `from` for both kinds.
 
 `PodSnapshot.spec.source` becomes exactly one of `podRef` and
 `sharedSnapshotRef`. The following example is written by a user in an allowed
@@ -523,14 +559,15 @@ spec:
       name: llama-stable
 ```
 
-A `PodSnapshot` with `sharedSnapshotRef` cannot set `spec.containers`. The
+A `PodSnapshot` with `sharedSnapshotRef` cannot set `spec.containers` or
+`spec.snapshotStoreName`. The store is the one that the content records. The
 `spec` of a `PodSnapshot` stays immutable.
 
 `PodSnapshotContent` changes as follows:
 
 - `spec.snapshotRef` and `spec.source` become optional. A validation rule
   requires both for a checkpoint, and neither for an import. An import requires
-  `spec.storage`.
+  `spec.storage` with `reclaimPolicy: Retain`.
 - `status.boundPodSnapshots` is a new list of `{namespace, name, uid}`, keyed by
   `uid`, with at most 64 entries.
 - `status.sharedSnapshots` is a new list of `{name, uid}`, keyed by `uid`, with
@@ -565,11 +602,20 @@ only cannot see the `SharedSnapshot` or the content, and cannot tell that the
 data is in use after the `PodSnapshot` is deleted. This is accepted. A
 user-controlled way to share is a possible later addition.
 
-**Who is allowed.** A selector in `allowedNamespaces` relies on namespace
-labels. A cluster that lets tenants label their own namespaces must use only
-`names`. The operator checks the namespace when it binds a `PodSnapshot`, and a
-later change to the labels or to the `SharedSnapshot` does not remove that
-binding.
+**Who is allowed.** `from: All` opens the snapshot to every namespace of the
+cluster, including a namespace that is created later. An admin uses it only for
+a snapshot whose memory every tenant can read. The operator checks the
+namespace when it binds a `PodSnapshot`, and a later change to the
+`SharedSnapshot` does not remove that binding.
+
+**The namespace list of a store does not limit sharing.** `allowedNamespaces`
+of a `SnapshotStore` decides which namespaces can checkpoint into the store.
+The operator checks it only when it binds a `PodSnapshot` that checkpoints a
+pod. It does not check it when it binds a `PodSnapshot` through a
+`SharedSnapshot`, or when it creates an import. The `SharedSnapshot` is the one
+decision about who can restore a shared snapshot. A namespace that restores a
+snapshot does not need permission to write to its store. An admin who reserves
+a store for one team therefore also controls who can create a `SharedSnapshot`.
 
 **The binding cannot be forged.** A restore requires that the content lists the
 `PodSnapshot`. Only the operator writes that list, and it decides from the
@@ -615,7 +661,7 @@ The following status conditions and Events report the state of the feature.
 
 | Object | Signal |
 | --- | --- |
-| `SharedSnapshot` | `Ready` is `False` while the named `PodSnapshot` is not ready, when the named `SnapshotStore` does not exist or is not ready, when an artifact is not found in the store, when its container settings differ from the content it resolves to, or when the snapshot has reached its limit of `SharedSnapshot` objects. |
+| `SharedSnapshot` | `Ready` is `False` while the named `PodSnapshot` is not ready, when the named `SnapshotStore` does not exist, is not ready, or is being deleted, when the publication of an artifact handle is not found in the store, when its container settings differ from the content it resolves to, or when the snapshot has reached its limit of `SharedSnapshot` objects. |
 | `PodSnapshot` | `Ready` is `False` with a reason that says the namespace is not allowed, the `SharedSnapshot` does not exist, the `SharedSnapshot` is not ready, or the snapshot has reached its limit of bound `PodSnapshot` objects. |
 | `PodSnapshot` | An Event when it is bound through a `SharedSnapshot`, naming the `SharedSnapshot`. |
 | `PodSnapshotContent` | `status.boundPodSnapshots` and `status.sharedSnapshots` show who uses the snapshot. |
@@ -625,8 +671,8 @@ This proposal adds no metrics.
 ### Dependencies
 
 **SNEP-248, `SnapshotStore`.** Importing a snapshot depends on
-[SNEP-248](https://github.com/ai-dynamo/snapshot/pull/889), which is under
-review. This proposal uses three things from it:
+[SNEP-248](../248-snapshot-store/README.md). This proposal uses three things
+from it:
 
 - `SnapshotStore`, which an import names as its store.
 - The record of the creating cluster on each artifact directory, so that a
@@ -638,6 +684,20 @@ review. This proposal uses three things from it:
   apply to it. For a snapshot that already exists, the admin creates the
   `.retained` file of SNEP-248 instead. This proposal adds no switch of its own
   for cleanup.
+
+An import has these requirements on the stores:
+
+- **Store binding is on in both clusters.** The chart value
+  `operator.bindNewContents` turns it on, and it is off by default. Content
+  that is created while it is off has no artifact handles, and a cluster in
+  which it is off reconciles only the default store.
+- **The store of the importing cluster is `Ready`.** The access check of
+  SNEP-248 writes, reads, lists, and deletes a test object. The importing
+  cluster therefore needs write access to the location. A read-only store is
+  not part of this proposal.
+- **Both stores point at the same location.** The store identity can differ
+  between the clusters. The imported content records the identity of the store
+  in the importing cluster.
 
 Sharing within a cluster does not depend on SNEP-248.
 
@@ -666,7 +726,9 @@ The following code assumes one `PodSnapshot` for each content and changes:
 | Operator | Mapping of content events to `PodSnapshot` | Enqueue every listed `PodSnapshot`. |
 | Operator | `handleDelete` of `PodSnapshot` | Delete the content only for the last user. |
 | Agent | Checkpoint path | Skip a content with no source pod. |
-| Agent | `validateRestoreManifest` | Skip the content UID check for an import. |
+| Agent | `validateRestoreManifest` | For an import, compare the manifest with the UID in the artifact handle. |
+| Operator | Content reconcile | Add no cleanup finalizer and write no `.origin` file for an import. |
+| Operator | Store access of the maintenance backends | Add a check that a publication exists. |
 
 ### Test Plan
 
@@ -692,8 +754,9 @@ fill of `status.boundPodSnapshots` for a content created before the change.
   restores again.
 - The last `PodSnapshot` and the `SharedSnapshot` are deleted, and the artifact
   is removed from the store.
-- A snapshot is imported and restored. This scenario needs the store behavior of
-  SNEP-248 and is added with the import work.
+- A snapshot is imported and restored. The import is then deleted, and the
+  data stays in the store with no new file. This scenario needs the store
+  behavior of SNEP-248 and is added with the import work.
 
 ## Alternatives
 

@@ -22,6 +22,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -69,6 +70,10 @@ func TestRestoreFormationBlockers(t *testing.T) {
 			func(_ *snapshotv1alpha1.PodGroupRestore, _ *snapshotv1alpha1.PodGroupSnapshot, p, agent *corev1.Pod) {
 				p.Spec.NodeName = ""
 				delete(agent.Annotations, snapshotv1alpha1.PodGroupProtocolsAnnotation)
+			}},
+		{"one old agent during a rolling upgrade", snapshotv1alpha1.PodGroupReasonNodeNotGroupCapable, `supports group protocols "v2"`,
+			func(_ *snapshotv1alpha1.PodGroupRestore, _ *snapshotv1alpha1.PodGroupSnapshot, _ *corev1.Pod, agent *corev1.Pod) {
+				agent.Annotations[snapshotv1alpha1.PodGroupProtocolsAnnotation] = "v2"
 			}},
 		{"agent unavailable", snapshotv1alpha1.PodGroupReasonNodeNotGroupCapable, "node-b",
 			func(_ *snapshotv1alpha1.PodGroupRestore, _ *snapshotv1alpha1.PodGroupSnapshot, p, agent *corev1.Pod) {
@@ -767,4 +772,24 @@ func TestRestoreFormationConfirmsCacheMissAtTimeout(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestResolveCapturedContainerIgnoresContentWithNoSource covers content that
+// replaced a member's content at the same name and has no source, such as
+// imported content. It is not the member, so it has no captured container.
+func TestResolveCapturedContainerIgnoresContentWithNoSource(t *testing.T) {
+	fixture := newRestoreFixture(t, []string{"a"})
+	member := fixture.memberContents[0]
+	replacement := &snapshotv1alpha1.PodSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{Name: member.Name, UID: "replacement-uid"},
+	}
+	reader := fake.NewClientBuilder().WithScheme(snapshotReconcilerScheme()).WithObjects(replacement).Build()
+	source := restoreSource{
+		snapshot: fixture.snapshot, content: fixture.content,
+		bindings: map[string]snapshotv1alpha1.ObjectIdentity{"a": {Name: member.Name, UID: member.UID}},
+	}
+
+	captured, err := resolveCapturedContainer(t.Context(), reader, source, "a")
+	require.NoError(t, err)
+	assert.Empty(t, captured)
 }

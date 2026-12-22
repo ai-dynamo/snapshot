@@ -60,6 +60,10 @@ func (checkpointPathRuntime) ResolveContainerPodUID(context.Context, string) (st
 	return "", errors.New("not implemented")
 }
 
+func (checkpointPathRuntime) ContainerRunning(context.Context, string) (bool, error) {
+	return false, errors.New("not implemented")
+}
+
 func (checkpointPathRuntime) TerminateContainer(context.Context, string) error {
 	return errors.New("not implemented")
 }
@@ -521,12 +525,31 @@ func TestCheckpointRecoversTheSourceOnlyIfPreparationMayHaveBegun(t *testing.T) 
 	}
 }
 
-func TestConfigureCheckpointRecordsCuInterposeSocketExclusion(t *testing.T) {
-	cfg := &types.AgentConfig{Overlay: types.OverlaySettings{Exclusions: []string{"/var/cache"}}}
-	_, data, err := configureCheckpoint(logr.Discard(), &types.CheckpointContainerSnapshot{PID: 42, RootFS: "/", NetNSInode: 7},
-		CheckpointRequest{ContentUID: "content", ContainerName: "main"}, cfg, t.TempDir(), false)
-	require.NoError(t, err)
-	require.Equal(t, []string{"/var/cache", cuda.CuInterposeSocketPattern}, data.Overlay.Exclusions.Exclusions)
+func TestConfigureCheckpointRecordsRootfsExclusions(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		postRestoreFile string
+		want            []string
+	}{
+		{
+			name: "no postRestore file",
+			want: []string{"/var/cache", cuda.CuInterposeSocketPattern, podcontract.StatusDirPath},
+		},
+		{
+			name:            "postRestore file",
+			postRestoreFile: "/run/app/resume",
+			want:            []string{"/var/cache", cuda.CuInterposeSocketPattern, podcontract.StatusDirPath, "/run/app/resume"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &types.AgentConfig{Overlay: types.OverlaySettings{Exclusions: []string{"/var/cache"}}}
+			_, data, err := configureCheckpoint(logr.Discard(), &types.CheckpointContainerSnapshot{PID: 42, RootFS: "/", NetNSInode: 7},
+				CheckpointRequest{ContentUID: "content", ContainerName: "main", PostRestoreFile: tc.postRestoreFile}, cfg, t.TempDir(), false)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, data.Overlay.Exclusions.Exclusions)
+			require.Equal(t, []string{"/var/cache"}, cfg.Overlay.Exclusions, "the agent's configured exclusions changed")
+		})
+	}
 }
 
 func TestCheckCuInterposeMountReadOnly(t *testing.T) {
@@ -1262,10 +1285,11 @@ cat "${0%/*}/reply" >&"$2"
 
 	for _, test := range []struct {
 		name, message string
+		wantStep      Step
 	}{
-		{name: "labels", message: "security labels"},
-		{name: "manifest", message: "failed to write checkpoint manifest"},
-		{name: "overlay", message: "read the files the dump references"},
+		{name: "labels", message: "core-1.img", wantStep: StepReadSecurityLabels},
+		{name: "manifest", message: "failed to write checkpoint manifest", wantStep: StepUpdateManifest},
+		{name: "overlay", message: "read the files the dump references", wantStep: StepCaptureOverlay},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -1285,8 +1309,11 @@ cat "${0%/*}/reply" >&"$2"
 			err := dumpCheckpoint(t.Context(), &criurpc.CriuOpts{}, &types.CRIUSettings{BinaryPath: binary},
 				manifest, state, dir, timings, logr.Discard())
 			require.ErrorContains(t, err, test.message)
+			assert.Equal(t, test.wantStep, StepOf(err))
+			if test.name == "manifest" {
+				assert.ErrorIs(t, err, unix.EISDIR)
+			}
 			assert.True(t, timings.SourceEnded)
-
 		})
 	}
 }

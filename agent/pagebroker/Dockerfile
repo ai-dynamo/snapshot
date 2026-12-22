@@ -6,7 +6,7 @@ ARG TARGETARCH
 ARG PAGEBROKER_BUILD_IMAGE=ubuntu:24.04@sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254
 # When bumping the base, update the source URL in compliance/README.source.txt
 # to the matching version.
-ARG PAGEBROKER_BASE_IMAGE=nvcr.io/nvidia/distroless/cc:v4.0.8@sha256:92a46f84206c3e4610043eaef50946451019e3c479b71d280015919ba311babb
+ARG PAGEBROKER_BASE_IMAGE=nvcr.io/nvidia/distroless/cc:v4.2.6@sha256:103a0945e7183dcebf03ab09a64c97eb7f08b237f9f5befda07ef9fe054073b5
 
 ARG CUDA_HEADERS_IMAGE=nvcr.io/nvidia/cuda-dl-base:26.08-cuda13.4-devel-ubuntu24.04@sha256:843a5e81ed49ad2a2787aa10e48e926dc1f9440522a122ec2a637c27039fc77d
 
@@ -100,17 +100,17 @@ COPY --from=model-streamer-install /opt/model-streamer-sdk/ /
 
 # Download an unmodified upstream executable. The Go stage collects notices
 # from the matching release's module graph; it does not rebuild or patch rclone.
-FROM golang:1.27.2@sha256:5bc7f572bbaa98885a3a1fd9c0aa76b59e3e14e8628bfc316bbfd0c701e4818c AS rclone-amd64
-ARG RCLONE_SHA256=349ac8fba6ff65d6247043f1750cdcb518ec5d500ef91463a10d37c0ccdf3702
+FROM golang:1.27.5@sha256:6db9523eb7ed8157357b9730693b4f860d7b087b22b3beda68c31f222a90f3c4 AS rclone-amd64
+ARG RCLONE_SHA256=76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31
 
-FROM golang:1.27.2@sha256:5bc7f572bbaa98885a3a1fd9c0aa76b59e3e14e8628bfc316bbfd0c701e4818c AS rclone-arm64
-ARG RCLONE_SHA256=7e1e8d69654941b7b7df84ee74c5f7fb09cce7d5496947fb7bf16b55ff427d10
+FROM golang:1.27.5@sha256:6db9523eb7ed8157357b9730693b4f860d7b087b22b3beda68c31f222a90f3c4 AS rclone-arm64
+ARG RCLONE_SHA256=3eef4b7ed3f71f9d8c37ab63939caafb35f61441819bb91c53b4ce5c1181c698
 
 FROM rclone-${TARGETARCH} AS rclone-install
 ARG TARGETARCH
-ARG PAGEBROKER_RCLONE_VERSION=1.75.2
+ARG PAGEBROKER_RCLONE_VERSION=1.76.1
 ADD --checksum=sha256:${RCLONE_SHA256} https://downloads.rclone.org/v${PAGEBROKER_RCLONE_VERSION}/rclone-v${PAGEBROKER_RCLONE_VERSION}-linux-${TARGETARCH}.zip /tmp/rclone.zip
-ADD --checksum=sha256:68afd7f68c84bd978966feae2116339aa7bf454b39c573910c462e87c3774d5a https://codeload.github.com/rclone/rclone/tar.gz/refs/tags/v${PAGEBROKER_RCLONE_VERSION} /tmp/rclone.tar.gz
+ADD --checksum=sha256:5fc4291ed3323bf39ea073b030b02afecf0b016d9e465b66d59f03781877cdaf https://codeload.github.com/rclone/rclone/tar.gz/refs/tags/v${PAGEBROKER_RCLONE_VERSION} /tmp/rclone.tar.gz
 RUN apt-get update && apt-get install -y --no-install-recommends unzip \
     && rm -rf /var/lib/apt/lists/* \
     && unzip -q /tmp/rclone.zip -d /tmp \
