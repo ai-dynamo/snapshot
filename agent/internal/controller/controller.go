@@ -1141,6 +1141,7 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 	}
 	workers.Wait()
 
+	w.startPassColdStarts(ctx, pod, plan.artifact.SnapshotName, results)
 	return w.recordRestoreResults(ctx, pod, plan.artifact, results)
 }
 
@@ -1906,12 +1907,15 @@ func (w *NodeController) writeRestoreCompletion(ctx context.Context, current *co
 	verdict := completion.verdict
 	var conflict error
 	for range restoreCompletionConflictLimit {
-		// A lost reply may have left the desired condition in the API.
+		// The desired condition can already be in the API: a lost reply left it
+		// there, or a cold start published it before it wrote the trigger. In
+		// both cases the completion event was not emitted yet, because it
+		// follows the write that this pass did not make.
 		condition := findRestoredCondition(current)
 		if condition != nil && condition.Status == verdict.status && condition.Reason == verdict.reason && condition.Message == verdict.message {
 			w.restoreCompletions.Delete(completion.request.uid)
 			w.keepRestoreRecord(current, completion.record)
-			return w.finishRestoreFinalizer(ctx, current)
+			return w.finishRestoreReport(ctx, current, verdict.status, verdict.reason, verdict.message, nil)
 		}
 
 		// Use the returned Pod for finalizer cleanup only after the fenced write.
