@@ -504,6 +504,63 @@ func TestSharedSnapshotImportRefusesRecordedContentWithOtherContainerSettings(t 
 	assert.Nil(t, f.content(t, importedName()))
 }
 
+// Content that took the checkpoint keeps the checkpoint readiness probe of its
+// PodSnapshot. A SharedSnapshot cannot set a probe, and a restore does not use
+// it, so the probe does not make the container settings differ.
+func TestSharedSnapshotImportUsesContentThatHasACheckpointReadinessProbe(t *testing.T) {
+	probe := &snapshotv1alpha1.CheckpointReadinessProbe{PeriodSeconds: 5}
+	for name, tc := range map[string]struct {
+		lifecycle *snapshotv1alpha1.SnapshotLifecycle
+		shared    *snapshotv1alpha1.SharedSnapshot
+	}{
+		"a probe and no other setting": {
+			shared: importOf("llama"),
+		},
+		"a probe and a lifecycle": {
+			lifecycle: &snapshotv1alpha1.SnapshotLifecycle{
+				PostRestore: &snapshotv1alpha1.PostRestoreAction{PeriodSeconds: 30},
+			},
+			shared: importOf("llama", withContainerSettings(30)),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			content := checkpointContent(true)
+			content.Spec.Containers = []snapshotv1alpha1.ContainerSnapshotConfig{{
+				Name: "main", CheckpointReadinessProbe: probe, Lifecycle: tc.lifecycle,
+			}}
+			f := newSharedFixture(t, importStore(importStoreName, importStoreID), content, tc.shared)
+
+			f.reconcile(t, "llama")
+
+			assertSharedReady(t, f, "llama")
+			assert.Equal(t, content.Name, f.shared(t, "llama").Status.ContentName)
+			require.Len(t, f.contents(t), 1)
+		})
+	}
+}
+
+// The lifecycle of the content still decides: a SharedSnapshot with another
+// lifecycle cannot use content that has a probe.
+func TestSharedSnapshotImportComparesTheLifecycleOfContentThatHasAProbe(t *testing.T) {
+	content := checkpointContent(true)
+	content.Spec.Containers = []snapshotv1alpha1.ContainerSnapshotConfig{{
+		Name:                     "main",
+		CheckpointReadinessProbe: &snapshotv1alpha1.CheckpointReadinessProbe{PeriodSeconds: 5},
+		Lifecycle: &snapshotv1alpha1.SnapshotLifecycle{
+			PostRestore: &snapshotv1alpha1.PostRestoreAction{PeriodSeconds: 30},
+		},
+	}}
+	f := newSharedFixture(t, importStore(importStoreName, importStoreID), content,
+		importOf("other", withContainerSettings(60)), importOf("none"))
+
+	for _, name := range []string{"other", "none"} {
+		f.reconcile(t, name)
+
+		assertSharedNotReady(t, f, name, ReasonContainerSettingsDiffer)
+		assert.Empty(t, f.shared(t, name).Status.ContentName)
+	}
+}
+
 func TestSharedSnapshotImportUsesTheContentThatTookTheCheckpoint(t *testing.T) {
 	f := newSharedFixture(t, importStore(importStoreName, importStoreID), checkpointContent(false), importOf("llama"))
 
