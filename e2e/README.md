@@ -574,7 +574,7 @@ pre-capture generation) → `PodSnapshot` → restore pod pinned to the source n
 `triton` runs the one-GPU stock Triton recipe, which has no guide program: Pod
 readiness replaces the sentinel files, and a KServe v2 inference that gives the
 source's output replaces `/generate`. The eight-GPU Triton recipe has no e2e
-case: `SNAPSHOT_E2E_RECIPE` accepts only `glm-5.3` and `deepseek-v4.1-flash`.
+case.
 
 Any guide that runs a stock server has no program, so its `FrameworkSpec`
 sets no restore files and names the server's API in `inference_api`, such as
@@ -593,6 +593,19 @@ SNAPSHOT_E2E_FRAMEWORK=vllm \
 # test a different image instead of the guide's own pinned image
 SNAPSHOT_E2E_FRAMEWORK=vllm SNAPSHOT_E2E_FRAMEWORK_IMAGE=<registry>/vllm-snapshot:dev \
   uv run --project e2e pytest e2e/tests/test_frameworks.py -vv -s
+```
+
+Scheduled runs also test `vllm/vllm-openai:nightly` with `vllm serve`. The
+`vllm-nightly` case pins both Pods to the same digest and records it in the
+job log and benchmark result. It waits for `GET /checkpoint/status`, resumes
+the engine with `POST /checkpoint/restore`, and checks the first answers
+through `POST /v1/completions`. The pinned guide cases still run separately.
+
+To run the same case on a prepared GPU cluster, use this command.
+
+```bash
+SNAPSHOT_E2E_FRAMEWORK=vllm SNAPSHOT_E2E_RECIPE=nightly \
+  uv run --locked --project e2e pytest e2e/tests/test_frameworks.py -vv -s
 ```
 
 To test an [eight-GPU recipe](../docs/using-snapshot/README.md#choose-your-recipe),
