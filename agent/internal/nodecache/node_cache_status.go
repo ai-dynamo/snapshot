@@ -301,15 +301,7 @@ func (c *Controller) refreshStatus(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	pending := c.fill != nil || c.unresolved != nil
-	for _, s := range live.Spec.Snapshots {
-		row := cacheRow(live, s.ContentUID)
-		if row == nil || row.State == snapshotv1alpha1.NodeCacheCopyPending || row.State == snapshotv1alpha1.NodeCacheCopyFilling {
-			pending = true
-			break
-		}
-	}
-	heartbeat := pending && (live.Status.UpdatedAt == nil || c.clock.Now().Sub(live.Status.UpdatedAt.Time) >= cacheHeartbeat)
+	heartbeat := cacheGrant(live) != nil && (live.Status.UpdatedAt == nil || c.clock.Now().Sub(live.Status.UpdatedAt.Time) >= cacheHeartbeat)
 	changed := !apiequality.Semantic.DeepEqual(before.Status, live.Status)
 	// An empty new object need not acquire an idle status solely for accounting.
 	if len(live.Spec.Snapshots) == 0 && len(live.Status.Snapshots) == 0 && before.Status.UpdatedAt == nil {

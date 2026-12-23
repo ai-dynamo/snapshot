@@ -130,6 +130,10 @@ type NodeCacheSource struct {
 
 	// From is where the copy comes from.
 	From NodeCacheSourceFrom `json:"from"`
+
+	// GrantedAt is when the coordinator granted this source.
+	// +optional
+	GrantedAt *metav1.Time `json:"grantedAt,omitempty"`
 }
 
 // SnapshotNodeCacheStatus reports the copies of one node.

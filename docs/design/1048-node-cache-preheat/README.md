@@ -239,6 +239,10 @@ rules:
   cache to sync, then reconciles all nodes. After a change, it can reconcile
   only the affected nodes. If it loses sync, it stops changing selections
   and grants until it rebuilds the full view.
+- **Periodic check:** Every 30 minutes, the coordinator compares all node
+  cache objects with the current selections in its Kubernetes cache. This
+  repairs missed changes after the cache catches up. A node can start a
+  fill before the check. The agent removes unwanted copies as usual.
 
 The cache controller never adopts or removes manual copies. Clear manual
 copies before adding a node to a policy, including through a label change.
@@ -267,13 +271,14 @@ local S3 transaction slots with other S3 operations. Their files occupy the
 node cache and consume no tmpfs staging byte budget.
 
 There is no separate queue. The node cache objects are the queue, and the
-coordinator keeps nothing that it cannot read back from them.
+coordinator reads the grants from them after a restart. Local retry delays
+can end early when the coordinator restarts.
 
 1. Before granting fills, the coordinator uses a field selector to list all
    nodes with a Store source. It counts them against one limit across all
    stores. Below the limit, it picks a node with no source and no
-   `Filling` copy. The Node must be `Ready` and the cache controller must
-   have written status in the last five minutes.
+   `Filling` copy. The Node must be `Ready`. The coordinator can grant a
+   source before the first status update.
 2. It grants a source only to a selected copy with no status entry or with
    state `Pending`. A copy in `Removing` does not block other copies.
 3. The node keeps its source while `Filling` and while `Pending` between
@@ -285,11 +290,20 @@ fills can temporarily exceed the store limit. When the coordinator sees
 that the count is at or above the limit, it waits for capacity before
 granting another fill.
 
-While a selected copy waits for a fill or retry, or a fill runs, the cache
-controller updates `status.updatedAt` at least once a minute. Idle nodes
-send no heartbeat. The coordinator withdraws the source if the status is
-more than five minutes old. When the coordinator removes a copy from the
-selection, it clears that copy's source in the same update.
+The coordinator sets `spec.source.grantedAt` when it grants a source.
+While the node holds a source, the cache controller updates
+`status.updatedAt` at least once a minute, including between retries.
+Nodes without a source write only status changes.
+
+The coordinator checks active grants once a minute and on relevant changes.
+It measures silence from the later of `grantedAt` and `updatedAt`. After
+more than five minutes of silence, it withdraws the source and waits five
+minutes before trying that node again. An older grant without `grantedAt`
+expires if `updatedAt` is missing or more than five minutes old. Keep node
+and coordinator clocks in sync to avoid early or late expiry.
+
+When the coordinator removes a copy from the selection, it clears that
+copy's source in the same update.
 
 A cache controller that cannot read its node cache object for five minutes
 cancels its fill. Until it does, more nodes than the store limit can read
@@ -482,9 +496,8 @@ fill work has stopped.
 - **Coordinator restart:** The coordinator reads the policies, snapshots,
   Nodes, and node cache objects again and continues. Until then, no copy
   is added or removed, waiting nodes wait, and a running fill continues.
-- **Cache controller not running:** The node gets no source. Its node cache
-  object lists a copy that is not `Ready`, and has no `status.updatedAt` or
-  an old one.
+- **Cache controller not running:** A `Ready` node can hold a slot until
+  the coordinator detects silence and withdraws the source.
 - **Node offline:** The coordinator removes the source of the node, as
   described in [Fill Queue](#fill-queue). The node cache object keeps its
   last content.
@@ -567,6 +580,7 @@ spec:
   source:
     contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
     from: Store
+    grantedAt: "2026-11-29T13:59:00Z"
 status:
   updatedAt: "2026-11-29T14:00:00Z"
   used: 157Gi
@@ -600,6 +614,7 @@ status:
 | `spec.source` | object, optional | Set while the node may fill one selected copy. |
 | `spec.source.contentUID` | string, required | The content UID of a copy in `spec.snapshots`. |
 | `spec.source.from` | enum, required | Where the copy comes from. The only value is `Store`. |
+| `spec.source.grantedAt` | time, optional | When the coordinator granted the source. |
 | `spec.unlistedSnapshotCount` | integer | Selected snapshots beyond the first 500 by namespace and name. They are not filled. |
 | `status.updatedAt` | time | When the cache controller last wrote the status. |
 | `status.used` | quantity | The size in use, as defined in [Fill](#fill). |
@@ -691,13 +706,15 @@ about 9.5 TB of local disk.
 
 Each selected node has one node cache object. Its cache controller watches
 only that object, and writes its status when a state changes and once a
-minute while the node has a copy to fill. The coordinator is the only
+minute while the node holds a source. The coordinator is the only
 component that watches the policies and all snapshots.
 
 ### Monitoring
 
 Use `lastTransitionTime` to see how long a copy has been in its current
-state. Use `status.updatedAt` to check for a heartbeat during a fill.
+state. During a fill, `status.updatedAt` shows contact with the API server.
+It does not measure download progress. An old timestamp is normal while
+the node waits for a source.
 The cache controller also emits these events on its node cache object.
 Each event names the `PodSnapshot` and the `PodSnapshotContent` UID.
 Kubernetes lists the events of a cluster-scoped object in the `default`
@@ -725,7 +742,8 @@ the snapshot store: the copy is being removed.
 ### Test Plan
 
 **Unit.** Operator tests compare incremental selection with a full rebuild
-after restart. They check that the coordinator counts existing grants and
+after restart. They check periodic repair, grant expiry across restarts,
+and heartbeats only on nodes with a source. The coordinator counts grants and
 never grants a second fill on a node with a `Filling` copy. Two snapshots
 on one content give one copy until the last selection ends. A copy selected
 by two policies lists both names.
