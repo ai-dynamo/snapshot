@@ -82,7 +82,14 @@ def test_install_without_overrides_is_unchanged(monkeypatch):
 @pytest.mark.parametrize(
     ("mode", "expected"),
     [
-        ("vcluster", ["daemonset.nriHostNamespace=snapshot-e2e-vc", "a=user"]),
+        (
+            "vcluster",
+            [
+                "pageBroker.resources.requests.cpu=2",
+                "daemonset.nriHostNamespace=snapshot-e2e-vc",
+                "a=user",
+            ],
+        ),
         ("direct", ["a=user"]),
     ],
 )
