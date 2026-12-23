@@ -370,6 +370,18 @@ and stores. The default is `2`. A delayed grant or a disconnected agent can
 temporarily cause more fills. The operator waits for a free slot when it
 sees that the count has reached or exceeded the limit.
 
+A Ready node can receive a grant before its first status update. The operator
+checks active grants each minute. After more than five minutes without an
+update since the grant or the last heartbeat, it releases the slot. It waits
+five minutes before trying that node again. A waiting node can have an old
+status timestamp.
+
+If you already use managed copies with agents that send heartbeats while
+waiting, upgrade the CRDs and operator before the agents. With
+`crdUpgrade.enabled`, the operator installs the CRDs before it starts.
+Wait for the operator rollout to finish before you enable the new agents.
+To roll back, restore the agents that send waiting heartbeats first.
+
 Create a policy after you install the cache CRDs and upgrade all components:
 
 ```yaml
