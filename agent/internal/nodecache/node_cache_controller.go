@@ -43,6 +43,8 @@ const (
 	cacheRetryInterval = time.Second
 	// cacheProbeRetryInterval bounds the delay before inconclusive inspections retry.
 	cacheProbeRetryInterval = 5 * time.Second
+	// cacheCleanRetryMax caps the delay between failed startup cleanup attempts.
+	cacheCleanRetryMax = time.Minute
 	// cacheFirstRetryDelay delays the retry after the first failed fill.
 	cacheFirstRetryDelay = time.Minute
 	// cacheLaterRetryDelay delays retries after later failed fills.
@@ -75,6 +77,7 @@ type Controller struct {
 	cleaned            bool
 	cleaning           bool
 	cleanRetry         time.Time
+	cleanDelay         time.Duration
 	fill               *cacheFill
 	probe              *cacheProbe
 	probes             map[string]cacheProbeResult

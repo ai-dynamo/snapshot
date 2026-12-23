@@ -22,7 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
-func TestNodeCacheCleanupRetriesAtFiveSecondsWithoutHeartbeat(t *testing.T) {
+func TestNodeCacheCleanupRetryBacksOffToOneMinuteWithoutHeartbeat(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		obj, content := cacheFixture(true)
 		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
@@ -34,15 +34,18 @@ func TestNodeCacheCleanupRetriesAtFiveSecondsWithoutHeartbeat(t *testing.T) {
 		for len(h.patches) > 0 {
 			<-h.patches
 		}
-		for attempt := int64(1); attempt <= 15; attempt++ {
+		delays := []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second, time.Minute, time.Minute, time.Minute}
+		for i, delay := range delays {
+			attempt := int64(i + 1)
 			require.Equal(t, attempt, cleans.Load())
-			h.clock.Step(4 * time.Second)
+			h.clock.Step(delay - time.Second)
 			synctest.Wait()
-			require.Equal(t, attempt, cleans.Load())
+			require.Equal(t, attempt, cleans.Load(), "cleanup retried before %s", delay)
 			require.Empty(t, h.patches)
 			h.clock.Step(time.Second)
 			synctest.Wait()
 		}
+		require.Equal(t, int64(len(delays)+1), cleans.Load())
 		require.NotContains(t, cacheOperations(h.broker), "stage")
 		live := &snapshotv1alpha1.SnapshotNodeCache{}
 		require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))

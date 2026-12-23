@@ -323,7 +323,11 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 		c.logFailure(ctx, "clean", safe)
 		c.cleaning = false
 		c.cleaned = r.err == nil
-		c.cleanRetry = c.clock.Now().Add(cacheProbeRetryInterval)
+		if r.err != nil {
+			// Back off to limit API reads when startup cleanup keeps failing.
+			c.cleanDelay = min(max(2*c.cleanDelay, cacheProbeRetryInterval), cacheCleanRetryMax)
+			c.cleanRetry = c.clock.Now().Add(c.cleanDelay)
+		}
 	case cacheWorkProbe:
 
 		if c.probe != r.probe {
