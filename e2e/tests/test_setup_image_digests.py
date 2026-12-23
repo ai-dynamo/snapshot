@@ -121,6 +121,7 @@ def test_digests_force_a_fresh_pull_of_every_image(monkeypatch):
     monkeypatch.setenv("SNAPSHOT_E2E_IMAGE_DIGESTS", json.dumps(EXPECTED))
     monkeypatch.delenv("SNAPSHOT_E2E_HELM_SET", raising=False)
     assert setup.snapshot_helm_overrides("vcluster", "vc-ns", ["a=user"]) == [
+        "pageBroker.resources.requests.cpu=2",
         "daemonset.nriHostNamespace=vc-ns",
         "image.operator.pullPolicy=Always",
         "image.agent.pullPolicy=Always",

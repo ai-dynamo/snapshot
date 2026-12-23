@@ -55,9 +55,10 @@ LIMIT_REFRESH_SECONDS = 60
 REPORT_SECONDS = 60
 REQUEST_TIMEOUT_SECONDS = 60
 DEFAULT_TIMEOUT_MINUTES = 175
-# The chart's default agent and PageBroker requests (10 CPUs, 33 GiB) plus the
-# hostpath mapper and vCluster's own Pods.
-SUITE_CPU = Decimal("10.5")
+# What a suite reserves on each GPU node: the agent's CPU request (2), the
+# PageBroker CPU request that infra/setup.py sets (2), and the chart's default
+# memory requests (33 GiB), plus the hostpath mapper and vCluster's own Pods.
+SUITE_CPU = Decimal("4.5")
 SUITE_MEMORY = Decimal(34 * 2**30)
 SUITE_GPUS = Decimal(2)
 API_ERRORS = (ApiException, HTTPError)

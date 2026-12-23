@@ -4,7 +4,7 @@
 name: Cleanup stale e2e namespaces
 description: >-
   Install the vCluster CLI and delete Snapshot e2e host namespaces older than
-  12 hours, keeping HOST_NAMESPACE. Run it before waiting for a GPU suite slot,
+  6 hours, keeping HOST_NAMESPACE. Run it before waiting for a GPU suite slot,
   so namespaces left by lost runners cannot hold every slot. Needs the host
   cluster KUBECONFIG.
 
@@ -19,7 +19,12 @@ runs:
       run: |
         set -euo pipefail
 
-        cutoff_epoch="$(date -u -d '12 hours ago' +%s)"
+        # A live suite's namespace must always be younger than this cutoff.
+        # A suite creates its namespace after its job starts, so its age stays
+        # below the job's timeout-minutes. The longest is 360 minutes, for the
+        # Frameworks job in e2e-frameworks.yaml. Keep the cutoff at or above
+        # the longest timeout-minutes of any job that creates such a namespace.
+        cutoff_epoch="$(date -u -d '6 hours ago' +%s)"
         kubectl get ns -l snapshot-e2e=true \
           -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.creationTimestamp}{"\n"}{end}' |
         while IFS=$'\t' read -r namespace created_at; do

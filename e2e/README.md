@@ -64,11 +64,14 @@ kubectl get namespaces -l snapshot-e2e=true --sort-by=.metadata.creationTimestam
 
 A suite frees its slot when its cleanup deletes its host namespace, even when
 the suite fails or is cancelled. A run that loses its runner keeps its slot
-until a later suite deletes host namespaces older than 12 hours.
+until a later suite deletes host namespaces older than 6 hours.
 
 Each suite's vCluster control plane requests 500m CPU and 1 GiB of memory. The
 scheduler puts it on a node with no other suite's control plane when it can.
 The slot count uses only the room on the GPU nodes.
+
+The GPU suites install PageBroker with a CPU request of 2, not the chart's 8,
+so more suites fit on a node. The chart's CPU limit does not change.
 
 ### Pull requests
 

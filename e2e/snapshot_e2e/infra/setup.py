@@ -32,7 +32,7 @@ from kubernetes.client import ApiException
 from packaging.version import Version
 from urllib3.exceptions import HTTPError
 
-from snapshot_e2e import k8s
+from snapshot_e2e import k8s, workloads
 from snapshot_e2e.frameworks import SharedModelCache
 from snapshot_e2e.infra import preflight
 
@@ -443,6 +443,26 @@ def snapshot_helm_overrides(
         # Other clusters may share the vCluster's nodes: restore only this
         # vCluster's Pods. First, so the user's overrides still win.
         overrides.insert(0, f"daemonset.nriHostNamespace={host_namespace}")
+        if not os.environ.get("SNAPSHOT_E2E_UPGRADE_FROM_TAG"):
+            # The chart requests 8 CPUs for PageBroker on every GPU node, sized
+            # for production. That request, not GPUs, set the number of GPU
+            # suite slots. The GPU suites passed with PageBroker capped at 2
+            # CPUs, at the same speed. Only the request is lowered; the chart's
+            # limit stays. An upgrade suite first installs a released chart, so
+            # it keeps that chart's values. SUITE_CPU in suite_slot.py is the
+            # agent request plus this value.
+            overrides.insert(0, "pageBroker.resources.requests.cpu=2")
+    # Run agents only on nodes the workloads can use, such as the non-MIG pool
+    # with SNAPSHOT_E2E_AVOID_MIG. An agent on a node that preflight rejects
+    # can crash-loop and break tests that exec into it. --set merges into the
+    # chart's selector, which already sets gpu.present, so skip that key.
+    # Helm splits --set keys on dots, so escape the dots in the label key.
+    selector = workloads.workload_scheduling().get("nodeSelector", {})
+    overrides[:0] = [
+        "daemonset.nodeSelector." + key.replace(".", r"\.") + f"={value}"
+        for key, value in selector.items()
+        if key != "nvidia.com/gpu.present"
+    ]
     return overrides
 
 
@@ -1002,6 +1022,63 @@ def install_hostpath_mapper(namespace: str, vcluster_name: str, helm_timeout: st
     )
 
 
+# Keeps the vCluster API tunnel up for the rest of the job. A dropped stream
+# ends `kubectl port-forward`, and nothing else would start it again. Each
+# restart runs a new kubectl, so it reads the host kubeconfig again and gets
+# the renewed client certificate. The generated vCluster kubeconfig stays
+# valid: same local address, and the server certificate is the vCluster's.
+# A shell loop is enough. Like the bare kubectl it replaces, it runs detached
+# and the runner stops it at job end. It also stops when the vCluster Service
+# is gone (teardown deleted it), and after 30 short runs in a row (about 5
+# min) so it cannot spin forever. SIGTERM stops the loop and its kubectl.
+# A first kubectl that ends in under 10 s stops the loop too, so a tunnel
+# that cannot start (a taken port, no permission) still fails setup at once.
+PORT_FORWARD_SUPERVISOR = r"""
+ns=$1 svc=$2 ports=$3
+child=
+trap '[ -n "$child" ] && kill "$child" 2>/dev/null; exit 0' TERM INT HUP
+delay=1
+short_runs=0
+up=0
+while :; do
+  started=$(date +%s)
+  kubectl port-forward -n "$ns" "svc/$svc" "$ports" &
+  child=$!
+  wait "$child"
+  code=$?
+  child=
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) port-forward exited with code $code"
+  ran=$(($(date +%s) - started))
+  if [ "$ran" -ge 10 ]; then
+    up=1
+  fi
+  if [ "$up" -eq 0 ]; then
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) port-forward never came up; stopping"
+    exit 1
+  fi
+  if [ "$ran" -ge 60 ]; then
+    delay=1
+    short_runs=0
+  fi
+  short_runs=$((short_runs + 1))
+  if [ "$short_runs" -gt 30 ]; then
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) port-forward failed 30 times; giving up"
+    exit 1
+  fi
+  if kubectl get service -n "$ns" "$svc" -o name --request-timeout=10s 2>&1 |
+    grep -q NotFound; then
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) vCluster service is gone; stopping"
+    exit 0
+  fi
+  sleep "$delay"
+  delay=$((delay * 2))
+  if [ "$delay" -gt 10 ]; then
+    delay=10
+  fi
+done
+"""
+
+
 def connect_vcluster(
     *,
     host_namespace: str,
@@ -1021,11 +1098,12 @@ def connect_vcluster(
 
     process = subprocess.Popen(
         [
-            "kubectl",
-            "port-forward",
-            "-n",
+            "sh",
+            "-c",
+            PORT_FORWARD_SUPERVISOR,
+            "port-forward-supervisor",
             host_namespace,
-            f"svc/{vcluster_name}",
+            vcluster_name,
             f"{local_port}:443",
         ],
         stdout=log_file,
