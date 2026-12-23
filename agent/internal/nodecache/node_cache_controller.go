@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	// cacheHeartbeat bounds the interval between idle reads and pending heartbeats.
+	// cacheHeartbeat bounds the interval between safety reads and grant heartbeats.
 	cacheHeartbeat = time.Minute
 	// cacheContactWindow bounds a fill's time without API contact.
 	cacheContactWindow = 5 * time.Minute
@@ -589,19 +589,14 @@ func (c *Controller) nextReadTime(now time.Time) time.Time {
 	if c.probe != nil || !c.cleaned || len(c.changes) > 0 || c.unresolved != nil {
 		return now.Add(cacheRetryInterval)
 	}
-	for _, selected := range c.object.Spec.Snapshots {
-		row := cacheRow(c.object, selected.ContentUID)
-		if row == nil || row.State == snapshotv1alpha1.NodeCacheCopyPending || row.State == snapshotv1alpha1.NodeCacheCopyFilling {
-			if c.object.Status.UpdatedAt != nil {
-				earlier(c.object.Status.UpdatedAt.Add(cacheHeartbeat))
-			}
-		}
-	}
 	if grant := cacheGrant(c.object); grant != nil {
 		// No event reports that the stores finished syncing. Only a node
 		// with a source waits for them, so only it reads again soon.
 		if !c.broker.StoreReady() {
 			earlier(now.Add(cacheProbeRetryInterval))
+		}
+		if updated := c.object.Status.UpdatedAt; updated != nil {
+			earlier(updated.Add(cacheHeartbeat))
 		}
 		row := cacheRow(c.object, grant.ContentUID)
 		if row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending {
