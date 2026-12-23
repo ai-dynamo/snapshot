@@ -110,6 +110,7 @@ impl Arena {
         if size != self.size {
             return Err(Error::from(CUDA_ERROR_INVALID_VALUE));
         }
+        let _ = self.exempt_from_numa_balancing();
         for allocation in &mut fresh {
             let mut driver = 0;
             // CUDA reports NONE on an imported handle. Reconstruction still needs
@@ -128,6 +129,31 @@ impl Arena {
             allocation.driver = fresh.driver;
         }
         Ok(())
+    }
+
+    /// Automatic NUMA balancing treats the restored carrier's pages as misplaced on the
+    /// node of whichever CPU pins them, and migrates them one page at a time, which can
+    /// take longer than the copy itself. It leaves ranges with an explicit memory policy
+    /// alone. Without MPOL_MF_MOVE the pages stay where CRIU placed them.
+    /// This is a performance hint. Keep loading if the kernel or seccomp
+    /// refuses mbind. Releasing the arena unmaps the range and its policy.
+    fn exempt_from_numa_balancing(&self) -> std::io::Result<()> {
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_mbind,
+                self.base,
+                self.size,
+                libc::MPOL_LOCAL,
+                std::ptr::null::<libc::c_ulong>(),
+                0usize,
+                0u32,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
     }
 
     fn copy(&self, allocations: &[AllocationContent], load: bool) -> Result<()> {
@@ -365,6 +391,69 @@ mod tests {
     use crate::runtime;
     use std::sync::atomic::Ordering;
 
+    // Some CI containers block one or both NUMA syscalls.
+    fn if_permitted<T>(result: std::io::Result<T>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => None,
+            Err(e) => panic!("NUMA syscall failed: {e}"),
+        }
+    }
+
+    fn policy_at(address: usize) -> Option<i32> {
+        const MPOL_F_ADDR: i32 = 1 << 1; // linux/mempolicy.h
+        let mut mode = 0i32;
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_get_mempolicy,
+                &mut mode,
+                std::ptr::null_mut::<libc::c_ulong>(),
+                0usize,
+                address,
+                MPOL_F_ADDR,
+            )
+        };
+        if result == 0 {
+            Some(mode)
+        } else {
+            if_permitted(Err(std::io::Error::last_os_error()))
+        }
+    }
+
+    #[test]
+    fn local_policy_is_scoped_to_the_restored_carrier() {
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        // Only the first page belongs to the carrier.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 * size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        let arena = Arena {
+            base: base as usize,
+            size,
+            offsets: BTreeMap::new(),
+        };
+        let neighbor = arena.base + size;
+        let before = policy_at(neighbor);
+        unsafe { base.cast::<u8>().write(42) };
+        let applied = if_permitted(arena.exempt_from_numa_balancing());
+        assert_eq!(unsafe { base.cast::<u8>().read() }, 42);
+        if applied.is_some() && before.is_some() {
+            assert_eq!(policy_at(arena.base), Some(libc::MPOL_LOCAL));
+        }
+        assert_eq!(policy_at(neighbor), before);
+        arena.release().unwrap();
+        assert_eq!(policy_at(neighbor), before);
+        assert_eq!(unsafe { libc::munmap(neighbor as *mut c_void, size) }, 0);
+    }
+
     #[test]
     fn load_acknowledged_releases_arena_after_runtime_failure() {
         const CHILD: &str = "CUINTERPOSE_ARENA_CLEANUP_TEST";
@@ -399,6 +488,7 @@ mod tests {
             size,
             offsets: BTreeMap::new(),
         });
+        if_permitted(state.arena.as_ref().unwrap().exempt_from_numa_balancing());
         runtime::install_for_test(state);
 
         // Hold the inherited mutex: a fork child must reject ownership before
