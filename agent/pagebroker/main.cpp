@@ -20,7 +20,7 @@ main(int argc, char** argv)
                  "[--max-concurrent-requests count] [--custom-storage-engine on|off] "
                  "[--custom-storage-staging-bytes-per-gpu bytes] "
                  "[--storage-config path] [--model-streamer-config path] "
-                 "[--node-cache-root path]\n"
+                 "[--node-cache-root path] [--filesystem-store-root path]\n"
               << "pagebroker: " << error.what() << '\n';
     return static_cast<int>(ExitCode::INVALID_ARGUMENTS);
   }

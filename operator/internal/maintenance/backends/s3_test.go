@@ -4,6 +4,7 @@
 package backends
 
 import (
+	"bytes"
 	"context"
 	"encoding/pem"
 	"fmt"
@@ -19,23 +20,11 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	operatortypes "github.com/ai-dynamo/snapshot/operator/internal/types"
 )
-
-func TestNewS3ConfigCopiesEveryField(t *testing.T) {
-	cfg := operatortypes.S3Config{
-		Bucket: "checkpoints", Prefix: "snapshots", Region: "us-east-1",
-		Endpoint: "https://s3.example.com", CredentialsPath: "/etc/creds", CABundlePath: "/etc/ca.pem",
-	}
-	assert.Equal(t, S3Config{
-		Bucket: "checkpoints", Prefix: "snapshots", Region: "us-east-1",
-		Endpoint: "https://s3.example.com", CredentialsPath: "/etc/creds", CABundlePath: "/etc/ca.pem",
-	}, NewS3Config(cfg))
-}
 
 type fakeS3API struct {
 	listPages     []*s3.ListObjectsV2Output
@@ -43,6 +32,11 @@ type fakeS3API struct {
 	deleteOutputs []*s3.DeleteObjectsOutput
 	deleteErr     error
 	listErr       error
+	objects       map[string][]byte
+	putErr        error
+	putInputs     []*s3.PutObjectInput
+	headErr       error
+	headInputs    []*s3.HeadObjectInput
 }
 
 func (f *fakeS3API) ListObjectsV2(_ context.Context, _ *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
@@ -65,6 +59,41 @@ func (f *fakeS3API) DeleteObjects(_ context.Context, params *s3.DeleteObjectsInp
 		return out, nil
 	}
 	return &s3.DeleteObjectsOutput{}, nil
+}
+
+func (f *fakeS3API) GetObject(_ context.Context, params *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	data, ok := f.objects[aws.ToString(params.Key)]
+	if !ok {
+		return nil, &s3types.NoSuchKey{}
+	}
+	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(data))}, nil
+}
+
+func (f *fakeS3API) PutObject(_ context.Context, params *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	f.putInputs = append(f.putInputs, params)
+	if f.putErr != nil {
+		return nil, f.putErr
+	}
+	data, err := io.ReadAll(params.Body)
+	if err != nil {
+		return nil, err
+	}
+	if f.objects == nil {
+		f.objects = map[string][]byte{}
+	}
+	f.objects[aws.ToString(params.Key)] = data
+	return &s3.PutObjectOutput{}, nil
+}
+
+func (f *fakeS3API) HeadObject(_ context.Context, params *s3.HeadObjectInput, _ ...func(*s3.Options)) (*s3.HeadObjectOutput, error) {
+	f.headInputs = append(f.headInputs, params)
+	if f.headErr != nil {
+		return nil, f.headErr
+	}
+	if _, ok := f.objects[aws.ToString(params.Key)]; !ok {
+		return nil, &s3types.NotFound{}
+	}
+	return &s3.HeadObjectOutput{}, nil
 }
 
 func newTestS3Backend(api s3API) *S3Backend {
@@ -109,6 +138,16 @@ func TestS3BackendDeletePaginatesListing(t *testing.T) {
 
 	require.NoError(t, b.Delete(context.Background(), "uid-1"))
 	require.Len(t, api.deleteInputs, 2)
+}
+
+func TestS3BackendDeleteRejectsTruncatedListingWithoutContinuationToken(t *testing.T) {
+	api := &fakeS3API{listPages: []*s3.ListObjectsV2Output{{
+		IsTruncated: aws.Bool(true),
+	}}}
+	b := newTestS3Backend(api)
+
+	err := b.Delete(context.Background(), "uid-1")
+	require.ErrorContains(t, err, "truncated S3 listing without a continuation token")
 }
 
 func TestS3BackendDeleteBatchesOverOneThousandObjects(t *testing.T) {
@@ -167,6 +206,17 @@ func TestS3BackendCandidatesPaginates(t *testing.T) {
 	candidates, err := b.Candidates(context.Background(), logr.Discard())
 	require.NoError(t, err)
 	assert.Equal(t, map[string]struct{}{"uid-1": {}, "uid-2": {}}, candidates)
+}
+
+func TestS3BackendCandidatesRejectsRepeatedContinuationToken(t *testing.T) {
+	api := &fakeS3API{listPages: []*s3.ListObjectsV2Output{
+		{IsTruncated: aws.Bool(true), NextContinuationToken: aws.String("next")},
+		{IsTruncated: aws.Bool(true), NextContinuationToken: aws.String("next")},
+	}}
+	b := newTestS3Backend(api)
+
+	_, err := b.Candidates(context.Background(), logr.Discard())
+	require.ErrorContains(t, err, `truncated S3 listing repeated continuation token "next"`)
 }
 
 func TestS3BackendCandidatesReturnsErrorOnListFailure(t *testing.T) {
@@ -526,4 +576,185 @@ func TestSharedCredentialsFileProviderFailsWithoutKeys(t *testing.T) {
 
 	_, err := sharedCredentialsFileProvider(credentialsPath).Retrieve(context.Background())
 	require.Error(t, err)
+}
+
+func TestS3BackendDeleteHandlesRemovesOnlyTheObjectsBelowEachHandle(t *testing.T) {
+	api := &fakeS3API{listPages: []*s3.ListObjectsV2Output{{
+		Contents:    []s3types.Object{{Key: aws.String("snapshots/artifacts/uid-1/containers/main/data")}},
+		IsTruncated: aws.Bool(false),
+	}}}
+	b := newTestS3Backend(api)
+
+	require.NoError(t, b.DeleteHandles(context.Background(), "uid-1", []string{
+		"artifacts/uid-1/containers/main",
+		"artifacts/uid-1/.origin",
+		"artifacts/uid-2/containers/main",
+		"artifacts/uid-1/../uid-2/containers/main",
+	}))
+
+	require.Len(t, api.deleteInputs, 1, "only the first handle names a place below the content's directory")
+	assert.Equal(t, "snapshots/artifacts/uid-1/containers/main/data",
+		aws.ToString(api.deleteInputs[0].Delete.Objects[0].Key))
+}
+
+func TestS3ReadMarkerReportsAbsentPresentAndTooLarge(t *testing.T) {
+	const key = "snapshots/artifacts/uid-1/.origin"
+	api := &fakeS3API{objects: map[string][]byte{
+		key:                                 []byte("record"),
+		"snapshots/artifacts/uid-2/.origin": bytes.Repeat([]byte("x"), maxMarkerSize+1),
+	}}
+	backend := newTestS3Backend(api)
+
+	data, found, err := backend.ReadMarker(context.Background(), "uid-1", MarkerOrigin)
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.Equal(t, "record", string(data))
+
+	_, found, err = backend.ReadMarker(context.Background(), "uid-3", MarkerOrigin)
+	require.NoError(t, err)
+	assert.False(t, found, "an absent marker is not an error")
+
+	_, _, err = backend.ReadMarker(context.Background(), "uid-2", MarkerOrigin)
+	require.ErrorContains(t, err, "larger than")
+}
+
+func TestS3WriteMarkerCreatesAMarkerOnlyWhenNoneExists(t *testing.T) {
+	api := &fakeS3API{}
+	backend := newTestS3Backend(api)
+
+	created, err := backend.WriteMarker(context.Background(), "uid-1", MarkerOrigin, []byte("first"))
+	require.NoError(t, err)
+	assert.True(t, created)
+	require.Len(t, api.putInputs, 1)
+	assert.Equal(t, "*", aws.ToString(api.putInputs[0].IfNoneMatch), "the write is conditional")
+
+	created, err = backend.WriteMarker(context.Background(), "uid-1", MarkerOrigin, []byte("second"))
+	require.NoError(t, err)
+	assert.False(t, created, "an existing marker is not replaced")
+	assert.Equal(t, "first", string(api.objects["snapshots/artifacts/uid-1/.origin"]))
+	assert.Len(t, api.putInputs, 1, "no second write is sent")
+}
+
+type apiError struct{ code string }
+
+func (e apiError) Error() string                 { return e.code }
+func (e apiError) ErrorCode() string             { return e.code }
+func (e apiError) ErrorMessage() string          { return e.code }
+func (e apiError) ErrorFault() smithy.ErrorFault { return smithy.FaultServer }
+
+func TestS3WriteMarkerHandlesALostRaceAndAStoreThatRefusesTheCondition(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		err         error
+		wantCreated bool
+		wantErr     error
+		wantAnyErr  bool
+	}{
+		{name: "a write that loses the race", err: apiError{code: "PreconditionFailed"}},
+		{name: "a service without conditional writes", err: apiError{code: "NotImplemented"}, wantErr: ErrMarkerNotSupported},
+		{name: "another error", err: assert.AnError, wantAnyErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newTestS3Backend(&fakeS3API{putErr: tc.err})
+
+			created, err := backend.WriteMarker(context.Background(), "uid-1", MarkerOrigin, []byte("x"))
+
+			assert.Equal(t, tc.wantCreated, created)
+			switch {
+			case tc.wantErr != nil:
+				require.ErrorIs(t, err, tc.wantErr)
+			case tc.wantAnyErr:
+				require.Error(t, err)
+				assert.NotErrorIs(t, err, ErrMarkerNotSupported)
+			default:
+				require.NoError(t, err, "a lost race is not an error")
+			}
+		})
+	}
+}
+
+func TestS3ArtifactExistsLooksForTheIndexOfTheHandle(t *testing.T) {
+	api := &fakeS3API{objects: map[string][]byte{
+		"snapshots/artifacts/uid-1/containers/main/index.json": []byte("{}"),
+		// The payload of an artifact that has no index yet.
+		"snapshots/artifacts/uid-2/containers/main/data/pages": []byte("x"),
+	}}
+	backend := newTestS3Backend(api)
+
+	exists, err := backend.ArtifactExists(context.Background(), "artifacts/uid-1/containers/main")
+	require.NoError(t, err)
+	assert.True(t, exists)
+	require.Len(t, api.headInputs, 1)
+	assert.Equal(t, "checkpoints", aws.ToString(api.headInputs[0].Bucket))
+	assert.Equal(t, "snapshots/artifacts/uid-1/containers/main/index.json", aws.ToString(api.headInputs[0].Key))
+
+	exists, err = backend.ArtifactExists(context.Background(), "artifacts/uid-2/containers/main")
+	require.NoError(t, err)
+	assert.False(t, exists, "an artifact is complete only with its index")
+}
+
+func TestS3ArtifactExistsReportsAStoreFailureAsAnError(t *testing.T) {
+	backend := newTestS3Backend(&fakeS3API{headErr: apiError{code: "AccessDenied"}})
+
+	exists, err := backend.ArtifactExists(context.Background(), "artifacts/uid-1/containers/main")
+
+	require.ErrorContains(t, err, "AccessDenied")
+	assert.False(t, exists)
+}
+
+func TestS3ArtifactExistsSendsNoRequestForAHandleThatDoesNotNameAnArtifact(t *testing.T) {
+	api := &fakeS3API{}
+	backend := newTestS3Backend(api)
+
+	for _, handle := range []string{
+		"", "artifacts/uid-1", "artifacts/uid-1/containers/main/index.json", "artifacts/../containers/main",
+		"artifacts/uid-1/containers/..", "other/uid-1/containers/main", "artifacts/uid-1/containers/Main",
+	} {
+		_, err := backend.ArtifactExists(context.Background(), handle)
+		require.ErrorIs(t, err, ErrInvalidHandle, "handle %q", handle)
+	}
+	assert.Empty(t, api.headInputs)
+}
+
+// The S3 client, not a fake, decides how a missing object looks. This test
+// runs it against an HTTP server.
+func TestS3ArtifactExistsReadsTheAnswerOfTheStore(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		exists  bool
+		wantErr bool
+	}{
+		{name: "the index exists", status: http.StatusOK, exists: true},
+		{name: "the index is absent", status: http.StatusNotFound},
+		{name: "the store refuses the request", status: http.StatusForbidden, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests []*http.Request
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests = append(requests, r.Clone(context.Background()))
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(server.Close)
+			credentialsPath := filepath.Join(t.TempDir(), "credentials")
+			writeS3Credentials(t, credentialsPath, "FAKEACCESSKEY")
+			backend, err := NewS3Backend(context.Background(), S3Config{
+				Bucket: "checkpoints", Prefix: "snapshots", Region: "us-east-1", Endpoint: server.URL,
+				CredentialsPath: credentialsPath,
+			})
+			require.NoError(t, err)
+
+			exists, err := backend.ArtifactExists(context.Background(), "artifacts/uid-1/containers/main")
+
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.exists, exists)
+			require.NotEmpty(t, requests)
+			assert.Equal(t, http.MethodHead, requests[0].Method)
+			assert.Equal(t, "/checkpoints/snapshots/artifacts/uid-1/containers/main/index.json", requests[0].URL.Path)
+		})
+	}
 }

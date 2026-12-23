@@ -1,0 +1,155 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# One-node DenseNet-121 ONNX example on 8 B200 GPUs.
+# Triton loads one instance of the model on each GPU.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: triton-densenet-onnx-8-gpu-source
+spec:
+  replicas: 1
+  progressDeadlineSeconds: 3600
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: triton-densenet-onnx-8-gpu-source
+  template:
+    metadata:
+      annotations:
+        nvidia.com/snapshot-multi-gpu: enabled
+      labels:
+        app: triton-densenet-onnx-8-gpu-source
+    spec:
+      terminationGracePeriodSeconds: 1
+      runtimeClassName: nvidia
+      securityContext:
+        seccompProfile:
+          type: Localhost
+          localhostProfile: profiles/block-iouring.json
+      nodeSelector:
+        nvidia.com/gpu.product: NVIDIA-B200
+      initContainers:
+        - name: snapshot-cuda-install
+          image: ${SNAPSHOT_AGENT_IMAGE}
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/cp
+          args:
+            - --preserve=mode
+            - --
+            - /usr/local/lib/snapshot/libcuinterpose.so
+            - /usr/local/lib/snapshot/libcuinterpose_core.so
+            - /usr/local/bin/cuinterpose-launch
+            - /tmp/snapshot-cuda/
+          env:
+            # The CUDA-based agent image requests every GPU, which this copy does not need.
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: void
+          volumeMounts:
+            - name: snapshot-cuda
+              mountPath: /tmp/snapshot-cuda
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            runAsUser: 65532
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+        - name: model-cache
+          image: nvcr.io/nvidia/tritonserver:26.11-py3@sha256:cdd351866b6dfbbae6abefee8bab47f2808cd0be33b6fb7825c6f591e5cb11e9
+          imagePullPolicy: IfNotPresent
+          command:
+            - python3
+            - -c
+          args:
+            - |
+              import os
+              import sys
+              import urllib.request
+              url, model_dir, config = sys.argv[1:]
+              model = os.path.join(model_dir, "1", "model.onnx")
+              os.makedirs(os.path.dirname(model), exist_ok=True)
+              if not os.path.exists(model):
+                  urllib.request.urlretrieve(url, model + ".part")
+                  os.replace(model + ".part", model)
+              with open(os.path.join(model_dir, "config.pbtxt"), "w") as f:
+                  f.write(config)
+            - https://huggingface.co/onnxmodelzoo/densenet-7/resolve/3cfc26acaec3b719b772ae4b4b4784dd88c2a414/densenet-7.onnx
+            - /models/triton/densenet_onnx
+            - |
+              model_warmup [
+                {
+                  name: "zeros"
+                  batch_size: 1
+                  inputs {
+                    key: "data_0"
+                    value {
+                      data_type: TYPE_FP32
+                      dims: [ 1, 3, 224, 224 ]
+                      zero_data: true
+                    }
+                  }
+                }
+              ]
+          volumeMounts:
+            - name: model-cache
+              mountPath: /models
+      containers:
+        - name: main
+          image: nvcr.io/nvidia/tritonserver:26.11-py3@sha256:cdd351866b6dfbbae6abefee8bab47f2808cd0be33b6fb7825c6f591e5cb11e9
+          imagePullPolicy: IfNotPresent
+          command:
+            - /tmp/snapshot-cuda/cuinterpose-launch
+            - --library
+            - /tmp/snapshot-cuda/libcuinterpose.so
+            - --
+            - tritonserver
+          args:
+            - --model-repository=/models/triton
+            - --allow-gpu-metrics=false
+          ports:
+            - name: http
+              containerPort: 8000
+          resources:
+            limits:
+              nvidia.com/gpu: "8"
+          readinessProbe:
+            httpGet:
+              path: /v2/health/ready
+              port: http
+            periodSeconds: 1
+          volumeMounts:
+            - name: model-cache
+              mountPath: /models
+            - name: snapshot-cuda
+              mountPath: /tmp/snapshot-cuda
+              readOnly: true
+            - name: snapshot-control
+              mountPath: /snapshot-control
+              subPath: main
+            # Triton and the restore must load the node's libcuda, not the image's forward-compat copy.
+            - name: cuda-compat
+              mountPath: /usr/local/cuda/compat
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: model-cache
+        - name: snapshot-cuda
+          emptyDir: {}
+        - name: snapshot-control
+          emptyDir: {}
+        - name: cuda-compat
+          emptyDir: {}

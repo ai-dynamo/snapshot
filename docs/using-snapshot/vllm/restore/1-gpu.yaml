@@ -50,7 +50,7 @@ spec:
             exec:
               command:
                 - cat
-                - /snapshot-control/vllm-restore-ready
+                - /tmp/vllm-restore-ready
             periodSeconds: 1
             failureThreshold: 1800
           volumeMounts:
@@ -69,7 +69,8 @@ spec:
           persistentVolumeClaim:
             claimName: model-cache
         - name: snapshot-control
-          emptyDir: {}
+          emptyDir:
+            medium: Memory
         - name: shm
           emptyDir:
             medium: Memory

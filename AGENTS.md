@@ -24,6 +24,21 @@ here too.
 > Note: "agent" in this file means an AI coding assistant. The `agent/` module
 > is a different thing entirely — the node-level Snapshot agent daemon.
 
+## Writing GitHub issues
+
+Before you draft, open, or edit a Snapshot issue, read
+[Writing an Issue](CONTRIBUTING.md#writing-an-issue) and use the fields in the
+matching [issue form](.github/ISSUE_TEMPLATE), even through the CLI or API.
+
+Write one issue about one specific problem. Keep only details that help a
+maintainer reproduce it, decide what to change, or check the result. Cut
+generic background, repeated summaries, and unsupported claims. Do not invent
+reproduction steps, causes, impact, or test results. Say what is unknown when
+it matters. Leave optional fields blank if they add no useful detail.
+
+Use short, active sentences and exact technical terms. Treat 80-100% ASD-STE100
+adherence as a writing target, not a measured score.
+
 ## What this project is
 
 Snapshot is a Kubernetes-native checkpoint and restore system for NVIDIA GPU
@@ -43,6 +58,7 @@ process in `docs/design/README.md`.
 | Path | Go module | What lives there |
 | --- | --- | --- |
 | `api/` | yes | CRD types (`PodSnapshot`, `PodSnapshotContent`, `SnapshotJob`) and generated CRD YAML in `api/v1alpha1/crds` |
+| `coordinator/` | yes | Coordination sessions: the session contract, its client, and the server that holds them over embedded NATS |
 | `agent/` | yes | Node-level daemon that drives CRIU and CUDA checkpointing. **Linux only (amd64, arm64)** |
 | `operator/` | yes | Cluster controller that reconciles the CRDs |
 | `charts/snapshot/` | — | Helm chart; `charts/snapshot/crds` is a generated copy of the CRDs |
@@ -50,20 +66,21 @@ process in `docs/design/README.md`.
 | `docs/` | — | User and developer documentation |
 | `hack/` | — | Build tooling, license boilerplate, base-package capture |
 
-Three separate Go modules — `api`, `agent`, and `operator` — each with its own
-`go.mod` and its own `Makefile`. The root `Makefile` fans out to all three.
+Four separate Go modules — `api`, `coordinator`, `agent`, and `operator` — each
+with its own `go.mod` and its own `Makefile`. The root `Makefile` fans out to
+all four.
 
 ## Build and test
 
-Run everything from the repository root. Go 1.27.4 — the version is pinned in
-`hack/tools.mk`, `go.work`, all three `go.mod` files, `agent/Dockerfile`, and
-the workflows, and they must agree.
+Run everything from the repository root. Go 1.27.5 — the version is pinned in
+`hack/tools.mk`, `go.work`, all four `go.mod` files, the agent and operator
+Dockerfiles, and the workflows, and they must agree.
 
 ```bash
 make check        # default goal: the full local gate (see below)
-make test         # unit tests across api, agent, operator
-make build        # build agent and operator binaries
-make lint         # golangci-lint across all three modules
+make test         # unit tests across api, coordinator, agent, operator
+make build        # build agent and operator binaries, compile coordinator
+make lint         # golangci-lint across all four modules
 make fmt          # format
 make generate     # regenerate CRDs from api/ types
 ```
@@ -71,7 +88,8 @@ make generate     # regenerate CRDs from api/ types
 `make check` is the one that matters before opening a pull request. It runs, in
 order: `verify-crds`, `install-tools`, `generate`, `pagebroker-check-generated`,
 `add-license-headers`, `fmt`, `tidy`, `verify-license-headers`, `lint`,
-`govulncheck`, `helm-lint`, `verify-toc`, and `verify-troubleshooting-steps`.
+`govulncheck`, `helm-lint`, `verify-toc`, `verify-troubleshooting-steps`, and
+`verify-changelog`.
 It deliberately does not run in parallel
 (`.NOTPARALLEL:`) because the stages mutate files that later stages read.
 
@@ -230,9 +248,11 @@ and document the variable name — never the value.
 
 ## Documentation and names
 
-Before you add or change Markdown under `docs/`, a README, or `CHANGELOG.md`, or
-add a version requirement such as a minimum driver or CUDA version, read
-[docs/development/writing-docs.md](docs/development/writing-docs.md).
+Before you add or change Markdown under `docs/`, a README, or a changelog entry,
+or add a version requirement such as a minimum driver or CUDA version, read
+[docs/development/writing-docs.md](docs/development/writing-docs.md). A
+changelog entry is a file in `changelog.d/unreleased/`, not an edit to
+`CHANGELOG.md`; see [changelog.d/README.md](changelog.d/README.md).
 For all new and rewritten documentation, including SNEPs, target 80-100%
 adherence to ASD-STE100 Simplified Technical English. Preserve technical
 meaning. Treat this range as a writing target, not a measured score. Do not
@@ -256,10 +276,15 @@ sees describes the capability, not the mechanism behind it.
   coverage; follow the existing patterns rather than inventing new harnesses.
 - The operator's Pod informer cache is trimmed. `TrimPodForCache` in
   `operator/internal/controller/pod_cache.go` keeps metadata (minus
-  `managedFields`), `spec.nodeName`, `status.phase` and the container and
-  init-container statuses, and clears the rest of spec and status. A controller
-  that reads any other Pod field from the cache gets a zero value, so extend
-  the transform and its test in the same change.
+  `managedFields`), `spec.nodeName`, `status.phase`,
+  `status.podIP`, the container and init-container statuses, and four
+  conditions: `Ready`, `nvidia.com/RestoreStarted`, `nvidia.com/Restored` and
+  `nvidia.com/GroupRestoreFailed`. It keeps the whole spec for Pods with
+  `nvidia.com/restore-from-group` so the operator can validate their restore
+  contract. The operator claims such Pods with an optimistic merge patch
+  between copies of the same cached object. Cached Pods are never sent to
+  Update or Apply. Extend the transform and its test if a controller needs
+  another field.
 - Do not edit generated files (`zz_generated*.go`, both CRD directories).
 - Do not bump dependencies as a side effect of an unrelated change; Dependabot
   handles routine updates.

@@ -31,7 +31,22 @@ const (
 	PodSnapshotConditionReady = "Ready"
 	// PodSnapshotConditionFailed is True when the checkpoint or binding failed terminally.
 	PodSnapshotConditionFailed = "Failed"
+	// PodSnapshotConditionStarted is True on a PodSnapshotContent once the node
+	// agent is about to take the checkpoint's first irreversible step, for a
+	// Pod checkpointed on its own and for a group member. The agent sets it
+	// once and never removes it. A checkpoint that started is never run again
+	// by an agent that restarted. On a group member its lastTransitionTime is
+	// the member's startedAt in its PodGroupSnapshot.
+	PodSnapshotConditionStarted = "Started"
 )
+
+// ReasonStalePodReference means the source Pod's UID differs from the pinned
+// UID because the source Pod was replaced.
+const ReasonStalePodReference = "StalePodReference"
+
+// ReasonSourcePodUnscheduled means checkpoint admission is waiting for a
+// source Pod to be scheduled to a node.
+const ReasonSourcePodUnscheduled = "SourcePodUnscheduled"
 
 // IsPodSnapshotSucceeded reports whether the PodSnapshot's Ready condition is True.
 func IsPodSnapshotSucceeded(s *PodSnapshot) bool {
@@ -44,10 +59,10 @@ func IsPodSnapshotFailed(s *PodSnapshot) bool {
 }
 
 // PodSnapshotSpec defines the desired state of PodSnapshot.
-// +kubebuilder:validation:XValidation:rule="!has(self.containers) || self.containers.all(c, c.name in self.source.podRef.containers)",message="containers must name containers in source.podRef.containers"
+// +kubebuilder:validation:XValidation:rule="!has(self.containers) || !has(self.source.podRef) || self.containers.all(c, c.name in self.source.podRef.containers)",message="containers must name containers in source.podRef.containers"
+// +kubebuilder:validation:XValidation:rule="!has(self.source.sharedSnapshotRef) || (!has(self.containers) && !has(self.snapshotStoreName) && !has(self.podGroup) && !has(self.checkpointRetryLimit))",message="containers, snapshotStoreName, podGroup and checkpointRetryLimit are not allowed with source.sharedSnapshotRef"
 type PodSnapshotSpec struct {
-	// Source identifies the checkpointed workload. It is a struct (rather than an
-	// inlined reference) so future source variants can be added additively.
+	// Source is the pod to checkpoint, or the SharedSnapshot to bind to.
 	// +kubebuilder:validation:Required
 	Source PodSnapshotSource `json:"source"`
 
@@ -69,17 +84,48 @@ type PodSnapshotSpec struct {
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=1
 	Containers []ContainerSnapshotConfig `json:"containers,omitempty"`
+
+	// PodGroup identifies the member in its PodGroupSnapshotContent. A member
+	// is checkpointed and restored only with its group.
+	// The PodGroupSnapshot controller sets this field on the member snapshots
+	// it creates.
+	// +optional
+	PodGroup *PodGroupSnapshotMembership `json:"podGroup,omitempty"`
+
+	// SnapshotStoreName is the SnapshotStore that holds the snapshot.
+	// Empty means the default store.
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$`
+	// +optional
+	SnapshotStoreName string `json:"snapshotStoreName,omitempty"`
 }
 
-// PodSnapshotSource identifies the workload a PodSnapshot was taken from.
+// PodSnapshotSource says where the snapshot of a PodSnapshot comes from.
+// +kubebuilder:validation:XValidation:rule="has(self.podRef) != has(self.sharedSnapshotRef)",message="exactly one of podRef and sharedSnapshotRef is required"
 type PodSnapshotSource struct {
 	// PodRef references the pod, in the PodSnapshot's namespace, that is checkpointed.
 	// The operator prepares the pod (the snapshot-control volume) before creating
 	// the PodSnapshot; the snapshot store is mounted by the node agent, not the
 	// pod. The target container is carried on PodRef.Containers, not a pod
 	// annotation.
+	// +optional
+	PodRef *PodReference `json:"podRef,omitempty"`
+
+	// SharedSnapshotRef names a SharedSnapshot. The PodSnapshot checkpoints no
+	// pod. The operator binds it to the snapshot of the SharedSnapshot when
+	// that object allows the namespace of the PodSnapshot.
+	// +optional
+	SharedSnapshotRef *SharedSnapshotReference `json:"sharedSnapshotRef,omitempty"`
+}
+
+// SharedSnapshotReference names a SharedSnapshot, which is cluster-scoped.
+type SharedSnapshotReference struct {
+	// Name of the SharedSnapshot.
 	// +kubebuilder:validation:Required
-	PodRef PodReference `json:"podRef"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	Name string `json:"name"`
 }
 
 // PodReference names a pod in the same namespace as the referencing PodSnapshot.

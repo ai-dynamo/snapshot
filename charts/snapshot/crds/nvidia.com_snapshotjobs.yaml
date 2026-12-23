@@ -143,10 +143,10 @@ spec:
                                     Path is an absolute, clean path inside the container: no empty, "." or
                                     ".." parts and no trailing slash, so two paths name the same file only
                                     if they are equal. Any path the container's user can reach works,
-                                    volumes included, except the files Snapshot itself writes in the
-                                    snapshot-control volume. A file on a volume that outlives the Pod stays
-                                    there for the next checkpoint or restore unless the application
-                                    removes it.
+                                    volumes included, except the files Snapshot itself writes in
+                                    /tmp/snapshot-status or the snapshot-control volume. A file on a volume
+                                    that outlives the Pod stays there for the next checkpoint or restore
+                                    unless the application removes it.
                                   maxLength: 4096
                                   minLength: 2
                                   type: string
@@ -240,10 +240,10 @@ spec:
                                         Path is an absolute, clean path inside the container: no empty, "." or
                                         ".." parts and no trailing slash, so two paths name the same file only
                                         if they are equal. Any path the container's user can reach works,
-                                        volumes included, except the files Snapshot itself writes in the
-                                        snapshot-control volume. A file on a volume that outlives the Pod stays
-                                        there for the next checkpoint or restore unless the application
-                                        removes it.
+                                        volumes included, except the files Snapshot itself writes in
+                                        /tmp/snapshot-status or the snapshot-control volume. A file on a volume
+                                        that outlives the Pod stays there for the next checkpoint or restore
+                                        unless the application removes it.
                                       maxLength: 4096
                                       minLength: 2
                                       type: string
@@ -354,6 +354,13 @@ spec:
                     - message: metadata.annotations keys must be valid Kubernetes
                         qualified names
                       rule: '!has(self.annotations) || self.annotations.all(k, !format.qualifiedName().validate(k).hasValue())'
+                  snapshotStoreName:
+                    description: |-
+                      SnapshotStoreName is the SnapshotStore that holds the snapshot. It
+                      is copied to the PodSnapshot. Empty means the default store.
+                    maxLength: 63
+                    pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$
+                    type: string
                   targetContainers:
                     default:
                     - main

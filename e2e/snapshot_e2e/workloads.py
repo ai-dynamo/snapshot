@@ -16,12 +16,22 @@ from snapshot_e2e import k8s
 CONTAINER = "main"
 CONTROL_DIR = "/snapshot-control"
 CHECKPOINT_DIR = "/checkpoints"
-SOURCE_READY = f"{CONTROL_DIR}/ready-for-snapshot"
+# Sentinels live in the container's own filesystem.
+SENTINEL_DIR = "/tmp/snapshot-status"
+SOURCE_READY = f"{SENTINEL_DIR}/ready-for-snapshot"
+# Where workloads for releases before 0.4 write ready-for-snapshot. The upgrade
+# tests create a SnapshotJob with such an operator before the upgrade.
+# TODO: Temporary until no upgrade test starts from a release before v0.4.0.
+LEGACY_SOURCE_READY = f"{CONTROL_DIR}/ready-for-snapshot"
 # Legacy release sentinel: the agent no longer writes it (a capture always
 # terminates the source). Kept only so tests can assert workloads do NOT
 # depend on it.
 SNAPSHOT_COMPLETE = f"{CONTROL_DIR}/snapshot-complete"
-RESTORE_DONE = f"{CONTROL_DIR}/restore-complete"
+RESTORE_DONE = f"{SENTINEL_DIR}/restore-complete"
+# Where agents before 0.4 write restore-complete. The upgrade tests restore
+# with such an agent before the upgrade.
+# TODO: Temporary until no upgrade test starts from a release before v0.4.0.
+LEGACY_RESTORE_DONE = f"{CONTROL_DIR}/restore-complete"
 # The agent's NRI plugin makes the restore proxy PID 1 in restore containers,
 # in place of the container's command.
 RESTORE_PROXY = f"{CONTROL_DIR}/snapshot-restore-proxy"
@@ -95,6 +105,7 @@ def source_pod(
     memory_limit: str | None = None,
     handle_sigterm: bool = False,
     hooks_server: bool = False,
+    extra_memory_mb: int | None = None,
 ) -> dict[str, Any]:
     metadata = {
         "name": run.source_pod,
@@ -105,7 +116,13 @@ def source_pod(
     spec = base_pod_spec(
         config,
         run,
-        source_command(run.image, gpu, handle_sigterm=handle_sigterm, hooks_server=hooks_server),
+        source_command(
+            run.image,
+            gpu,
+            handle_sigterm=handle_sigterm,
+            hooks_server=hooks_server,
+            extra_memory_mb=extra_memory_mb,
+        ),
         gpu,
         memory_limit,
     )
@@ -168,6 +185,8 @@ def restore_pod(
     source_node: str | None = None,
     snapshot_name: str | None = None,
     memory_limit: str | None = None,
+    # TODO: Temporary until no upgrade test starts from a release before v0.4.0.
+    restore_done: str = RESTORE_DONE,
 ) -> dict[str, Any]:
     # snapshot_name defaults to the lifecycle flow's test-created PodSnapshot
     # (run.snapshot_name); a SnapshotJob-produced PodSnapshot is named after
@@ -184,7 +203,7 @@ def restore_pod(
         {"name": RESTORE_TOKEN_ENV, "value": run.restore_token},
     ]
     spec["containers"][0]["startupProbe"] = {
-        "exec": {"command": ["cat", RESTORE_DONE]},
+        "exec": {"command": ["cat", restore_done]},
         "periodSeconds": 1,
         "failureThreshold": 1800,
     }
@@ -230,6 +249,10 @@ def multi_restore_pod(
         for destination in destinations
     }
     spec = base_pod_spec(config, run, RESTORE_COMMAND, False)
+    # In memory, as podcontract.Build creates the control volume.
+    for volume in spec["volumes"]:
+        if volume["name"] == "snapshot-control":
+            volume["emptyDir"] = {"medium": "Memory"}
     spec["securityContext"] = {
         "seccompProfile": {
             "type": "Localhost",
@@ -413,7 +436,53 @@ def same_node_affinity(node: str) -> dict[str, Any]:
     }
 
 
-def source_command(image: str, gpu: bool, *, handle_sigterm: bool = False, hooks_server: bool = False) -> str:
+# Written once the extra memory is touched. The source waits for it before it
+# reports ready, so a dump cannot start against a tree that is still growing.
+MEMORY_HELD = f"{STATE_DIR}/memory-held"
+
+# EXTRA_MEMORY makes the source hold the given number of megabytes, so a test
+# knows roughly how large the CRIU image will be. Perl because the workload
+# image has it and has no Python. The memory is written to, not only asked for:
+# CRIU does not dump pages the process never touched. Substituted rather than
+# formatted, because the snippet is full of Perl braces. It runs in the
+# background and is never reaped, so it is part of the tree the dump walks.
+EXTRA_MEMORY = """perl -e '
+  my $mb = $ARGV[0];
+  my @held = map { "x" x (1024 * 1024) } 1 .. $mb;
+  print "[source] holding ${mb}MiB\\n";
+  open(my $marker, ">", $ARGV[1]) or die "$!";
+  print $marker "held\\n";
+  close $marker;
+  sleep while 1;
+' __MEMORY_MB__ __MEMORY_HELD__ &
+memory_pid=$!
+memory_deadline=$(( $(date +%s) + 120 ))
+until [ -f __MEMORY_HELD__ ]; do
+  # A background job that dies takes set -e with it nowhere, so the wait has to
+  # notice on its own: without this the container hangs and the test that was
+  # waiting on it times out saying nothing about why.
+  if ! kill -0 "$memory_pid" 2>/dev/null; then
+    echo "[source] extra memory exited before it was held" >&2
+    exit 1
+  fi
+  if [ "$(date +%s)" -ge "$memory_deadline" ]; then
+    echo "[source] extra memory was not held in time" >&2
+    exit 1
+  fi
+  sleep 0.2
+done
+echo "[source] extra memory held"
+"""
+
+
+def source_command(
+    image: str,
+    gpu: bool,
+    *,
+    handle_sigterm: bool = False,
+    hooks_server: bool = False,
+    extra_memory_mb: int | None = None,
+) -> str:
     # handle_sigterm makes the CPU loop exit with SIGTERM_EXIT on SIGTERM. Off
     # by default, so every other test keeps a workload that only SIGKILL ends.
     if handle_sigterm and gpu:
@@ -425,10 +494,17 @@ def source_command(image: str, gpu: bool, *, handle_sigterm: bool = False, hooks
         if gpu:
             raise ValueError("the lifecycle hooks server runs only in the CPU source")
         server = HOOKS_SERVER
+    extra_memory = ""
+    if extra_memory_mb:
+        if gpu:
+            raise ValueError("only the CPU source carries extra memory")
+        extra_memory = EXTRA_MEMORY.replace("__MEMORY_MB__", str(extra_memory_mb)).replace(
+            "__MEMORY_HELD__", MEMORY_HELD
+        )
     return f"""set -euo pipefail
 echo "[source] image={image}"
 mkdir -p {STATE_DIR}
-{on_sigterm}{server}{state_loop}
+{on_sigterm}{extra_memory}{server}{state_loop}
 """
 
 
@@ -603,6 +679,7 @@ while true; do
   printf 'observation seq=%s cpu=%s file=%s gpu=disabled\\n' "$seq" "$cpu_token" "$file_token" >> {OBSERVATIONS}
   echo "[source] observation seq=$seq"
   if [ "$seq" -eq 0 ]; then
+    mkdir -p {SENTINEL_DIR}
     echo ready > {SOURCE_READY}
   fi
   seq=$((seq + 1))
@@ -621,6 +698,7 @@ cat >/tmp/cuda_hold.c <<'C_EOF'
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #define TOKEN_SIZE 256
 typedef int CUdevice;
@@ -710,6 +788,7 @@ int main(void) {{
       fclose(log);
     }}
     if (seq == 0) {{
+      mkdir("{SENTINEL_DIR}", 0755);
       FILE *ready = fopen("{SOURCE_READY}", "w");
       if (ready) {{ fprintf(ready, "ready\\n"); fclose(ready); }}
     }}

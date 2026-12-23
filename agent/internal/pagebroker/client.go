@@ -21,8 +21,9 @@ import (
 )
 
 const (
-	// PageBroker control requests and responses are limited to 64 KiB.
-	maxMessageSize        = 64 << 10
+	// PageBroker control requests and responses are limited to 1 MiB. A request carries the
+	// credentials and the CA bundle of an S3 store.
+	maxMessageSize        = 1 << 20
 	maxFailureMessageSize = 1024
 	messageHeaderSize     = 4
 	commitRetryDelay      = 100 * time.Millisecond
@@ -314,12 +315,18 @@ func stagedRestore(source string) isRequest_Command {
 }
 
 func directRestore(source string) isRequest_Command {
-	return &Request_DirectRestore{DirectRestore: &DirectRestoreRequest{Source: filesystem(source), IoEngine: posixCopy()}}
+	return &Request_DirectRestore{DirectRestore: &DirectRestoreRequest{
+		Selector: &DirectRestoreRequest_Source{Source: filesystem(source)},
+		IoEngine: posixCopy(),
+	}}
 }
 
 func prepareDirectCheckpoint(destination string) isRequest_Command {
 	return &Request_PrepareDirectCheckpoint{
-		PrepareDirectCheckpoint: &PrepareDirectCheckpointRequest{Destination: filesystem(destination), IoEngine: posixCopy()},
+		PrepareDirectCheckpoint: &PrepareDirectCheckpointRequest{
+			Selector: &PrepareDirectCheckpointRequest_Destination{Destination: filesystem(destination)},
+			IoEngine: posixCopy(),
+		},
 	}
 }
 

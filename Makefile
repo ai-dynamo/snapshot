@@ -26,7 +26,7 @@ AGENT_BASE_IMAGE ?= $(shell sed -n 's/^ARG AGENT_BASE_IMAGE=//p' agent/Dockerfil
 AGENT_PLATFORM ?= linux/amd64
 AGENT_BASE_PACKAGES = agent/compliance/base-packages$(if $(filter linux/arm64,$(AGENT_PLATFORM)),.arm64).tsv
 
-.PHONY: tidy generate test test-integration build lint verify-generate verify-crds verify-toc update-toc verify-troubleshooting-steps check fmt add-license-headers \
+.PHONY: tidy generate test test-integration build lint verify-generate verify-crds verify-toc update-toc verify-troubleshooting-steps changelog verify-changelog check fmt add-license-headers \
         verify-license-headers govulncheck helm-lint docker-build-agent docker-build-operator docker-build-pagebroker \
         capture-base-packages verify-base-packages docker-export-agent-bundle \
         linux-build linux-test pagebroker-check-generated cpu-e2e
@@ -38,6 +38,7 @@ LINUX_GO_IMAGE ?= golang:$(GO_VERSION)
 
 tidy:
 	$(MAKE) -C api tidy
+	$(MAKE) -C coordinator tidy
 	$(MAKE) -C agent tidy
 	$(MAKE) -C operator tidy
 
@@ -46,31 +47,39 @@ generate: $(CONTROLLER_GEN)
 
 test:
 	$(MAKE) -C api test
+	$(MAKE) -C coordinator test
 	$(MAKE) -C agent test
 	$(MAKE) -C operator test
 
-# Only the operator has envtest-backed admission tests today.
+# Run the operator, coordinator, and agent integration tests with envtest.
 test-integration:
 	$(MAKE) -C operator test-integration
+	$(MAKE) -C coordinator test-integration
+	$(MAKE) -C agent test-integration
 
 build:
+	$(MAKE) -C coordinator build
 	$(MAKE) -C agent build
 	$(MAKE) -C operator build
 
 lint: $(GOLANGCI_LINT)
 	$(MAKE) -C api lint
+	$(MAKE) -C coordinator lint
 	$(MAKE) -C agent lint
 	$(MAKE) -C operator lint
 
 fmt:
 	$(MAKE) -C api fmt
+	$(MAKE) -C coordinator fmt
 	$(MAKE) -C agent fmt
 	$(MAKE) -C operator fmt
 
 # A license header on controller-gen output would be stripped by the next generate,
 # so both CRD copies are exempt. The rest of the chart carries SPDX headers.
+# Changelog entries are short-lived data that changie writes and deletes.
 LICENSE_IGNORES := -ignore '**/zz_generated*.go' -ignore '**/.gitkeep' \
-                   -ignore '$(CHART_CRD_DIR)/**' -ignore '$(CRD_SRC_DIR)/**'
+                   -ignore '$(CHART_CRD_DIR)/**' -ignore '$(CRD_SRC_DIR)/**' \
+                   -ignore 'changelog.d/unreleased/**'
 
 add-license-headers: $(ADDLICENSE)
 	$(ADDLICENSE) -f hack/boilerplate.addlicense.txt $(LICENSE_IGNORES) . .github/workflows
@@ -101,7 +110,7 @@ verify-crds:
 # install-tools makes controller-gen/golangci-lint/addlicense/helm available to
 # the stages before they run. govulncheck + helm-lint are read-only, so they run
 # after the mutating stages and before the clean-tree assert.
-check: verify-crds install-tools generate pagebroker-check-generated add-license-headers fmt tidy verify-license-headers lint govulncheck helm-lint verify-toc verify-troubleshooting-steps
+check: verify-crds install-tools generate pagebroker-check-generated add-license-headers fmt tidy verify-license-headers lint govulncheck helm-lint verify-toc verify-troubleshooting-steps verify-changelog
 	@test -z "$$(git status --porcelain)" || \
 	  (echo "ERROR: tree dirty after check — commit the changes below"; git status --porcelain; git diff; exit 1)
 
@@ -110,7 +119,7 @@ verify-generate: verify-crds generate
 	  (echo "ERROR: generated files out of date — run 'make generate' and commit"; git status --porcelain; git diff; exit 1)
 
 govulncheck: $(GOVULNCHECK)
-	for m in api agent operator; do (cd $$m && $(GOVULNCHECK) ./...) || exit 1; done
+	for m in api coordinator agent operator; do (cd $$m && $(GOVULNCHECK) ./...) || exit 1; done
 
 helm-lint: $(HELM)
 	$(HELM) lint charts/snapshot/
@@ -131,6 +140,34 @@ verify-toc: $(MDTOC)
 # troubleshooting entry; the list is read from agent/internal/executor/step.go.
 verify-troubleshooting-steps:
 	@sh hack/verify-troubleshooting-steps.sh
+
+# Pull requests add changelog entries as files under changelog.d/unreleased/,
+# so no two of them edit the same lines of CHANGELOG.md. verify-changelog
+# renders every entry into a version section without writing it, so an entry
+# that cannot be placed fails the pull request. At release time, changelog
+# writes that section for VERSION, inserts it under [Unreleased] in
+# CHANGELOG.md, and deletes the entry files. The rest of CHANGELOG.md is edited
+# by hand.
+changelog: CHANGELOG_VERSION = $(patsubst v%,%,$(VERSION))
+changelog: $(CHANGIE)
+	@test "$(VERSION)" != latest || \
+	  (echo "ERROR: set VERSION to the release version, such as 'make changelog VERSION=0.4.0'"; exit 1)
+	@! grep -qF '## [$(CHANGELOG_VERSION)]' CHANGELOG.md || \
+	  (echo "ERROR: CHANGELOG.md already has a $(CHANGELOG_VERSION) section"; exit 1)
+	@sed -n '/^## \[Unreleased\]/,$$p' CHANGELOG.md | sed 1d | grep -q '^## \[' || \
+	  (echo "ERROR: CHANGELOG.md needs a '## [Unreleased]' heading above the newest release"; exit 1)
+	@! sed -n '/^## \[Unreleased\]/,/^## \[/p' CHANGELOG.md | sed '1d;$$d' | grep -q . || \
+	  (echo "ERROR: move the entries under [Unreleased] in CHANGELOG.md to changelog.d/unreleased/ first"; exit 1)
+	$(CHANGIE) batch "$(CHANGELOG_VERSION)"
+	awk -v section=changelog.d/$(CHANGELOG_VERSION).md \
+	  '!done && seen && /^## \[/ { while ((getline line < section) > 0) print line; print ""; done = 1 } \
+	   /^## \[Unreleased\]/ { seen = 1 } { print } END { exit !done }' \
+	  CHANGELOG.md > CHANGELOG.md.tmp
+	mv CHANGELOG.md.tmp CHANGELOG.md
+	rm changelog.d/$(CHANGELOG_VERSION).md
+
+verify-changelog: $(CHANGIE)
+	@$(CHANGIE) batch 0.0.0-check --dry-run --allow-no-changes > /dev/null
 
 # Run build/test inside a Linux container (local dev only; CI runs on Linux natively).
 linux-build:
@@ -183,7 +220,7 @@ verify-base-packages:
 AGENT_BUILD_FLAGS = --platform "$(AGENT_PLATFORM)" -f agent/Dockerfile \
 	  --build-arg "GO_VERSION=$(GO_VERSION)" \
 	  --build-arg "AGENT_BASE_IMAGE=$(AGENT_BASE_IMAGE)" \
-	  --build-context=api=./api --build-context=compliance=./hack/compliance
+	  --build-context=api=./api --build-context=coordinator=./coordinator --build-context=compliance=./hack/compliance
 
 docker-build-agent:
 	docker buildx build $(DOCKER_BUILD_ARGS) $(AGENT_BUILD_FLAGS) \

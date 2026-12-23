@@ -20,10 +20,16 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// errRestoreInterrupted is a restore whose post-restore action the agent
-// stopped before it finished. The restore stays in progress, so the next
-// agent resumes the action from restore-complete; it is not an outcome.
-var errRestoreInterrupted = errors.New("the agent stopped before the post-restore action finished")
+// errRestoreInterrupted is a restore that the agent stopped before it
+// finished. The restore stays in progress, so the next agent repeats the
+// attempt, or resumes the post-restore action from restore-complete; it is
+// not an outcome.
+var errRestoreInterrupted = errors.New("the agent stopped before the restore finished")
+
+// errContainerReplaced is a destination that started another container while
+// its post-restore action was retried. The destination fails, and the next
+// run restores the new container.
+var errContainerReplaced = errors.New("the destination runs another container")
 
 // postRestoreHandler is one kind of lifecycle.postRestore action. The
 // lifecyclehooks package implements it: a file action and an HTTP action. A
@@ -51,6 +57,19 @@ func postRestoreAction(content *snapshotv1alpha1.PodSnapshotContent, sourceConta
 	return nil
 }
 
+// postRestoreFilePath returns the path of a file action, or "".
+func postRestoreFilePath(action *snapshotv1alpha1.PostRestoreAction) string {
+	if action == nil || action.File == nil {
+		return ""
+	}
+	return action.File.Path
+}
+
+// postRestoreTimeout returns the time each attempt of the action may take.
+func postRestoreTimeout(action *snapshotv1alpha1.PostRestoreAction) time.Duration {
+	return time.Duration(max(action.TimeoutSeconds, 1)) * time.Second
+}
+
 // newPostRestoreHandler returns the handler for the action's kind and the
 // time between its attempts. It is the only place that tells the kinds apart.
 // A file action runs through exec, and an HTTP action sends through client.
@@ -60,7 +79,7 @@ func newPostRestoreHandler(action *snapshotv1alpha1.PostRestoreAction, exec life
 		return nil, 0, nil
 	}
 	period := time.Duration(max(action.PeriodSeconds, 1)) * time.Second
-	timeout := time.Duration(max(action.TimeoutSeconds, 1)) * time.Second
+	timeout := postRestoreTimeout(action)
 	switch {
 	case action.File != nil:
 		return &lifecyclehooks.FilePostRestore{Exec: exec, Path: action.File.Path, Timeout: timeout}, period, nil
@@ -103,9 +122,20 @@ func (op *restoreOperation) notifyPostRestore(ctx context.Context) error {
 	if op.postRestore == nil {
 		return nil
 	}
-	target := op.postRestoreTarget()
 	return retryNotify(logr.NewContext(ctx, op.log), op.log, op.postRestorePeriod, op.controller.postRestoreWaitFn,
-		func(ctx context.Context) error { return op.postRestore.Notify(ctx, target) })
+		op.notifyAttempt)
+}
+
+// notifyAttempt runs the post-restore action once, for retryNotify. If the
+// action fails and the destination now runs another container, it returns
+// errContainerReplaced, which stops the retries: the next run restores the
+// new container, so there is nothing left to notify.
+func (op *restoreOperation) notifyAttempt(ctx context.Context) error {
+	err := op.postRestore.Notify(ctx, op.postRestoreTarget())
+	if err != nil && op.containerReplaced() {
+		return fmt.Errorf("%w; last error: %w", errContainerReplaced, err)
+	}
+	return err
 }
 
 func (op *restoreOperation) postRestoreTarget() lifecyclehooks.PostRestoreTarget {
@@ -117,9 +147,10 @@ func (op *restoreOperation) postRestoreTarget() lifecyclehooks.PostRestoreTarget
 	}
 }
 
-// retryNotify runs notifyFn every period until it succeeds, or until waitFn
-// fails because ctx ended. Every failure is retried: a 404 or a missing
-// directory may be an application that is still starting.
+// retryNotify runs notifyFn every period until it succeeds, until notifyFn
+// fails with errContainerReplaced, or until waitFn fails because ctx ended.
+// Every other failure is retried: a 404 or a missing directory may be an
+// application that is still starting.
 func retryNotify(
 	ctx context.Context,
 	log logr.Logger,
@@ -133,6 +164,9 @@ func retryNotify(
 			log.Info("Post-restore action succeeded", "attempts", n)
 			return nil
 		}
+		if errors.Is(err, errContainerReplaced) {
+			return postRestoreStepError(executor.StepPostRestore, fmt.Errorf("after %d attempt(s): %w", n, err))
+		}
 		log.V(1).Info("Post-restore action failed; retrying", "attempt", n, "error", err.Error())
 		if waitErr := waitFn(ctx, period); waitErr != nil {
 			return postRestoreStepError(executor.StepPostRestore,
@@ -145,11 +179,15 @@ func retryNotify(
 // unless ctx ended: the agent is shutting down, and writing restore-failed or
 // killing the container would keep the next agent from resuming the action.
 // The restore deadline is a context of its own under ctx, so a missed
-// deadline still fails the restore.
+// deadline still fails the restore. A replaced container is gone, so there is
+// nothing to write restore-failed into or kill.
 func (op *restoreOperation) failPostRestore(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		op.log.Info("Agent stopping; the next agent resumes the post-restore action", "error", err.Error())
 		return errRestoreInterrupted
+	}
+	if errors.Is(err, errContainerReplaced) {
+		return err
 	}
 	return op.failRestore(ctx, err)
 }

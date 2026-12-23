@@ -55,7 +55,7 @@ spec:
             exec:
               command:
                 - cat
-                - /snapshot-control/sglang-restore-ready
+                - /tmp/sglang-restore-ready
             periodSeconds: 1
             failureThreshold: 3600
           volumeMounts:
@@ -78,7 +78,8 @@ spec:
           persistentVolumeClaim:
             claimName: model-cache
         - name: snapshot-control
-          emptyDir: {}
+          emptyDir:
+            medium: Memory
         - name: app
           configMap:
             name: sglang-app

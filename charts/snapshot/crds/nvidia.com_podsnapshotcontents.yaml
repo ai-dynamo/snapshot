@@ -17,13 +17,17 @@ spec:
   scope: Cluster
   versions:
   - additionalPrinterColumns:
-    - description: Bound PodSnapshot
+    - description: PodSnapshot that took the checkpoint
       jsonPath: .spec.snapshotRef.name
       name: PodSnapshot
       type: string
-    - description: PodSnapshot namespace
+    - description: Namespace of that PodSnapshot
       jsonPath: .spec.snapshotRef.namespace
       name: Namespace
+      type: string
+    - description: SnapshotStore of the content
+      jsonPath: .spec.storage.snapshotStoreName
+      name: Store
       type: string
     - description: Ready condition
       jsonPath: .status.conditions[?(@.type=='Ready')].status
@@ -61,9 +65,8 @@ spec:
             type: object
           spec:
             description: |-
-              PodSnapshotContentSpec defines the desired state of PodSnapshotContent. It is
-              populated by the PodSnapshotReconciler (operator) at creation time and is
-              immutable thereafter.
+              PodSnapshotContentSpec defines the desired state of PodSnapshotContent. The
+              operator writes it at creation and it is immutable thereafter.
             properties:
               checkpointRetryLimit:
                 description: |-
@@ -105,10 +108,10 @@ spec:
                                 Path is an absolute, clean path inside the container: no empty, "." or
                                 ".." parts and no trailing slash, so two paths name the same file only
                                 if they are equal. Any path the container's user can reach works,
-                                volumes included, except the files Snapshot itself writes in the
-                                snapshot-control volume. A file on a volume that outlives the Pod stays
-                                there for the next checkpoint or restore unless the application
-                                removes it.
+                                volumes included, except the files Snapshot itself writes in
+                                /tmp/snapshot-status or the snapshot-control volume. A file on a volume
+                                that outlives the Pod stays there for the next checkpoint or restore
+                                unless the application removes it.
                               maxLength: 4096
                               minLength: 2
                               type: string
@@ -201,10 +204,10 @@ spec:
                                     Path is an absolute, clean path inside the container: no empty, "." or
                                     ".." parts and no trailing slash, so two paths name the same file only
                                     if they are equal. Any path the container's user can reach works,
-                                    volumes included, except the files Snapshot itself writes in the
-                                    snapshot-control volume. A file on a volume that outlives the Pod stays
-                                    there for the next checkpoint or restore unless the application
-                                    removes it.
+                                    volumes included, except the files Snapshot itself writes in
+                                    /tmp/snapshot-status or the snapshot-control volume. A file on a volume
+                                    that outlives the Pod stays there for the next checkpoint or restore
+                                    unless the application removes it.
                                   maxLength: 4096
                                   minLength: 2
                                   type: string
@@ -284,10 +287,45 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              podGroup:
+                description: |-
+                  PodGroup identifies the member in its PodGroupSnapshotContent. A member
+                  is checkpointed and restored only with its group.
+                  The PodSnapshot controller copies this field unchanged from the bound
+                  PodSnapshot.
+                properties:
+                  memberID:
+                    description: |-
+                      MemberID identifies the member in the PodGroupSnapshotContent's spec.members.
+                      Its rank is that member's position in the list.
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                  name:
+                    description: |-
+                      Name is looked up in the referring object's namespace for namespaced
+                      objects.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                  uid:
+                    description: UID distinguishes this object from a replacement
+                      that reuses its name.
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                required:
+                - memberID
+                - name
+                - uid
+                type: object
               snapshotRef:
                 description: |-
-                  PodSnapshotRef is the back-pointer to the bound PodSnapshot. It may span
-                  namespaces because PodSnapshotContent is cluster-scoped.
+                  PodSnapshotRef is the PodSnapshot that asked for the checkpoint. It may
+                  span namespaces because PodSnapshotContent is cluster-scoped. It is
+                  absent on imported content.
                 properties:
                   name:
                     description: Name of the referenced PodSnapshot.
@@ -305,8 +343,9 @@ spec:
                 - namespace
                 type: object
               source:
-                description: 'Source describes what to checkpoint: the source pod
-                  and the node it runs on.'
+                description: |-
+                  Source describes what to checkpoint: the source pod and the node it runs
+                  on. It is absent on imported content.
                 properties:
                   nodeName:
                     description: |-
@@ -357,6 +396,22 @@ spec:
                   content; the producer will start writing it with artifact-flow integration.
                   Like the rest of spec it cannot be added, removed or changed after creation.
                 properties:
+                  reclaimPolicy:
+                    description: |-
+                      ReclaimPolicy is copied from the store when the content is bound. A later
+                      change to the store, or its deletion, does not affect bound content.
+                    enum:
+                    - Delete
+                    - Retain
+                    type: string
+                  snapshotStoreName:
+                    description: |-
+                      SnapshotStoreName is the SnapshotStore the content was bound to.
+                      StoreID says where the data is; the store says how to reach it.
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
                   storeID:
                     description: StoreID is the versioned canonical storage identity
                       shared with PageBroker.
@@ -366,18 +421,64 @@ spec:
                 required:
                 - storeID
                 type: object
-            required:
-            - snapshotRef
-            - source
+                x-kubernetes-validations:
+                - message: reclaimPolicy is required when snapshotStoreName is set
+                  rule: '!has(self.snapshotStoreName) || has(self.reclaimPolicy)'
             type: object
             x-kubernetes-validations:
             - message: spec is immutable
               rule: self == oldSelf
+            - message: snapshotRef and source are set together
+              rule: has(self.snapshotRef) == has(self.source)
+            - message: content with no source requires storage with snapshotStoreName
+                and reclaimPolicy Retain
+              rule: has(self.source) || (has(self.storage) && has(self.storage.snapshotStoreName)
+                && has(self.storage.reclaimPolicy) && self.storage.reclaimPolicy ==
+                'Retain')
+            - message: podGroup and checkpointRetryLimit require a source
+              rule: has(self.source) || (!has(self.podGroup) && !has(self.checkpointRetryLimit))
             - message: containers must name containers in source.podRef.containers
-              rule: '!has(self.containers) || self.containers.all(c, c.name in self.source.podRef.containers)'
+              rule: '!has(self.containers) || !has(self.source) || self.containers.all(c,
+                c.name in self.source.podRef.containers)'
           status:
             description: PodSnapshotContentStatus defines the observed state of PodSnapshotContent.
             properties:
+              boundPodSnapshots:
+                description: |-
+                  BoundPodSnapshots lists the PodSnapshots that can restore from this
+                  content. Only the operator writes it.
+                items:
+                  description: BoundPodSnapshot identifies one PodSnapshot that is
+                    bound to a content.
+                  properties:
+                    name:
+                      description: Name of the PodSnapshot.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    namespace:
+                      description: Namespace of the PodSnapshot.
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                    uid:
+                      description: |-
+                        UID of the PodSnapshot. A PodSnapshot that is created again with the
+                        same name is not this entry.
+                      type: string
+                  required:
+                  - name
+                  - namespace
+                  - uid
+                  type: object
+                  x-kubernetes-validations:
+                  - message: uid is required
+                    rule: size(self.uid) > 0
+                maxItems: 64
+                type: array
+                x-kubernetes-list-map-keys:
+                - uid
+                x-kubernetes-list-type: map
               conditions:
                 description: |-
                   Conditions reflect the latest observations of the PodSnapshotContent's state.
@@ -437,6 +538,34 @@ spec:
                   - type
                   type: object
                 type: array
+              sharedSnapshots:
+                description: |-
+                  SharedSnapshots lists the SharedSnapshots that resolve to this content.
+                  Only the operator writes it.
+                items:
+                  description: BoundSharedSnapshot identifies one SharedSnapshot that
+                    resolves to a content.
+                  properties:
+                    name:
+                      description: Name of the SharedSnapshot.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    uid:
+                      description: UID of the SharedSnapshot.
+                      type: string
+                  required:
+                  - name
+                  - uid
+                  type: object
+                  x-kubernetes-validations:
+                  - message: uid is required
+                    rule: size(self.uid) > 0
+                maxItems: 64
+                type: array
+                x-kubernetes-list-map-keys:
+                - uid
+                x-kubernetes-list-type: map
               source:
                 description: |-
                   Source publishes where the snapshot was taken, written when the content
@@ -518,6 +647,15 @@ spec:
                         type: string
                     type: object
                 type: object
+              startedContainerID:
+                description: |-
+                  StartedContainerID is the runtime ID of the container the checkpoint
+                  started on, as reported in the source Pod status. The agent writes it
+                  with Started, and it never changes afterwards. An agent that restarted
+                  stops only this container.
+                maxLength: 1024
+                minLength: 1
+                type: string
               storage:
                 description: |-
                   Storage records confirmed per-container publications. Existing filesystem
@@ -565,11 +703,20 @@ spec:
         - spec
         type: object
         x-kubernetes-validations:
+        - message: status.startedContainerID is write-once
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.startedContainerID) ||
+            (has(self.status) && has(self.status.startedContainerID) && self.status.startedContainerID
+            == oldSelf.status.startedContainerID)'
         - message: publication descriptors require a storage binding
           rule: '!has(self.status) || !has(self.status.storage) || has(self.spec.storage)'
         - message: publication descriptors must name checkpointed containers
-          rule: '!has(self.status) || !has(self.status.storage) || self.status.storage.artifacts.all(a,
-            self.spec.source.podRef.containers.exists(c, c == a.containerName))'
+          rule: '!has(self.status) || !has(self.status.storage) || !has(self.spec.source)
+            || self.status.storage.artifacts.all(a, self.spec.source.podRef.containers.exists(c,
+            c == a.containerName))'
+        - message: containers of imported content must name containers in status.storage.artifacts
+          rule: has(self.spec.source) || !has(self.spec.containers) || !has(self.status)
+            || !has(self.status.storage) || self.spec.containers.all(c, self.status.storage.artifacts.exists(a,
+            a.containerName == c.name))
     served: true
     storage: true
     subresources:

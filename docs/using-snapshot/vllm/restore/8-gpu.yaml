@@ -54,7 +54,7 @@ spec:
             exec:
               command:
                 - cat
-                - /snapshot-control/vllm-restore-ready
+                - /tmp/vllm-restore-ready
             periodSeconds: 1
             failureThreshold: 3600
           volumeMounts:
@@ -77,7 +77,8 @@ spec:
             medium: Memory
             sizeLimit: 64Gi
         - name: snapshot-control
-          emptyDir: {}
+          emptyDir:
+            medium: Memory
         - name: app
           configMap:
             name: vllm-app

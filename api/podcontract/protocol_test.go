@@ -77,6 +77,24 @@ func TestContainerMappingsFromAnnotations(t *testing.T) {
 	}
 }
 
+func TestContainerMappingString(t *testing.T) {
+	for _, mapping := range []ContainerMapping{
+		{Source: "main", Destination: "server"},
+		{Source: "main", Destination: "main"},
+	} {
+		want := mapping.Source + "=" + mapping.Destination
+		if got := mapping.String(); got != want {
+			t.Fatalf("%#v.String() = %q, want %q", mapping, got, want)
+		}
+		parsed, err := ContainerMappingsFromAnnotations(map[string]string{
+			RestoreContainerMapAnnotation: mapping.String(),
+		}, "")
+		if err != nil || !reflect.DeepEqual(parsed, []ContainerMapping{mapping}) {
+			t.Fatalf("ContainerMappingsFromAnnotations(%q) = %#v, %v; want %#v", mapping.String(), parsed, err, mapping)
+		}
+	}
+}
+
 func TestValidateContainerMappings(t *testing.T) {
 	valid := []ContainerMapping{
 		{Source: "main", Destination: "engine-0"},
@@ -120,6 +138,57 @@ func TestValidateContainerMappings(t *testing.T) {
 	}
 }
 
+func TestFormatRestoreContainerIDs(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ids  map[string]string
+		want string
+	}{
+		"no destination":  {ids: map[string]string{}, want: ""},
+		"one destination": {ids: map[string]string{"main": "abc"}, want: "main=abc"},
+		"sorted by destination": {
+			ids:  map[string]string{"engine-1": "def", "engine-0": "abc"},
+			want: "engine-0=abc,engine-1=def",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := FormatRestoreContainerIDs(tc.ids)
+			if got != tc.want {
+				t.Fatalf("FormatRestoreContainerIDs() = %q, want %q", got, tc.want)
+			}
+			parsed, ok := RestoreContainerIDsFromAnnotations(map[string]string{RestoreContainerIDsAnnotation: got})
+			if !ok || !reflect.DeepEqual(parsed, tc.ids) {
+				t.Fatalf("RestoreContainerIDsFromAnnotations() = %v, %v; want %v", parsed, ok, tc.ids)
+			}
+		})
+	}
+}
+
+func TestRestoreContainerIDsFromAnnotations(t *testing.T) {
+	if ids, ok := RestoreContainerIDsFromAnnotations(nil); ok || ids != nil {
+		t.Fatalf("RestoreContainerIDsFromAnnotations(nil) = %v, %v; want no record", ids, ok)
+	}
+	for name, tc := range map[string]struct {
+		raw  string
+		want map[string]string
+	}{
+		"empty": {raw: "", want: map[string]string{}},
+		"spaces around pairs": {
+			raw:  " engine-0=abc , engine-1=def ",
+			want: map[string]string{"engine-0": "abc", "engine-1": "def"},
+		},
+		"no separator":   {raw: "main,engine-0=abc", want: map[string]string{"engine-0": "abc"}},
+		"no destination": {raw: "=abc,engine-0=def", want: map[string]string{"engine-0": "def"}},
+		"no container":   {raw: "main=,engine-0=def", want: map[string]string{"engine-0": "def"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, ok := RestoreContainerIDsFromAnnotations(map[string]string{RestoreContainerIDsAnnotation: tc.raw})
+			if !ok || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("RestoreContainerIDsFromAnnotations(%q) = %v, %v; want %v", tc.raw, got, ok, tc.want)
+			}
+		})
+	}
+}
+
 func TestSkipCompatCheckFromAnnotations(t *testing.T) {
 	cases := map[string]bool{
 		"true":  true,
@@ -154,27 +223,61 @@ func TestRestoreCompleteRoundTrip(t *testing.T) {
 		t.Fatalf("FormatRestoreComplete() = %q", data)
 	}
 	got, err := ParseRestoreComplete(data)
-	if err != nil || got.PID != 4242 {
+	if err != nil || got != (RestoreComplete{PID: 4242}) {
 		t.Fatalf("ParseRestoreComplete() = %+v, %v", got, err)
+	}
+}
+
+func TestRestoreCompleteRoundTripsAnAttempt(t *testing.T) {
+	want := RestoreComplete{PID: 4242, Attempt: "5f0c2a9e-7d1b-4c3a-9e8f-2b6d4a1c0e37"}
+	data := FormatRestoreComplete(want)
+	if string(data) != "pid=4242\nattempt=5f0c2a9e-7d1b-4c3a-9e8f-2b6d4a1c0e37\n" {
+		t.Fatalf("FormatRestoreComplete() = %q", data)
+	}
+	got, err := ParseRestoreComplete(data)
+	if err != nil || got != want {
+		t.Fatalf("ParseRestoreComplete() = %+v, %v", got, err)
+	}
+}
+
+func TestRestoreCompleteRoundTripsAGroupContainer(t *testing.T) {
+	want := RestoreComplete{PID: 42, Attempt: "restore-uid", ContainerID: "container-id"}
+	data := FormatRestoreComplete(want)
+	if string(data) != "pid=42\nattempt=restore-uid\ncontainerID=container-id\n" {
+		t.Fatalf("FormatRestoreComplete() = %q", data)
+	}
+	got, err := ParseRestoreComplete(data)
+	if err != nil || got != want {
+		t.Fatalf("ParseRestoreComplete() = %+v, %v, want %+v", got, err, want)
 	}
 }
 
 func TestParseRestoreComplete(t *testing.T) {
 	t.Run("ignores unknown keys and blank lines", func(t *testing.T) {
 		got, err := ParseRestoreComplete([]byte("future=x\n\n pid=7 \n"))
-		if err != nil || got.PID != 7 {
+		if err != nil || got != (RestoreComplete{PID: 7}) {
+			t.Fatalf("ParseRestoreComplete() = %+v, %v", got, err)
+		}
+	})
+
+	t.Run("ignores unknown keys next to an attempt", func(t *testing.T) {
+		got, err := ParseRestoreComplete([]byte("attempt=uid-1\nfuture=x\npid=7\n"))
+		if err != nil || got != (RestoreComplete{PID: 7, Attempt: "uid-1"}) {
 			t.Fatalf("ParseRestoreComplete() = %+v, %v", got, err)
 		}
 	})
 
 	for name, data := range map[string]string{
-		"empty":         "",
-		"legacy done":   "done\n",
-		"missing pid":   "future=x\n",
-		"non-numeric":   "pid=abc\n",
-		"zero":          "pid=0\n",
-		"negative":      "pid=-1\n",
-		"duplicate pid": "pid=1\npid=2\n",
+		"empty":             "",
+		"legacy done":       "done\n",
+		"missing pid":       "future=x\n",
+		"attempt only":      "attempt=uid-1\n",
+		"non-numeric":       "pid=abc\n",
+		"zero":              "pid=0\n",
+		"negative":          "pid=-1\n",
+		"duplicate pid":     "pid=1\npid=2\n",
+		"empty attempt":     "pid=1\nattempt=\n",
+		"duplicate attempt": "pid=1\nattempt=uid-1\nattempt=uid-2\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got, err := ParseRestoreComplete([]byte(data)); err == nil {
@@ -185,7 +288,11 @@ func TestParseRestoreComplete(t *testing.T) {
 }
 
 func TestIsReservedControlFile(t *testing.T) {
-	for _, name := range []string{RestoreCompleteFile, RestoreFailedFile, RestoreProxyBinaryName, CUDAJobFileName} {
+	reserved := []string{
+		RestoreCompleteFile, RestoreFailedFile, ColdStartFile, RefreshEnvironmentFile,
+		RestoreProxyBinaryName, CUDAJobFileName,
+	}
+	for _, name := range reserved {
 		if !IsReservedControlFile(name) {
 			t.Errorf("IsReservedControlFile(%q) = false, want true", name)
 		}

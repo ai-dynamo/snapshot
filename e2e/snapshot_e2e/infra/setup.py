@@ -42,11 +42,13 @@ DEFAULT_TEST_NAMESPACE = "snapshot-e2e"
 DEFAULT_SNAPSHOT_RELEASE = "snapshot"
 DEFAULT_PVC_NAME = "snapshot-pvc"
 DEFAULT_PVC_SIZE = "2Gi"
+DEFAULT_EXTRA_PVC_NAME = "snapshot-pvc-extra"
 DEFAULT_STORAGE_CLASS = ""
 DEFAULT_VCLUSTER_K8S_VERSION = "v1.32.13"
 DEFAULT_VCLUSTER_LOCAL_PORT = 8443
 DEFAULT_HELM_TIMEOUT = "6m"
 DEFAULT_CHART = "./charts/snapshot"
+CHART_RECORD_NAME = "snapshot-e2e-chart-{release}-{namespace}-{cluster}.json"
 DEFAULT_READY_TIMEOUT_SECONDS = 900
 PROGRESS_INTERVAL_SECONDS = 30
 
@@ -185,6 +187,21 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--pvc-size",
         default=os.environ.get("SNAPSHOT_E2E_PVC_SIZE", DEFAULT_PVC_SIZE),
         help=f"Checkpoint PVC size. Default: {DEFAULT_PVC_SIZE}.",
+    )
+    parser.add_argument(
+        "--multi-store",
+        action=argparse.BooleanOptionalAction,
+        default=k8s.bool_env("SNAPSHOT_E2E_MULTI_STORE"),
+        help=(
+            "Create a second claim and list it in the chart, bind new contents "
+            "to stores, and address artifacts, so tests can use more than one "
+            "snapshot store. Falls back to SNAPSHOT_E2E_MULTI_STORE."
+        ),
+    )
+    parser.add_argument(
+        "--extra-pvc-name",
+        default=os.environ.get("SNAPSHOT_E2E_EXTRA_PVC_NAME", DEFAULT_EXTRA_PVC_NAME),
+        help=f"Second claim for --multi-store. Default: {DEFAULT_EXTRA_PVC_NAME}.",
     )
     parser.add_argument(
         "--storage-class",
@@ -362,8 +379,8 @@ def setup_snapshot_install(args: argparse.Namespace, context: SetupContext) -> N
     if not args.snapshot_tag:
         raise SetupError("--snapshot-tag or SNAPSHOT_E2E_SNAPSHOT_TAG is required")
     preflight.load_config(context.target_kubeconfig_value or None, None)
-    if k8s.cpu_only_mode():
-        k8s.require_single_cpu_node()
+    config = k8s.E2EConfig.from_env(mode=args.mode)
+    config.check_cpu_nodes()
     ensure_snapshot_release_can_own_cluster_resources(
         args.test_namespace,
         args.snapshot_release,
@@ -374,8 +391,22 @@ def setup_snapshot_install(args: argparse.Namespace, context: SetupContext) -> N
         name=args.pvc_name,
         size=args.pvc_size,
         storage_class=args.storage_class,
-        access_mode="ReadWriteOnce" if k8s.cpu_only_mode() else "ReadWriteMany",
+        access_mode=config.pvc_access_mode,
     )
+    helm_overrides = snapshot_helm_overrides(
+        args.mode, context.host_namespace, args.helm_set
+    )
+    if args.multi_store:
+        ensure_checkpoint_pvc(
+            namespace=args.test_namespace,
+            name=args.extra_pvc_name,
+            size=args.pvc_size,
+            storage_class=args.storage_class,
+            access_mode=config.pvc_access_mode,
+        )
+        wait_for_pvc_bound(args.test_namespace, args.extra_pvc_name, args.storage_class)
+        # First, so the user's overrides still win.
+        helm_overrides[:0] = multi_store_overrides(args.extra_pvc_name)
     install_snapshot_chart(
         kubeconfig=context.target_kubeconfig_value or None,
         namespace=args.test_namespace,
@@ -385,10 +416,17 @@ def setup_snapshot_install(args: argparse.Namespace, context: SetupContext) -> N
         timeout=args.helm_timeout,
         chart=args.chart_ref,
         chart_version=args.chart_version,
-        helm_overrides=snapshot_helm_overrides(
-            args.mode, context.host_namespace, args.helm_set
-        ),
+        helm_overrides=helm_overrides,
     )
+
+
+def multi_store_overrides(extra_pvc_name: str) -> list[str]:
+    """Helm --set assignments that let tests use more than one snapshot store."""
+    return [
+        f"storage.pvc.claimNames={{{extra_pvc_name}}}",
+        "operator.bindNewContents=true",
+        "pageBroker.artifactAddressing=true",
+    ]
 
 
 def snapshot_helm_overrides(
@@ -671,6 +709,12 @@ def setup_snapshot_uninstall(args: argparse.Namespace, context: SetupContext) ->
     except SetupError as exc:
         failures.append(f"PVC deletion: {exc}")
 
+    if args.multi_store:
+        try:
+            delete_checkpoint_pvc(namespace=args.test_namespace, name=args.extra_pvc_name)
+        except SetupError as exc:
+            failures.append(f"extra PVC deletion: {exc}")
+
     if failures:
         raise SetupError("snapshot uninstall incomplete: " + "; ".join(failures))
 
@@ -806,6 +850,34 @@ def create_vcluster(
             "hostPathMapper": {
                 "enabled": True,
             },
+            # The chart requests 256Mi but allows 4Gi, so with its defaults the
+            # scheduler packs every suite's control plane onto one node.
+            "statefulSet": {
+                "resources": {
+                    "requests": {
+                        "cpu": "500m",
+                        "memory": "1Gi",
+                    },
+                },
+                "scheduling": {
+                    "affinity": {
+                        "podAntiAffinity": {
+                            "preferredDuringSchedulingIgnoredDuringExecution": [
+                                {
+                                    "weight": 100,
+                                    "podAffinityTerm": {
+                                        "labelSelector": {"matchLabels": {"app": "vcluster"}},
+                                        "namespaceSelector": {
+                                            "matchLabels": {"snapshot-e2e": "true"}
+                                        },
+                                        "topologyKey": "kubernetes.io/hostname",
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                },
+            },
         },
         "sync": {
             "fromHost": {
@@ -861,18 +933,23 @@ def vcluster_node_sync_selector_labels() -> dict[str, str]:
     except ApiException as exc:
         raise SetupError(f"failed to list nodes for vCluster node sync: {exc}") from exc
 
+    selector = node_sync_selector(nodes)
+    if selector:
+        log(
+            "Using AKS user-node selector for vCluster node sync: "
+            f"{AKS_USER_NODE_LABEL}={AKS_USER_NODE_VALUE}"
+        )
+    else:
+        log("No AKS user-node label found; vCluster will sync all host nodes")
+    return selector
+
+
+def node_sync_selector(nodes: Sequence[client.V1Node]) -> dict[str, str]:
     for node in nodes:
-        labels = node.metadata.labels or {}
-        if labels.get(AKS_USER_NODE_LABEL) == AKS_USER_NODE_VALUE:
+        if (node.metadata.labels or {}).get(AKS_USER_NODE_LABEL) == AKS_USER_NODE_VALUE:
             # Matches the current AKS CI runner layout. If that cluster layout
             # changes, revisit which host nodes the vCluster should sync.
-            log(
-                "Using AKS user-node selector for vCluster node sync: "
-                f"{AKS_USER_NODE_LABEL}={AKS_USER_NODE_VALUE}"
-            )
             return {AKS_USER_NODE_LABEL: AKS_USER_NODE_VALUE}
-
-    log("No AKS user-node label found; vCluster will sync all host nodes")
     return {}
 
 
@@ -1166,6 +1243,46 @@ def ensure_checkpoint_pvc(
         log(f"PVC {namespace}/{name} already exists: {detail}")
 
 
+def wait_for_pvc_bound(
+    namespace: str,
+    name: str,
+    storage_class: str,
+    *,
+    timeout_seconds: int = 120,
+    interval_seconds: float = 2,
+) -> None:
+    """The chart render needs a bound claim, so setup waits for the phase Bound.
+
+    A claim of a WaitForFirstConsumer class stays Pending until a pod uses it,
+    so setup refuses it at once.
+    """
+    api = client.CoreV1Api()
+    pvc = api.read_namespaced_persistent_volume_claim(name, namespace)
+    class_name = pvc.spec.storage_class_name or storage_class
+    if class_name:
+        try:
+            mode = client.StorageV1Api().read_storage_class(class_name).volume_binding_mode
+        except ApiException as exc:
+            if exc.status != 404:
+                raise SetupError(f"failed to read storage class {class_name}: {exc}") from exc
+            mode = None
+        if mode == "WaitForFirstConsumer" and pvc.status.phase != "Bound":
+            raise SetupError(
+                f"PVC {namespace}/{name} is Pending and storage class {class_name} has "
+                "volumeBindingMode WaitForFirstConsumer; the extra claim needs a class "
+                "with immediate binding"
+            )
+    deadline = time.monotonic() + timeout_seconds
+    while pvc.status.phase != "Bound":
+        if time.monotonic() >= deadline:
+            raise SetupError(
+                f"PVC {namespace}/{name} is not bound after {timeout_seconds}s: "
+                f"phase={pvc.status.phase}"
+            )
+        time.sleep(interval_seconds)
+        pvc = api.read_namespaced_persistent_volume_claim(name, namespace)
+
+
 def parse_helm_overrides(
     values: Sequence[str] | None, env_value: str | None = None
 ) -> list[str]:
@@ -1277,6 +1394,40 @@ def install_snapshot_chart(
     if kubeconfig:
         env["KUBECONFIG"] = kubeconfig
     run(command, env=env)
+    record_installed_chart(namespace, release, chart, chart_version, kubeconfig)
+
+
+def chart_record_path(namespace: str, release: str, kubeconfig: str | None = None) -> Path:
+    """One record per cluster, release and namespace; the kubeconfig names the cluster."""
+    cluster = hashlib.sha256((kubeconfig or "").encode()).hexdigest()[:12]
+    return Path(tempfile.gettempdir()) / CHART_RECORD_NAME.format(
+        release=release, namespace=namespace, cluster=cluster
+    )
+
+
+def record_installed_chart(
+    namespace: str,
+    release: str,
+    chart: str,
+    chart_version: str | None,
+    kubeconfig: str | None = None,
+) -> None:
+    """Keeps the chart of the release, so later value changes upgrade from it."""
+    chart_record_path(namespace, release, kubeconfig).write_text(
+        json.dumps({"chart": chart, "version": chart_version}), encoding="utf-8"
+    )
+
+
+def installed_chart(
+    namespace: str, release: str, kubeconfig: str | None = None
+) -> tuple[str, str | None] | None:
+    try:
+        record = json.loads(
+            chart_record_path(namespace, release, kubeconfig).read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    return record["chart"], record.get("version")
 
 
 def uninstall_snapshot_chart(
@@ -1348,6 +1499,16 @@ def wait_for_snapshot_readiness(
         timeout_seconds=timeout_seconds,
         description="Snapshot agent",
     )
+    if k8s.pod_groups_mode():
+        wait_for_daemonset_rollout_by_selector(
+            namespace=namespace,
+            label_selector=(
+                f"{SNAPSHOT_LABEL},app.kubernetes.io/instance={release},"
+                "app.kubernetes.io/component=snapshot-coordinator"
+            ),
+            timeout_seconds=timeout_seconds,
+            description="Snapshot coordinator",
+        )
     print_pods(namespace, SNAPSHOT_LABEL)
 
 

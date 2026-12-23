@@ -4,6 +4,7 @@
 suite: PageBroker S3 settings
 templates:
   - templates/configmap.yaml
+  - templates/coordinator-daemonset.yaml
   - templates/daemonset.yaml
   - templates/operator-deployment.yaml
 release:
@@ -17,6 +18,45 @@ set:
   storage.s3.credentialsSecretRef: s3-creds
   operator.bindNewContents: true
 tests:
+  - it: refuses the issued coordinator trust bundle as the S3 CA bundle
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      storage.s3.caBundleConfigMapRef: snapshot-coordinator-ca-bundle
+    asserts:
+      - failedTemplate:
+          errorMessage: 'storage.s3.caBundleConfigMapRef "snapshot-coordinator-ca-bundle" is the ConfigMap the operator issues: name your own ConfigMap'
+
+  - it: refuses the issued coordinator CA Secret as S3 credentials
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      storage.s3.credentialsSecretRef: snapshot-coordinator-ca
+    asserts:
+      - failedTemplate:
+          errorMessage: 'storage.s3.credentialsSecretRef "snapshot-coordinator-ca" is a Secret the operator issues: name your own Secret'
+
+  - it: refuses the issued coordinator serving Secret as S3 credentials
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      storage.s3.credentialsSecretRef: snapshot-coordinator-tls
+    asserts:
+      - failedTemplate:
+          errorMessage: 'storage.s3.credentialsSecretRef "snapshot-coordinator-tls" is a Secret the operator issues: name your own Secret'
+
+  - it: mounts the CA bundle and no credentials Secret with the built-in coordinator issuer
+    template: templates/daemonset.yaml
+    set:
+      podGroups.enabled: true
+      storage.s3.caBundleConfigMapRef: s3-ca
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "s3-ca-bundle")].configMap.name
+          value: s3-ca
+      - notExists:
+          path: spec.template.spec.volumes[?(@.name == "s3-credentials")]
+
   - it: renders only the staging cap as a limit when nothing else is set
     template: templates/configmap.yaml
     asserts:
@@ -27,6 +67,23 @@ tests:
               stagingBytes: 60129542144
       - notExists:
           path: data["model-streamer.json"]
+
+  - it: mounts the settings file that the operator reads for a PVC install
+    template: templates/operator-deployment.yaml
+    set:
+      storage.type: pvc
+      operator.bindNewContents: false
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --pagebroker-s3-settings=/etc/snapshot/pagebroker-s3.yaml
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "storage-config")].configMap.items
+          value:
+            - key: storage.yaml
+              path: storage.yaml
+            - key: pagebroker-s3.yaml
+              path: pagebroker-s3.yaml
 
   - it: hands the settings file to the operator
     template: templates/operator-deployment.yaml
@@ -113,7 +170,7 @@ tests:
       - failedTemplate:
           errorPattern: "activeTransactions must be below pageBroker.maxConcurrentRequests"
 
-  - it: writes path addressing to the file and the environment PageBroker checks it against
+  - it: writes path addressing to the file and sets no addressing environment variable
     set:
       storage.s3.addressing: path
     asserts:
@@ -121,14 +178,14 @@ tests:
           path: data["pagebroker-s3.yaml"]
           pattern: '^addressing: "path"\n'
         template: templates/configmap.yaml
-      - contains:
+      - notContains:
           path: spec.template.spec.containers[?(@.name == "pagebroker")].env
           content:
             name: RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING
-            value: "0"
+          any: true
         template: templates/daemonset.yaml
 
-  - it: writes virtual addressing with the matching environment value
+  - it: writes virtual addressing to the file and sets no addressing environment variable
     set:
       storage.s3.addressing: virtual
     asserts:
@@ -136,11 +193,11 @@ tests:
           path: data["pagebroker-s3.yaml"]
           pattern: '^addressing: "virtual"\n'
         template: templates/configmap.yaml
-      - contains:
+      - notContains:
           path: spec.template.spec.containers[?(@.name == "pagebroker")].env
           content:
             name: RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING
-            value: "1"
+          any: true
         template: templates/daemonset.yaml
 
   - it: rejects an addressing mode PageBroker does not know
@@ -209,13 +266,13 @@ tests:
                   path: ca.crt
         template: templates/daemonset.yaml
 
-  - it: gives the operator's maintenance client the same CA bundle
+  - it: mounts the CA bundle in the operator to compare it with the one of each store
     template: templates/operator-deployment.yaml
     set:
       storage.s3.caBundleConfigMapRef: s3-ca
       storage.s3.caBundleConfigMapKey: bundle.pem
     asserts:
-      - contains:
+      - notContains:
           path: spec.template.spec.containers[0].args
           content: --artifact-cleanup-s3-ca-bundle-path=/etc/snapshot-s3-ca/bundle.pem
       - contains:
@@ -235,8 +292,13 @@ tests:
                   path: bundle.pem
 
   - it: rejects a CA bundle reference without a key
-    template: templates/operator-deployment.yaml
+    template: templates/daemonset.yaml
     set:
+      storage.type: s3
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: us-east-1
+      storage.s3.bucket: snapshot-bucket
+      operator.bindNewContents: true
       storage.s3.caBundleConfigMapRef: s3-ca
       storage.s3.caBundleConfigMapKey: ""
     asserts:
@@ -278,20 +340,115 @@ tests:
                   path: model-streamer.json
         template: templates/daemonset.yaml
 
-  - it: renders none of it for a PVC install
+  - it: gives PageBroker the limits, the Model Streamer file, the addressing and the CA bundle in a PVC install
     set:
       storage.type: pvc
       storage.s3.addressing: path
       storage.s3.caBundleConfigMapRef: s3-ca
+      storage.s3.caBundleConfigMapKey: bundle.pem
       pageBroker.transferEngine.modelStreamer.s3Reader.concurrency: 2
+      pageBroker.s3.limits.activeTransactions: 4
+      pageBroker.s3.limits.uploadActiveFiles: 1
+      pageBroker.s3.limits.uploadPartBytes: 16777216
       operator.bindNewContents: false
     asserts:
-      - notExists:
+      - matchRegex:
           path: data["pagebroker-s3.yaml"]
+          pattern: 'addressing: "path"'
         template: templates/configmap.yaml
-      - notExists:
+      - matchRegex:
+          path: data["pagebroker-s3.yaml"]
+          pattern: 'caFile: "/etc/snapshot-s3-ca/bundle.pem"'
+        template: templates/configmap.yaml
+      - equal:
+          path: data["pagebroker-s3-limits.json"]
+          value: '{"limits":{"activeTransactions":4,"stagingBytes":60129542144,"uploadActiveFiles":1,"uploadPartBytes":16777216}}'
+        template: templates/configmap.yaml
+      - equal:
           path: data["model-streamer.json"]
+          value: '{"s3Reader":{"concurrency":2}}'
         template: templates/configmap.yaml
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].args
+          content: --storage-config
+        template: templates/daemonset.yaml
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].args
+          content: /etc/snapshot/pagebroker-s3-limits.json
+        template: templates/daemonset.yaml
+      - contains:
+          path: spec.template.spec.volumes[?(@.name == "storage-config")].configMap.items
+          content:
+            key: pagebroker-s3-limits.json
+            path: pagebroker-s3-limits.json
+        template: templates/daemonset.yaml
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].args
+          content: /etc/snapshot-model-streamer/model-streamer.json
+        template: templates/daemonset.yaml
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].volumeMounts
+          content:
+            name: model-streamer-config
+            mountPath: /etc/snapshot-model-streamer
+            readOnly: true
+        template: templates/daemonset.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: model-streamer-config
+            configMap:
+              name: snapshot-config
+              items:
+                - key: model-streamer.json
+                  path: model-streamer.json
+        template: templates/daemonset.yaml
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].env
+          content:
+            name: RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING
+          any: true
+        template: templates/daemonset.yaml
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].env
+          content:
+            name: AWS_CA_BUNDLE
+            value: /etc/snapshot-s3-ca/bundle.pem
+        template: templates/daemonset.yaml
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].volumeMounts
+          content:
+            name: s3-ca-bundle
+            mountPath: /etc/snapshot-s3-ca
+            readOnly: true
+        template: templates/daemonset.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: s3-ca-bundle
+            configMap:
+              name: s3-ca
+              items:
+                - key: bundle.pem
+                  path: bundle.pem
+        template: templates/daemonset.yaml
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --pagebroker-s3-settings=/etc/snapshot/pagebroker-s3.yaml
+        template: templates/operator-deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: s3-ca-bundle
+            mountPath: /etc/snapshot-s3-ca
+            readOnly: true
+        template: templates/operator-deployment.yaml
+
+  - it: sets no S3 environment for a PVC install that names no S3 settings
+    set:
+      storage.type: pvc
+      operator.bindNewContents: false
+    asserts:
       - notContains:
           path: spec.template.spec.containers[?(@.name == "pagebroker")].env
           content:
@@ -299,13 +456,44 @@ tests:
           any: true
         template: templates/daemonset.yaml
       - notContains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].env
+          content:
+            name: AWS_CA_BUNDLE
+          any: true
+        template: templates/daemonset.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: s3-ca-bundle
+          any: true
+        template: templates/daemonset.yaml
+
+  - it: renders only the staging cap as a limit in a PVC install when nothing else is set
+    set:
+      storage.type: pvc
+      operator.bindNewContents: false
+    asserts:
+      - equal:
+          path: data["pagebroker-s3-limits.json"]
+          value: '{"limits":{"stagingBytes":60129542144}}'
+        template: templates/configmap.yaml
+      - notExists:
+          path: data["model-streamer.json"]
+        template: templates/configmap.yaml
+      - notContains:
           path: spec.template.spec.containers[?(@.name == "pagebroker")].args
           content: --model-streamer-config
         template: templates/daemonset.yaml
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --pagebroker-s3-settings=/etc/snapshot/pagebroker-s3.yaml
-        template: templates/operator-deployment.yaml
+
+  - it: rejects a limit PageBroker does not know in a PVC install
+    template: templates/configmap.yaml
+    set:
+      storage.type: pvc
+      operator.bindNewContents: false
+      pageBroker.s3.limits.uploadWorkers: 2
+    asserts:
+      - failedTemplate:
+          errorPattern: "pageBroker.s3.limits.uploadWorkers is not a PageBroker S3 limit"
 
   - it: reads a staging cap written with a decimal exponent
     template: templates/configmap.yaml

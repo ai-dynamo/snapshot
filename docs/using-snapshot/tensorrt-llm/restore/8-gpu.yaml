@@ -56,7 +56,7 @@ spec:
             exec:
               command:
                 - cat
-                - /snapshot-control/trtllm-restore-ready
+                - /tmp/trtllm-restore-ready
             periodSeconds: 1
             failureThreshold: 3600
           volumeMounts:
@@ -79,7 +79,8 @@ spec:
             medium: Memory
             sizeLimit: 64Gi
         - name: snapshot-control
-          emptyDir: {}
+          emptyDir:
+            medium: Memory
         - name: app
           configMap:
             name: tensorrt-llm-app

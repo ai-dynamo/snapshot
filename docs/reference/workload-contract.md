@@ -33,10 +33,15 @@ through an environment variable and signals across it with sentinel files.
 | Name | Direction | Meaning |
 |------|-----------|---------|
 | `SNAPSHOT_CONTROL_DIR` | agent → workload | Path to the shared directory (mounted at `/snapshot-control`). The workload reads it here rather than hard-coding the path. |
-| `ready-for-snapshot` | workload writes | The workload is quiesced and safe to checkpoint. Without a `checkpointReadinessProbe`, the source pod's readiness probe gates on this file. |
-| `restore-complete` | agent writes, workload waits | The workload's state is restored; it may resume. |
+| `ready-for-snapshot` | workload writes | The workload is quiesced and safe to checkpoint. Without a `checkpointReadinessProbe`, the source pod's readiness probe gates on this file. The workload writes it in the container's own filesystem, at `/tmp/snapshot-status/ready-for-snapshot`, not in the shared directory, and creates the directory when it is missing. Until v0.7.0, the readiness probe that a `SnapshotJob` adds also accepts the deprecated `/snapshot-control/ready-for-snapshot`. |
+| `restore-complete` | agent writes, workload waits | Deprecated: use a [`lifecycle.postRestore` action](#lifecycle-hooks). The workload's state is restored; it may resume. The agent writes it in the container's own filesystem, at `/tmp/snapshot-status/restore-complete`, not in the shared directory. |
+| `refresh-environment` | agent writes, workload reads | The destination container's environment, for the workload to refresh values that must follow the restore Pod. It exists before `restore-complete`; see [Refreshing the Environment](#refreshing-the-environment). |
 | `SNAPSHOT_RESTORE_STANDBY` | deprecated | Restore containers no longer run their own command, so nothing has to stay inert. Snapshot never set it. |
-| `<framework>-restore-ready` | workload writes | A workload-chosen sentinel meaning "restored and serving." The restore pod's readiness probe gates on it. |
+| `<framework>-restore-ready` | workload writes | A workload-chosen sentinel meaning "restored and serving." The restore pod's readiness probe gates on it. The workload writes it in the container's own filesystem, such as `/tmp/vllm-restore-ready`, not in the shared directory: a file on a volume stays when the container starts again, so the probe would pass before the restored workload serves. |
+
+`/tmp/snapshot-status` is for Snapshot's files only. The checkpoint leaves out
+everything in it, so a file that the workload keeps there is missing after a
+restore, with no error. The workload **MUST NOT** keep its own files there.
 
 The agent-owned side of this shared directory (and its `cuda-checkpoint-job`
 file) is described in
@@ -61,8 +66,10 @@ workload useful and operable.
 
 ### Checkpoint (Source Workload)
 
-1. **MUST** clear any stale `ready-for-snapshot` before initializing. A leftover
-   file from a previous run would signal readiness before the engine is ready.
+1. **MUST** clear a stale `ready-for-snapshot` before initializing when the file
+   can stay from a previous run, for example when `/tmp` is a volume. A leftover
+   file would signal readiness before the engine is ready. A container that
+   starts again gets a new root filesystem, with no `ready-for-snapshot` in it.
 2. **SHOULD** initialize the engine before signaling readiness.
 3. **SHOULD** run at least one real generation to warm the engine up before
    signaling readiness. Lazy CUDA context, autotuning, and graph capture happen
@@ -94,14 +101,49 @@ workload useful and operable.
    at startup happens again. On nodes without the restore proxy, the restore
    Pod's own inert command runs instead; see
    [Nodes Without the Restore Proxy](restore-pod-contract.md#nodes-without-the-restore-proxy).
-9. **MUST** wait for `restore-complete` before touching the engine.
+9. **MUST** wait until the restore ends before touching the engine. Use an HTTP
+   `lifecycle.postRestore` action, which tells the workload when the restore
+   ends; see [Lifecycle Hooks](#lifecycle-hooks). Waiting on
+   `/tmp/snapshot-status/restore-complete` also works, but is deprecated.
 10. **MUST** bring the engine back to a serving-ready state in this order: let
     `cuda-checkpoint` restore GPU memory (CUDA contexts, streams, and device
     allocations) before resuming generation, then validate the engine responds
     correctly before serving traffic. Resuming generation before GPU memory is
     restored runs against freed memory.
-11. **SHOULD** write the `<framework>-restore-ready` sentinel only after the API
-    socket is actually listening, so readiness reflects true serving capacity.
+11. **SHOULD** write the `<framework>-restore-ready` sentinel in the container's
+    own filesystem, and only after the API socket is actually listening, so
+    readiness reflects true serving capacity.
+
+### Refreshing the Environment
+
+A restored process keeps the environment variables of the source Pod, because
+they are part of the process memory that CRIU restores. A value that must follow
+the restore Pod, such as `POD_NAME` from the Downward API, still has the source
+Pod's value. Snapshot does not change the restored process's environment, and
+the workload may also hold copies of these values that it read at startup.
+
+To refresh them, the workload reads `refresh-environment` from the control
+directory after `restore-complete`. Before it restores, the agent writes the
+environment from the destination container's runtime spec to this file. The
+file:
+
+- exists before `restore-complete`, on nodes with and without the restore proxy.
+- has the format of `/proc/<pid>/environ`: `NAME=value` entries, each followed
+  by a NUL byte.
+- belongs to the user and group that the container's process starts as. Only
+  that user can read it (mode `0600`), because the environment can hold Secret
+  values. A restored process that runs as a different user cannot read it, for
+  example when the image starts as root and its entrypoint changes to another
+  user. To read the file, start the container as the user that the workload
+  runs as: set `runAsUser` and `runAsGroup` to that user in the source Pod and
+  in the restore Pod. An image that must start as root to change user cannot
+  read the file.
+- stays in the control volume until the Pod is deleted. Use a control volume
+  with `medium: Memory`, as the [Restore Pod Contract](restore-pod-contract.md)
+  describes.
+
+The restored process runs in its own PID namespace, so it cannot read this
+environment from the container's other processes through `/proc`.
 
 ### Matching Configuration, Per-Engine Calls
 
@@ -123,15 +165,18 @@ example, checkpointing with a generation in flight, or resuming before GPU
 memory is restored, fails); skipping the **SHOULD** row still produces a
 working snapshot, just a larger or colder one.
 
-| Requirement | Tier | vLLM | TensorRT-LLM | SGLang |
-|------------|------|------|--------------|--------|
-| Warm up | SHOULD | one `generate` | `LLM.generate` (two prompts) | one `generate` |
-| Stop in-flight work | MUST | `pause_generation()` | synchronous `generate` returns idle | `pause_generation()` |
-| Park GPU memory | SHOULD | `release_kv_cache_memory()` (sleep mode) | `_collective_rpc("sleep", (["kv_cache"],))` + `gc.collect()` | `release_memory_occupation(tags=["kv_cache"])` (memory saver) |
-| Restore GPU memory | MUST | `wake_up()` | `_collective_rpc("wakeup", (["kv_cache"],))` | `resume_memory_occupation(tags=["kv_cache"])` |
-| Resume | MUST | `resume_generation()` + `check_health()` | next `generate` | `continue_generation()` |
+| Requirement | Tier | vLLM | TensorRT-LLM | SGLang | Triton |
+|------------|------|------|--------------|--------|--------|
+| Warm up | SHOULD | one `generate` | `LLM.generate` (two prompts) | one `generate` | `model_warmup` in the model's `config.pbtxt` |
+| Stop in-flight work | MUST | `pause_generation()` | synchronous `generate` returns idle | `pause_generation()` | no pause call: send the source Pod no requests |
+| Park GPU memory | SHOULD | `release_kv_cache_memory()` (sleep mode) | `_collective_rpc("sleep", (["kv_cache"],))` + `gc.collect()` | `release_memory_occupation(tags=["kv_cache"])` (memory saver) | none |
+| Restore GPU memory | MUST | `wake_up()` | `_collective_rpc("wakeup", (["kv_cache"],))` | `resume_memory_occupation(tags=["kv_cache"])` | nothing parked, so nothing to call |
+| Resume | MUST | `resume_generation()` + `check_health()` | next `generate` | `continue_generation()` | none: the restored server serves the next request |
 
-The three are the engines the guides document, not the limit of what the
+For Triton, the last three rows do not apply. Triton parks no GPU memory, so it
+has nothing to wake up, and the restored server needs no call to resume.
+
+The four are the engines the guides document, not the limit of what the
 contract admits. Any inference server that fills in its own column of the table
 and meets the pod and runtime requirements below is snapshot-ready. See
 [Support a New Inference Server](#support-a-new-inference-server).
@@ -157,13 +202,15 @@ A workload that uses them:
   creates the file by running a shell command in the container, as the
   container's user, so the file can be anywhere that user can reach, volumes
   included.
-- **MUST NOT** have the `postRestore` file in place before the restore, not even
-  in the checkpointed filesystem: Snapshot takes an existing file as the
-  notification, so the application is never notified. A path on an
-  `emptyDir` that only the restore Pod mounts avoids this. A file on a volume
-  that outlives the Pod, such as a `PersistentVolumeClaim`, stays there for the
-  next restore unless the workload removes it. In a restore Pod with several
-  destination containers, give each its own path, for example with `subPath`.
+- **MUST** put the `postRestore` file in the container's own filesystem, such
+  as under `/tmp`, or delete it after it reads it, and **MUST NOT** create it
+  before the restore. Snapshot takes an existing file as the notification, so
+  the application is never notified. A container that starts again with the
+  file is not restored again. A snapshot taken by an earlier release can hold
+  the file when its source was itself restored and notified; take it again.
+  When several destination containers of a restore Pod keep the file on a
+  shared volume, give each its own path, for example with `subPath`. See
+  [Restoring Again](restore-pod-contract.md#restoring-again).
 - **MUST** answer HTTP on all of the container's addresses, not only the source
   Pod's IP: requests go to the Pod IP, which changes on restore. A NetworkPolicy
   must let the node agent reach the port.
@@ -183,13 +230,22 @@ fields are:
 - a seccomp profile that blocks io_uring (`profiles/block-iouring.json`), which
   CRIU cannot checkpoint (see [Security](../get-started/installation.md#allow-the-privileged-node-agent)); and
 - without a `checkpointReadinessProbe`, a readiness gate on
-  `/snapshot-control/ready-for-snapshot`, so the pod reports Ready only once it
-  is safe to checkpoint. With one, the probe decides when to checkpoint, and the
-  pod keeps its own readiness probe; see [Lifecycle Hooks](#lifecycle-hooks).
+  `/tmp/snapshot-status/ready-for-snapshot`, so the pod reports Ready only once
+  it is safe to checkpoint. With one, the probe decides when to checkpoint, and
+  the pod keeps its own readiness probe; see
+  [Lifecycle Hooks](#lifecycle-hooks).
+
+A liveness probe on the checkpointed container must not fail during the dump,
+when the workload does not answer. If it fails `failureThreshold` times, the
+kubelet restarts the container and the checkpoint fails. Keep
+(`failureThreshold` - 1) times `periodSeconds` above the longest checkpoint, or
+remove the probe. A `SnapshotJob` removes it from the container it checkpoints.
+If another source pod has one, the agent emits a
+`LivenessProbeDuringCheckpoint` Warning event.
 
 Restore pods carry different requirements: the `nvidia.com/restore-from`
 annotation, the source's command (Snapshot replaces it with its restore proxy),
-`restartPolicy: Never`, and the optional startup gate.
+and the optional startup gate.
 Producing them programmatically is the
 [Restore Pod Contract](restore-pod-contract.md).
 
@@ -296,6 +352,10 @@ custom image still has to meet these:
   small entrypoint that implements the checkpoint and restore steps, and set it as
   the command. The framework pages in [Using Snapshot](../using-snapshot/README.md) walk through this for
   vLLM, SGLang, and TensorRT-LLM.
+- **Stock image without an entrypoint.** A server whose own command, readiness
+  endpoint and settings meet this contract needs no entrypoint program. The
+  [Triton Inference Server](../using-snapshot/supported-frameworks/triton.md)
+  page walks through this.
 - **Any equivalent.** Mounting the entrypoint into a stock image and overriding
   the command, or a framework that implements these steps natively, is equally
   valid, provided the running container satisfies this contract and the runtime
@@ -313,9 +373,9 @@ restores it with no Snapshot-side change. To bring one:
    it meets the requirement; an engine with no explicit memory-park call can
    rely on a synchronous request returning idle, as TensorRT-LLM does.
 2. **Implement the checkpoint and restore steps over the shared directory.** Read
-   `SNAPSHOT_CONTROL_DIR`, clear then write `ready-for-snapshot` once quiesced,
-   wait on `restore-complete`, and
-   write a `<framework>-restore-ready` sentinel once the API is serving.
+   `SNAPSHOT_CONTROL_DIR`, write `/tmp/snapshot-status/ready-for-snapshot` once
+   quiesced, wait until the restore ends as in step 9, and write a
+   `<framework>-restore-ready` sentinel once the API is serving.
 3. **Meet the requirements in [Runtime Compatibility](#runtime-compatibility)
    and [Pod Requirements](#pod-requirements)**, then package it by either
    method above.

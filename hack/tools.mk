@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-GO_VERSION             ?= 1.27.4
+GO_VERSION             ?= 1.27.5
 
 CONTROLLER_GEN_VERSION ?= v0.19.0
 GOLANGCI_LINT_VERSION  ?= v2.14.0
@@ -12,6 +12,7 @@ HELM_VERSION           ?= v3.17.3
 override PROTOC_VERSION := 3.21.12
 PROTOC_RELEASE := 21.12
 MDTOC_VERSION          ?= v1.4.0
+CHANGIE_VERSION        ?= v1.27.0
 SETUP_ENVTEST_VERSION  ?= v0.25.1
 # Matches the k8s.io/api version operator/go.mod pins, so the fake apiserver
 # understands the same schema the operator was built and tested against.
@@ -34,6 +35,7 @@ HELM           := $(TOOLS_BIN_DIR)/helm
 PROTOC         := $(TOOLS_BIN_DIR)/protoc
 MDTOC          := $(TOOLS_BIN_DIR)/mdtoc
 MDTOC_VERSION_STAMP := $(TOOLS_BIN_DIR)/.mdtoc-version
+CHANGIE        := $(TOOLS_BIN_DIR)/changie
 SETUP_ENVTEST  := $(TOOLS_BIN_DIR)/setup-envtest
 
 # A tool that type-checks our source has to be built with at least our Go
@@ -91,8 +93,15 @@ $(MDTOC): force-mdtoc-version-check
 	  printf '%s\n' "$(MDTOC_VERSION)" > "$(MDTOC_VERSION_STAMP)"; \
 	fi
 
+.PHONY: force-changie-version-check
+force-changie-version-check:
+
+$(CHANGIE): force-changie-version-check
+	@test "$$(go version -m "$@" 2>/dev/null | awk '$$1 == "mod" { print $$3 }')" = "$(CHANGIE_VERSION)" || \
+	  GOBIN=$(TOOLS_BIN_DIR) GOWORK=off go install github.com/miniscruff/changie@$(CHANGIE_VERSION)
+
 $(SETUP_ENVTEST):
 	GOBIN=$(TOOLS_BIN_DIR) GOWORK=off go install sigs.k8s.io/controller-runtime/tools/setup-envtest@$(SETUP_ENVTEST_VERSION)
 
 .PHONY: install-tools
-install-tools: $(CONTROLLER_GEN) $(GOLANGCI_LINT) $(ADDLICENSE) $(GOVULNCHECK) $(HELM) $(MDTOC) $(SETUP_ENVTEST)
+install-tools: $(CONTROLLER_GEN) $(GOLANGCI_LINT) $(ADDLICENSE) $(GOVULNCHECK) $(HELM) $(MDTOC) $(CHANGIE) $(SETUP_ENVTEST)

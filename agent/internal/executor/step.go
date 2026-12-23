@@ -20,6 +20,7 @@ const (
 	StepVerifyCuInterpose     Step = "verifying cuinterpose library identity"
 	StepInspectPlaceholder    Step = "inspecting placeholder container"
 	StepBuildGPUContext       Step = "building GPU context"
+	StepWriteRefreshEnv       Step = "writing the refresh environment"
 	StepMountBundle           Step = "mounting agent bundle into placeholder"
 	StepMountCuInterpose      Step = "mounting cuinterpose into placeholder"
 	StepPrepareRestore        Step = "preparing PageBroker restore"
@@ -42,10 +43,23 @@ const (
 	StepInspectCuInterpose    Step = "inspecting cuinterpose"
 	StepStageCUDAJobFile      Step = "staging CUDA job file"
 	StepConfigureCheckpoint   Step = "configuring CRIU dump and writing checkpoint manifest"
+	StepRecordStart           Step = "recording that the checkpoint started"
 	StepCheckpointGPU         Step = "checkpointing GPU state"
+	StepFreezeSource          Step = "freezing the source container"
+	StepHoldSourceTraffic     Step = "holding the source container's traffic"
 	StepDumpCRIU              Step = "dumping with CRIU"
+	StepReadSecurityLabels    Step = "reading security labels from the dump"
+	StepUpdateManifest        Step = "updating the checkpoint manifest"
 	StepCaptureOverlay        Step = "capturing rootfs diff"
 	StepCommitCheckpoint      Step = "committing PageBroker checkpoint"
+
+	// A member of a pod group, at capture and at restore.
+	StepAdmitGroup   Step = "admitting the pod group"
+	StepGroupBarrier Step = "waiting for the pod group's other members"
+
+	// A member of a pod group, at restore.
+	StepRecordGroupStart    Step = "recording that the member started"
+	StepKeepPeerConnections Step = "keeping the connections to the pod group's other members"
 )
 
 // StepError carries the step a failure came from. Unwrap keeps the cause

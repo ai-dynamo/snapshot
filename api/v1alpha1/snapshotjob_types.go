@@ -76,7 +76,9 @@ const (
 	ReasonJobNameConflict = "JobNameConflict"
 	ReasonJobDeleted      = "JobDeleted"
 	// ReasonInvalidSpec covers spec-level validation failures caught before
-	// building the source Job, for objects that bypassed CEL admission.
+	// building the source Job, for objects that bypassed CEL admission, and a
+	// source Job the API server rejects as invalid, such as a pod template
+	// that the SnapshotJob schema admits but Pod validation refuses.
 	ReasonInvalidSpec = "InvalidSpec"
 )
 
@@ -216,6 +218,13 @@ type PodSnapshotTemplate struct {
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=1
 	Containers []ContainerSnapshotConfig `json:"containers,omitempty"`
+
+	// SnapshotStoreName is the SnapshotStore that holds the snapshot. It
+	// is copied to the PodSnapshot. Empty means the default store.
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$`
+	// +optional
+	SnapshotStoreName string `json:"snapshotStoreName,omitempty"`
 }
 
 // PodSnapshotTemplateMetadata is the caller-owned metadata propagated to a

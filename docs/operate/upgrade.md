@@ -38,7 +38,9 @@ For the defaults a new chart version can change, see
 
 During the upgrade:
 
-- The node agent restarts on each GPU node.
+- The node agent restarts on each GPU node. Let running checkpoints finish
+  before you upgrade. A checkpoint that the restart interrupts fails with
+  `CheckpointInterrupted`.
 - The operator restarts and updates the CRDs. See
   [How the CRDs Are Updated](#how-the-crds-are-updated).
 - Snapshots taken with an older version still restore. If one cannot, the
@@ -47,6 +49,53 @@ During the upgrade:
 If you use a private node agent image, set its pull secret in the same
 `helm upgrade`. Otherwise the new chart defaults remove the image access the
 agent needs.
+
+### Pod Groups
+
+Pod groups require one node agent per node. The default DaemonSet rolling
+update uses `maxSurge: 0`, so the old agent stops before its replacement
+starts. You can also hold the agents with `OnDelete`. Keep `maxSurge` at zero
+if you set the agent's rolling update strategy yourself.
+
+With `podGroups.enabled`, the coordinator DaemonSet rolls out independently
+of the agent. Helm can finish before all coordinator Pods are ready, even with
+`--wait`. After the upgrade, check the rollout with your DaemonSet name and
+namespace.
+
+```bash
+kubectl rollout status daemonset/snapshot-coordinator --namespace snapshot
+```
+
+See [A Coordinator Pod Stays Unready](../troubleshooting/agent.md#a-coordinator-pod-stays-unready).
+
+Changing values used only by the coordinator, such as `coordinator.resources`,
+rolls the coordinator Pods. Switching between
+built-in and external TLS also rolls the operator. Agents with pod group
+support use `coordinator.port` and the trust settings to connect.
+
+When a coordinator shuts down, its open sessions fail with `CoordinatorLost`.
+Let group work finish before you upgrade or change values that roll the
+coordinator Pods.
+
+The coordinator listens on its Pod's IP, so other services on the node can
+use the same port numbers.
+
+### Shared Snapshots
+
+The `SharedSnapshot` kind has its own CRD, `sharedsnapshots.nvidia.com`. The
+operator watches the kind in every installation. When you upgrade from a
+release that does not have the kind:
+
+- With `crdUpgrade.enabled=false`, apply the CRDs of the new chart before the
+  upgrade. See [Manage the CRDs Yourself](#manage-the-crds-yourself).
+- With `rbac.create: false`, add the `sharedsnapshots` rules to the role of
+  the operator. See
+  [Install with `rbac.create: false`](configure-storage.md#install-with-rbaccreate-false).
+- Create a `SharedSnapshot` only after the operator and every node agent run
+  the new release. A node agent of an older release refuses a restore from a
+  `PodSnapshot` that names a `SharedSnapshot`.
+
+See [Share Snapshots Across Namespaces and Clusters](share-snapshots.md).
 
 ## Supported Upgrades
 
@@ -59,7 +108,22 @@ Review: Oz and Dan to confirm. These points come from the upgrade e2e tests
   three minor versions.
 - The order in which the parts finish does not matter. The new operator works
   with the old node agents, and the new node agents work with the old operator
-  and CRDs, while the rollout completes.
+  and CRDs, while the rollout completes. Until the CRDs are updated, an agent
+  that fails an interrupted checkpoint cannot stop its source container. If
+  that container stays stopped, delete the source Pod.
+- An upgraded node agent does not restore again a Pod that an older node agent
+  restored. If a destination container of that Pod starts again,
+  `nvidia.com/Restored` becomes `False` with reason `RestoreFailed`, and the
+  message says to delete the Pod. The same occurs when an older node agent
+  restored a Pod built with this release's `podcontract.Build`. Delete the Pod.
+  Its owner creates a new Pod, which restores on an upgraded node agent.
+- An upgraded node agent refuses a restore Pod with a probe that reads
+  `/snapshot-control/restore-complete`, with reason `RestoreFailed`. Build the
+  Pod again with `podcontract.Build`.
+- A container that started before its node agent was upgraded can lose one
+  restore. If the upgraded node agent restores it, the container does not stop
+  when the restored process stops. A liveness probe or a failed restore stops
+  it, and its next container is restored.
 
 ## How the CRDs Are Updated
 
@@ -75,10 +139,15 @@ kubectl logs deployment/snapshot-operator --namespace snapshot --container crd-i
 ```
 
 ```text
-Applied CRD  {"name": "podsnapshots.nvidia.com", "action": "unchanged"}
+Applied CRD  {"name": "podgrouprestores.nvidia.com", "action": "unchanged"}
+Applied CRD  {"name": "podgroupsnapshotcontents.nvidia.com", "action": "unchanged"}
+Applied CRD  {"name": "podgroupsnapshots.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podsnapshotcontents.nvidia.com", "action": "unchanged"}
+Applied CRD  {"name": "podsnapshots.nvidia.com", "action": "unchanged"}
+Applied CRD  {"name": "sharedsnapshots.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "snapshotjobs.nvidia.com", "action": "unchanged"}
-CRDs already up to date, no changes applied  {"count": 3}
+Applied CRD  {"name": "snapshotstores.nvidia.com", "action": "unchanged"}
+CRDs already up to date, no changes applied  {"count": 8}
 ```
 
 The installer runs whenever the operator pod is recreated. A `helm upgrade`
@@ -91,7 +160,7 @@ kubectl rollout restart deployment/snapshot-operator --namespace snapshot
 ```
 
 With `rbac.create=true`, the operator gets permission to read and update the
-three Snapshot CRDs, and to create a CRD. It cannot change a CRD it does not
+Snapshot CRDs, and to create a CRD. It cannot change a CRD it does not
 own.
 
 ## Manage the CRDs Yourself

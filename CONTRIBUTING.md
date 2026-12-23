@@ -51,6 +51,35 @@ Questions and open-ended design discussions belong in
 an issue. Security vulnerabilities are never reported in a public issue; see
 [SECURITY.md](SECURITY.md).
 
+### Writing an Issue
+
+Write the shortest issue that gives a maintainer enough information to act.
+Use the matching [issue form](.github/ISSUE_TEMPLATE), even through the CLI or
+API. Give the issue a short title that names one problem.
+
+Check the draft before you submit it:
+
+- Keep details that help a maintainer reproduce the problem, decide what to
+  change, or check the result. Cut generic background and repeated summaries.
+- Separate what you observed from what you think caused it. Do not invent
+  reproduction steps, causes, impact, or test results.
+- Say what is unknown if it affects triage. Leave an optional field blank if
+  you have nothing useful to add.
+
+Give the details that fit the issue type:
+
+- **Bug report:** State the actual and expected results. Give the shortest
+  steps that reproduce the problem, if you know them. Include the relevant
+  environment details and exact error messages.
+- **Feature request:** Give a real use case and say what makes it difficult
+  today. Describe the result you need and how to check it.
+- **Documentation request:** Link to the page and section, or say where you
+  looked. State what is wrong or missing and how it affects the reader.
+
+Use short, active sentences. Name the component and use one term for each
+concept. Keep exact commands and identifiers. Target 80-100% adherence to
+ASD-STE100 Simplified Technical English as a writing goal, not a measured score.
+
 ## Preparing a change
 
 **Run the checks locally.** `make check` is the same gate CI's `check` job runs:

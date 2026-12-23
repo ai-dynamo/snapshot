@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
@@ -34,6 +35,10 @@ import (
 )
 
 type checkpointPathRuntime struct{}
+
+func (checkpointPathRuntime) ContainerState(context.Context, string) (runtimeapi.ContainerState, error) {
+	return runtimeapi.ContainerState_CONTAINER_RUNNING, nil
+}
 
 func (checkpointPathRuntime) ResolveContainer(context.Context, string) (int, *specs.Spec, error) {
 	return 0, nil, errors.New("stop after path preparation")
@@ -57,6 +62,10 @@ func (checkpointPathRuntime) ResolveContainerPodUID(context.Context, string) (st
 
 func (checkpointPathRuntime) ResolvePodSandboxIPs(context.Context, string) ([]string, error) {
 	return nil, errors.New("not implemented")
+}
+
+func (checkpointPathRuntime) ContainerRunning(context.Context, string) (bool, error) {
+	return false, errors.New("not implemented")
 }
 
 func (checkpointPathRuntime) TerminateContainer(context.Context, string) error {
@@ -148,7 +157,7 @@ func TestConfigureCheckpointRecordsRuntimeImageID(t *testing.T) {
 func TestGPUCheckpointCannotFallBackWhenExecutionIsMissing(t *testing.T) {
 	_, err := captureCheckpoint(context.Background(), nil, &types.CRIUSettings{}, &types.CheckpointManifest{CUDA: types.CUDAManifest{CustomStorage: true}},
 		&types.CheckpointContainerSnapshot{CUDAHostPIDs: []int{12}, CUDANSPIDs: []int{12}},
-		t.TempDir(), "", logr.Discard(), nil, 0, nil, nil)
+		t.TempDir(), "", logr.Discard(), nil, CheckpointRequest{}, nil)
 	require.ErrorContains(t, err, "missing PageBroker CustomStorage execution context")
 }
 
@@ -361,7 +370,8 @@ func TestConfigureCheckpointPreservesNativeAndCoordinatorParticipants(t *testing
 }
 
 // Preparation changes shared state, so it runs only for coordinator participants and
-// inside captureCheckpoint, whose errors Checkpoint treats as requiring source termination.
+// inside captureCheckpoint, whose errors Checkpoint treats as requiring source termination
+// unless preparation reports that it left the source unchanged.
 func TestCapturePreparesOnlyCoordinatorParticipants(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -384,18 +394,166 @@ func TestCapturePreparesOnlyCoordinatorParticipants(t *testing.T) {
 			_, err := captureCheckpoint(ctx, nil, &types.CRIUSettings{},
 				&types.CheckpointManifest{CuInterpose: identity},
 				&types.CheckpointContainerSnapshot{PID: -1, CUDAHostPIDs: []int{1}, CUDANSPIDs: []int{1}},
-				t.TempDir(), "", logr.Discard(), nil, 0, nil, nil)
+				t.TempDir(), "", logr.Discard(), nil, CheckpointRequest{}, nil)
 			require.ErrorContains(t, err, tc.wantError)
 		})
 	}
 }
 
-func TestConfigureCheckpointRecordsCuInterposeSocketExclusion(t *testing.T) {
-	cfg := &types.AgentConfig{Overlay: types.OverlaySettings{Exclusions: []string{"/var/cache"}}}
-	_, data, err := configureCheckpoint(logr.Discard(), &types.CheckpointContainerSnapshot{PID: 42, RootFS: "/", NetNSInode: 7},
-		CheckpointRequest{ContentUID: "content", ContainerName: "main"}, cfg, t.TempDir(), false)
-	require.NoError(t, err)
-	require.Equal(t, []string{"/var/cache", cuda.CuInterposeSocketPattern}, data.Overlay.Exclusions.Exclusions)
+// coordinatorEnding makes the capture run a coordinator that only runs ending, a shell
+// command, in the test's own namespaces.
+func coordinatorEnding(t *testing.T, ending string) {
+	t.Helper()
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "coordinator.sh")
+	require.NoError(t, os.WriteFile(binary, []byte("#!/bin/sh\n"+ending+"\n"), 0700))
+	// nsenter needs privileges, so a stand-in only runs the command.
+	nsenter := "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "nsenter"), []byte(nsenter), 0700))
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	originalProcRoot, originalBinary := coordinatorProcRoot, coordinatorBinary
+	t.Cleanup(func() { coordinatorProcRoot, coordinatorBinary = originalProcRoot, originalBinary })
+	coordinatorProcRoot, coordinatorBinary = "/proc", binary
+}
+
+// A failed preparation leaves a source to recover only if the coordinator may have
+// asked a process to begin a checkpoint. The coordinator is a stand-in, and the rest
+// of the capture runs for real up to it.
+func TestCheckpointRecoversTheSourceOnlyIfPreparationMayHaveBegun(t *testing.T) {
+	workingDirectory := t.TempDir()
+	t.Chdir(workingDirectory)
+	for _, tc := range []struct {
+		name          string
+		ending        string
+		needsRecovery bool
+	}{
+		{"the coordinator asked no process to begin a checkpoint", "exit 3", false},
+		{"the coordinator failed after it began", "exit 1", true},
+		{"a signal ended the coordinator", "kill -KILL $$", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coordinatorEnding(t, tc.ending)
+			listener := listenPageBroker(t)
+			imageDirectory := t.TempDir()
+			cfg := &types.AgentConfig{
+				Storage:    types.StorageSpec{BasePath: t.TempDir()},
+				PageBroker: types.PageBrokerSpec{ControlSocketPath: listener.Addr().String()},
+			}
+			req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main"}
+			ctx, cancel := context.WithTimeout(context.Background(), pageBrokerTestTimeout)
+			defer cancel()
+
+			seen := make(chan string, 8)
+			served := make(chan error, 1)
+			go func() {
+				for {
+					connection, err := listener.Accept()
+					if err != nil {
+						served <- nil
+						return
+					}
+					request, err := readPageBrokerTestRequest(connection)
+					if err != nil {
+						_ = connection.Close()
+						served <- err
+						return
+					}
+					response := &pagebroker.Response{}
+					switch {
+					case request.GetPrepareStagedCheckpoint() != nil:
+						seen <- "prepare"
+						response.Result = &pagebroker.Response_StagedCheckpointDirectory{
+							StagedCheckpointDirectory: &pagebroker.StagedCheckpointDirectory{ImageDirectory: &imageDirectory},
+						}
+					case request.GetAbort() != nil:
+						seen <- "abort"
+						response.Result = &pagebroker.Response_AbortComplete{AbortComplete: &pagebroker.AbortComplete{}}
+					default:
+						_ = connection.Close()
+						served <- fmt.Errorf("unexpected request %v", request)
+						return
+					}
+					err = replyPageBrokerTest(connection, request, response)
+					_ = connection.Close()
+					if err != nil {
+						served <- err
+						return
+					}
+				}
+			}()
+
+			originalCapture := captureCheckpointFunc
+			t.Cleanup(func() { captureCheckpointFunc = originalCapture })
+			captureCheckpointFunc = func(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSettings *types.CRIUSettings,
+				data *types.CheckpointManifest, state *types.CheckpointContainerSnapshot, checkpointDir, cudaJobFile string,
+				log logr.Logger, gpu *pagebroker.CustomStorageExecution,
+				req CheckpointRequest, beforeGroupDump func() error,
+			) (*checkpointPhaseTimings, error) {
+				// The stubbed inspection found no CUDA process. The capture runs for
+				// real on a tree whose one process, this test, uses the coordinator.
+				identity := testCuInterposeIdentity()
+				identity.PIDs = []int{1}
+				data.CuInterpose = identity
+				state.PID = os.Getpid()
+				state.CUDAHostPIDs = []int{os.Getpid()}
+				state.CUDANSPIDs = []int{1}
+				return captureCheckpoint(ctx, criuOpts, criuSettings, data, state, checkpointDir, cudaJobFile,
+					log, gpu, req, beforeGroupDump)
+			}
+
+			_, err := checkpoint(ctx, nil, logr.Discard(), req, cfg,
+				func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
+					return &types.CheckpointContainerSnapshot{PID: -1, RootFS: workingDirectory}, 0, nil
+				})
+			require.Equal(t, StepCheckpointGPU, StepOf(err), "%v", err)
+			require.ErrorContains(t, err, "prepare cuinterpose: cuinterpose coordinator: ")
+			suspended, needsRecovery := SuspendedSourceOf(err)
+			assert.Equal(t, tc.needsRecovery, needsRecovery, "%v", err)
+			assert.Equal(t, !tc.needsRecovery, errors.Is(err, cuda.ErrSourceUnchanged), "%v", err)
+			if tc.needsRecovery {
+				// Nothing restores the mappings that preparation removes, so recovery
+				// can only end this source.
+				assert.True(t, suspended.CuInterposePrepared)
+				assert.Equal(t, []int{os.Getpid()}, suspended.GPUPIDs)
+			}
+
+			_ = listener.Close()
+			waitPageBrokerTest(t, served)
+			close(seen)
+			var phases []string
+			for phase := range seen {
+				phases = append(phases, phase)
+			}
+			assert.Equal(t, []string{"prepare", "abort"}, phases, "either failure releases the transaction")
+		})
+	}
+}
+
+func TestConfigureCheckpointRecordsRootfsExclusions(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		postRestoreFile string
+		want            []string
+	}{
+		{
+			name: "no postRestore file",
+			want: []string{"/var/cache", cuda.CuInterposeSocketPattern, podcontract.StatusDirPath},
+		},
+		{
+			name:            "postRestore file",
+			postRestoreFile: "/run/app/resume",
+			want:            []string{"/var/cache", cuda.CuInterposeSocketPattern, podcontract.StatusDirPath, "/run/app/resume"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &types.AgentConfig{Overlay: types.OverlaySettings{Exclusions: []string{"/var/cache"}}}
+			_, data, err := configureCheckpoint(logr.Discard(), &types.CheckpointContainerSnapshot{PID: 42, RootFS: "/", NetNSInode: 7},
+				CheckpointRequest{ContentUID: "content", ContainerName: "main", PostRestoreFile: tc.postRestoreFile}, cfg, t.TempDir(), false)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, data.Overlay.Exclusions.Exclusions)
+			require.Equal(t, []string{"/var/cache"}, cfg.Overlay.Exclusions, "the agent's configured exclusions changed")
+		})
+	}
 }
 
 func TestCheckCuInterposeMountReadOnly(t *testing.T) {
@@ -463,6 +621,7 @@ func TestCheckpointBoundSendsArtifactTarget(t *testing.T) {
 	target := &pagebroker.ArtifactTarget{
 		StoreId:  storeID,
 		Artifact: &pagebroker.ArtifactIdentity{ArtifactUid: "content-uid", ContainerName: "main"},
+		Origin:   []byte(`{"version":1}`),
 	}
 	listener := listenPageBroker(t)
 	server := make(chan error, 1)
@@ -512,7 +671,7 @@ func TestCheckpointBoundSendsArtifactTarget(t *testing.T) {
 	defer cancel()
 	// Inspection precedes preparation; stop at the broker before CUDA or CRIU executes.
 	_, err := checkpoint(ctx, nil, logr.Discard(), CheckpointRequest{
-		ContentUID: "content-uid", ContainerName: "main", StoreID: storeID,
+		ContentUID: "content-uid", ContainerName: "main", StoreID: storeID, Origin: []byte(`{"version":1}`),
 	}, cfg, func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
 		return &types.CheckpointContainerSnapshot{}, 0, nil
 	})
@@ -540,6 +699,24 @@ func TestSuspendedSourceOf(t *testing.T) {
 	multiGPU, needsRecovery := SuspendedSourceOf(sourceNeedsRecovery(errors.New("capture failed"), []int{41}, true, false, 0))
 	assert.True(t, needsRecovery)
 	assert.True(t, multiGPU.CuInterposePrepared)
+}
+
+func TestStandaloneCheckpointReturnsRecoveryAfterFailedDump(t *testing.T) {
+	dumpErr := errors.New("dump failed")
+	stubCapture(t, func(*types.CheckpointManifest) (*checkpointPhaseTimings, error) {
+		return &checkpointPhaseTimings{DumpRetries: 2}, failStep(StepDumpCRIU, dumpErr)
+	})
+	cfg := &types.AgentConfig{
+		Storage:    types.StorageSpec{BasePath: t.TempDir()},
+		PageBroker: types.PageBrokerSpec{ControlSocketPath: serveCheckpointStaging(t, t.TempDir())},
+	}
+	req := CheckpointRequest{ContentUID: "content", ContainerName: "main", DumpRetriesRemaining: 2}
+	_, err := checkpoint(t.Context(), checkpointImageRuntime{}, logr.Discard(), req, cfg, inspectNothing(t))
+	require.ErrorIs(t, err, dumpErr)
+	require.Equal(t, StepDumpCRIU, StepOf(err))
+	suspended, needsRecovery := SuspendedSourceOf(err)
+	require.True(t, needsRecovery)
+	require.Equal(t, SuspendedSource{DumpRetriesUsed: 2}, suspended)
 }
 
 // TestCheckpointCommitFailureReleasesOnlySettledFailures drives a completed dump
@@ -617,16 +794,17 @@ func TestCheckpointCommitFailureReleasesOnlySettledFailures(t *testing.T) {
 			t.Cleanup(func() { captureCheckpointFunc = originalCapture })
 			captureCheckpointFunc = func(context.Context, *criurpc.CriuOpts, *types.CRIUSettings, *types.CheckpointManifest,
 				*types.CheckpointContainerSnapshot, string, string, logr.Logger, *pagebroker.CustomStorageExecution,
-				int, func(error) (bool, string), func(int, error),
+				CheckpointRequest, func() error,
 			) (*checkpointPhaseTimings, error) {
 				return &checkpointPhaseTimings{}, nil
 			}
 
-			_, err := checkpoint(ctx, nil, logr.Discard(), req, cfg,
+			result, err := checkpoint(ctx, nil, logr.Discard(), req, cfg,
 				func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
 					return &types.CheckpointContainerSnapshot{PID: -1, RootFS: workingDirectory}, 0, nil
 				})
 			require.Equal(t, StepCommitCheckpoint, StepOf(err), "the failure must name the commit step")
+			require.True(t, result.SourceEnded, "the controller must know the dump completed")
 			_ = listener.Close()
 			waitPageBrokerTest(t, served)
 			close(seen)
@@ -702,7 +880,7 @@ func TestCheckpointKeepsStagingWhenTheCommitCannotDial(t *testing.T) {
 	originalCapture := captureCheckpointFunc
 	t.Cleanup(func() { captureCheckpointFunc = originalCapture })
 	captureCheckpointFunc = func(context.Context, *criurpc.CriuOpts, *types.CRIUSettings, *types.CheckpointManifest,
-		*types.CheckpointContainerSnapshot, string, string, logr.Logger, *pagebroker.CustomStorageExecution, int, func(error) (bool, string), func(int, error),
+		*types.CheckpointContainerSnapshot, string, string, logr.Logger, *pagebroker.CustomStorageExecution, CheckpointRequest, func() error,
 	) (*checkpointPhaseTimings, error) {
 		// The dump completes just as the capture's context dies, so the commit
 		// that follows cannot dial.
@@ -724,6 +902,76 @@ func TestCheckpointKeepsStagingWhenTheCommitCannotDial(t *testing.T) {
 		phases = append(phases, phase)
 	}
 	assert.Equal(t, []string{"prepare"}, phases, "a dump the broker never heard about must not be released")
+}
+
+// The start is recorded before the first step that changes the workload. A
+// record that cannot be written, or a source that changed while it was
+// written, stops the capture there, with no source to recover.
+func TestCheckpointRecordsTheStartBeforeItChangesTheWorkload(t *testing.T) {
+	recordFailed := errors.New("apiserver unavailable")
+	dumpFailed := errors.New("dump failed")
+	for _, tc := range []struct {
+		name         string
+		recordErr    error
+		changeSource bool
+		want         []string
+		wantErr      error
+		wantStep     Step
+	}{
+		{name: "the record lands", want: []string{"record", "capture"}, wantErr: dumpFailed},
+		{name: "the record cannot be written", recordErr: recordFailed, want: []string{"record"},
+			wantErr: recordFailed, wantStep: StepRecordStart},
+		{name: "the source changes while the record is written", changeSource: true, want: []string{"record"},
+			wantErr: ErrPinnedContainerChanged, wantStep: StepInspectSource},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workingDirectory := t.TempDir()
+			t.Chdir(workingDirectory)
+			requests := make(chan string, 4)
+			cfg := &types.AgentConfig{
+				Storage:    types.StorageSpec{BasePath: t.TempDir()},
+				PageBroker: types.PageBrokerSpec{ControlSocketPath: recordCheckpointStaging(t, t.TempDir(), requests)},
+			}
+
+			rt := &changingCaptureRuntime{pid: 1, state: runtimeapi.ContainerState_CONTAINER_RUNNING}
+			var order []string
+			req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", ContainerID: "source",
+				RecordStarted: func(context.Context) error {
+					order = append(order, "record")
+					if tc.changeSource {
+						rt.pid = 2
+					}
+					return tc.recordErr
+				}}
+			originalCapture := captureCheckpointFunc
+			t.Cleanup(func() { captureCheckpointFunc = originalCapture })
+			captureCheckpointFunc = func(context.Context, *criurpc.CriuOpts, *types.CRIUSettings, *types.CheckpointManifest,
+				*types.CheckpointContainerSnapshot, string, string, logr.Logger, *pagebroker.CustomStorageExecution,
+				CheckpointRequest, func() error,
+			) (*checkpointPhaseTimings, error) {
+				order = append(order, "capture")
+				return nil, dumpFailed
+			}
+
+			_, err := checkpoint(context.Background(), rt, logr.Discard(), req, cfg,
+				func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
+					return &types.CheckpointContainerSnapshot{PID: 1, RootFS: workingDirectory}, 0, nil
+				})
+
+			assert.Equal(t, tc.want, order)
+			// The staging is prepared before the record, so a failed record
+			// must release it too.
+			assert.Equal(t, []string{"prepare", "abort"}, received(requests))
+			require.ErrorIs(t, err, tc.wantErr)
+			_, suspended := SuspendedSourceOf(err)
+			if tc.wantErr == dumpFailed {
+				assert.True(t, suspended)
+				return
+			}
+			assert.Equal(t, tc.wantStep, StepOf(err))
+			assert.False(t, suspended, "a capture that never started left no source to recover")
+		})
+	}
 }
 
 // The suspend is already paid for, so a dump that fails against a tree CRIU can
@@ -768,7 +1016,7 @@ func TestCaptureCheckpointRepeatsTheDump(t *testing.T) {
 
 			timings, err := captureCheckpoint(context.Background(), nil, &types.CRIUSettings{},
 				&types.CheckpointManifest{}, &types.CheckpointContainerSnapshot{PID: 1}, t.TempDir(), "",
-				logr.Discard(), nil, tc.limit, nil, nil)
+				logr.Discard(), nil, CheckpointRequest{DumpRetriesRemaining: tc.limit}, nil)
 
 			assert.Equal(t, tc.wantDumps, dumps, "number of dumps")
 			assert.Equal(t, tc.wantDumps-1, timings.DumpRetries, "repeats counted, whatever the outcome")
@@ -806,7 +1054,7 @@ func TestCaptureCheckpointStopsWhenTheTreeIsNoLongerDumpable(t *testing.T) {
 
 	_, err := captureCheckpoint(context.Background(), nil, &types.CRIUSettings{},
 		&types.CheckpointManifest{}, &types.CheckpointContainerSnapshot{PID: 1}, t.TempDir(), "",
-		logr.Discard(), nil, 5, nil, nil)
+		logr.Discard(), nil, CheckpointRequest{DumpRetriesRemaining: 5}, nil)
 
 	require.Error(t, err)
 	assert.Equal(t, 1, dumps, "a tree CRIU cannot seize must not be dumped again")
@@ -832,7 +1080,7 @@ func TestCaptureCheckpointDoesNotRepeatWithoutTheRecordedTree(t *testing.T) {
 
 	_, err := captureCheckpoint(context.Background(), nil, &types.CRIUSettings{},
 		&types.CheckpointManifest{}, &types.CheckpointContainerSnapshot{PID: 1}, t.TempDir(), "",
-		logr.Discard(), nil, 5, nil, nil)
+		logr.Discard(), nil, CheckpointRequest{DumpRetriesRemaining: 5}, nil)
 
 	require.Error(t, err)
 	assert.Equal(t, 1, dumps, "without the recorded tree there is nothing to repeat against")
@@ -877,7 +1125,7 @@ func TestCaptureCheckpointStopsWhenTheContextIsDone(t *testing.T) {
 
 			_, err := captureCheckpoint(ctx, nil, &types.CRIUSettings{},
 				&types.CheckpointManifest{}, &types.CheckpointContainerSnapshot{PID: 1}, t.TempDir(), "",
-				logr.Discard(), nil, 5, nil, nil)
+				logr.Discard(), nil, CheckpointRequest{DumpRetriesRemaining: 5}, nil)
 
 			require.Error(t, err)
 			assert.Equal(t, 1, dumps, "a capture whose context is done must not dump again")
@@ -905,7 +1153,7 @@ func TestCaptureCheckpointSkipsTheTreeWhenNoRetriesRemain(t *testing.T) {
 
 	_, err := captureCheckpoint(context.Background(), nil, &types.CRIUSettings{},
 		&types.CheckpointManifest{}, &types.CheckpointContainerSnapshot{PID: 1}, t.TempDir(), "",
-		logr.Discard(), nil, 0, nil, nil)
+		logr.Discard(), nil, CheckpointRequest{}, nil)
 
 	require.Error(t, err)
 	assert.Zero(t, snapshots, "a capture that cannot repeat must not walk the tree")
@@ -945,7 +1193,7 @@ func TestCaptureCheckpointStopsWhenRepeatingCannotHelp(t *testing.T) {
 
 	timings, err := captureCheckpoint(context.Background(), nil, &types.CRIUSettings{},
 		&types.CheckpointManifest{}, &types.CheckpointContainerSnapshot{PID: 1}, t.TempDir(), "",
-		logr.Discard(), nil, 5, func(error) (bool, string) { return false, "it can never fit" }, nil)
+		logr.Discard(), nil, CheckpointRequest{DumpRetriesRemaining: 5, DumpWorthRepeating: func(error) (bool, string) { return false, "it can never fit" }}, nil)
 
 	require.Error(t, err)
 	assert.Equal(t, 1, dumps, "a dump nothing could make fit must not be repeated")
@@ -1012,11 +1260,64 @@ func TestCaptureCheckpointReportsEachRepeat(t *testing.T) {
 			var got []report
 			_, err := captureCheckpoint(ctx, nil, &types.CRIUSettings{},
 				&types.CheckpointManifest{}, &types.CheckpointContainerSnapshot{PID: 1}, t.TempDir(), "",
-				logr.Discard(), nil, 2, nil,
-				func(repeat int, dumpErr error) { got = append(got, report{repeat, dumpErr.Error()}) })
+				logr.Discard(), nil, CheckpointRequest{DumpRetriesRemaining: 2, OnDumpRepeat: func(repeat int, dumpErr error) { got = append(got, report{repeat, dumpErr.Error()}) }}, nil)
 
 			require.Error(t, err)
 			assert.Equal(t, tc.wantReports, got)
+		})
+	}
+}
+
+// TestDumpCheckpointReportsMetadataErrors injects filesystem failures
+// after a successful dump, through each operation that collects its metadata.
+func TestDumpCheckpointReportsMetadataErrors(t *testing.T) {
+	// A CRIU service-worker reply makes the dump succeed without mutating
+	// any real process. The images in each row then exercise metadata reads.
+	resp, err := (&criurpc.CriuResp{Type: criurpc.CriuReqType_DUMP.Enum(), Success: proto.Bool(true)}).MarshalVT()
+	require.NoError(t, err)
+	fixture := filepath.Join(t.TempDir(), "$reply-fixture")
+	require.NoError(t, os.Mkdir(fixture, 0o700))
+	reply := filepath.Join(fixture, "reply")
+	require.NoError(t, os.WriteFile(reply, resp, 0o600))
+	binary := filepath.Join(fixture, "criu")
+	script := `#!/bin/sh
+set -e
+dd bs=65536 count=1 <&"$2" >/dev/null 2>/dev/null
+cat "${0%/*}/reply" >&"$2"
+`
+	require.NoError(t, os.WriteFile(binary, []byte(script), 0o700))
+
+	for _, test := range []struct {
+		name, message string
+		wantStep      Step
+	}{
+		{name: "labels", message: "core-1.img", wantStep: StepReadSecurityLabels},
+		{name: "manifest", message: "failed to write checkpoint manifest", wantStep: StepUpdateManifest},
+		{name: "overlay", message: "read the files the dump references", wantStep: StepCaptureOverlay},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			state := &types.CheckpointContainerSnapshot{}
+			switch test.name {
+			case "labels":
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "core-1.img"), []byte("invalid core image"), 0o600))
+			case "manifest":
+				require.NoError(t, os.Mkdir(filepath.Join(dir, "manifest.yaml"), 0o700))
+			case "overlay":
+				state.UpperDir = t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "files.img"), []byte("invalid files image"), 0o600))
+			}
+			manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
+				types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
+			timings := &checkpointPhaseTimings{DumpRetries: 2}
+			err := dumpCheckpoint(t.Context(), &criurpc.CriuOpts{}, &types.CRIUSettings{BinaryPath: binary},
+				manifest, state, dir, timings, logr.Discard())
+			require.ErrorContains(t, err, test.message)
+			assert.Equal(t, test.wantStep, StepOf(err))
+			if test.name == "manifest" {
+				assert.ErrorIs(t, err, unix.EISDIR)
+			}
+			assert.True(t, timings.SourceEnded)
 		})
 	}
 }

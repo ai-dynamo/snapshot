@@ -5,8 +5,10 @@ package maintenance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,6 +41,13 @@ type Queue struct {
 	configuredBackend string
 
 	locker *coordination.Locker
+
+	// stores resolves the SnapshotStore of a content. It is nil until UseStores
+	// is called; maintenance then serves only the configured store.
+	stores *storeBackends
+	// originEnsured holds the UIDs of the contents whose `.origin` is known to
+	// exist, so a content that reconciles often costs one read.
+	originEnsured sync.Map
 
 	queue workqueue.TypedRateLimitingInterface[WorkItemKey]
 	// Sweeps use one coalesced work-queue key, so this cursor is advanced by
@@ -78,10 +87,35 @@ func NewQueue(ctx context.Context, kubeClient client.Client, apiReader client.Re
 	if err := q.registry.Init(ctx, cfg); err != nil {
 		return nil, err
 	}
-	if _, err := q.backend(); err != nil {
-		return nil, err
+	if !strings.EqualFold(configuredBackend, backends.NameS3) {
+		if _, err := q.backend(); err != nil {
+			return nil, err
+		}
 	}
 	return q, nil
+}
+
+// UseStores makes maintenance serve every SnapshotStore, not only the
+// configured one. Call it before the queue starts.
+func (q *Queue) UseStores(factory StoreBackendFactory) {
+	q.stores = newStoreBackends(q.apiReader, factory)
+}
+
+// ArtifactExists reports whether the store holds a complete artifact at
+// the handle. It reaches the store as cleanup does, with the Backend
+// of that store. The caller decides whether the store can be used; this
+// method only reads its location. Pass the store as it was just read: an old
+// copy builds the Backend again, from the location in that copy. It fails
+// when the operator does not serve SnapshotStores.
+func (q *Queue) ArtifactExists(ctx context.Context, store *snapshotv1alpha1.SnapshotStore, handle string) (bool, error) {
+	if q.stores == nil {
+		return false, errors.New("the operator does not serve SnapshotStores")
+	}
+	backend, err := q.stores.backend(ctx, store)
+	if err != nil {
+		return false, err
+	}
+	return backend.ArtifactExists(ctx, handle)
 }
 
 // backend returns the installation's one configured Backend.
@@ -94,7 +128,18 @@ func (q *Queue) backend() (Backend, error) {
 }
 
 // backendForContent prevents a missing artifact on another PVC from counting as completed cleanup.
-func (q *Queue) backendForContent(content *snapshotv1alpha1.PodSnapshotContent) (Backend, error) {
+// Content bound to a SnapshotStore resolves to that store; other content
+// resolves to the configured store.
+func (q *Queue) backendForContent(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent) (Backend, error) {
+	if q.stores != nil {
+		backend, _, err := q.stores.forContent(ctx, content)
+		if err != nil || backend != nil {
+			return backend, err
+		}
+		if content.Spec.Storage != nil {
+			return nil, fmt.Errorf("%w: no store has the store ID of content %s", errStoreInactive, content.Name)
+		}
+	}
 	if content.Spec.Storage != nil {
 		if err := coordination.RequireStoreMatch(content.Spec.Storage.StoreID, q.config.StoreID); err != nil {
 			return nil, fmt.Errorf("maintenance for content %s: %w", content.Name, err)
@@ -107,6 +152,18 @@ func (q *Queue) backendForContent(content *snapshotv1alpha1.PodSnapshotContent) 
 // the same key coalesce while it is queued or being processed.
 func (q *Queue) EnqueueDeleteContent(name string, uid types.UID) {
 	q.queue.Add(newDeleteContentKey(name, uid))
+}
+
+// EnqueueEnsureOrigin schedules the `.origin` record of one content. A content
+// whose record was confirmed is not scheduled again.
+func (q *Queue) EnqueueEnsureOrigin(name string, uid types.UID) {
+	if q.config.ClusterID == "" {
+		return
+	}
+	if _, done := q.originEnsured.Load(uid); done {
+		return
+	}
+	q.queue.Add(newEnsureOriginKey(name, uid))
 }
 
 // EnqueueSweep schedules the independent content and failed-attempt sweeps.
@@ -205,12 +262,15 @@ func (q *Queue) process(ctx context.Context, key WorkItemKey, logger logr.Logger
 	switch key.Mode {
 	case ModeDeleteContent:
 		return q.processDeleteContent(ctx, key)
+	case ModeEnsureOrigin:
+		return q.processEnsureOrigin(ctx, key)
 	case ModeSweep:
 		return q.processSweep(ctx, logger)
 	case ModeNonTargetSweep:
-		backend, err := q.backend()
-		if err != nil {
-			return err
+		// An S3 store has no base path, so there is no backend and nothing to sweep.
+		backend, registered := q.registry.Get(q.configuredBackend)
+		if !registered {
+			return nil
 		}
 		return q.processNonTargetArtifactSweep(ctx, backend, logger)
 	default:

@@ -72,8 +72,8 @@ func TestCheckpointRetryLimitAdmission(t *testing.T) {
 			content := &snapshotv1.PodSnapshotContent{
 				ObjectMeta: metav1.ObjectMeta{Name: name},
 				Spec: snapshotv1.PodSnapshotContentSpec{
-					PodSnapshotRef: snapshotv1.PodSnapshotReference{Namespace: "workload", Name: name},
-					Source: snapshotv1.PodSnapshotContentSource{
+					PodSnapshotRef: &snapshotv1.PodSnapshotReference{Namespace: "workload", Name: name},
+					Source: &snapshotv1.PodSnapshotContentSource{
 						PodRef:   snapshotv1.PodReference{Name: "source", Containers: []string{"main"}},
 						NodeName: "node-a",
 					},
