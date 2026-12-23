@@ -543,15 +543,87 @@ The agent and the privileged mount helper pin the same path.
 {{- end -}}
 
 {{/*
-Node directory of the node cache. Fails when the cache is enabled without an
-absolute, normalized path, so a typo cannot mount an unintended directory.
+The effective node cache source, as a JSON object. A non-empty
+storage.nodeCache.sources list wins; legacy storage.nodeCache.path and
+createIfMissing keep working as one hostPath source. This release supports at
+most one source; multiple sources with ordered fallback land in a follow-up.
+A hostPath source needs an absolute, normalized path, exactly as the legacy
+`storage.nodeCache.path` always required. A pvc source names an existing,
+bound claim in the release namespace, and takes no createIfMissing: the
+storage controller decides what backs the claim, and Snapshot never creates
+or writes it. Client-side renders cannot read the cluster, so the claim
+check is skipped there, as for the store claims.
 */}}
-{{- define "snapshot.nodeCacheHostPath" -}}
-{{- $path := .Values.storage.nodeCache.path | toString -}}
+{{- define "snapshot.nodeCacheSource" -}}
+{{- $nc := .Values.storage.nodeCache | default dict -}}
+{{- $sources := $nc.sources | default list -}}
+{{- if gt (len $sources) 1 -}}
+{{- fail "storage.nodeCache.sources supports one source in this release; multiple sources with ordered fallback land in a follow-up" -}}
+{{- end -}}
+{{- $source := dict -}}
+{{- if $sources -}}
+{{- $entry := index $sources 0 -}}
+{{- $type := $entry.type | default "" -}}
+{{- if eq $type "hostPath" -}}
+{{- $path := $entry.path | toString -}}
+{{- if or (not (hasPrefix "/" $path)) (ne (clean $path) $path) (eq $path "/") -}}
+{{- fail (printf "storage.nodeCache.sources: hostPath must be an absolute path to a directory, got %q" $path) -}}
+{{- end -}}
+{{- $cim := false -}}
+{{- if $entry.createIfMissing -}}{{- $cim = true -}}{{- end -}}
+{{- $source = dict "type" "hostPath" "path" $path "createIfMissing" $cim -}}
+{{- else if eq $type "pvc" -}}
+{{- $claim := $entry.claimName | default "" -}}
+{{- if eq $claim "" -}}
+{{- fail "storage.nodeCache.sources: a pvc source needs claimName" -}}
+{{- end -}}
+{{- if hasKey $entry "createIfMissing" -}}
+{{- fail "storage.nodeCache.sources: createIfMissing applies to hostPath sources only" -}}
+{{- end -}}
+{{- $claims := lookup "v1" "PersistentVolumeClaim" .Release.Namespace "" -}}
+{{- if hasKey $claims "items" -}}
+{{- $found := false -}}
+{{- $bound := false -}}
+{{- range $claims.items -}}
+{{- if eq .metadata.name $claim -}}
+{{- $found = true -}}
+{{- $bound = eq ((.status | default dict).phase | default "") "Bound" -}}
+{{- end -}}
+{{- end -}}
+{{- if not $found -}}
+{{- fail (printf "storage.nodeCache.sources: claim %q does not exist in namespace %q" $claim $.Release.Namespace) -}}
+{{- end -}}
+{{- if not $bound -}}
+{{- fail (printf "storage.nodeCache.sources: claim %q in namespace %q is not bound" $claim $.Release.Namespace) -}}
+{{- end -}}
+{{- end -}}
+{{- $source = dict "type" "pvc" "claimName" $claim -}}
+{{- else -}}
+{{- fail (printf "storage.nodeCache.sources: unknown source type %q (expected hostPath or pvc)" $type) -}}
+{{- end -}}
+{{- else -}}
+{{- $path := $nc.path | toString -}}
 {{- if or (not (hasPrefix "/" $path)) (ne (clean $path) $path) (eq $path "/") -}}
 {{- fail (printf "storage.nodeCache.path must be an absolute path to a directory when storage.nodeCache.enabled is true, got %q" $path) -}}
 {{- end -}}
-{{- $path -}}
+{{- $cim := false -}}
+{{- if $nc.createIfMissing -}}{{- $cim = true -}}{{- end -}}
+{{- $source = dict "type" "hostPath" "path" $path "createIfMissing" $cim -}}
+{{- end -}}
+{{- $source | toJson -}}
+{{- end -}}
+
+{{/* The volume body of the node cache, from the effective source. */}}
+{{- define "snapshot.nodeCacheVolume" -}}
+{{- $source := include "snapshot.nodeCacheSource" . | fromJson -}}
+{{- if eq $source.type "hostPath" -}}
+hostPath:
+  path: {{ $source.path | quote }}
+  type: {{ ternary "DirectoryOrCreate" "Directory" $source.createIfMissing }}
+{{- else -}}
+persistentVolumeClaim:
+  claimName: {{ $source.claimName | quote }}
+{{- end -}}
 {{- end -}}
 
 {{/* Volume name of a listed claim. A claim name may be longer than a volume
