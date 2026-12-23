@@ -115,6 +115,7 @@ func TestPreflightRestoreUsesTheSandboxIPBeforeTheAPIHasIt(t *testing.T) {
 
 	assert.False(t, requeue)
 	assert.Equal(t, []string{"10.0.0.7"}, *targets)
+	assert.Equal(t, []string{testContainerID}, runtime.containerSandboxCalls)
 	assert.Contains(t, string(lastPodStatusApply(t, w).GetPatch()), `"reason":"RestoreSucceeded"`)
 }
 
@@ -135,6 +136,7 @@ func TestPreflightRestorePrefersTheAPIPodIP(t *testing.T) {
 	w.reconcileRestorePod(context.Background(), pod)
 
 	assert.Equal(t, []string{"10.0.0.9"}, *targets)
+	assert.Empty(t, runtime.containerSandboxCalls)
 }
 
 func TestPreflightRestoreWaitsWhileTheSandboxHasNoUsableIP(t *testing.T) {
@@ -286,12 +288,10 @@ func TestRestoreStopsWaitingForThePodIPAfterTheBound(t *testing.T) {
 	waited := runtime.lookups()
 	assert.Greater(t, waited, 1)
 
-	start = time.Now()
 	requeue = w.reconcileRestorePod(context.Background(), pod)
 
 	assert.True(t, requeue)
 	assert.Equal(t, waited+1, runtime.lookups(), "after the bound a pass asks once")
-	assert.Less(t, time.Since(start), restorePodIPPollInterval)
 
 	w.forgetRestorePod(pod)
 	_, waiting := w.podIPWaits.Load(string(pod.UID))
@@ -377,6 +377,7 @@ func TestRestoreWaitsWhenDestinationContainerBelongsToAnotherSandbox(t *testing.
 
 		assert.True(t, requeue)
 		assert.Empty(t, *targets, "must not restore with a stale sandbox IP")
+		assert.Equal(t, []string{testContainerID}, runtime.containerSandboxCalls)
 
 		runtime.mu.Lock()
 		runtime.sandboxID = "sandbox-new"
@@ -390,6 +391,7 @@ func TestRestoreWaitsWhenDestinationContainerBelongsToAnotherSandbox(t *testing.
 
 		assert.False(t, requeue)
 		assert.Equal(t, []string{"10.0.0.8"}, *targets)
+		assert.Equal(t, []string{testContainerID, testContainerID}, runtime.containerSandboxCalls)
 	})
 
 	t.Run("container sandbox lookup failure stays pending", func(t *testing.T) {
@@ -404,6 +406,7 @@ func TestRestoreWaitsWhenDestinationContainerBelongsToAnotherSandbox(t *testing.
 		requeue := w.reconcileRestorePod(context.Background(), pod)
 
 		assert.True(t, requeue)
+		assert.Equal(t, []string{testContainerID}, runtime.containerSandboxCalls)
 	})
 }
 

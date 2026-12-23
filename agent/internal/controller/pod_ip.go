@@ -51,7 +51,7 @@ func (w *NodeController) preflightPodIP(ctx context.Context, pod *corev1.Pod) (r
 		w.log.V(1).Info("Restore Pod has no IP address in the API or its sandbox yet", "pod", podKey, "error", err.Error())
 		return resolvedPodIP{}, newRestorePendingError("PodIPPending", fmt.Sprintf("Waiting for restore Pod %s to receive an IP address", podKey))
 	}
-	w.log.V(1).Info("Using the restore Pod's IP address before the pass's copy of the Pod has it", "pod", podKey, "pod_ip", resolved.ip)
+	w.log.V(1).Info("Using the restore Pod's IP address before the pass's copy of the Pod has it", "pod", podKey, "pod_ip", resolved.ip, "sandbox_id", resolved.sandboxID)
 	return resolved, nil
 }
 

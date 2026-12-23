@@ -74,11 +74,12 @@ type fakeRuntime struct {
 	// to "sandbox-1" when sandboxIPs is non-empty), and sandboxPodUIDs the Pod
 	// UIDs they were asked for. containerSandboxID overrides the sandbox ID
 	// reported for destination containers; when empty, it matches sandboxID.
-	sandboxID           string
-	sandboxIPs          []string
-	sandboxPodUIDs      []string
-	containerSandboxID  string
-	containerSandboxErr error
+	sandboxID             string
+	sandboxIPs            []string
+	sandboxPodUIDs        []string
+	containerSandboxID    string
+	containerSandboxErr   error
+	containerSandboxCalls []string
 	// exited holds the IDs of containers that no longer run; every other
 	// container runs.
 	exited       map[string]bool
@@ -167,9 +168,10 @@ func (r *fakeRuntime) ResolvePodSandboxIPs(_ context.Context, podUID string) (st
 	return "", nil, errors.New("not implemented")
 }
 
-func (r *fakeRuntime) ResolveContainerSandboxID(_ context.Context, _ string) (string, error) {
+func (r *fakeRuntime) ResolveContainerSandboxID(_ context.Context, id string) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.containerSandboxCalls = append(r.containerSandboxCalls, id)
 	if r.containerSandboxErr != nil {
 		return "", r.containerSandboxErr
 	}
