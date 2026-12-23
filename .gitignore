@@ -22,3 +22,8 @@ dashboard/test-results/
 # Benchmarks Python workspace
 benchmarks/.venv/
 benchmarks/results/
+
+# Reproduced from the packaged io_uring benchmark inputs.
+/benchmarks/io-uring/analysis/all-model-paired-metrics.csv
+/benchmarks/io-uring/analysis/all-model-paired-metrics.json
+/benchmarks/io-uring/analysis/tail-results.json

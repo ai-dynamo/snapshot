@@ -26,8 +26,11 @@ func TestResolveCgroupRootsFromProc(t *testing.T) {
 			`[{"ctrl":"cpu,cpuacct","path":"/pod"},{"ctrl":"net_cls,net_prio","path":"/qos"},{"ctrl":"name=systemd","path":"/pod"}]`},
 		{"hybrid", "9:devices:/pod\n0::/unified\n",
 			`[{"ctrl":"devices","path":"/pod"},{"ctrl":"","path":"/unified"}]`},
+		{"outside namespace", "5:devices:/../../other\n", ""},
 		{"empty file", "", ""},
-		{"empty path", "0::\n", ""},
+		{"empty unified root", "0::\n", `[{"ctrl":"","path":"/"}]`},
+		{"empty v1 path", "5:devices:\n", ""},
+		{"malformed ID", "not-a-number:devices:/restore\n", ""},
 		{"malformed line", "invalid\n", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -59,6 +62,7 @@ func TestResolveFreezeCgroup(t *testing.T) {
 	v1 := procfs.Cgroup{Controllers: []string{"freezer"}, Path: "/pod/main"}
 	v2 := procfs.Cgroup{Path: "/unified/main"}
 	for _, file := range []string{
+		filepath.Join(host, "cgroup.freeze"),
 		filepath.Join(host, "unified/main/cgroup.freeze"),
 		filepath.Join(host, "subtree/main/cgroup.freeze"),
 		filepath.Join(host, "freezer/pod/main/freezer.state"),
@@ -88,10 +92,45 @@ func TestResolveFreezeCgroup(t *testing.T) {
 		{"v1 default mount", []procfs.Cgroup{v1}, nil, filepath.Join(host, "freezer/pod/main")},
 		{"hybrid prefers usable v2", []procfs.Cgroup{v1, v2}, mounts, filepath.Join(host, "unified/main")},
 		{"hybrid falls back to v1", []procfs.Cgroup{{Path: "/missing"}, v1}, mounts, filepath.Join(host, "custom/main")},
+		{"skip the hierarchy root", []procfs.Cgroup{{Path: "/"}}, nil, ""},
+		{"skip parent paths", []procfs.Cgroup{{Path: "/../unified/main"}}, nil, ""},
 		{"missing control file", []procfs.Cgroup{{Path: "/missing"}}, mounts, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, resolveFreezeCgroup(tc.groups, tc.mounts, host))
+		})
+	}
+}
+
+func TestResolveDumpControllers(t *testing.T) {
+	const cpu = "4:cpuset,cpu,cpuacct:/pod/task\n"
+	const qos = "6:net_cls,net_prio:/shared\n"
+	selected := []string{"cpu", "cpuacct", "cpuset", "memory"}
+	for _, tc := range []struct {
+		name, groups   string
+		selected, want []string
+		failure        string
+	}{
+		{"default", cpu, nil, nil, ""},
+		{"co-mounted", qos + "3:memory:/pod/task\n" + cpu, selected, []string{"memory", "cpuset,cpu,cpuacct"}, ""},
+		{"split", "4:cpu,cpuacct:/pod/task\n3:cpuset:/pod/task\n" + qos, selected, []string{"cpu,cpuacct", "cpuset"}, ""},
+		{"named", "1:name=systemd:/pod/task\n" + qos, []string{"name=systemd"}, []string{"name=systemd"}, ""},
+		{"partial", cpu, []string{"cpu"}, nil, "co-mounted"},
+		{"no match", qos, selected, nil, "matched no hierarchy"},
+		{"v2", "0::/pod/task\n", selected, nil, ""},
+		{"hybrid", cpu + "0::/pod/task\n", selected, nil, "hybrid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.Mkdir(filepath.Join(dir, "123"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "123/cgroup"), []byte(tc.groups), 0o600))
+			got, err := ResolveDumpControllers(dir, 123, tc.selected, criurpc.CriuCgMode_SOFT)
+			if tc.failure != "" {
+				require.ErrorContains(t, err, tc.failure)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
 		})
 	}
 }

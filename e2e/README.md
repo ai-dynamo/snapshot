@@ -84,7 +84,9 @@ are built from the mirrored commit and pushed to GHCR as
 `v0.0.0-pull-request-<number>-g<sha8>`. The CPU suite installs those images
 rather than main's. The GPU suite in `e2e.yaml` and the framework suites in
 `e2e-frameworks.yaml` run only once the CPU suite succeeds, and install the
-same images. The suites install them under a tag that
+same images. The snapshot store tests in `e2e-cpu-stores.yaml` install the
+same images on a k3d cluster, and the GPU and framework suites also wait for
+them. The suites install them under a tag that
 the `Verify candidate images` job adds for each run attempt,
 `v0.0.0-pull-request-<number>-g<sha8>-<run_id>-<run_attempt>`. A re-run pushes
 new images under the per-commit tag, and a node that resolved that tag in an
@@ -104,17 +106,27 @@ On a pull request, `e2e-cpu.yaml` builds no image. The k3d node pulls the candid
 
 A manual run of `e2e-cpu.yaml` builds the operator, agent, and PageBroker images while creating a k3d cluster. It pushes the images to the cluster's disposable registry and waits for all four tasks before installing the chart. `hack/ci-prepare-cpu-e2e.sh` reports a failed worker's name and exit status, stops its peers, and retains logs on failure or cancellation. The phase summary counts preparation once and lists overlapping image builds separately. Image builds share `hack/ci-build-image.sh` with the build action and only read the standard image caches.
 
-Both kinds of run then execute `pytest -m cpu`. Ordinary CPU tests use three workers; serial tests run alone. Older-runtime tests without the restore proxy run afterwards.
+The single-node job runs `pytest -m cpu`. Ordinary CPU tests use three workers; serial tests run alone. Older-runtime tests without the restore proxy run afterwards.
 
 The CPU workflow and local runner set `SNAPSHOT_E2E_CPU_ONLY=true`. This
-explicit mode requires direct setup and exactly one ready, schedulable node.
+mode requires direct setup and ready, schedulable nodes.
 Workloads do not select GPU-labelled nodes, and the chart overrides clear the
 agent's GPU-node selector. GPU workloads are rejected in this mode.
 
-The installer creates a `ReadWriteOnce` checkpoint claim, backed by the k3d
-helper's hostPath PV. Source and restore stay on the single node; this does not
-provide cross-node shared storage. Without CPU-only mode, the installer and
-environment checks retain their `ReadWriteMany` requirement and GPU placement.
+The single-node job uses a `ReadWriteOnce` claim. The two-node job sets
+`SNAPSHOT_E2E_POD_GROUPS=true`, enables pod groups in the chart, and uses a
+`ReadWriteMany` claim. Its hostPath PV points at the same host directory on both
+k3d nodes. To run this job manually, select `pod_groups` in the CPU workflow.
+The job restores both members on swapped nodes. Its TCP cases check queued
+data, port changes, sidecar reconnection, and cleanup after a member fails.
+The workflow sets `SNAPSHOT_E2E_PAUSE_CRIU=true` to delay CRIU workers on the
+disposable agents. The tests temporarily wrap the CRIU binaries and run one
+case at a time. Enable this only on the disposable two-node CPU cluster named
+by `SNAPSHOT_E2E_K3D_CLUSTER`.
+
+The job also checks coordinator
+reconnection after kubelet token rotation, and refusal of wrong-node,
+wrong-audience, and expired tokens. Allow about ten minutes for token expiry.
 
 The agent chart still defaults to `RuntimeClass/nvidia`, so the disposable k3d
 helper maps that class to `runc`. Removing this runtime-class shim is separate
@@ -189,6 +201,70 @@ rejects non-CPU mode and invalid boolean values before capture. Do not use it
 against customer or shared checkpoint data. It does not add a second runner
 or change the normal restored-state assertions.
 
+### Snapshot store tests
+
+`tests/test_snapshot_stores.py` checks `SnapshotStore` objects on two claims.
+It needs an install that lists a second claim and binds new contents to stores.
+Set `SNAPSHOT_E2E_MULTI_STORE=true` for the `snapshot-install` phase and for
+the pytest run. The flag `--multi-store` of the installer creates the claim but
+does not set the variable, so pytest skips the tests unless you export it. The
+installer then creates a second claim,
+`snapshot-pvc-extra` (`SNAPSHOT_E2E_EXTRA_PVC_NAME`), with the same size,
+storage class and access mode as the first claim. It also sets
+`storage.pvc.claimNames`, `operator.bindNewContents=true` and
+`pageBroker.artifactAddressing=true`. The k3d helper creates the volume of the
+second claim. The installer waits for the second claim to be `Bound` and fails
+when its storage class has `volumeBindingMode: WaitForFirstConsumer`. Without
+the variable, the tests skip. The `e2e-cpu-stores.yaml` workflow and the GPU
+workflow set it.
+
+On a pull request, the `CPU / Snapshot stores` job runs these tests. It is the
+`e2e-cpu-stores.yaml` workflow. The job creates the same k3d cluster as the CPU
+checkpoint/restore job, but it builds no image and starts no registry. The node
+pulls the candidate images of the commit from GHCR, and the installer checks
+their digests. The job runs the tests that are not `serial` with three workers,
+then the `serial` tests alone. It lists every test of the file as required. The
+CPU checkpoint/restore job does not set the variable, so the tests skip there.
+
+The tests create their own stores, named after the test run, each in its own
+directory of a claim. They remove them at the end. The tests that change chart
+values with `helm upgrade --reuse-values` (the default store, binding off) or
+wait for the operator's sweep are `serial`. The default store
+is `default`; set `SNAPSHOT_E2E_DEFAULT_STORE_NAME` when the install names it
+differently. `SNAPSHOT_E2E_CHART_REF` and `SNAPSHOT_E2E_CHART_VERSION` name the
+chart that those upgrades use, the same as for the installer. When the installer
+ran with `--chart-ref`, the upgrades use that chart.
+
+`tests/test_shared_snapshot_import.py` checks the import of a snapshot with a
+`SharedSnapshot`. It needs the same install, and the job runs it in the pass
+that is not `serial` and lists it as required. The test takes a snapshot into a
+store with `reclaimPolicy: Retain` and deletes the `PodSnapshot`, so only the
+store holds the snapshot. It imports the snapshot by its artifact handle and
+restores it in a namespace that the `SharedSnapshot` allows. A `PodSnapshot`
+in a namespace that is not allowed stays not `Ready`. At the end the test
+deletes the `SharedSnapshot` and checks that the store kept its files. The
+test creates one namespace, named after the test run, and removes it at the
+end. A second store on the same location is refused, so the test cannot use
+two stores as two clusters do.
+
+`tests/test_shared_snapshot_namespaces.py` checks a `SharedSnapshot` that names
+a `PodSnapshot` of the cluster. The job runs it in the same pass and lists it
+as required. The test restores the snapshot in another namespace. Then it
+deletes the `PodSnapshot` that took the checkpoint and restores again. At the
+end it deletes the last user and waits until the store removed the data.
+
+No test checks that an agent rollout stops at the first pod when a listed claim
+cannot mount. The check needs a cluster with more than one agent node, because
+on one node the first pod is the only pod.
+
+The E2E install sets `operator.artifactCleanup.scanInterval=5s`. A content
+deletion removes the recorded artifacts and leaves the rest of the directory to
+the next sweep, so the tests that wait for a directory to go allow for a sweep.
+
+On a cluster with more than one agent node, the second store's restore runs on
+another node than its checkpoint. The k3d cluster has one node, so both run on
+it.
+
 ### Framework tests over S3 (GPU)
 
 The `vllm-s3` job of `e2e-frameworks.yaml` runs the vLLM guide workload on the
@@ -209,6 +285,31 @@ the node address. The job derives `SNAPSHOT_E2E_S3_PORT` and
 `SNAPSHOT_E2E_S3_CONSOLE_PORT` from the run id, so two runs on one node do not collide. In S3 mode
 the test needs no S3 client of its own: it checks the descriptor in the
 PodSnapshotContent status and that nothing was written to the checkpoint volume.
+
+### Snapshot store tests over S3 (GPU)
+
+The `e2e-s3-stores` job of `e2e.yaml` installs Snapshot against the in-cluster S3
+store, like the `vllm-s3` job, and also sets `SNAPSHOT_E2E_MULTI_STORE=true`.
+It runs `tests/test_snapshot_stores_s3.py` and
+`tests/test_shared_snapshot_import_s3.py`, which skip unless
+`SNAPSHOT_E2E_STORAGE=s3`. The tests create stores in prefixes of the bucket of
+the default store. The job lists them as required.
+
+- `test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore`: two S3 stores
+  and a PVC store on the second claim. One S3 store uses the bucket and the
+  Secret of the install. The other uses a bucket and a MinIO user of its own, so
+  its restores need another session of the native reader. Each store takes a
+  checkpoint and restores on another node when the cluster has one. Then each
+  snapshot is deleted, and the test waits until its data is gone from its store.
+
+- `test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows`:
+  the import test of `tests/test_shared_snapshot_import.py`, with a store in a
+  prefix of the bucket.
+
+The S3 store of the fixture has no workload identity and no credential endpoint,
+so a store without a Secret is not tested here. The CA bundle check does not
+need the fixture: `test_an_s3_store_whose_ca_bundle_differs_from_the_startup_bundle_is_refused`
+runs in the CPU job.
 
 ### Local Direct Mode
 
@@ -381,6 +482,19 @@ A run has three phases:
    is still Ready and still has its artifacts on the PVC. Then each scenario
    validates its own state in `test_post_upgrade[<scenario>]`.
 
+The store scenarios check the default store and the snapshot stores:
+
+| Scenario | Profile | What it checks after the upgrade |
+| --- | --- | --- |
+| `default-store-after-upgrade` | `basic` | The default store exists, is `Ready`, and names the claim of the old install. The operator sets the default store name, no listed claims, and no store binding |
+| `pre-upgrade-snapshot-gets-origin` | `basic` | A snapshot from before the upgrade gets `.origin`, restores, and its directory stays after its content is deleted when a `.retained` file made by hand exists |
+| `named-store-after-upgrade` | `all` | After a full upgrade, a store in a directory of the default claim takes a snapshot that restores. The scenario turns on `operator.bindNewContents` and `pageBroker.artifactAddressing` first |
+| `old-agent-fails-closed-on-a-store` | `all` | With the agent held back (`operator-first`), a snapshot for a named store does not become `Ready` and writes nothing to the default store. After the agents roll, a new attempt works. It needs an agent from `v0.3.0` or later |
+
+`reset-then-reuse-values` runs `default-store-after-upgrade`, so it checks that
+a release upgraded with its old values gets the new chart defaults. The last two
+scenarios run after all others, because they turn on store binding.
+
 Optional settings:
 
 | Variable | Default | Meaning |
@@ -457,9 +571,22 @@ manifests: source pod Ready (`ready-for-snapshot`, written only after a
 pre-capture generation) → `PodSnapshot` → restore pod pinned to the source node
 → `nvidia.com/Restored=RestoreSucceeded` → `<framework>-restore-ready` →
 `POST /generate` answers → the placeholder never loaded a model itself.
+`triton` runs the one-GPU stock Triton recipe, which has no guide program: Pod
+readiness replaces the sentinel files, and a KServe v2 inference that gives the
+source's output replaces `/generate`. The eight-GPU Triton recipe has no e2e
+case: `SNAPSHOT_E2E_RECIPE` accepts only `glm-5.3` and `deepseek-v4.1-flash`.
+
+Any guide that runs a stock server has no program, so its `FrameworkSpec`
+sets no restore files and names the server's API in `inference_api`, such as
+the OpenAI-compatible `POST /v1/completions`. Its source pod is Ready when the
+server's own readiness probe passes. The test creates the Secrets that the
+framework's `FrameworkSpec` names, with random values, and copies the hooks of
+the guide's `PodSnapshot` if the guide has one. The restored pod's readiness
+takes the place of the restore-ready file, and the `inference_api` route
+takes the place of `POST /generate`.
 
 ```bash
-# one framework (CI runs one per matrix job); omit the variable for all three
+# one framework (CI runs one per matrix job); omit the variable for all of them
 SNAPSHOT_E2E_FRAMEWORK=vllm \
   uv run --project e2e pytest e2e/tests/test_frameworks.py -vv -s
 
@@ -492,6 +619,8 @@ Model weights come from one of two places:
   sets `HF_HOME=/models` and `HF_HUB_OFFLINE=1`, and drops the guide's download
   init container. In vCluster mode the setup enables `sync.toHost.persistentVolumes`
   so the NFS mount options reach the node. The model must already be in the cache.
+  Triton reads its model repository from the `triton` directory of the cache
+  (`triton/densenet_onnx/config.pbtxt` and `triton/densenet_onnx/1/model.onnx`).
 - **Guide download** (default without the variables): the guides' own plumbing
   runs unchanged. Every recipe's init container downloads into the guides'
   [model cache](../docs/using-snapshot/README.md#model-cache), the `model-cache` PVC, which
@@ -518,7 +647,8 @@ The required durations use these stable boundaries:
 - `restore.to_traffic.duration`: the Snapshot agent's timestamp for the
   `RestoreRequested` event until the framework writes its restore-ready
   sentinel, which happens after its API is listening and its first
-  post-restore generation completes.
+  post-restore generation completes. For a stock server, the end is when the
+  restored pod is Ready.
 - `restore.pod_create_to_traffic.duration`: immediately before restore pod
   creation until the same traffic-ready sentinel. This secondary measurement
   includes scheduling and target discovery.
@@ -705,8 +835,8 @@ The framework e2e workloads use the programs and manifests under
 `docs/using-snapshot/<framework>/` (`vllm`, `sglang`, `tensorrt-llm`). Each
 framework runs the upstream image unmodified. The exact image reference is
 `spec.template.spec.containers[0].image` in that framework's own
-capture manifest, with `app.py` mounted from a ConfigMap (`kubectl create
-configmap <framework>-app --from-file=app.py -n
+capture manifest. A guide with a program has its `app.py` mounted from a
+ConfigMap (`kubectl create configmap <framework>-app --from-file=app.py -n
 "${SNAPSHOT_E2E_TEST_NAMESPACE:-snapshot-e2e}"`) rather than baked into a
 Snapshot-built image. `frameworks.framework_image()` reads the engine image
 straight from that capture manifest, and

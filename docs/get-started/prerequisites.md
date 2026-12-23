@@ -17,7 +17,7 @@ Every Snapshot installation needs these.
 | --- | --- | --- |
 | Kubernetes | 1.32 or newer | |
 | Linux kernel | 5.13 or newer | |
-| cgroups | v1, v2, or hybrid | Restore maps each hierarchy to the destination container unless the snapshot uses [`ignore`](../reference/helm-values.md#cgroup-modes). |
+| cgroups | v1, v2, or hybrid | For remapping, the destination needs every saved controller with the same mount grouping. See [Cgroup Modes](../reference/helm-values.md#cgroup-modes). |
 | CPU architecture | x86_64 or arm64 | |
 | Container runtime | containerd or CRI-O | The chart defaults to containerd. For CRI-O and OpenShift, see [Installation](installation.md) |
 | NVIDIA GPU Operator | 26.3 or newer | MIG disabled |
@@ -33,10 +33,37 @@ only the baseline.
 
 | Feature | Requirement | Details |
 | --- | --- | --- |
+| Argo CD guide | Argo CD 3.0 or newer | [Argo CD Guide](#argo-cd-guide) |
 | GPU CustomStorage | CUDA driver API 13.4 or newer (user-mode driver `libcuda.so` 615 or newer) | [GPU CustomStorage](#gpu-customstorage) |
 | Multi-GPU workloads | Same as GPU CustomStorage | [Multi-GPU Workloads](#multi-gpu-workloads) |
+| Multicast placement check for grouped FABRIC restore | Node `nvidia-smi` 615 or newer | [Grouped FABRIC Restore](../overview/limitations.md#grouped-fabric-restore) |
+| Grouped TCP checkpointing | Distinct IPv4 Pod addresses, cgroup v2 with the freezer and BPF cgroup links, and agent access to socket file descriptors through `pidfd_getfd` (ptrace permission) | [Troubleshoot Checkpoints](../troubleshooting/checkpoints.md#holding-the-source-containers-traffic) |
 | Restore proxy | containerd 2.2 or newer, with NRI v0.10 or newer enabled | [Restore Proxy](#restore-proxy) |
 | Pod groups | HTTPS ServiceAccount issuer and agent access to `coordinator.port` | [Pod Groups](#pod-groups) |
+
+### Argo CD Guide
+
+Use `argocd version` to check the server version. Configure resource health
+before syncing the workload `Application`. Follow [Deploy Model Revisions With
+Argo CD](../operate/argocd.md).
+
+### Cleanup Markers in a Snapshot Store
+
+The operator writes the files `.origin` and `.retained` in the directory of a
+snapshot. PageBroker also writes `.origin`, before the first file of a
+checkpoint. Each creates a file only when the file is absent. The store must
+support this:
+
+- **S3:** The service must support a conditional write, `If-None-Match: *` on
+  `PutObject`. When the service answers `NotImplemented`, a deleted
+  `PodSnapshotContent` keeps its finalizer. The content shows the Warning event
+  `ArtifactCleanupBlocked`.
+- **PVC:** The file system must support hard links, or the Linux call
+  `renameat2` with `RENAME_NOREPLACE`. When it supports neither, the content
+  shows the same event.
+
+On an S3 service without this support, a checkpoint in which PageBroker writes
+`.origin` fails.
 
 ### GPU CustomStorage
 

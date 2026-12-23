@@ -30,20 +30,15 @@ explicitly, because they affect checkpoints that already exist. The full
 commit-level history for each release is on its
 [GitHub release page](https://github.com/ai-dynamo/snapshot/releases).
 
+New entries are files in `changelog.d/unreleased/`, as
+[Changelog Entries](changelog.d/README.md) describes, until the next release
+adds them here.
+
 ## [Unreleased]
 
+## [0.3.2](https://github.com/ai-dynamo/snapshot/releases/tag/v0.3.2) - 2026-12-08
+
 ### Added
-
-- The node agent can now checkpoint and restore on cgroup v1 and hybrid
-  nodes. Restore maps each hierarchy to the destination container unless
-  the snapshot uses `ignore`. The new `none` mode requires all destination
-  groups to exist and preserves their settings. The default remains `soft`.
-  See [cgroup modes](docs/reference/helm-values.md#cgroup-modes).
-
-- The node agent emits a `LivenessProbeDuringCheckpoint` Warning event when
-  the checkpointed container has a liveness probe. A probe that fails during
-  the dump restarts the container and fails the checkpoint. See
-  [Pod Requirements](docs/reference/workload-contract.md#pod-requirements).
 
 - Refresh environment: before it restores into a container, the node agent
   writes the container's environment to `refresh-environment` in the control
@@ -58,21 +53,9 @@ commit-level history for each release is on its
   See
   [Refreshing the Environment](docs/reference/workload-contract.md#refreshing-the-environment).
 
-- Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint
-  copy from a directory on its node's local disk, and reads the snapshot store
-  when the node holds none. An administrator places and removes the copies.
-  Off by default. Deploy the matching agent and PageBroker images together. See
-  [Node Cache](docs/operate/configure-storage.md#node-cache).
+## [0.3.1](https://github.com/ai-dynamo/snapshot/releases/tag/v0.3.1) - 2026-12-08
 
-- Lifecycle hooks: `PodSnapshot.spec.containers` and
-  `SnapshotJob.spec.podSnapshotTemplate.containers` can set a
-  `checkpointReadinessProbe`, which decides when to checkpoint instead of the
-  container's Ready condition, and a `lifecycle.postRestore` action, which
-  notifies the restored application by file or HTTP. A restore succeeds only
-  once its action succeeds. `PodSnapshotContent.spec.containers` keeps the
-  settings for every restore. CRD change: deploy the matching CRDs, operator and
-  node agent together. See
-  [Lifecycle hooks](docs/reference/workload-contract.md#lifecycle-hooks).
+### Added
 
 - S3 stores work without static keys. With `storage.s3.credentialsSecretRef`
   empty, PageBroker and the operator use the workload identity of their service
@@ -84,37 +67,34 @@ commit-level history for each release is on its
   Secret is set. See
   [Use Workload Identity for S3](docs/operate/configure-storage.md#use-workload-identity-for-s3).
 
+### Changed
+
+- PageBroker reads S3 restores with Model Streamer 0.18.1 instead of 0.17.0. On
+  a restore, the request to a credential endpoint now uses the CA bundle from
+  `storage.s3.caBundleConfigMapRef`, as the S3 requests do. No action is
+  necessary on upgrade. See
+  [Use workload identity for S3](docs/operate/configure-storage.md#use-workload-identity-for-s3).
+
+## [0.3.0](https://github.com/ai-dynamo/snapshot/releases/tag/v0.3.0) - 2026-11-08
+
+### Added
+
+- Lifecycle hooks: `PodSnapshot.spec.containers` and
+  `SnapshotJob.spec.podSnapshotTemplate.containers` can set a
+  `checkpointReadinessProbe`, which decides when to checkpoint instead of the
+  container's Ready condition, and a `lifecycle.postRestore` action, which
+  notifies the restored application by file or HTTP. A restore succeeds only
+  once its action succeeds. `PodSnapshotContent.spec.containers` keeps the
+  settings for every restore. CRD change: deploy the matching CRDs, operator and
+  node agent together. See
+  [Lifecycle hooks](docs/reference/workload-contract.md#lifecycle-hooks).
 - S3 restore tuning accepts
   `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` to control batch
   and shared admission bytes. The default remains 10 GB; restart PageBroker
   after changing it.
-
 - `SnapshotJob.spec.nonTargetArtifacts` lets callers declare shared-PVC writers
   and opt into cleanup after failure; omission or `Retain` preserves output.
   CRD change: deploy the matching CRD and operator together.
-- `PodSnapshotContent.status.source` records where a snapshot was taken:
-  the source node's name, architecture, kernel version and the instruction
-  sets its CPU offers, the checkpointed container's image, image digest and CPU
-  and memory limits, and the NVIDIA driver version and GPU models the checkpoint
-  could see. Informational only —
-  restore compatibility still compares the snapshot's manifest. CRD change;
-  populated for snapshots that reach `Ready` after the upgrade, so a content
-  already `Ready` before it is not backfilled.
-- `config.checkpoint.timeoutSeconds` (default `3600`) fails a
-  checkpoint that outruns it.
-- Checkpoint retries, off by default. `config.checkpoint.defaultRetryLimit`
-  (default `0`) sets how many times a failed checkpoint is retried beyond the
-  first attempt, and an attempt a retry follows emits a
-  `CheckpointAttemptFailed` event on the source Pod. A `PodSnapshot` sets its
-  own with `spec.checkpointRetryLimit`: unset defers to the cluster default, and
-  an explicit `0` asks for no retry. Neither may exceed 10. CRD change: deploy
-  the matching CRDs, operator and node agent together. See
-  [Checkpoint retries](docs/troubleshooting/checkpoints.md#a-checkpoint-fails-with-retriesexhausted).
-- Storage shortages on a checkpoint now read distinctly, as
-  `StagingUnavailable`, `ImageTooLarge`, or `StoreExhausted`. See
-  [Storage shortages](docs/troubleshooting/checkpoints.md#a-checkpoint-fails-with-imagetoolarge-stagingunavailable-or-storeexhausted).
-- A failed CRIU dump records the CRIU version that produced it, which the agent
-  also logs at startup.
 - S3 connection and transfer settings for `storage.type: s3`:
   `storage.s3.addressing`, `storage.s3.allowHttp`, a CA bundle
   (`storage.s3.caBundleConfigMapRef`), `pageBroker.s3.limits` and
@@ -127,18 +107,9 @@ commit-level history for each release is on its
   `example.com/pool DoesNotExist` keeps the agent off those nodes. An install
   that sets none is unchanged. See
   [Agent DaemonSet and Access](docs/reference/helm-values.md#agent-daemonset-and-access).
-- Triton Inference Server recipe: checkpoint and restore the stock Triton image,
-  with no entrypoint program, on one GPU or on eight B200 GPUs. See
-  [Prepare a Triton Inference Server Workload](docs/using-snapshot/supported-frameworks/triton.md).
-- `seccomp.applyToSourcePods=false` stops the operator from adding the
-  block-iouring seccomp profile to a SnapshotJob source Pod. A profile that the
-  `podTemplate` sets itself stays. The default, `true`, is unchanged. On
-  OpenShift the profile needs an SCC that allows it (#1002). See
-  [Install on OpenShift](docs/get-started/installation.md#install-on-openshift).
-- `snapshotctl checkpoint --apply-seccomp-profile=false` and
-  `snapshotctl restore --apply-seccomp-profile=false` leave the manifest's
-  seccomp settings unchanged. The default, `true`, is unchanged (#1002). See
-  [`snapshotctl` CLI](docs/reference/cli.md#checkpoint).
+- `PodSnapshotContent.status.source.node.cpuFeatures` records the instruction
+  sets that the CPU of the source node offers. CRD change; a content already
+  `Ready` before the upgrade is not backfilled.
 
 ### Changed
 
@@ -160,13 +131,12 @@ commit-level history for each release is on its
 - S3 restores prepare up to two batches ahead of downloads by default. Configure
   `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` in Helm
   values, or `restorePreparationSlots` in the tuning JSON (1–20, default 3),
-  to bound retained batches per restore. Restart PageBroker after changing it.
+  to bound the batches that PageBroker retains. Restart PageBroker after changing it.
   Shared native admission limits remain unchanged; oversized files run alone.
 - PageBroker defaults to a 512 MiB S3 read window per client, increased from
   128 MiB. Explicit `s3Reader.maxInflightMiB` and
   `RUNAI_STREAMER_S3_MAX_INFLIGHT_MIB` overrides still take precedence.
   See [Model Streamer configuration](agent/pagebroker/MODEL_STREAMER.md).
-
 - Checkpoint and restore failure messages open with the step they came from,
   as `while <step>: <cause>`, on the pod's `nvidia.com/Restored` condition, the
   `PodSnapshotContent` `Failed` condition, the restore events and the agent
@@ -186,10 +156,6 @@ commit-level history for each release is on its
   dies with `SIGILL`. A snapshot taken before the upgrade recorded no CPU
   flags and is not checked. See
   [Runtime compatibility](docs/reference/workload-contract.md#runtime-compatibility).
-- The agent drives checkpoints from a workqueue rather than per-checkpoint
-  `coordination.k8s.io` Leases, so the `LeaseCancelled` failure reason no longer
-  occurs and the agent `ClusterRole`'s now-unused `leases` rule is kept for one
-  more release before removal in v0.3.0+.
 - A checkpoint or restore on a MIG slice is refused up front, under the new
   `mig-slice` check, because Snapshot supports whole GPUs only. A checkpoint
   fails before anything is locked, leaving the source process running, with the
@@ -219,66 +185,33 @@ commit-level history for each release is on its
   such as UCX shared-memory endpoints (#802), work after a restore. Only
   checkpoints taken after the upgrade get it; take older ones again.
 
-### Fixed
-
-- A node agent that restarts during a checkpoint no longer takes it again,
-  which could publish a damaged snapshot. It fails the checkpoint with
-  `CheckpointInterrupted` and stops only the source container, which the new
-  `status.startedContainerID` records. CRD change: deploy the matching CRDs
-  and node agent together. See
-  [A Checkpoint Fails with `CheckpointInterrupted`](docs/troubleshooting/checkpoints.md#a-checkpoint-fails-with-checkpointinterrupted).
-- PageBroker can reach an S3 store that runs in the cluster by its Service
-  name, such as a `storage.s3.endpoint` on `minio.minio.svc`. The agent pod
-  runs on the host network and resolved names through the node, which does not
-  know Service names, while the operator did resolve them. The agent pod now
-  uses cluster DNS, which forwards every other name.
-- GPU discovery no longer rejects marker-directory `NVIDIA_VISIBLE_DEVICES`
-  values used by the NVIDIA device plugin's `volume-mounts` strategy. See
-  [Checkpoint troubleshooting](docs/troubleshooting/checkpoints.md#inspecting-source-container).
-- A `SnapshotJob` whose `spec.podTemplate` the API server rejects as invalid,
-  such as a `volumeMounts` entry that names no volume, now fails with
-  `Failed=True` and reason `InvalidSpec`, and the condition message carries the
-  rejected field. It used to keep an empty status and retry without end. Create
-  a new `SnapshotJob` with the template fixed.
-- A `helm upgrade` that changes only an agent setting, a `config.*` value or
-  `pageBroker.restoreMode`, now restarts the agent pod on each node. The agent
-  reads these settings at startup, so the change used to reach the ConfigMap
-  and no running agent. See
-  [Helm Chart Values](docs/reference/helm-values.md#agent-config-config).
-
-- A checkpoint no longer starts on a target container while another checkpoint
-  of that container runs. The node agent could start a second checkpoint of the
-  container when two `PodSnapshot` objects that name it were created in the same
-  second. It could also do so when a `PodSnapshot` was deleted during its
-  checkpoint and another one for that container was pending. Both checkpoints
-  could then fail with `CheckpointFailed`, and no snapshot was stored.
-- The operator can now create a SnapshotJob's source Job on OpenShift, and on
-  any cluster that enables the `OwnerReferencesPermissionEnforcement` admission
-  plugin. The operator ClusterRole grants `update` on `snapshotjobs/finalizers`,
-  which the plugin requires before the operator can create the source Job
-  (#1002). An install with `rbac.create=false` must add this rule to its own
-  operator ClusterRole. Before, the SnapshotJob kept an empty status and
-  repeated a `SourceJobCreateFailed` event.
-- Checkpoint and restore work on SELinux nodes, such as OpenShift (#1221). The
-  node agent Pod runs at SELinux level `s0`, and CRIU now sees SELinux, so a
-  snapshot records each process's label. Snapshots taken on SELinux nodes by
-  earlier agent versions have no labels, and a restore refuses them under
-  `lsm-labels`: take them again.
-- On an SELinux node, a restored process can use its `/dev/shm` when the
-  restore Pod has other SELinux categories than the source Pod. Before, CRIU
-  made `/dev/shm` again with the source Pod's label. The restore succeeded, but
-  each read or write of `/dev/shm` failed with `Permission denied`. Plain
-  Kubernetes gives each Pod its own categories. On OpenShift, the Pods of a
-  namespace share them, unless an SCC or `seLinuxOptions.level` sets others
-  (#1221). The fix is in the restore, so it also applies to snapshots taken
-  before the upgrade.
-
 ### Deprecated
 
 - `SNAPSHOT_RESTORE_STANDBY` (`podcontract.RestoreStandbyModeEnv`): restore
   containers no longer run their own command, so nothing needs to stay inert.
   Snapshot never injected it. The `DYN_SNAPSHOT_RESTORE_STANDBY` alias is still
   removed in the next release.
+
+## [0.2.0](https://github.com/ai-dynamo/snapshot/releases/tag/v0.2.0) - 2026-10-18
+
+### Added
+
+- `PodSnapshotContent.status.source` records what a checkpoint was captured on:
+  the source node's name, architecture and kernel version, the captured
+  container's image, image digest and CPU and memory limits, and the NVIDIA
+  driver version and GPU models the capture could see. Informational only —
+  restore compatibility still compares the artifact's manifest. CRD change;
+  populated for captures that reach `Ready` after the upgrade, so a content
+  already `Ready` before it is not backfilled.
+- `config.checkpoint.checkpointTimeoutSeconds` (default `3600`) fails a
+  checkpoint that outruns it.
+
+### Changed
+
+- The agent drives checkpoints from a workqueue rather than per-checkpoint
+  `coordination.k8s.io` Leases, so the `LeaseCancelled` failure reason no longer
+  occurs and the agent `ClusterRole`'s now-unused `leases` rule is kept for one
+  more release before removal in v0.3.0+.
 
 ## [0.1.0] - 2026-09-06
 
@@ -319,7 +252,7 @@ Release candidate for 0.1.0.
 
 First tagged build, published to validate the release pipeline.
 
-[Unreleased]: https://github.com/ai-dynamo/snapshot/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/ai-dynamo/snapshot/tree/main/changelog.d/unreleased
 [0.1.0]: https://github.com/ai-dynamo/snapshot/releases/tag/v0.1.0
 [0.1.0-rc2]: https://github.com/ai-dynamo/snapshot/releases/tag/v0.1.0-rc2
 [0.1.0-rc.1]: https://github.com/ai-dynamo/snapshot/releases/tag/v0.1.0-rc.1

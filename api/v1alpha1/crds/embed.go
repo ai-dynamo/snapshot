@@ -25,6 +25,10 @@ var (
 	podSnapshotContentCRD string
 	//go:embed nvidia.com_snapshotjobs.yaml
 	snapshotJobCRD string
+	//go:embed nvidia.com_snapshotstores.yaml
+	snapshotStoreCRD string
+	//go:embed nvidia.com_sharedsnapshots.yaml
+	sharedSnapshotCRD string
 )
 
 var all = mustLoadAll()
@@ -56,6 +60,14 @@ func PodSnapshotContentCRD() string {
 
 func SnapshotJobCRD() string {
 	return snapshotJobCRD
+}
+
+func SnapshotStoreCRD() string {
+	return snapshotStoreCRD
+}
+
+func SharedSnapshotCRD() string {
+	return sharedSnapshotCRD
 }
 
 func All() []string {

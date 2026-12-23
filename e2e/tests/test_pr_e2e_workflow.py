@@ -29,9 +29,69 @@ def step(job: dict, name: str) -> dict:
     return matches[0]
 
 
-def test_ci_helper_changes_trigger_e2e(jobs):
-    filters = yaml.safe_load(step(jobs["changes"], "Filter paths")["with"]["filters"])
-    assert {"hack/ci-build-image.sh", "hack/ci-prepare-cpu-e2e.sh"} <= set(filters["e2e"])
+def _run_change_filter(changed_files: list[str], tmp_path: Path) -> str:
+    output_file = tmp_path / "github_output.txt"
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "hack" / "e2e-change-filter.py")],
+        env={
+            **os.environ,
+            "CHANGED_FILES_JSON": json.dumps(changed_files),
+            "GITHUB_OUTPUT": str(output_file),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.returncode == 0
+    lines = dict(line.split("=", 1) for line in output_file.read_text().splitlines() if "=" in line)
+    return lines["e2e"]
+
+
+def test_ci_helper_changes_trigger_e2e(jobs, tmp_path):
+    filter_step = step(jobs["changes"], "Filter paths")
+    assert filter_step["with"]["list-files"] == "json"
+    classify_step = step(jobs["changes"], "Classify changed files")
+    assert jobs["changes"]["outputs"]["e2e"] == f"${{{{ steps.{classify_step['id']}.outputs.e2e }}}}"
+    assert "hack/e2e-change-filter.py" in classify_step["run"]
+    for helper in ("hack/ci-build-image.sh", "hack/ci-prepare-cpu-e2e.sh"):
+        assert _run_change_filter([helper], tmp_path) == "true"
+
+
+@pytest.mark.parametrize(
+    "paths",
+    [
+        ["README.md"],
+        ["CODE_OF_CONDUCT.md", "AGENTS.md"],
+        ["docs/using-snapshot/supported-frameworks/vllm.md", "docs/images/diagram.png"],
+        ["LICENSE", ".github/CODEOWNERS", ".coderabbit.yaml", ".github/ISSUE_TEMPLATE/bug.yml"],
+        ["CONTRIBUTING.md", ".agents/skills/snep/SKILL.md", "hack/.notableofcontents"],
+    ],
+)
+def test_non_code_only_changes_skip_e2e(paths, tmp_path):
+    assert _run_change_filter(paths, tmp_path) == "false"
+
+
+@pytest.mark.parametrize(
+    "paths",
+    [
+        ["docs/using-snapshot/vllm/app.py"],
+        ["docs/using-snapshot/vllm/capture/model.yaml"],
+        ["README.md", "docs/using-snapshot/vllm/app.py"],
+        ["agent/cmd/agent/main.go"],
+        ["charts/snapshot/values.yaml"],
+        ["charts/snapshot/README.md"],
+        ["e2e/fixtures/note.md"],
+        [".github/workflows/ci.yml"],
+        [".github/ISSUE_TEMPLATE/helper.py"],
+        ["Makefile"],
+        ["go.mod"],
+        ["some/unknown.ext"],
+        ["agent/payload.md "],
+        [],
+    ],
+)
+def test_code_manifest_fixture_or_unknown_changes_trigger_e2e(paths, tmp_path):
+    assert _run_change_filter(paths, tmp_path) == "true"
 
 
 def test_gpu_suites_wait_for_the_verified_candidate_and_make_check(jobs):
@@ -100,6 +160,20 @@ def test_the_restore_bundle_check_does_not_delay_the_candidate(jobs):
         assert "agent_bundle" in jobs[suite]["needs"]
 
 
+def test_cpu_store_job_installs_the_verified_candidate(jobs):
+    job = jobs["cpu_stores"]
+    assert job["needs"] == "candidate"
+    assert job["with"] == {
+        "snapshot_tag": "${{ needs.candidate.outputs.tag }}",
+        "image_digests": "${{ needs.candidate.outputs.digests }}",
+    }
+    env = yaml.safe_load((ROOT / job["uses"]).read_text())["jobs"]["stores"]["env"]
+    assert env["SNAPSHOT_E2E_SNAPSHOT_TAG"] == "${{ inputs.snapshot_tag }}"
+    assert env["SNAPSHOT_E2E_IMAGE_DIGESTS"] == "${{ inputs.image_digests || '' }}"
+    for suite in GPU_SUITES:
+        assert "cpu_stores" in jobs[suite]["needs"]
+
+
 def test_candidate_checks_every_built_image(jobs):
     images = jobs["images"]["strategy"]["matrix"]["image"]
     script = step(jobs["candidate"], "Tag this attempt's images and check their digests")["run"]
@@ -112,6 +186,27 @@ def test_a_rerun_replaces_the_recorded_digests(jobs):
     # Artifacts outlive an attempt, and an upload under an existing name fails.
     publish = step(jobs["images"], "Publish digest")
     assert publish["with"]["overwrite"] is True
+
+
+def test_pod_group_job_uses_the_same_cpu_install_and_requires_group_tests(jobs):
+    single = jobs["cpu"]
+    group = jobs["cpu_pod_groups"]
+    assert group["needs"] == single["needs"]
+    assert group["uses"] == single["uses"]
+    assert group["with"] == {**single["with"], "pod_groups": True}
+    called = yaml.safe_load((ROOT / group["uses"]).read_text())
+    job = called["jobs"]["cpu-e2e"]
+    suite = step(job, "Run two-node CPU checkpoint/restore and coordinator authentication tests")
+    assert suite["if"] == "${{ inputs.pod_groups }}"
+    assert set(suite["env"]["SNAPSHOT_E2E_REQUIRED_TESTS"].split(",")) == {
+        "test_pod_group_restores_on_swapped_nodes",
+        "test_pod_group_coordinator_tokens",
+        "test_pod_group_tcp",
+    }
+    assert suite["env"]["SNAPSHOT_E2E_PAUSE_CRIU"] == "true"
+    assert "-m pod_group" in suite["run"]
+    assert " -n " not in suite["run"]
+    assert step(job, "Run CPU checkpoint/restore tests")["if"] == "${{ !inputs.pod_groups }}"
 
 
 def test_pr_e2e_requires_every_other_job(jobs):
@@ -164,7 +259,8 @@ def test_native_parallel_and_serial_phases_preserve_failures(tmp_path, failed_ph
     assert serial[serial.index("-m") + 1] == "serial"
     assert "-n" not in serial
     for args in (parallel, serial):
-        assert {arg for arg in args if arg.endswith(".py")} == {
+        assert {arg.partition("::")[0] for arg in args if ".py" in arg} == {
             "e2e/tests/test_snapshot_lifecycle.py",
             "e2e/tests/test_snapshotjob.py",
+            "e2e/tests/test_snapshot_stores.py",
         }

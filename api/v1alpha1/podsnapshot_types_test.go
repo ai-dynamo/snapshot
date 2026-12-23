@@ -34,7 +34,10 @@ func TestSchemeRegistersSnapshotKinds(t *testing.T) {
 	if err := AddToScheme(scheme); err != nil {
 		t.Fatalf("AddToScheme failed: %v", err)
 	}
-	for _, kind := range []string{"PodSnapshot", "PodSnapshotList", "PodSnapshotContent", "PodSnapshotContentList"} {
+	for _, kind := range []string{
+		"PodSnapshot", "PodSnapshotList", "PodSnapshotContent", "PodSnapshotContentList",
+		"SnapshotStore", "SnapshotStoreList", "SharedSnapshot", "SharedSnapshotList",
+	} {
 		if !scheme.Recognizes(GroupVersion.WithKind(kind)) {
 			t.Errorf("scheme does not recognize kind %q in %s", kind, GroupVersion.String())
 		}
@@ -47,7 +50,7 @@ func TestSnapshotDeepCopyIsIndependent(t *testing.T) {
 	original := &PodSnapshot{
 		ObjectMeta: metav1.ObjectMeta{Name: "snap-a", Namespace: "inference"},
 		Spec: PodSnapshotSpec{
-			Source: PodSnapshotSource{PodRef: PodReference{Name: "worker-0", Containers: []string{"main"}}},
+			Source: PodSnapshotSource{PodRef: &PodReference{Name: "worker-0", Containers: []string{"main"}}},
 		},
 		Status: PodSnapshotStatus{
 			Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Captured"}},
@@ -79,8 +82,8 @@ func TestSnapshotContentDeepCopyIsIndependent(t *testing.T) {
 	original := &PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: "content-a"},
 		Spec: PodSnapshotContentSpec{
-			PodSnapshotRef: PodSnapshotReference{Namespace: "inference", Name: "snap-a", UID: types.UID("uid-1")},
-			Source: PodSnapshotContentSource{
+			PodSnapshotRef: &PodSnapshotReference{Namespace: "inference", Name: "snap-a", UID: types.UID("uid-1")},
+			Source: &PodSnapshotContentSource{
 				PodRef:   PodReference{Name: "worker-0", UID: types.UID("pod-uid-1"), Containers: []string{"main"}},
 				NodeName: "node-a",
 			},

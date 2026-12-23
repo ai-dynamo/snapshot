@@ -51,7 +51,7 @@ operator:
   artifactCleanup:
     # Frequency of pending finalizer recovery and authoritative orphan artifact scans.
     scanInterval: 10m
-    # Maximum orphan roots removed serially in one scan.
+    # Maximum orphan roots removed serially per store in one scan. A directory that the scan keeps does not count.
     batchSize: 10
     # Total metadata-list attempts before a scan fails closed.
     listAttempts: 3
@@ -102,6 +102,11 @@ storage:
   # pvc and s3 are implemented today.
   type: pvc
 
+  # The SnapshotStore used by requests that name none. The operator creates it
+  # from the values below when the cluster has no store. See "Default Store"
+  # in docs/operate/configure-storage.md.
+  defaultStoreName: default
+
   # PVC configuration (when type=pvc)
   pvc:
     # Create a new PVC (set to false if using existing PVC)
@@ -116,6 +121,10 @@ storage:
     # Fixed container-local PVC mount path, not a store identity input. Artifacts
     # use the claim root (/); the privileged helper enforces this local mount.
     basePath: /checkpoints
+    # Claims that PVC SnapshotStore objects may name, besides `name`. Each
+    # must be bound and support ReadWriteMany. See "Add Claims for PVC Stores"
+    # in docs/operate/configure-storage.md.
+    claimNames: []
 
   # S3-compatible object storage (when type=s3). Endpoint, region, bucket and
   # prefix are identity inputs: see api/storage.S3.StoreID.
@@ -213,13 +222,14 @@ pageBroker:
   # uploadBufferBytes, uploadActiveFiles, requestSeconds, uploadRequestRetries,
   # uploadConnectSeconds. stagingBytes defaults to the
   # staging volume cap (staging.sizeLimit), so PageBroker refuses a restore the
-  # volume cannot hold instead of filling it. Used with storage.type=s3 only.
+  # volume cannot hold instead of filling it. With storage.type=pvc the limits
+  # apply to the S3 stores that requests name.
   s3:
     limits: {}
   transferEngine:
     # S3 restore batching and reader tuning, written as given to the JSON
     # file PageBroker reads with --model-streamer-config. Empty passes no file.
-    # Used with storage.type=s3 only.
+    # Applies with every storage.type.
     # restoreBatchBytes defaults to 10000000000 (10 GB); an oversized file
     # runs alone. This is not a limit on total checkpoint staging memory.
     modelStreamer: {}
@@ -408,7 +418,8 @@ config:
       - "*.pyc"
 
   checkpoint:
-    # Maximum seconds before the agent marks a checkpoint failed.
+    # Maximum seconds before the agent marks a checkpoint failed. A pod group
+    # member is bounded by its group's deadlineSeconds instead.
     timeoutSeconds: 3600
     # Times a failed checkpoint may be retried, beyond the first attempt, when the
     # request does not set its own. 0 keeps retry opt-in, so upgrading changes no
@@ -416,8 +427,15 @@ config:
     defaultRetryLimit: 0
 
   restore:
-    # Maximum seconds to allow a restore attempt before the agent marks it failed
+    # Maximum seconds for a container's restore, across all of its attempts,
+    # before the agent marks it failed.
+    # A pod group target is bounded by its group's deadlineSeconds instead.
     timeoutSeconds: 7200
+    # Attempts a destination container gets after its first restore attempt
+    # fails. 0 keeps retry opt-in, so upgrading changes no existing restore. A
+    # restore pod can override it with the nvidia.com/restore-retry-limit
+    # annotation.
+    defaultRetryLimit: 0
     # Skip the restore compatibility check on every restore this agent handles.
     # The gate refuses a restore whose snapshot was taken somewhere the
     # target node cannot reproduce; turning it off means those restores are
@@ -448,16 +466,21 @@ config:
     extUnixSk: true         # External Unix sockets
     linkRemap: true         # Required for deleted-but-open files (e.g. POSIX semaphores in /dev/shm)
     extMasters: true        # External bind mount masters
-    # CRIU cgroup mode: soft, none, ignore, full, or strict.
+    # Optional v1 controller names. Select all members of each co-mount.
+    # Empty captures all hierarchies. Filtering requires soft or none.
+    cgroupV1DumpControllers: []
+    # CRIU cgroup mode. Use soft or none to remap v1 or hybrid hierarchies.
     # soft keeps existing limits and creates missing groups. none requires
     # all groups to exist. ignore skips remapping. full and strict restore
     # saved properties, and strict fails if a group already exists.
     manageCgroupsMode: soft
     imageIoMode: direct     # CRIU image I/O mode (writeback/direct); direct uses O_DIRECT to avoid page-cache double-buffering
 
-    # Restore-specific options (only apply during CRIU restore, not dump)
+    # Restore-side options. They take effect during CRIU restore, but the values
+    # in force at checkpoint time are saved in the snapshot and the restore uses
+    # those: a change applies only to snapshots taken after it.
     rstSibling: true         # Restore as sibling process (required for go-criu swrk mode)
-    mntnsCompatMode: false   # Mount namespace compatibility mode
+    mntnsCompatMode: false   # Mount namespace compatibility mode; see docs/troubleshooting/restores.md
     evasiveDevices: true     # Use any device path if original is inaccessible
     forceIrmap: true         # Force resolving inotify/fsnotify watch names
 

@@ -225,6 +225,7 @@ func buildPodSnapshot(sj *snapshotv1alpha1.SnapshotJob, pod *corev1.Pod) (*snaps
 		sj.Spec.PodSnapshotTemplate.Containers,
 	)
 	snap.Spec.CheckpointRetryLimit = sj.Spec.PodSnapshotTemplate.CheckpointRetryLimit
+	snap.Spec.SnapshotStoreName = sj.Spec.PodSnapshotTemplate.SnapshotStoreName
 	return snap, nil
 }
 
@@ -312,6 +313,9 @@ func validatePodSnapshotOwnership(sj *snapshotv1alpha1.SnapshotJob, snap *snapsh
 func podSnapshotHasExpectedIdentity(actual, desired *snapshotv1alpha1.PodSnapshot) bool {
 	actualSource := actual.Spec.Source.PodRef
 	desiredSource := desired.Spec.Source.PodRef
+	if actualSource == nil || desiredSource == nil {
+		return false
+	}
 	if actualSource.Name != desiredSource.Name || actualSource.UID != desiredSource.UID ||
 		len(actualSource.Containers) != len(desiredSource.Containers) ||
 		!ptr.Equal(actual.Spec.PodGroup, desired.Spec.PodGroup) {

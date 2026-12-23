@@ -27,18 +27,20 @@ import (
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/coordinator"
+	"github.com/ai-dynamo/snapshot/coordinator/coordinatortest"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 )
 
 // The fake runtime changes the process or CRI response while the group waits.
 type changingRestoreRuntime struct {
 	restoreFakeRuntime
-	changed    atomic.Bool
-	newPID     int
-	state      runtimeapi.ContainerState
-	stateErr   error
-	resolveErr error
-	recoverCRI bool
+	changed      atomic.Bool
+	newPID       int
+	state        runtimeapi.ContainerState
+	stateErr     error
+	resolveErr   error
+	recoverCRI   bool
+	afterResolve func()
 }
 
 func (r *changingRestoreRuntime) ResolveContainerIDByPod(_ context.Context, _, _, container string) (string, error) {
@@ -55,6 +57,10 @@ func (r *changingRestoreRuntime) ResolveContainer(ctx context.Context, id string
 		if r.newPID != 0 {
 			pid = r.newPID
 		}
+	}
+	if change := r.afterResolve; change != nil {
+		r.afterResolve = nil
+		change()
 	}
 	return pid, spec, err
 }
@@ -112,9 +118,11 @@ func TestGroupRestoreRechecksThePlaceholder(t *testing.T) {
 		{name: "replacement during admitted barrier", during: group.Admitted, newPID: 456, state: running, wantStep: StepRecordGroupStart, wantErr: ErrPinnedContainerChanged},
 		{name: "exited during admitted barrier", during: group.Admitted, state: runtimeapi.ContainerState_CONTAINER_EXITED, wantStep: StepRecordGroupStart, wantErr: ErrPinnedContainerChanged},
 		{name: "unavailable during admitted barrier", during: group.Admitted, stateErr: unavailable, wantStep: StepRecordGroupStart, wantErr: unavailable},
+		{name: "lookup unavailable during admitted barrier", during: group.Admitted, state: running, resolveErr: unavailable, wantStep: StepRecordGroupStart, wantErr: unavailable},
 		{name: "replacement during start record", during: "start record", newPID: 456, state: running, wantStep: StepWriteRefreshEnv, wantErr: ErrPinnedContainerChanged},
 		{name: "replacement during environment write", during: "environment write", newPID: 456, state: running, wantStep: StepMountBundle, wantErr: ErrPinnedContainerChanged},
 		{name: "replacement during staging", during: "staging", newPID: 456, state: running, wantStep: StepRunNSRestore, wantErr: ErrPinnedContainerChanged},
+		{name: "replacement during connection setup", during: "connection setup", newPID: 456, state: running, wantStep: StepRunNSRestore, wantErr: ErrPinnedContainerChanged},
 		{name: "removed during staging", during: "staging", state: running, resolveErr: snapshotruntime.ErrContainerNotFound, wantStep: StepRunNSRestore, wantErr: ErrPinnedContainerChanged},
 		{name: "permission denied after staging", during: "staging", stateErr: denied, wantStep: StepRunNSRestore, wantErr: denied},
 		{name: "transient error after staging", during: "staging", stateErr: unavailable, recoverCRI: true, wantStep: StepRunNSRestore, wantExec: true},
@@ -122,29 +130,32 @@ func TestGroupRestoreRechecksThePlaceholder(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rt := &changingRestoreRuntime{newPID: tc.newPID, state: tc.state, stateErr: tc.stateErr, resolveErr: tc.resolveErr, recoverCRI: tc.recoverCRI}
 			change := func() { rt.changed.Store(true) }
-			member, peer := joinMembersOver(t, time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
+			member, peer := joinMembersOver(t, coordinatortest.Start(t), time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
 				if tc.during == "admission" || tc.during == group.Admitted {
 					return changeDuringGroupWait(s, tc.during, change)
 				}
 				return s
 			})
-			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"}, group.Release)
+			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"}, group.SocketsRestored, group.Release)
 			recorded, wroteEnvironment, executed := false, false, false
 			originalWrite := writeRefreshEnvironmentFunc
 			t.Cleanup(func() { writeRefreshEnvironmentFunc = originalWrite })
-			writeRefreshEnvironmentFunc = func(pid int, _ *specs.Process) error {
-				assert.Equal(t, 123, pid)
-				wroteEnvironment = true
-				if tc.during == "environment write" {
-					change()
-				}
-				return nil
+			writeRefreshEnvironmentFunc = func(int, *specs.Process) error {
+				t.Error("a group restore must not write the environment by PID")
+				return errors.New("a group restore used the standalone environment writer")
 			}
 			requests := make(chan string, 4)
 			req := RestoreRequest{
 				BasePath:   writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1")),
 				ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
 				TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+				GroupDestination: testGroupRestoreDestination{writeEnvironment: func(context.Context, *specs.Process) error {
+					wroteEnvironment = true
+					if tc.during == "environment write" {
+						change()
+					}
+					return nil
+				}},
 				PageBrokerControlSocketPath: recordCheckpointStaging(t, t.TempDir(), requests), PageBrokerRestoreMode: "staged",
 				RecordMemberStarted: func(context.Context) error {
 					recorded = true
@@ -162,14 +173,20 @@ func TestGroupRestoreRechecksThePlaceholder(t *testing.T) {
 			mounter := restoreStagingHook{mounts, func() {
 				if tc.during == "staging" {
 					change()
+				} else if tc.during == "connection setup" {
+					// The pin before connection setup sees the original process.
+					rt.afterResolve = change
 				}
 			}}
 			orig := execNSRestoreFunc
 			t.Cleanup(func() { execNSRestoreFunc = orig })
-			execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot,
-				nsmount.MountPoint, string, *pagebroker.CustomStorageExecution,
+			execNSRestoreFunc = func(_ context.Context, _ logr.Logger, _ RestoreRequest, _ *types.RestoreContainerSnapshot,
+				_ nsmount.MountPoint, _ string, _ *pagebroker.CustomStorageExecution, kept *keptConnections,
 			) (*RestoreInNamespaceResult, error) {
 				executed = true
+				if err := awaitPeers(kept.nsrestore)(); err != nil {
+					return nil, err
+				}
 				return nil, errors.New("stop at nsrestore")
 			}
 			_, err := Restore(groupTestContext(t), rt, testr.New(t), req, mounter)
@@ -180,12 +197,13 @@ func TestGroupRestoreRechecksThePlaceholder(t *testing.T) {
 			}
 			assert.Equal(t, tc.wantExec, executed)
 			assert.Equal(t, tc.during != "admission" && tc.during != group.Admitted, recorded)
-			assert.Equal(t, tc.during == "environment write" || tc.during == "staging", wroteEnvironment)
+			staged := tc.during == "staging" || tc.during == "connection setup"
+			assert.Equal(t, tc.during == "environment write" || staged, wroteEnvironment)
 			assert.Equal(t, "placeholder", rt.resolvedID)
 			if tc.byPod {
 				assert.Equal(t, "worker", rt.resolvedByPodContainer)
 			}
-			if tc.during == "staging" {
+			if staged {
 				assert.Equal(t, []string{"staged restore", "abort"}, received(requests))
 				assert.Equal(t, 2, mounts.mounted)
 				assert.Equal(t, 1, mounts.staging, "release staging")
@@ -222,18 +240,21 @@ func TestGroupRestoreRechecksProcessesAtRelease(t *testing.T) {
 			rt := &changingRestoreRuntime{newPID: tc.newPID, state: runtimeapi.ContainerState_CONTAINER_RUNNING,
 				stateErr: tc.stateErr, recoverCRI: tc.stateErr != nil}
 			var released bool
-			member, peer := joinMembersOver(t, time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
+			member, peer := joinMembersOver(t, coordinatortest.Start(t), time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
 				return changeDuringGroupWait(s, group.Release, func() {
 					released = true
 					rt.changed.Store(true)
 				})
 			})
-			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"}, group.Release)
+			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"}, group.SocketsRestored, group.Release)
 			originalExec, originalValidate := execNSRestoreFunc, validateRestoredProcessFunc
 			t.Cleanup(func() { execNSRestoreFunc, validateRestoredProcessFunc = originalExec, originalValidate })
-			execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot,
-				nsmount.MountPoint, string, *pagebroker.CustomStorageExecution,
+			execNSRestoreFunc = func(_ context.Context, _ logr.Logger, _ RestoreRequest, _ *types.RestoreContainerSnapshot,
+				_ nsmount.MountPoint, _ string, _ *pagebroker.CustomStorageExecution, kept *keptConnections,
 			) (*RestoreInNamespaceResult, error) {
+				if err := awaitPeers(kept.nsrestore)(); err != nil {
+					return nil, err
+				}
 				if tc.duringRestore {
 					rt.changed.Store(true)
 				}
@@ -253,6 +274,7 @@ func TestGroupRestoreRechecksProcessesAtRelease(t *testing.T) {
 				BasePath:   writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1")),
 				ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
 				TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+				GroupDestination:            testGroupRestoreDestination{},
 				PageBrokerControlSocketPath: serveCheckpointStaging(t, t.TempDir()), PageBrokerRestoreMode: "staged",
 			}
 			result, err := Restore(groupTestContext(t), rt, logr.Discard(), req, &cleanupMounter{events: make(chan string, 4)})

@@ -35,11 +35,13 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 |-------------------------------------------|---------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `pageBroker.restoreMode`                  | `direct`                  | PageBroker restore source: `staged` copies CPU images into staging, `direct` reads the original artifact. A copy in the node cache is always read in place.                                               |
 | `storage.type`                            | `pvc`                     | Snapshot store backend: `pvc` or `s3`.                                                                                                                                                                  |
+| `storage.defaultStoreName`                | `default`                 | Name of the `SnapshotStore` that a request without a store name uses; the operator creates it from the `storage.*` values when the cluster has no store. See [Default Store](../operate/configure-storage.md#default-store). |
 | `storage.pvc.create`                      | `true`                    | Create the PVC; set `false` to use an existing one.                                                                                                                                                       |
 | `storage.pvc.name`                        | `snapshot-pvc`            | Shared PVC name.                                                                                                                                                                                          |
 | `storage.pvc.size`                        | `1Ti`                     | Requested size.                                                                                                                                                                                           |
 | `storage.pvc.storageClass`                | `""`                      | Storage class; empty uses the cluster default. Must support `ReadWriteMany`.                                                                                                                              |
 | `storage.pvc.basePath`                    | `/checkpoints`            | Fixed agent mount path; cannot be changed.                                                                                                                                                                |
+| `storage.pvc.claimNames`                  | `[]`                      | Claims that PVC `SnapshotStore` objects may name, besides `storage.pvc.name`. See [Add Claims for PVC Stores](../operate/configure-storage.md#add-claims-for-pvc-stores). |
 | `storage.nodeCache.enabled`               | `false`                   | Restore from a checkpoint copy on the node's local disk when one is there. See [Node Cache](../operate/configure-storage.md#node-cache).                                                                  |
 | `storage.nodeCache.path`                  | `/var/lib/snapshot/cache` | Absolute, normalized path of the directory on the node, and not `/`. The same path is used on every node that runs the agent.                                                                  |
 | `storage.nodeCache.createIfMissing`       | `true`                    | Create the directory, empty, on a node that does not have it. With `false`, the agent Pod does not start on such a node.                                                                                  |
@@ -56,12 +58,13 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 | `storage.s3.allowHttp`                    | `false`                   | Accept a plain-http endpoint.                                                                                                                                                                             |
 | `storage.s3.caBundleConfigMapRef`         | `""`                      | ConfigMap holding the CA bundle for the endpoint's TLS certificate, mounted into PageBroker and the operator.                                                                                             |
 | `storage.s3.caBundleConfigMapKey`         | `ca.crt`                  | Key in that ConfigMap holding the bundle.                                                                                                                                                                 |
-| `pageBroker.artifactAddressing`           | `false`                   | Pass store configuration to a compatible PageBroker artifact backend. Deploy this before enabling `operator.bindNewContents`.                                                                             |
+| `pageBroker.artifactAddressing`           | `false`                   | Confirm that the PageBroker image implements the PVC artifact backend. Deploy this before enabling `operator.bindNewContents`.                                                                            |
 | `operator.bindNewContents`                | `false`                   | Bind new snapshots to the configured store. Enable after all agents have completed the compatible artifact-backend rollout; see [storage activation](../operate/configure-storage.md#enable-artifact-addressing). Required for `storage.type: s3`. |
 | `pageBroker.s3.limits`                    | `{}`                      | PageBroker's S3 transfer and transaction limits; see [S3 Transfer Limits](#s3-transfer-limits) for the keys and bounds.                                                                                |
 | `pageBroker.transferEngine.modelStreamer` | `{}`                      | Tuning for the engine that reads S3 restores, written as given; keys are in [Model Streamer configuration](../../agent/pagebroker/MODEL_STREAMER.md).                                                |
-| `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` | `10000000000`             | S3 restore batch and shared admission budget in bytes; an oversized file runs alone. Does not cap total staging memory. |
-| `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` | `3`                       | Retained batches per S3 restore, including preparation in progress; 1–20. Does not increase native download admission limits. |
+| `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` | `10000000000`             | S3 restore batch size in bytes, and the bytes one S3 connection downloads at once; an oversized file runs alone. Does not cap total staging memory. |
+| `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` | `3`                       | Batches that PageBroker holds at once for all S3 restores together, prepared or being downloaded; 1–20. Does not increase native download admission limits. |
+| `pageBroker.transferEngine.modelStreamer.restorePreallocate` | `true`                    | Reserve each S3 restore staging file before it downloads. `false` can be faster on huge-page tmpfs, but a volume that fills during a restore crashes PageBroker; see [Restore Without Preallocation](../operate/configure-storage.md#restore-without-preallocation). |
 
 ## S3 Transfer Limits
 
@@ -69,6 +72,15 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 rejects a key PageBroker does not know, an `activeTransactions` at or above
 `pageBroker.maxConcurrentRequests`, and an `addressing` other than `path` or
 `virtual`; PageBroker enforces the remaining bounds at startup.
+
+The limits and `pageBroker.transferEngine.modelStreamer` apply with every
+`storage.type`. With `storage.type: pvc` they apply to the S3 stores that
+requests name. In that installation:
+
+- PageBroker lowers `activeTransactions` to
+  `pageBroker.maxConcurrentRequests - 1` when it is higher, and the chart does
+  not reject it.
+- `transactionSeconds` limits only the wait for one native restore submission.
 
 | Key | Default | Bounds |
 |-----|---------|--------|
@@ -186,6 +198,27 @@ The chart also deploys these resources:
 - The operator's issuer of the coordinator's TLS certificate, unless you bring
   your own. With `rbac.create`, its Role and RoleBinding,
   `<fullname>-operator-coordinator-tls`, for the operator's ServiceAccount.
+- The agent's part: its pod group flags, and the
+  `nvidia.com/snapshot-podgroup-protocols: v3` annotation on the agent pod,
+  which the operator reads to place groups. `daemonset.podAnnotations` cannot
+  override it. With `rbac.create`, the agent's ClusterRole gains
+  `get` on `PodGroupSnapshot` and `PodGroupSnapshotContent`, and
+  `get`, `list`, and `watch` on `PodGroupRestore`.
+
+With `rbac.create`, the agent has `patch` on `PodSnapshotContent` for the
+source-cleanup finalizer. The grant stays when pod groups are off so the agent
+can finish recovery for a member that already started.
+
+With `rbac.create`, the chart also creates a ValidatingAdmissionPolicy and its
+binding, both named `<fullname>-agent-content-users`. The agent writes the
+checkpoint result to the status of a `PodSnapshotContent`. The policy refuses
+a status write from the agent's service account that changes
+`status.boundPodSnapshots` or `status.sharedSnapshots`. These two lists decide
+who can restore from the content, and only the operator writes them. With
+`rbac.create: false`, create an equal policy yourself, or the agent's service
+account can change the lists. The agent and the operator must then have
+different service accounts. With one shared account, the policy also refuses
+the list writes of the operator.
 
 With pod groups enabled and no external TLS settings, the operator issues the
 coordinator's certificate under a private CA. It writes three resources in
@@ -297,9 +330,10 @@ a `helm upgrade` that changes a `config.*` value or `pageBroker.restoreMode`
 restarts the agent pod on each node.
 
 - `config.overlay.exclusions` - Rootfs-diff tar exclusions. Default: `/proc`, `/sys`, `/dev`, `*/.cache/huggingface`, `*/__pycache__`, `*.pyc`. A file the checkpointed processes hold open or mapped at dump time is archived even when an exclusion matches it, so CRIU can reopen it. Other excluded files are not restored; the workload must recreate them if needed.
-- `config.checkpoint.timeoutSeconds` - Maximum seconds for a checkpoint before the agent marks it failed. Default `3600`.
-- `config.checkpoint.defaultRetryLimit` - Times a failed checkpoint may be retried, beyond the first attempt. Default `0`, which keeps retry off. It applies to a request that asks for no particular number; a `PodSnapshot` sets its own with `spec.checkpointRetryLimit`. It is a default, not a ceiling: a request may ask for more, including when this is `0`. Both are capped at 10, since each fresh attempt suspends the workload again. The agent refuses to start on a value outside 0 to 10, and the chart's schema rejects one at install. `config.checkpoint.timeoutSeconds` above covers every attempt together, and a fresh attempt waits 5 seconds, doubling to at most 60, before it starts, so a large limit ends at that deadline, as `CheckpointTimeout`, rather than with `RetriesExhausted`. See [A Checkpoint Fails with `RetriesExhausted`](../troubleshooting/checkpoints.md#a-checkpoint-fails-with-retriesexhausted).
-- `config.restore.timeoutSeconds` - Maximum seconds for a restore before the agent marks it failed. Default `7200`.
+- `config.checkpoint.timeoutSeconds` - Maximum seconds for a checkpoint before the agent marks it failed. Default `3600`. For a `PodGroupSnapshot` member, the group deadline set by `deadlineSeconds` ends the session and prevents a new dump from starting. If a dump is in progress, the agent records the failure after the dump returns.
+- `config.checkpoint.defaultRetryLimit` - Times a failed checkpoint may be retried, beyond the first attempt. The agent makes one dump attempt for each pod group member. Default `0`, which keeps retry off. It applies to a request that asks for no particular number; a `PodSnapshot` sets its own with `spec.checkpointRetryLimit`. It is a default, not a ceiling: a request may ask for more, including when this is `0`. Both are capped at 10, since each fresh attempt suspends the workload again. The agent refuses to start on a value outside 0 to 10, and the chart's schema rejects one at install. `config.checkpoint.timeoutSeconds` above covers every attempt together, and a fresh attempt waits 5 seconds, doubling to at most 60, before it starts, so a large limit ends at that deadline, as `CheckpointTimeout`, rather than with `RetriesExhausted`. See [A Checkpoint Fails with `RetriesExhausted`](../troubleshooting/checkpoints.md#a-checkpoint-fails-with-retriesexhausted).
+- `config.restore.timeoutSeconds` - Maximum seconds for a restore, across all of its attempts, before the agent marks it failed. Default `7200`. A target of a `PodGroupRestore` is bounded by the group's `deadlineSeconds` instead.
+- `config.restore.defaultRetryLimit` - How many more restore attempts each destination container gets after its first attempt fails. A restore Pod overrides it with `nvidia.com/restore-retry-limit`. Default `0`. The agent refuses to start on a negative value, and the chart's schema rejects one at install.
 
 `config.criu.*` - CRIU options:
 
@@ -317,10 +351,11 @@ restarts the agent pod on each node.
 | `extUnixSk`         | `true`                                 | External Unix sockets.                                                                   |
 | `linkRemap`         | `true`                                 | Support deleted-but-open files (e.g. `/dev/shm` semaphores).                             |
 | `extMasters`        | `true`                                 | External bind-mount masters.                                                             |
-| `manageCgroupsMode` | `soft`                                 | CRIU cgroup mode. See [Cgroup modes](#cgroup-modes) below.                             |
+| `cgroupV1DumpControllers` | `[]` | Individual v1 controller names to save. An empty list saves all hierarchies. |
+| `manageCgroupsMode` | `soft`                                 | CRIU cgroup mode. See [Cgroup Modes](#cgroup-modes) below.                             |
 | `imageIoMode`       | `direct`                               | CRIU image I/O: `writeback` or `direct`.                                                 |
 | `rstSibling`        | `true`                                 | Restore as a sibling process (required for go-criu swrk mode).                           |
-| `mntnsCompatMode`   | `false`                                | Mount-namespace compatibility mode, applied during restore.                              |
+| `mntnsCompatMode`   | `false`                                | Mount-namespace compatibility mode for restore. A snapshot keeps the value set when it was checkpointed, so a change applies only to new snapshots. See [Troubleshoot Restores](../troubleshooting/restores.md#a-restore-fails-with-mnt-v2-failed-to-copy-sharing). |
 | `evasiveDevices`    | `true`                                 | Use any device path when the original is inaccessible.                                   |
 | `forceIrmap`        | `true`                                 | Force resolving inotify/fsnotify watch names.                                            |
 | `autoDedup`         | `false`                                | Auto-deduplicate memory pages.                                                           |
@@ -329,19 +364,32 @@ restarts the agent pod on each node.
 | `allowUprobes`      | `true`                                 | Kernel/userspace probe compatibility.                                                    |
 | `skipInFlight`      | `true`                                 | Skip in-flight TCP connections.                                                          |
 
-### Cgroup modes
+### Cgroup Modes
 
 The agent checks `config.criu.manageCgroupsMode` at startup. An empty value
 defaults to `soft`. Restore uses the mode saved in the snapshot, so changing
 the Helm value affects future checkpoints only.
 
-On cgroup v1, v2, and hybrid nodes, the agent maps processes to the destination
-container's cgroups in every mode except `ignore`.
+Use `soft` or `none` to map cgroup v1 or hybrid hierarchies. The destination
+must have each saved hierarchy. Controllers mounted together on the source
+must stay together on the destination. Their order can differ.
+
+To keep a node-managed hierarchy out of a checkpoint, set
+`config.criu.cgroupV1DumpControllers` to the controllers to keep. For example,
+`[cpu, cpuacct, memory, devices, freezer]` selects these controllers where
+present. Include all controllers that enforce the workload's resource and
+device policy. The node must handle placement for any omitted hierarchy.
+
+The list requires `soft` or `none`. On v1, select at least one hierarchy.
+Select all members of a shared mount or omit them all. The agent verifies
+each saved membership before publication. On v2 the list has no effect.
+On hybrid nodes, leave the list empty to retain the unified hierarchy.
+Grouped TCP connections still require a v2 freezer and BPF cgroup links.
 
 | Mode | Restore behavior |
 |------|------------------|
 | `soft` (default) | Keep existing settings. Create missing groups and restore their saved properties. |
 | `none` | Keep existing settings. Fail if a required group is missing. |
 | `ignore` | Skip destination cgroup lookup and remapping. The caller is responsible for process placement. |
-| `full` | Create missing groups and apply saved properties even to existing groups. This can overwrite destination limits. |
-| `strict` | Create groups and restore saved properties. Fail if a required group already exists. |
+| `full` | On v2 only, apply saved properties even to existing groups. This can overwrite destination limits. |
+| `strict` | On v2 only, create groups and restore saved properties. Fail if a required group already exists. |

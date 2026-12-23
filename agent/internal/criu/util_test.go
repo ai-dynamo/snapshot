@@ -115,6 +115,10 @@ func TestCheckpointCgroupModeRoundTrip(t *testing.T) {
 			v2 := &criurpc.CgroupRoot{Ctrl: proto.String(""), Path: proto.String("/unified")}
 			for _, roots := range [][]*criurpc.CgroupRoot{{v1}, {v2}, {v1, v2}} {
 				restore, err := BuildRestoreOpts(saved, roots, "", "", logr.Discard())
+				if roots[0] == v1 && (tc.want == criurpc.CriuCgMode_FULL || tc.want == criurpc.CriuCgMode_STRICT) {
+					require.ErrorContains(t, err, "soft or none")
+					continue
+				}
 				require.NoError(t, err)
 				require.Equal(t, tc.want, restore.GetManageCgroupsMode())
 				if tc.want == criurpc.CriuCgMode_IGNORE {

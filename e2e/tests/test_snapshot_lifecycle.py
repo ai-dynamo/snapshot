@@ -3,7 +3,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import datetime
+import json
+import os
+import re
 import time
+import uuid
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -298,7 +305,8 @@ def test_successful_restore_recovers_cpu_gpu_and_fs_from_snapshot(
             config.namespace, run.restore_pod, "True", "RestoreSucceeded"
         )
         assert snapshot_annotations(restored_pod) == {
-            "nvidia.com/restore-from": run.snapshot_name
+            "nvidia.com/restore-from": run.snapshot_name,
+            "nvidia.com/restore-container-ids": restored_container_ids(restored_pod),
         }
         snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=300)
 
@@ -596,6 +604,7 @@ def test_one_cpu_snapshot_restores_into_two_containers(
         assert snapshot_annotations(restored_pod) == {
             "nvidia.com/restore-from": run.snapshot_name,
             "nvidia.com/restore-container-map": "main=engine-0,main=engine-1",
+            "nvidia.com/restore-container-ids": restored_container_ids(restored_pod),
         }
         snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=300)
 
@@ -739,6 +748,108 @@ def test_pod_deletion_stops_the_restored_workload_gracefully(
         )
         print(f"restored workload exited with {exit_code} after {time.monotonic() - started:.1f}s")
         assert exit_code == snap.SIGTERM_EXIT
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
+@pytest.mark.snapshot_success
+@pytest.mark.gpu
+def test_restored_container_that_starts_again_is_restored_again(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    restore_again_after_the_restored_process_dies(config, run, gpu=True)
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_success
+def test_restored_cpu_container_that_starts_again_is_restored_again(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    restore_again_after_the_restored_process_dies(config, run, gpu=False)
+
+
+@pytest.mark.cpu
+@pytest.mark.serial  # restarts the node's agent
+@pytest.mark.snapshot_success
+def test_restored_cpu_container_that_starts_again_after_an_agent_restart_is_restored_again(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    restore_again_after_the_restored_process_dies(config, run, gpu=False, restart_agent=True)
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_success
+@pytest.mark.parametrize(
+    "post_restore_file", [False, True], ids=["no_post_restore", "post_restore_file_on_an_empty_dir"]
+)
+def test_cpu_container_whose_restore_failed_is_restored_when_it_starts_again(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+    post_restore_file: bool,
+) -> None:
+    """A restore fails, and a container that kubelet starts next is restored.
+
+    The checkpoint is damaged for the first restore, and repaired once that
+    restore fails. A restore that runs before the repair fails the same way, so
+    the test waits for the restore of the container that runs at the end. With
+    post_restore_file, the snapshot's postRestore file is on an emptyDir, which
+    a failed restore leaves without the file, so the next container is
+    restored too.
+    """
+    try:
+        if post_restore_file:
+            source_node, checkpoint_observations = checkpoint_with_post_restore(config, run, "file")
+        else:
+            _, source_node, checkpoint_observations = create_valid_checkpoint(
+                config, run, gpu=False
+            )
+        _, content = snap.wait_for_snapshot_ready(config.namespace, run.snapshot_name)
+        content_uid = content["metadata"]["uid"]
+        snap.corrupt_checkpoint_image(config, source_node, content_uid)
+        if not post_restore_file:
+            k8s.delete_pod(config.namespace, run.source_pod)
+            snap.wait_for_pod_deleted(config.namespace, run.source_pod)
+
+        restore = snap.restore_pod(config=config, run=run, gpu=False, source_node=source_node)
+        if post_restore_file:
+            snap.add_release_dir(restore)
+        restore["spec"]["restartPolicy"] = "Always"
+        k8s.create_pod(restore)
+        snap.wait_for_pod_event(config.namespace, run.restore_pod, "RestoreFailed")
+        snap.repair_checkpoint_image(config, source_node, content_uid)
+
+        def restored_in_the_running_container() -> bool | None:
+            pod = k8s.read_pod(config.namespace, run.restore_pod)
+            running = running_container_id(pod)
+            recorded = snapshot_annotations(pod).get("nvidia.com/restore-container-ids")
+            restored = snap.pod_condition(pod, snap.RESTORED_CONDITION)
+            if running is None or recorded != f"{snap.CONTAINER}={running}" or restored is None:
+                return None
+            return True if restored.status == "True" else None
+
+        snap.wait_for(
+            f"the restore of the running container of {run.restore_pod}",
+            restored_in_the_running_container,
+            timeout=900,
+            poll_interval=2,
+        )
+        snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=300)
+        assert_restore_events(config.namespace, run.restore_pod, {"RestoreFailed", "RestoreRepeated"})
+        if post_restore_file:
+            assert snap.file_present(config.namespace, run.restore_pod, snap.RELEASE_MARKER)
+        snap.assert_restored_state(
+            config.namespace,
+            run.restore_pod,
+            source_token=run.source_token,
+            restore_token=run.restore_token,
+            checkpoint_observations=checkpoint_observations,
+            gpu=False,
+            proxy=snap.restore_proxy_on(config, source_node),
+        )
     except Exception:
         snap.debug_dump(config, run)
         raise
@@ -909,9 +1020,272 @@ def test_restore_from_a_damaged_checkpoint_fails_and_keeps_the_snapshot(
         assert "RestoreIncompatible" not in restore_event_reasons(
             config.namespace, run.restore_pod
         )
+        # With no retries the restore fails as it always has, with no retry
+        # status and no attempt events.
+        restored_pod = k8s.read_pod(config.namespace, run.restore_pod)
+        assert snap.RESTORE_RETRY_STATUS_ANNOTATION not in (
+            restored_pod.metadata.annotations or {}
+        )
+        assert "RestoreAttemptFailed" not in restore_event_reasons(
+            config.namespace, run.restore_pod
+        )
     except Exception:
         snap.debug_dump(config, run)
         raise
+
+
+# The agent reads the manifest before it changes the container, so an
+# attempt that cannot read it fails with the container untouched.
+MANIFEST = "manifest.yaml"
+# The first retry starts 30 seconds after the failure, so the test repairs the
+# manifest before it. The limit leaves room for a slow repair.
+REPAIRED_RETRY_LIMIT = 3
+
+
+def manifest_read_step(content: dict) -> str:
+    # PageBroker reads the manifest of a store-bound artifact while it resolves it.
+    if content["spec"].get("storage"):
+        return "resolving checkpoint artifact"
+    return "reading checkpoint manifest"
+
+
+@pytest.mark.snapshot_success
+@pytest.mark.gpu
+def test_restore_retries_in_place_once_the_checkpoint_is_repaired(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    restore_retries_once_the_checkpoint_is_repaired(config, run, gpu=True)
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_success
+def test_cpu_restore_retries_in_place_once_the_checkpoint_is_repaired(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    restore_retries_once_the_checkpoint_is_repaired(config, run, gpu=False)
+
+
+def restore_retries_once_the_checkpoint_is_repaired(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+    *,
+    gpu: bool,
+) -> None:
+    """A failure that left the container untouched, retried in it.
+
+    Each attempt that reads the damaged manifest fails before nsrestore runs,
+    and the first after the repair restores the source in the same container.
+    """
+    try:
+        _, source_node, checkpoint_observations = create_valid_checkpoint(config, run, gpu=gpu)
+        _, content = snap.wait_for_snapshot_ready(config.namespace, run.snapshot_name)
+        content_uid = content["metadata"]["uid"]
+        snap.corrupt_checkpoint_image(config, source_node, content_uid, MANIFEST)
+
+        k8s.delete_pod(config.namespace, run.source_pod)
+        snap.wait_for_pod_deleted(config.namespace, run.source_pod)
+
+        k8s.create_pod(
+            retrying_restore_pod(
+                config,
+                run,
+                gpu=gpu,
+                source_node=source_node,
+                retry_limit=REPAIRED_RETRY_LIMIT,
+            )
+        )
+        snap.wait_for_pod_event(config.namespace, run.restore_pod, "RestoreAttemptFailed")
+        snap.repair_checkpoint_image(config, source_node, content_uid, MANIFEST)
+
+        snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "True", "RestoreSucceeded"
+        )
+        snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=300)
+        snap.assert_restored_state(
+            config.namespace,
+            run.restore_pod,
+            source_token=run.source_token,
+            restore_token=run.restore_token,
+            checkpoint_observations=checkpoint_observations,
+            gpu=gpu,
+        )
+
+        failed = restore_event_messages(config.namespace, run.restore_pod, "RestoreAttemptFailed")
+        assert 1 <= len(failed) <= REPAIRED_RETRY_LIMIT, failed
+        step = manifest_read_step(content)
+        for attempt, message in enumerate(failed, start=1):
+            assert re.fullmatch(
+                f"Attempt {attempt} of {REPAIRED_RETRY_LIMIT + 1} for destination {snap.CONTAINER} "
+                rf"failed: while {re.escape(step)}: .+; retrying in place in \S+",
+                message,
+                re.DOTALL,
+            ), failed
+        restarts = k8s.read_pod(config.namespace, run.restore_pod).status.container_statuses[0]
+        assert restarts.restart_count == 0
+        assert_retry_status(
+            config.namespace,
+            run.restore_pod,
+            attempt=len(failed) + 1,
+            retry_limit=REPAIRED_RETRY_LIMIT,
+            step=step,
+        )
+        reasons = restore_event_reasons(config.namespace, run.restore_pod)
+        assert {"RestoreRequested", "RestoreSucceeded"} <= reasons
+        assert not reasons & {"RestoreRetriesExhausted", "RestoreFailed"}
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_failure
+def test_restore_from_an_unreadable_manifest_ends_once_its_retries_run_out(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    try:
+        _, source_node, _ = create_valid_checkpoint(config, run, gpu=False)
+        _, content = snap.wait_for_snapshot_ready(config.namespace, run.snapshot_name)
+        snap.corrupt_checkpoint_image(config, source_node, content["metadata"]["uid"], MANIFEST)
+
+        k8s.delete_pod(config.namespace, run.source_pod)
+        snap.wait_for_pod_deleted(config.namespace, run.source_pod)
+
+        k8s.create_pod(
+            retrying_restore_pod(config, run, gpu=False, source_node=source_node, retry_limit=1)
+        )
+        restored_pod = snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "False", "RestoreFailed"
+        )
+        assert "restore used all 2 attempts" in snap.pod_condition(
+            restored_pod, snap.RESTORED_CONDITION
+        ).message
+
+        assert_restore_events(
+            config.namespace,
+            run.restore_pod,
+            {"RestoreAttemptFailed", "RestoreRetriesExhausted", "RestoreFailed"},
+        )
+        failed = restore_event_messages(config.namespace, run.restore_pod, "RestoreAttemptFailed")
+        assert len(failed) == 2, failed
+        assert failed[0].startswith(f"Attempt 1 of 2 for destination {snap.CONTAINER} failed: ")
+        assert failed[0].endswith("; retrying in place in 30s")
+        assert failed[1].startswith(f"Attempt 2 of 2 for destination {snap.CONTAINER} failed: ")
+        assert failed[1].endswith("; no retries left")
+        assert_retry_status(
+            config.namespace,
+            run.restore_pod,
+            attempt=2,
+            retry_limit=1,
+            step=manifest_read_step(content),
+        )
+
+        # Running out of retries is still a failure of the pod, not of the
+        # capture.
+        pod_snapshot, content = snap.wait_for_snapshot_ready(
+            config.namespace, run.snapshot_name, timeout=60
+        )
+        assert snap.condition(pod_snapshot, "Ready")["status"] == "True"
+        assert snap.condition(content, "Ready")["status"] == "True"
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_failure
+def test_restore_from_a_damaged_checkpoint_ends_on_the_attempt_that_changed_the_container(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    """CRIU reads the damaged inventory after the rootfs diff, so the attempt
+    changed the container, and a retry limit does not retry it."""
+    try:
+        _, source_node, _ = create_valid_checkpoint(config, run, gpu=False)
+        _, content = snap.wait_for_snapshot_ready(config.namespace, run.snapshot_name)
+        snap.corrupt_checkpoint_image(config, source_node, content["metadata"]["uid"])
+
+        k8s.delete_pod(config.namespace, run.source_pod)
+        snap.wait_for_pod_deleted(config.namespace, run.source_pod)
+
+        k8s.create_pod(
+            retrying_restore_pod(config, run, gpu=False, source_node=source_node, retry_limit=2)
+        )
+        snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "False", "RestoreFailed"
+        )
+
+        assert_restore_events(
+            config.namespace,
+            run.restore_pod,
+            {"RestoreAttemptFailed", "RestoreFailed"},
+        )
+        failed = restore_event_messages(config.namespace, run.restore_pod, "RestoreAttemptFailed")
+        assert len(failed) == 1, failed
+        assert failed[0].startswith(f"Attempt 1 of 3 for destination {snap.CONTAINER} failed: ")
+        assert failed[0].endswith("; not retried: another attempt needs a new container")
+        assert "RestoreRetriesExhausted" not in restore_event_reasons(
+            config.namespace, run.restore_pod
+        )
+        assert_retry_status(config.namespace, run.restore_pod, attempt=1, retry_limit=2)
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
+def retrying_restore_pod(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+    *,
+    gpu: bool,
+    source_node: str,
+    retry_limit: int,
+) -> dict[str, Any]:
+    pod = snap.restore_pod(config=config, run=run, gpu=gpu, source_node=source_node)
+    pod["metadata"]["annotations"][snap.RESTORE_RETRY_LIMIT_ANNOTATION] = str(retry_limit)
+    return pod
+
+
+def assert_retry_status(
+    namespace: str,
+    pod_name: str,
+    *,
+    attempt: int,
+    retry_limit: int,
+    step: str = "restoring with CRIU",
+) -> None:
+    """The damaged file is the restore's only failure, and nothing reports the
+    snapshot unusable, since only PageBroker can.
+
+    The agent writes the annotation in the background, so it can land after
+    the Restored condition that ends the restore.
+    """
+
+    def written() -> client.V1Pod | None:
+        pod = k8s.read_pod(namespace, pod_name)
+        raw = (pod.metadata.annotations or {}).get(snap.RESTORE_RETRY_STATUS_ANNOTATION)
+        entry = json.loads(raw).get(snap.CONTAINER, {}) if raw else {}
+        if entry.get("attempt") == attempt and "lastFailure" in entry:
+            return pod
+        return None
+
+    pod = snap.wait_for(
+        f"{snap.RESTORE_RETRY_STATUS_ANNOTATION} on {pod_name} to show attempt {attempt}",
+        written,
+        timeout=60,
+        poll_interval=2,
+    )
+    status = snap.restore_retry_status(pod)
+    assert set(status) == {snap.CONTAINER}, status
+    entry = status[snap.CONTAINER]
+    assert entry["attempt"] == attempt, status
+    assert entry["retryLimit"] == retry_limit, status
+    assert entry["podUID"] == pod.metadata.uid, status
+    assert entry["lastFailure"]["step"] == step, status
+    assert entry["lastFailure"]["cause"], status
+    assert "snapshotUnusable" not in entry["lastFailure"], status
 
 
 # A checkpoint captured with more memory than the target offers is the cheapest
@@ -962,7 +1336,7 @@ def test_refused_restore_says_why_and_does_no_criu_work(
 
         # The placeholder is still the placeholder: a refusal costs no CRIU work,
         # so the workload never sees restore-complete.
-        assert not snap.file_present(config.namespace, run.restore_pod, snap.RESTORE_DONE)
+        assert_placeholder_saw_no_restore(config, run)
     except Exception:
         snap.debug_dump(config, run)
         raise
@@ -1009,7 +1383,7 @@ def test_refused_cpu_restore_says_why_and_does_no_criu_work(
 
         # The placeholder is still the placeholder: a refusal costs no CRIU work,
         # so the workload never sees restore-complete.
-        assert not snap.file_present(config.namespace, run.restore_pod, snap.RESTORE_DONE)
+        assert_placeholder_saw_no_restore(config, run)
     except Exception:
         snap.debug_dump(config, run)
         raise
@@ -1048,7 +1422,7 @@ def test_restore_onto_a_cpu_missing_an_instruction_set_is_refused(
         assert f"cpu-features: source {missing}, target missing" in refusal.message
         assert_restore_events(config.namespace, run.restore_pod, {"RestoreIncompatible"})
         assert "RestoreFailed" not in restore_event_reasons(config.namespace, run.restore_pod)
-        assert not snap.file_present(config.namespace, run.restore_pod, snap.RESTORE_DONE)
+        assert_placeholder_saw_no_restore(config, run)
     except Exception:
         snap.debug_dump(config, run)
         raise
@@ -1177,7 +1551,7 @@ def test_restore_into_a_pod_missing_a_mount_is_refused_by_path(
 
         assert_restore_events(config.namespace, run.restore_pod, {"RestoreIncompatible"})
         assert "RestoreFailed" not in restore_event_reasons(config.namespace, run.restore_pod)
-        assert not snap.file_present(config.namespace, run.restore_pod, snap.RESTORE_DONE)
+        assert_placeholder_saw_no_restore(config, run)
     except Exception:
         snap.debug_dump(config, run)
         raise
@@ -1351,8 +1725,11 @@ def test_orphan_sweep_reclaims_uid_root(
 ) -> None:
     try:
         _, source_node = create_ready_source(config, run, gpu=False)
-        orphan_uid = f"e2e-orphan-{run.suffix}"
-        snap.create_artifact_staging_file(config, source_node, orphan_uid)
+        # The sweep deletes only a directory that is named by a content UID.
+        orphan_uid = str(uuid.uuid4())
+        snap.create_artifact_staging_file(
+            config, source_node, orphan_uid, origin_cluster_id=snap.cluster_id()
+        )
         assert snap.artifact_root_exists(config, source_node, orphan_uid)
         snap.wait_for_artifact_root_absent(
             config, source_node, orphan_uid, timeout=60
@@ -1558,6 +1935,125 @@ def with_empty_dir(pod: dict[str, Any], path: str, name: str = "own-mount") -> d
     return pod
 
 
+def restore_again_after_the_restored_process_dies(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+    *,
+    gpu: bool,
+    restart_agent: bool = False,
+) -> None:
+    """Kill the restored process, and check the container kubelet starts next.
+
+    The restore Pod restarts its container, as the Pods of a Deployment do, so
+    the agent restores the new container from the same PodSnapshot. Without the
+    restore proxy, the container's own command outlives the restored process,
+    so a liveness probe ends the container, as on such nodes in production.
+    With restart_agent, the node's agent restarts between the two restores, and
+    reads the restored container from the Pod. Shared by the CPU and GPU tests
+    rather than copied into each.
+    """
+    try:
+        _, source_node, checkpoint_observations = create_valid_checkpoint(config, run, gpu=gpu)
+        k8s.delete_pod(config.namespace, run.source_pod)
+        snap.wait_for_pod_deleted(config.namespace, run.source_pod)
+
+        restore = snap.restore_pod(config=config, run=run, gpu=gpu, source_node=source_node)
+        restore["spec"]["restartPolicy"] = "Always"
+        proxy = snap.restore_proxy_on(config, source_node)
+        if not proxy:
+            # The container's own command does not reap the killed process, so kill -0 still finds it.
+            alive = (
+                f'pid="$(sed -n "s/^pid=//p" {snap.RESTORE_DONE})"; '
+                'grep -q "^State:[[:space:]]*[^Z[:space:]]" "/proc/$pid/status"'
+            )
+            restore["spec"]["containers"][0]["livenessProbe"] = {
+                "exec": {"command": ["sh", "-c", alive]},
+                "periodSeconds": 1,
+                "failureThreshold": 1,
+            }
+        k8s.create_pod(restore)
+        snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "True", "RestoreSucceeded"
+        )
+        snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=300)
+        first = running_container_id(k8s.read_pod(config.namespace, run.restore_pod))
+        assert first is not None
+        if restart_agent:
+            snap.restart_agent(config, source_node)
+
+        # In the background, so the exec ends before the container does.
+        k8s.exec_command(
+            config.namespace,
+            run.restore_pod,
+            f"""set -euo pipefail
+            restored_pid="$(sed -n 's/^pid=//p' {snap.RESTORE_DONE})"
+            test -n "$restored_pid"
+            (sleep 1; kill -KILL "$restored_pid") >/dev/null 2>&1 &
+            """,
+        )
+
+        def started_again() -> str | None:
+            container_id = running_container_id(k8s.read_pod(config.namespace, run.restore_pod))
+            return container_id if container_id not in (None, first) else None
+
+        second = snap.wait_for(
+            f"container {snap.CONTAINER} of {run.restore_pod} to start again",
+            started_again,
+            timeout=300,
+            poll_interval=2,
+        )
+
+        # The agent records the restored container just before it ends the
+        # restore, so the condition read after it is the new restore's.
+        def recorded_again() -> bool | None:
+            annotations = snapshot_annotations(k8s.read_pod(config.namespace, run.restore_pod))
+            recorded = annotations.get("nvidia.com/restore-container-ids")
+            return True if recorded == f"{snap.CONTAINER}={second}" else None
+
+        snap.wait_for(
+            f"the restore of {run.restore_pod} to record container {second}",
+            recorded_again,
+            timeout=600,
+            poll_interval=2,
+        )
+        snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "True", "RestoreSucceeded"
+        )
+        snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=300)
+        assert_restore_events(config.namespace, run.restore_pod, {"RestoreRepeated"})
+        snap.assert_restored_state(
+            config.namespace,
+            run.restore_pod,
+            source_token=run.source_token,
+            restore_token=run.restore_token,
+            checkpoint_observations=checkpoint_observations,
+            gpu=gpu,
+            proxy=proxy,
+        )
+        pod = k8s.read_pod(config.namespace, run.restore_pod)
+        assert pod.status.container_statuses[0].restart_count == 1
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
+def running_container_id(pod: object) -> str | None:
+    """The ID of the running workload container, without its runtime scheme."""
+    for status in pod.status.container_statuses or []:
+        if status.name == snap.CONTAINER and status.container_id and status.state.running:
+            return status.container_id.split("://", 1)[-1]
+    return None
+
+
+def assert_placeholder_saw_no_restore(config: k8s.E2EConfig, run: snap.TestRun) -> None:
+    """The refused restore Pod's container has no restore-complete.
+
+    A refusal needs no container, so it can land before the container starts.
+    """
+    snap.wait_for_container_running(config.namespace, run.restore_pod)
+    assert not snap.file_present(config.namespace, run.restore_pod, snap.RESTORE_DONE)
+
+
 def snapshot_annotations(pod: object) -> dict[str, str]:
     annotations = pod.metadata.annotations or {}
     return {
@@ -1565,6 +2061,21 @@ def snapshot_annotations(pod: object) -> dict[str, str]:
         for key, value in annotations.items()
         if key.startswith(("nvidia.com/restore-", "nvidia.com/snapshot-"))
     }
+
+
+def restored_container_ids(pod: object) -> str:
+    """The nvidia.com/restore-container-ids the agent records for the Pod.
+
+    The agent records each destination's running container, without its
+    runtime scheme, before it ends the restore.
+    """
+    return ",".join(
+        sorted(
+            f"{status.name}={status.container_id.split('://', 1)[-1]}"
+            for status in pod.status.container_statuses or []
+            if status.container_id and status.state.running
+        )
+    )
 
 
 def assert_recorded_environment(
@@ -1693,6 +2204,18 @@ def restore_event_reasons(namespace: str, pod_name: str) -> set[str]:
     }
 
 
+def restore_event_messages(namespace: str, pod_name: str, reason: str) -> list[str]:
+    events = [
+        event
+        for event in k8s.list_events(namespace)
+        if event.involved_object
+        and event.involved_object.name == pod_name
+        and event.reason == reason
+    ]
+    events.sort(key=lambda event: event.metadata.creation_timestamp)
+    return [event.message for event in events]
+
+
 def restore_event_count(namespace: str, pod_name: str, reason: str) -> int:
     """How many times the pod was told this, not how many objects say it.
 
@@ -1706,3 +2229,825 @@ def restore_event_count(namespace: str, pod_name: str, reason: str) -> int:
         and event.involved_object.name == pod_name
         and event.reason == reason
     )
+
+
+# A Pod that sets this annotation to "cold-start" asks the agent to run the
+# container's own command, in place, in a destination whose restore failed or
+# was refused. The condition keeps its reason and says what happened.
+RESTORE_FAILURE_POLICY_ANNOTATION = "nvidia.com/restore-failure-policy"
+FALLBACK_SENTENCE = "Falling back to the container command"
+RESTORE_FAILED_FILE = f"{snap.SENTINEL_DIR}/restore-failed"
+# What RESTORE_COMMAND runs once the restore proxy has replaced itself with it.
+COLD_STARTED_COMMAND = "sleep infinity"
+
+
+def asking_for_cold_start(pod: dict[str, Any]) -> dict[str, Any]:
+    pod["metadata"]["annotations"][RESTORE_FAILURE_POLICY_ANNOTATION] = "cold-start"
+    return pod
+
+
+def restored_message(pod: object) -> str:
+    return snap.pod_condition(pod, snap.RESTORED_CONDITION).message or ""
+
+
+def pid_1_command(config: k8s.E2EConfig, pod: str, container: str | None = None) -> str:
+    output = k8s.exec_command(
+        config.namespace,
+        pod,
+        "printf 'pid1=[%s]\\n' \"$(tr '\\0' ' ' < /proc/1/cmdline)\"",
+        container=container,
+    )
+    match = re.search(r"pid1=\[(.*)\]", output, re.DOTALL)
+    assert match, f"no PID 1 command line in the exec output: {output!r}"
+    return match.group(1).strip()
+
+
+def wait_for_cold_start(
+    config: k8s.E2EConfig, pod: str, container: str = snap.CONTAINER
+) -> None:
+    """The restore proxy has become the container's command, and nothing restarted."""
+    snap.wait_for(
+        f"{COLD_STARTED_COMMAND!r} to be PID 1 of {container} in {pod}",
+        lambda: True
+        if COLD_STARTED_COMMAND in pid_1_command(config, pod, container)
+        else None,
+        timeout=90,
+        poll_interval=2,
+    )
+    statuses = {
+        status.name: status
+        for status in k8s.read_pod(config.namespace, pod).status.container_statuses or []
+    }
+    assert statuses[container].restart_count == 0, "a cold start must not restart the container"
+    assert statuses[container].state.running is not None
+
+
+def damaged_checkpoint(
+    config: k8s.E2EConfig, run: snap.TestRun, image: str = "manifest.yaml"
+) -> str:
+    """A checkpoint whose restore fails, and the node it is on.
+
+    The default damages the manifest. The restore reads it first, before it
+    changes the container, so the failure leaves the container as it found it,
+    which is the failure a cold start is for. The preflight check skips an
+    unreadable manifest and leaves the report to the restore.
+
+    "inventory.img" damages a CRIU image instead. CRIU reads it after the
+    restore has started to change the container, so that failure cannot be
+    cold started.
+    """
+    _, source_node, _ = create_valid_checkpoint(config, run, gpu=False)
+    _, content = snap.wait_for_snapshot_ready(config.namespace, run.snapshot_name)
+    snap.corrupt_checkpoint_image(config, source_node, content["metadata"]["uid"], image)
+    k8s.delete_pod(config.namespace, run.source_pod)
+    snap.wait_for_pod_deleted(config.namespace, run.source_pod)
+    return source_node
+
+
+def wait_for_pod_phase(config: k8s.E2EConfig, pod: str, phase: str) -> None:
+    snap.wait_for(
+        f"{pod} to be {phase}",
+        lambda: True if k8s.read_pod(config.namespace, pod).status.phase == phase else None,
+        timeout=60,
+        poll_interval=2,
+    )
+
+
+# The agent records the destinations it promised a cold start in this Pod
+# annotation, as JSON: destination -> {state, containerID, refused, podUID}. A
+# restarted agent reads it back, so it never reads the text of the condition.
+COLD_START_STATUS_ANNOTATION = "nvidia.com/restore-cold-start-status"
+SKIP_COMPAT_CHECK_ANNOTATION = "nvidia.com/snapshot-skip-compat-check"
+
+
+def cold_start_status(config: k8s.E2EConfig, pod: str) -> dict[str, Any]:
+    raw = (k8s.read_pod(config.namespace, pod).metadata.annotations or {}).get(
+        COLD_START_STATUS_ANNOTATION
+    )
+    return json.loads(raw) if raw else {}
+
+
+def container_id_in(config: k8s.E2EConfig, pod: str, container: str) -> str:
+    for status in k8s.read_pod(config.namespace, pod).status.container_statuses or []:
+        if status.name == container:
+            return status.container_id.split("://", 1)[-1]
+    raise AssertionError(f"{pod} has no status for container {container}")
+
+
+def assert_cold_start_recorded(
+    config: k8s.E2EConfig,
+    pod: str,
+    destinations: list[str],
+    *,
+    refused: bool,
+    states: tuple[str, ...] = ("held", "started"),
+) -> None:
+    """The agent wrote down each cold start before it asked for it.
+
+    The entry names the container that was held, so a restarted agent leaves a
+    container that kubelet started again alone. refused is true for a
+    destination whose restore preflight refused: its restore proxy keeps running
+    and the agent never ends it.
+    """
+    status = cold_start_status(config, pod)
+    assert sorted(status) == sorted(destinations), status
+    pod_uid = k8s.read_pod(config.namespace, pod).metadata.uid
+    for destination in destinations:
+        entry = status[destination]
+        assert entry["state"] in states, entry
+        assert entry["containerID"] == container_id_in(config, pod, destination), entry
+        assert entry.get("refused", False) is refused, entry
+        assert entry["podUID"] == pod_uid, entry
+
+
+def annotate_pod(config: k8s.E2EConfig, pod: str, annotations: dict[str, str]) -> None:
+    client.CoreV1Api().patch_namespaced_pod(
+        pod, config.namespace, {"metadata": {"annotations": annotations}}
+    )
+
+
+def restart_agent(config: k8s.E2EConfig, node: str, timeout: int = 180) -> None:
+    """Delete the node's agent and wait for its replacement to be ready."""
+    old = snap.checkpoint_agent_pod(config, node)
+    k8s.delete_pod(config.namespace, old)
+
+    def replaced() -> bool | None:
+        agents = [
+            agent
+            for agent in k8s.list_snapshot_pods(config.namespace, config.release, "snapshot-agent")
+            if agent.spec.node_name == node
+            and agent.metadata.name != old
+            and agent.metadata.deletion_timestamp is None
+        ]
+        return True if len(agents) == 1 and k8s.pod_containers_ready(agents[0]) else None
+
+    snap.wait_for(f"a new agent on {node}", replaced, timeout=timeout, poll_interval=3)
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_failure
+def test_failed_restore_starts_the_container_command_when_the_pod_asked_for_a_cold_start(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    if not snap.restore_proxy():
+        pytest.skip("a cold start needs the restore proxy")
+    try:
+        source_node = damaged_checkpoint(config, run)
+
+        k8s.create_pod(
+            asking_for_cold_start(
+                snap.restore_pod(config=config, run=run, gpu=False, source_node=source_node)
+            )
+        )
+        pod = snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "False", "RestoreFailed"
+        )
+
+        message = restored_message(pod)
+        assert message.endswith(f"{FALLBACK_SENTENCE}."), message
+        wait_for_cold_start(config, run.restore_pod)
+        assert_cold_start_recorded(config, run.restore_pod, [snap.CONTAINER], refused=False)
+        assert_restore_events(
+            config.namespace, run.restore_pod, {"RestoreFailed", "ColdStartRequested"}
+        )
+        # The agent asked for a cold start and nothing else: it did not also end
+        # the restore the way it does without the feature.
+        assert not snap.file_present(config.namespace, run.restore_pod, RESTORE_FAILED_FILE)
+        # The failure is still the pod's: the snapshot stays a correct record.
+        pod_snapshot, _ = snap.wait_for_snapshot_ready(
+            config.namespace, run.snapshot_name, timeout=60
+        )
+        assert snap.condition(pod_snapshot, "Ready")["status"] == "True"
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_failure
+def test_failed_restore_does_not_cold_start_when_the_pod_did_not_ask(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    if not snap.restore_proxy():
+        pytest.skip("a cold start needs the restore proxy")
+    try:
+        source_node = damaged_checkpoint(config, run)
+
+        k8s.create_pod(
+            snap.restore_pod(config=config, run=run, gpu=False, source_node=source_node)
+        )
+        pod = snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "False", "RestoreFailed"
+        )
+
+        assert FALLBACK_SENTENCE not in restored_message(pod)
+        assert cold_start_status(config, run.restore_pod) == {}, "nothing was promised"
+        assert_restore_events(config.namespace, run.restore_pod, {"RestoreFailed"})
+        # Without a cold start the restore ends the container: the Pod fails. A
+        # cold started command would keep the Pod running.
+        wait_for_pod_phase(config, run.restore_pod, "Failed")
+        time.sleep(RESTORE_RESYNC_SECONDS)
+        reasons = restore_event_reasons(config.namespace, run.restore_pod)
+        assert not {"ColdStartRequested", "ColdStartNotPossible"} & reasons, sorted(reasons)
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_failure
+def test_restore_that_changed_the_container_is_not_cold_started_even_when_the_pod_asked(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    """A failure after the restore began to change the container.
+
+    The container may hold part of the checkpoint, so its own command would
+    start on top of that. The agent says why, and ends the restore as it does
+    without the feature.
+    """
+    if not snap.restore_proxy():
+        pytest.skip("a cold start needs the restore proxy")
+    try:
+        source_node = damaged_checkpoint(config, run, image="inventory.img")
+
+        k8s.create_pod(
+            asking_for_cold_start(
+                snap.restore_pod(config=config, run=run, gpu=False, source_node=source_node)
+            )
+        )
+        pod = snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "False", "RestoreFailed"
+        )
+
+        assert FALLBACK_SENTENCE not in restored_message(pod)
+        assert cold_start_status(config, run.restore_pod) == {}, "nothing was promised"
+        assert_restore_events(
+            config.namespace, run.restore_pod, {"RestoreFailed", "ColdStartNotPossible"}
+        )
+        why = next(
+            event.message
+            for event in k8s.list_events(config.namespace)
+            if event.involved_object
+            and event.involved_object.name == run.restore_pod
+            and event.reason == "ColdStartNotPossible"
+        )
+        assert "changed the container" in why, why
+        wait_for_pod_phase(config, run.restore_pod, "Failed")
+        assert "ColdStartRequested" not in restore_event_reasons(
+            config.namespace, run.restore_pod
+        )
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_failure
+def test_refused_restore_starts_the_container_command_when_the_pod_asked_for_a_cold_start(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    if not snap.restore_proxy():
+        pytest.skip("a cold start needs the restore proxy")
+    try:
+        _, source_node, _ = create_valid_checkpoint(
+            config, run, gpu=False, memory_limit=CAPTURE_MEMORY_LIMIT
+        )
+        k8s.delete_pod(config.namespace, run.source_pod)
+        snap.wait_for_pod_deleted(config.namespace, run.source_pod)
+
+        k8s.create_pod(
+            asking_for_cold_start(
+                snap.restore_pod(
+                    config=config,
+                    run=run,
+                    gpu=False,
+                    source_node=source_node,
+                    memory_limit=SMALLER_MEMORY_LIMIT,
+                )
+            )
+        )
+        pod = snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "False", "RestoreIncompatible"
+        )
+
+        message = restored_message(pod)
+        assert "memory-limit" in message, "the reason keeps saying why the restore was refused"
+        assert message.endswith(f"{FALLBACK_SENTENCE}."), message
+        wait_for_cold_start(config, run.restore_pod)
+        assert_cold_start_recorded(config, run.restore_pod, [snap.CONTAINER], refused=True)
+        assert_restore_events(
+            config.namespace, run.restore_pod, {"RestoreIncompatible", "ColdStartRequested"}
+        )
+        assert not snap.file_present(config.namespace, run.restore_pod, RESTORE_FAILED_FILE)
+        assert "RestoreFailed" not in restore_event_reasons(config.namespace, run.restore_pod)
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_failure
+def test_failed_restore_of_two_containers_cold_starts_both_when_the_pod_asked(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    if not snap.restore_proxy():
+        pytest.skip("a cold start needs the restore proxy")
+    try:
+        source_node = damaged_checkpoint(config, run)
+
+        restore_pod, _ = snap.multi_restore_pod(config=config, run=run, source_node=source_node)
+        k8s.create_pod(asking_for_cold_start(restore_pod))
+        pod = snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "False", "RestoreFailed"
+        )
+
+        message = restored_message(pod)
+        assert message.endswith(f"{FALLBACK_SENTENCE} for engine-0, engine-1."), message
+        for destination in ("engine-0", "engine-1"):
+            wait_for_cold_start(config, run.restore_pod, destination)
+        assert_cold_start_recorded(
+            config, run.restore_pod, ["engine-0", "engine-1"], refused=False
+        )
+        assert_restore_events(
+            config.namespace, run.restore_pod, {"RestoreFailed", "ColdStartRequested"}
+        )
+        assert restore_event_count(config.namespace, run.restore_pod, "ColdStartRequested") == 2
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_failure
+@pytest.mark.serial  # restarts the agent of the node, which other restores use
+def test_cold_started_pod_keeps_its_command_through_a_skip_request_and_an_agent_restart(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    """Nothing that happens after a cold start takes the command away.
+
+    A skip request on a refused Pod that cold started does not open the restore
+    again, because a restore would work on the user's command and not on the
+    restore proxy. The request does nothing. A restarted agent reads the cold
+    start status that it recorded and finds that the command runs.
+    """
+    if not snap.restore_proxy():
+        pytest.skip("a cold start needs the restore proxy")
+    try:
+        _, source_node, _ = create_valid_checkpoint(
+            config, run, gpu=False, memory_limit=CAPTURE_MEMORY_LIMIT
+        )
+        k8s.delete_pod(config.namespace, run.source_pod)
+        snap.wait_for_pod_deleted(config.namespace, run.source_pod)
+        k8s.create_pod(
+            asking_for_cold_start(
+                snap.restore_pod(
+                    config=config,
+                    run=run,
+                    gpu=False,
+                    source_node=source_node,
+                    memory_limit=SMALLER_MEMORY_LIMIT,
+                )
+            )
+        )
+        snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "False", "RestoreIncompatible"
+        )
+        wait_for_cold_start(config, run.restore_pod)
+
+        annotate_pod(config, run.restore_pod, {SKIP_COMPAT_CHECK_ANNOTATION: "true"})
+        # A resync is the longest it can take to look at the Pod again.
+        time.sleep(RESTORE_RESYNC_SECONDS)
+        wait_for_cold_start(config, run.restore_pod)
+        pod = k8s.read_pod(config.namespace, run.restore_pod)
+        assert snap.pod_condition(pod, snap.RESTORED_CONDITION).reason == "RestoreIncompatible"
+        assert not snap.file_present(config.namespace, run.restore_pod, RESTORE_FAILED_FILE)
+
+        restart_agent(config, source_node)
+        snap.wait_for(
+            f"the agent to find the cold start of {run.restore_pod} started",
+            lambda: True
+            if cold_start_status(config, run.restore_pod).get(snap.CONTAINER, {}).get("state")
+            == "started"
+            else None,
+            timeout=120,
+            poll_interval=3,
+        )
+        wait_for_cold_start(config, run.restore_pod)
+        assert not snap.file_present(config.namespace, run.restore_pod, RESTORE_FAILED_FILE)
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
+# The cases below stop the agent, or restart it, around a cold start. The record
+# of the cold start, not the text of the condition, tells a new agent what the
+# old one chose.
+AGENT_COMPONENT = "snapshot-agent"
+PAUSE_AGENT_KEY = "snapshot-e2e.nvidia.com/pause-agent"
+AGENT_RESTARTED = "the agent restarted before the cold start was requested"
+RESULT_LOST = "The agent restarted before it wrote the restore result."
+RESTORE_COMPLETE_FILE = f"{snap.SENTINEL_DIR}/restore-complete"
+# While the proxy is PID 1, its command line ends with the container command
+# ("... snapshot-restore-proxy -- /bin/bash -lc exec sleep infinity"), so the
+# command alone cannot tell a waiting proxy from a command that runs.
+RESTORE_PROXY_BINARY = "snapshot-restore-proxy"
+
+
+def proxy_is_pid_1(config: k8s.E2EConfig, pod: str, container: str) -> bool:
+    return RESTORE_PROXY_BINARY in pid_1_command(config, pod, container)
+
+
+def agent_pods(config: k8s.E2EConfig) -> list[Any]:
+    return k8s.list_snapshot_pods(config.namespace, config.release, AGENT_COMPONENT)
+
+
+def wait_for_agent_ready(config: k8s.E2EConfig, node: str) -> None:
+    def ready() -> bool | None:
+        for pod in agent_pods(config):
+            if (
+                pod.spec.node_name == node
+                and pod.metadata.deletion_timestamp is None
+                and k8s.pod_containers_ready(pod)
+            ):
+                return True
+        return None
+
+    snap.wait_for(f"a ready agent Pod on {node}", ready, timeout=300, poll_interval=2)
+
+
+@contextlib.contextmanager
+def agent_paused(config: k8s.E2EConfig) -> Iterator[None]:
+    """No agent Pod runs inside this block. They all come back afterwards.
+
+    The DaemonSet gets a node selector that no node has, and loses it again in
+    the finally block.
+    """
+    daemonsets = k8s.list_snapshot_daemonsets(
+        config.namespace, config.release, AGENT_COMPONENT
+    )
+    assert len(daemonsets) == 1, [daemonset.metadata.name for daemonset in daemonsets]
+    name = daemonsets[0].metadata.name
+
+    def select(value: str | None) -> None:
+        client.AppsV1Api().patch_namespaced_daemon_set(
+            name,
+            config.namespace,
+            {
+                "spec": {
+                    "template": {"spec": {"nodeSelector": {PAUSE_AGENT_KEY: value}}}
+                }
+            },
+        )
+
+    select("true")
+    try:
+        snap.wait_for(
+            "the agent Pods to stop",
+            lambda: True if not agent_pods(config) else None,
+            timeout=180,
+            poll_interval=2,
+        )
+        yield
+    finally:
+        select(None)
+
+        def back() -> bool | None:
+            current = k8s.list_snapshot_daemonsets(
+                config.namespace, config.release, AGENT_COMPONENT
+            )[0]
+            return (
+                True
+                if k8s.daemonset_observed(current) and k8s.daemonset_ready(current)
+                else None
+            )
+
+        snap.wait_for(
+            "the agent DaemonSet to be ready again", back, timeout=300, poll_interval=3
+        )
+
+
+def require_pause_agent() -> None:
+    if os.environ.get("CS_PAUSE_AGENT") != "true":
+        pytest.skip("pauses the agent DaemonSet; set CS_PAUSE_AGENT=true to run it")
+
+
+def write_restored_condition(config: k8s.E2EConfig, pod: str, message: str) -> None:
+    """Write the condition by hand, as an agent did before it stopped."""
+    now = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    client.CoreV1Api().patch_namespaced_pod_status(
+        pod,
+        config.namespace,
+        {
+            "status": {
+                "conditions": [
+                    {
+                        "type": snap.RESTORED_CONDITION,
+                        "status": "False",
+                        "reason": "RestoreFailed",
+                        "message": message,
+                        "lastTransitionTime": now,
+                    }
+                ]
+            }
+        },
+    )
+
+
+def plant_cold_start_record(
+    config: k8s.E2EConfig, pod: str, destinations: list[str], *, refused: bool = False
+) -> None:
+    """Write the record of a cold start that is held and has no trigger yet."""
+    uid = k8s.read_pod(config.namespace, pod).metadata.uid
+    record = {
+        destination: {
+            "state": "held",
+            "containerID": container_id_in(config, pod, destination),
+            "podUID": uid,
+            **({"refused": True} if refused else {}),
+        }
+        for destination in destinations
+    }
+    annotate_pod(config, pod, {COLD_START_STATUS_ANNOTATION: json.dumps(record)})
+
+
+# The agent writes this when a restore ends, in the same update as the
+# condition: destination=container ID, comma separated. A terminal Pod without
+# it looks like one that an older agent restored, and the agent then rewrites
+# its condition with a message about the older agent.
+RESTORE_CONTAINER_IDS_ANNOTATION = "nvidia.com/restore-container-ids"
+
+
+def plant_restore_container_ids(
+    config: k8s.E2EConfig, pod: str, destinations: list[str]
+) -> None:
+    """Write the container IDs of a restore that ended, as the old agent did."""
+    ids = ",".join(
+        f"{destination}={container_id_in(config, pod, destination)}"
+        for destination in sorted(destinations)
+    )
+    annotate_pod(config, pod, {RESTORE_CONTAINER_IDS_ANNOTATION: ids})
+
+
+def wait_for_containers_running(
+    config: k8s.E2EConfig, pod: str, names: list[str]
+) -> None:
+    def running() -> bool | None:
+        statuses = {
+            status.name: status
+            for status in k8s.read_pod(config.namespace, pod).status.container_statuses
+            or []
+        }
+        return (
+            True
+            if all(n in statuses and statuses[n].state.running for n in names)
+            else None
+        )
+
+    snap.wait_for(f"{names} to run in {pod}", running, timeout=180, poll_interval=2)
+
+
+def wait_for_cold_start_states(
+    config: k8s.E2EConfig, pod: str, destinations: list[str], state: str
+) -> None:
+    snap.wait_for(
+        f"the cold start record of {pod} to say {state} for {destinations}",
+        lambda: (
+            True
+            if all(
+                cold_start_status(config, pod).get(d, {}).get("state") == state
+                for d in destinations
+            )
+            else None
+        ),
+        timeout=180,
+        poll_interval=3,
+    )
+
+
+def event_messages(config: k8s.E2EConfig, pod: str, reason: str) -> list[str]:
+    return [
+        event.message
+        for event in k8s.list_events(config.namespace)
+        if event.involved_object
+        and event.involved_object.name == pod
+        and event.reason == reason
+    ]
+
+
+def waiting_restore_pod(
+    config: k8s.E2EConfig, run: snap.TestRun
+) -> tuple[str, list[str]]:
+    """A restore Pod that waits for a snapshot that does not exist yet.
+
+    The agent keeps it pending and restores nothing, so the restore proxy is
+    PID 1 of both containers. It returns the node and the container names.
+    """
+    agents = agent_pods(config)
+    assert len(agents) == 1, "this test needs one agent, on the only workload node"
+    node = agents[0].spec.node_name
+    destinations = ["engine-0", "engine-1"]
+    restore_pod, _ = snap.multi_restore_pod(config=config, run=run, source_node=node)
+    k8s.create_pod(asking_for_cold_start(restore_pod))
+    wait_for_containers_running(config, run.restore_pod, destinations)
+    for destination in destinations:
+        assert proxy_is_pid_1(config, run.restore_pod, destination)
+    return node, destinations
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_failure
+@pytest.mark.serial  # restarts the agent of the node, which other restores use
+def test_agent_restart_leaves_a_cold_start_that_already_started(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    """A new agent finds the command running and changes nothing.
+
+    The trigger was taken, or PID 1 is the command, so the agent never kills it.
+    It marks the record entry started, and it does not write the condition again.
+    """
+    if not snap.restore_proxy():
+        pytest.skip("a cold start needs the restore proxy")
+    try:
+        source_node = damaged_checkpoint(config, run)
+        k8s.create_pod(
+            asking_for_cold_start(
+                snap.restore_pod(
+                    config=config, run=run, gpu=False, source_node=source_node
+                )
+            )
+        )
+        pod = snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "False", "RestoreFailed"
+        )
+        message = restored_message(pod)
+        assert message.endswith(f"{FALLBACK_SENTENCE}."), message
+        wait_for_cold_start(config, run.restore_pod)
+        before = k8s.read_pod(
+            config.namespace, run.restore_pod
+        ).status.container_statuses[0]
+
+        restart_agent(config, source_node)
+        # The new agent finds the terminal Pod at start-up and checks the record.
+        wait_for_cold_start_states(config, run.restore_pod, [snap.CONTAINER], "started")
+        # A resync is the longest it can take to look at the Pod again.
+        time.sleep(RESTORE_RESYNC_SECONDS)
+
+        after_pod = k8s.read_pod(config.namespace, run.restore_pod)
+        after = after_pod.status.container_statuses[0]
+        assert restored_message(after_pod) == message, (
+            "the restarted agent rewrote the message"
+        )
+        assert_cold_start_recorded(
+            config,
+            run.restore_pod,
+            [snap.CONTAINER],
+            refused=False,
+            states=("started",),
+        )
+        assert COLD_STARTED_COMMAND in pid_1_command(config, run.restore_pod)
+        assert after.restart_count == 0, "the restarted agent restarted the container"
+        assert after.container_id == before.container_id
+        assert not snap.file_present(
+            config.namespace, run.restore_pod, RESTORE_FAILED_FILE
+        )
+        assert "ColdStartNotPossible" not in restore_event_reasons(
+            config.namespace, run.restore_pod
+        )
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_failure
+@pytest.mark.serial  # stops the agent, which other restores use
+def test_agent_restart_before_the_trigger_ends_the_cold_start_as_before(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    """The agent stopped after it recorded the cold start, before it wrote a trigger.
+
+    The test builds that state. The restore Pod waits, and the proxy is PID 1 of
+    both containers. With the agent stopped, the test writes the record (held)
+    and the condition, as the old agent did. The new agent reads the record. It
+    finds no trigger and the proxy as PID 1, so it ends both containers as it
+    does for a restore that did not ask, and says why. It does not write the
+    condition again.
+    """
+    if not snap.restore_proxy():
+        pytest.skip("a cold start needs the restore proxy")
+    require_pause_agent()
+    try:
+        node, destinations = waiting_restore_pod(config, run)
+        chosen = (
+            "Restore failed for all 2 destination container(s) from PodSnapshot "
+            f"{run.snapshot_name}: engine-0: planted; engine-1: planted. "
+            f"{FALLBACK_SENTENCE} for engine-0, engine-1."
+        )
+        with agent_paused(config):
+            plant_cold_start_record(config, run.restore_pod, destinations)
+            plant_restore_container_ids(config, run.restore_pod, destinations)
+            write_restored_condition(config, run.restore_pod, chosen)
+        wait_for_agent_ready(config, node)
+
+        wait_for_cold_start_states(config, run.restore_pod, destinations, "ended")
+        assert (
+            restored_message(k8s.read_pod(config.namespace, run.restore_pod)) == chosen
+        ), "the restarted agent rewrote the message"
+        assert_restore_events(
+            config.namespace, run.restore_pod, {"ColdStartNotPossible"}
+        )
+        messages = event_messages(config, run.restore_pod, "ColdStartNotPossible")
+        for destination in destinations:
+            assert any(
+                f"container {destination} " in message and AGENT_RESTARTED in message
+                for message in messages
+            ), messages
+        # The same ending as a restore that did not ask: the containers stop.
+        wait_for_pod_phase(config, run.restore_pod, "Failed")
+        assert "ColdStartRequested" not in restore_event_reasons(
+            config.namespace, run.restore_pod
+        )
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_failure
+@pytest.mark.serial  # stops the agent, which other restores use
+@pytest.mark.parametrize(
+    ("refused", "reason"),
+    [(False, "RestoreFailed"), (True, "RestoreIncompatible")],
+    ids=["failed", "refused"],
+)
+def test_agent_restart_between_the_record_and_the_condition_finishes_the_pod_from_the_record(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+    refused: bool,
+    reason: str,
+) -> None:
+    """The agent stopped after it recorded the cold start, before it wrote the condition.
+
+    The test plants the record (held) and no condition. The new agent must not
+    restore the Pod again, because a container may run its own command. It checks
+    each destination, and it writes the condition from the record. A failed
+    destination with no trigger ends the old way. A refused destination keeps its
+    proxy, as a refusal does without a cold start.
+    """
+    if not snap.restore_proxy():
+        pytest.skip("a cold start needs the restore proxy")
+    require_pause_agent()
+    try:
+        node, destinations = waiting_restore_pod(config, run)
+        with agent_paused(config):
+            plant_cold_start_record(
+                config, run.restore_pod, destinations, refused=refused
+            )
+        wait_for_agent_ready(config, node)
+
+        pod = snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "False", reason
+        )
+        assert restored_message(pod) == RESULT_LOST, restored_message(pod)
+        wait_for_cold_start_states(config, run.restore_pod, destinations, "ended")
+        assert "ColdStartRequested" not in restore_event_reasons(
+            config.namespace, run.restore_pod
+        )
+
+        if refused:
+            # A refused destination is not killed. Its proxy keeps running, and
+            # no restore went into it.
+            time.sleep(RESTORE_RESYNC_SECONDS)
+            for destination in destinations:
+                assert proxy_is_pid_1(config, run.restore_pod, destination)
+                assert not snap.file_present(
+                    config.namespace,
+                    run.restore_pod,
+                    RESTORE_COMPLETE_FILE,
+                    container=destination,
+                )
+                assert not snap.file_present(
+                    config.namespace,
+                    run.restore_pod,
+                    RESTORE_FAILED_FILE,
+                    container=destination,
+                )
+            assert (
+                k8s.read_pod(config.namespace, run.restore_pod).status.phase
+                == "Running"
+            )
+        else:
+            # No trigger exists, so the destinations end as they do for a restore
+            # that did not ask.
+            wait_for_pod_phase(config, run.restore_pod, "Failed")
+    except Exception:
+        snap.debug_dump(config, run)
+        raise

@@ -56,6 +56,18 @@ restores. Workloads that do not use TUN devices do not need a `/dev/net/tun`
 mount. For a failed restore, look past this line to the final CRIU errors and
 the agent's `CRIU restore tail` diagnostics.
 
+## Group Restore Waits for Agent Authorization
+
+If the agent log shows a `403 Forbidden` or `401 Unauthorized` error while
+listing `podgrouprestores.nvidia.com`, group restores that need an attempt
+wait for the agent's informer to sync. The agent retries the list and
+continues standalone work.
+
+Check that the agent uses the service account and RBAC installed by the
+Snapshot chart with `podGroups.enabled`. Restore its cluster-wide permission
+to get, list, and watch `podgrouprestores` and its credentials, then check the
+agent log again.
+
 ## A Coordinator Pod Stays Unready
 
 If the coordinator Pod on the rank-0 member's node is missing or unready,

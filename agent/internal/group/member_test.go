@@ -4,13 +4,17 @@
 package group
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -18,6 +22,7 @@ import (
 	"k8s.io/utils/clock"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
+	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/coordinator"
 	"github.com/ai-dynamo/snapshot/coordinator/coordinatortest"
 	"github.com/ai-dynamo/snapshot/coordinator/server"
@@ -34,7 +39,8 @@ func TestAdmissionGathersEveryMember(t *testing.T) {
 	admissions := make([]Admission, 3)
 	for rank := range admissions {
 		admissions[rank] = Admission{
-			PodIP: netip.MustParseAddr(fmt.Sprintf("10.1.0.%d", rank+1)), PodUID: fmt.Sprintf("pod-%d", rank),
+			Protocol: snapshotv1alpha1.PodGroupProtocolVersion,
+			PodIP:    netip.MustParseAddr(fmt.Sprintf("10.1.0.%d", rank+1)), PodUID: fmt.Sprintf("pod-%d", rank),
 			Containers: []string{"main"}, CaptureID: "capture-1",
 		}
 	}
@@ -53,6 +59,56 @@ func TestAdmissionGathersEveryMember(t *testing.T) {
 	require.ErrorContains(t, err, "the capture had 2 members, the restore has 3")
 
 	each(t, members, func(ctx context.Context, m *Member) error { return m.Leave(ctx) })
+}
+
+// Every member gets what every member published, by rank, also a member that
+// publishes nothing, and one that publishes again.
+func TestExchangeConnectionsGathersEveryMember(t *testing.T) {
+	members := joinAll(t, 3)
+	published := [][]byte{[]byte(`{"candidates":["10.0.0.1:40000>10.0.0.2:7000"]}`), []byte(`{}`), []byte(`{"listenPorts":[7000]}`)}
+	got := make([][][]byte, len(members))
+	each(t, members, func(ctx context.Context, m *Member) error {
+		var err error
+		got[m.Rank()], err = m.ExchangeConnections(ctx, published[m.Rank()])
+		return err
+	})
+	for rank := range members {
+		require.Equal(t, published, got[rank], "what rank %d read", rank)
+	}
+	again, err := members[0].ExchangeConnections(within(t), published[0])
+	require.NoError(t, err)
+	require.Equal(t, published, again)
+
+	each(t, members, func(ctx context.Context, m *Member) error { return m.Leave(ctx) })
+}
+
+// A member whose peer never publishes learns how the attempt ended.
+func TestExchangeConnectionsEndsWithTheAttempt(t *testing.T) {
+	members := joinAll(t, 2)
+	failed := make(chan error, 1)
+	go func() {
+		_, err := members[0].ExchangeConnections(within(t), []byte(`{}`))
+		failed <- err
+	}()
+	require.NoError(t, members[1].Fail(within(t)))
+	err := <-failed
+	// The peer can fail before this member publishes or while it reads, so
+	// the step that learns of it differs. How the attempt ended does not.
+	require.ErrorIs(t, err, &session.AbortError{Reason: session.ReasonRefused})
+}
+
+func TestAdmissionRefusesIncompatibleAgents(t *testing.T) {
+	for _, value := range []string{
+		`{"podIP":"10.1.0.2"}`,
+		`{"podIP":"10.1.0.2","protocol":"v1"}`,
+		`{"podIP":"10.1.0.2","protocol":"v2"}`,
+	} {
+		members := joinAll(t, 2)
+		require.NoError(t, members[1].agent.Insert(within(t), admitKey(1), []byte(value)))
+		err := members[0].Admit(within(t), Admission{PodIP: netip.MustParseAddr("10.1.0.1")})
+		require.ErrorContains(t, err, "member member-1 uses group protocol")
+		require.Empty(t, members[0].Admissions())
+	}
 }
 
 func TestAdmissionRefusesMembersRestoringDifferentCaptures(t *testing.T) {
@@ -78,6 +134,59 @@ func TestAdmissionRefusesAPodIPThatIsNotIPv4(t *testing.T) {
 
 	_, err = members[0].agent.Get(within(t), admitKey(0), 0)
 	require.ErrorIs(t, err, session.ErrNotFound, "a refused admission is not published")
+}
+
+// A restore's admission carries a GPU's cliques by type only when nvidia-smi
+// reported them, so a member that reads it can tell a GPU whose cliques are
+// not known from one that is in no multicast clique.
+func TestAdmissionCarriesAGPUsCliquesByTypeOnlyWhenTheyWereReported(t *testing.T) {
+	gpu := func(uuid string, cliques ...types.FabricClique) types.GPUFabric {
+		return types.GPUFabric{
+			UUID: uuid, ClusterUUID: "cluster-a", CliqueID: "1", State: "Completed", Status: "Success", Cliques: cliques,
+		}
+	}
+	unicast := types.FabricClique{Type: "Unicast Pointer", ID: 1}
+	own := Admission{
+		PodIP: netip.MustParseAddr("10.1.0.1"), CaptureID: "capture-1", RunsRelay: true,
+		Fabric: &FabricAdmission{
+			Peers: []int{1, 2}, Multicast: []int{2},
+			GPUs: []types.GPUFabric{
+				gpu("GPU-a", unicast, types.FabricClique{Type: types.FabricCliqueMulticastPointer, ID: 4}),
+				gpu("GPU-b", unicast),
+				gpu("GPU-c"),
+			},
+		},
+	}
+	value, err := json.Marshal(own)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{
+		"podIP": "10.1.0.1", "captureID": "capture-1", "runsRelay": true,
+		"fabric": {
+			"peers": [1, 2], "multicast": [2],
+			"gpus": [
+				{"uuid": "GPU-a", "clusterUUID": "cluster-a", "cliqueID": "1", "state": "Completed", "status": "Success",
+				 "cliques": [{"type": "Unicast Pointer", "id": 1}, {"type": "Multicast Pointer", "id": 4}]},
+				{"uuid": "GPU-b", "clusterUUID": "cluster-a", "cliqueID": "1", "state": "Completed", "status": "Success",
+				 "cliques": [{"type": "Unicast Pointer", "id": 1}]},
+				{"uuid": "GPU-c", "clusterUUID": "cluster-a", "cliqueID": "1", "state": "Completed", "status": "Success"}
+			]
+		}
+	}`, string(value))
+
+	// As Admit decodes another member's.
+	var read Admission
+	decoder := json.NewDecoder(bytes.NewReader(value))
+	decoder.DisallowUnknownFields()
+	require.NoError(t, decoder.Decode(&read))
+	assert.Equal(t, own, read)
+	for i, want := range []struct {
+		multicast []uint32
+		reported  bool
+	}{{[]uint32{4}, true}, {nil, true}, {nil, false}} {
+		multicast, reported := read.Fabric.GPUs[i].MulticastCliques()
+		assert.Equal(t, want.multicast, multicast, "GPU %d", i)
+		assert.Equal(t, want.reported, reported, "GPU %d", i)
+	}
 }
 
 // A session of the coordinator cannot show how many reads a member has in
@@ -141,26 +250,46 @@ func TestFailAfterAnAdmittedWaitThatEndedEarlyFailsAsMemberFailed(t *testing.T) 
 
 func TestFailFromTheDeadlineOnLeavesTheAttemptToTheDeadline(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		committed bool
+		name        string
+		committed   bool
+		unavailable bool
 	}{
 		{name: "before the attempt commits"},
 		{name: "after the attempt commits", committed: true},
+		{name: "second failure after a report timed out", unavailable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// The coordinator's clock runs behind the members', so it ends the
-			// session a moment past the deadline the members see.
-			members := joinUntil(t, 2, time.Now().Add(time.Second), 500*time.Millisecond)
-			if tc.committed {
-				each(t, members, func(ctx context.Context, m *Member) error { return m.Barrier(ctx, Admitted) })
-			}
-			time.Sleep(time.Until(members[1].session.Meta().Deadline))
+			synctest.Test(t, func(t *testing.T) {
+				deadline := time.Now()
+				if tc.unavailable {
+					deadline = deadline.Add(failureReportTimeout - 500*time.Millisecond)
+				}
+				s := &deadlineSession{
+					metaSession: metaSession{meta: session.Meta{Deadline: deadline}},
+					done:        make(chan struct{}),
+				}
+				m := &Member{session: s}
+				m.enteredAdmitted.Store(tc.committed)
+				if tc.unavailable {
+					t.Log("Let the report time out and close before the coordinator publishes an outcome")
+					s.unavailable = true
+					m.FailAttempt(t.Context(), logr.Discard())
+					require.True(t, s.closed)
 
-			require.NoError(t, members[1].Fail(within(t)))
-			for _, m := range members {
-				<-m.session.Done()
-				assert.ErrorIs(t, m.session.Err(), &session.AbortError{Reason: session.ReasonDeadlineExceeded})
-			}
+					t.Log("Report failure again after the deadline without waiting")
+					then := time.Now()
+					m.FailAttempt(t.Context(), logr.Discard())
+					assert.Zero(t, time.Since(then))
+					return
+				}
+				// The coordinator reaches the deadline after the member does.
+				time.AfterFunc(time.Second, func() { close(s.done) })
+
+				require.NoError(t, m.Fail(t.Context()))
+				assert.Equal(t, time.Second, time.Since(deadline), "the member waits for the coordinator")
+				assert.Empty(t, s.failure, "the member must not publish its own reason")
+				assert.True(t, s.closed)
+			})
 		})
 	}
 }
@@ -206,6 +335,35 @@ func each(t *testing.T, members []*Member, op func(context.Context, *Member) err
 	require.NoError(t, g.Wait())
 }
 
+// deadlineSession ends when the test's coordinator reaches its deadline.
+type deadlineSession struct {
+	metaSession
+	done        chan struct{}
+	failure     string
+	closed      bool
+	unavailable bool
+}
+
+func (s *deadlineSession) Done() <-chan struct{} { return s.done }
+
+func (*deadlineSession) Err() error {
+	return &session.AbortError{Reason: session.ReasonDeadlineExceeded}
+}
+
+func (s *deadlineSession) Fail(ctx context.Context, reason string) error {
+	if s.unavailable {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	s.failure = reason
+	return nil
+}
+
+func (s *deadlineSession) Close() error {
+	s.closed = true
+	return nil
+}
+
 // laggingClock runs lag behind the real clock, as a coordinator's clock may run
 // behind a member's.
 type laggingClock struct {
@@ -246,7 +404,7 @@ func (s *countingStore) Get(_ context.Context, _ string, wait time.Duration) ([]
 	s.mu.Lock()
 	s.waiting--
 	s.mu.Unlock()
-	return []byte(`{"podIP":"10.1.0.2"}`), nil
+	return json.Marshal(Admission{Protocol: snapshotv1alpha1.PodGroupProtocolVersion, PodIP: netip.MustParseAddr("10.1.0.2")})
 }
 
 func within(t *testing.T) context.Context {

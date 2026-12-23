@@ -33,12 +33,22 @@ func reconcileSnapshotContent(ctx context.Context, kubeClient client.Client, que
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if content.DeletionTimestamp.IsZero() {
-		if controllerutil.ContainsFinalizer(content, maintenance.PodSnapshotContentArtifactCleanupFinalizer) {
+		// Imported content created no directory in the store. It gets no cleanup
+		// finalizer and no `.origin`, so its deletion writes nothing to the store.
+		if content.IsImported() {
 			return ctrl.Result{}, nil
 		}
-		before := content.DeepCopy()
-		controllerutil.AddFinalizer(content, maintenance.PodSnapshotContentArtifactCleanupFinalizer)
-		return ctrl.Result{}, kubeClient.Patch(ctx, content, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+		if !controllerutil.ContainsFinalizer(content, maintenance.PodSnapshotContentArtifactCleanupFinalizer) {
+			before := content.DeepCopy()
+			controllerutil.AddFinalizer(content, maintenance.PodSnapshotContentArtifactCleanupFinalizer)
+			if err := kubeClient.Patch(ctx, content, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		// The directory of the content gets its `.origin` before any publication,
+		// and content that was bound before this release gets it here.
+		queue.EnqueueEnsureOrigin(content.Name, content.UID)
+		return ctrl.Result{}, nil
 	}
 	if !controllerutil.ContainsFinalizer(content, maintenance.PodSnapshotContentArtifactCleanupFinalizer) {
 		return ctrl.Result{}, nil

@@ -22,6 +22,9 @@ os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
 from tensorrt_llm import LLM, SamplingParams
 
 CONTROL_DIR = Path(os.environ.get("SNAPSHOT_CONTROL_DIR", "/snapshot-control"))
+READY_FOR_SNAPSHOT = Path("/tmp/snapshot-status/ready-for-snapshot")
+RESTORE_COMPLETE = Path("/tmp/snapshot-status/restore-complete")
+RESTORE_READY = Path("/tmp/trtllm-restore-ready")
 # Small single-GPU sizing so the example fits alongside other GPU tenants and
 # keeps the checkpoint artifact small. Override through the Pod template.
 MAX_NUM_TOKENS = int(os.environ.get("TRTLLM_MAX_NUM_TOKENS", "1024"))
@@ -86,7 +89,7 @@ def serve_api(llm: LLM, restored_text: str) -> None:
             self.wfile.write(body)
 
     server = HTTPServer(("0.0.0.0", 8000), GenerateHandler)
-    CONTROL_DIR.joinpath("trtllm-restore-ready").write_text(
+    RESTORE_READY.write_text(
         restored_text + "\n",
         encoding="utf-8",
     )
@@ -95,7 +98,7 @@ def serve_api(llm: LLM, restored_text: str) -> None:
 
 
 def main() -> None:
-    CONTROL_DIR.joinpath("ready-for-snapshot").unlink(missing_ok=True)
+    READY_FOR_SNAPSHOT.unlink(missing_ok=True)
 
     engine_args = {
         "backend": "pytorch",
@@ -153,16 +156,17 @@ def main() -> None:
     with phase("sleep"):
         llm._collective_rpc("sleep", args=(["kv_cache"],))
     gc.collect()
-    CONTROL_DIR.joinpath("ready-for-snapshot").write_text(
+    READY_FOR_SNAPSHOT.parent.mkdir(parents=True, exist_ok=True)
+    READY_FOR_SNAPSHOT.write_text(
         "ready\n",
         encoding="utf-8",
     )
 
     while True:
-        if CONTROL_DIR.joinpath("restore-complete").exists():
+        if RESTORE_COMPLETE.exists():
             # The restore connects this process's output to the restore
             # container's log. Also record a failure in the control directory,
-            # next to the success sentinel, where tools can read it.
+            # where tools can read it.
             try:
                 progress = CONTROL_DIR.joinpath("trtllm-restore-progress")
                 with phase("wake"):

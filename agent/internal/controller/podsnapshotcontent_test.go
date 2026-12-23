@@ -25,7 +25,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
-	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -151,22 +150,23 @@ func contentScheme(t *testing.T) *runtime.Scheme {
 // different index state override w.contentIndexer after construction.
 func makeNodeController(t *testing.T, fc *fakeCheckpointer, objs ...client.Object) *NodeController {
 	t.Helper()
-	s := contentScheme(t)
-	w := &NodeController{
-		config:    &snapshottypes.AgentConfig{NodeName: "node-a", Storage: snapshottypes.StorageSpec{Type: "pvc", BasePath: t.TempDir()}},
-		clientset: k8sfake.NewClientset(),
-		client: crfake.NewClientBuilder().WithScheme(s).WithObjects(objs...).
-			WithStatusSubresource(&snapshotv1alpha1.PodSnapshotContent{}).Build(),
-		runtime:      &fakeRuntime{},
-		log:          logr.Discard(),
-		captureQueue: newTestCaptureQueue(t),
-		// The capture path recovers the source on failure, which signals it.
-		sendSignalFn: func(logr.Logger, int, syscall.Signal, string) error { return nil },
-		hostProcPath: "/proc",
-	}
-	// Set the clock and requeue as newDefaultController does.
-	w.nowFn = time.Now
-	w.requeueCaptureFn = w.captureQueue.AddAfter
+	typed := crfake.NewClientBuilder().WithScheme(contentScheme(t)).WithObjects(objs...).
+		WithStatusSubresource(&snapshotv1alpha1.PodSnapshotContent{}).Build()
+	return captureTestController(t, fc, typed, objs...)
+}
+
+func captureTestController(t *testing.T, fc *fakeCheckpointer, typed client.Client, objs ...client.Object) *NodeController {
+	t.Helper()
+	cfg := &snapshottypes.AgentConfig{NodeName: "node-a", Storage: snapshottypes.StorageSpec{Type: "pvc", BasePath: t.TempDir()}}
+	w := newDefaultController(cfg, k8sfake.NewClientset(), typed, nil, &fakeRuntime{}, noopInjector{}, logr.Discard())
+	t.Cleanup(w.captureQueue.ShutDown)
+	t.Cleanup(w.restoreQueue.ShutDown)
+	w.hostProcPath = "/proc"
+	w.sendSignalFn = (&testNodeProcesses{}).Signal
+	w.reviveGPUProcessesFn = (&testNodeProcesses{}).Revive
+	w.manifests.fetch = nil
+	w.snapshotBoundFn = snapshotAlwaysBound
+	w.storage = storeAccess{}
 	w.contentIndexer = cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{podRefIndex: podRefIndexFunc})
 	for _, o := range objs {
 		if _, ok := o.(*snapshotv1alpha1.PodSnapshotContent); ok {
@@ -176,19 +176,13 @@ func makeNodeController(t *testing.T, fc *fakeCheckpointer, objs ...client.Objec
 		}
 	}
 	w.checkpointFn = fc.fn
+	w.memberCapture = w.newMemberCapture()
 	return w
 }
 
-// newTestCaptureQueue builds the capture workqueue with the production rate limiter, shut down at
-// test end so its delaying goroutine does not outlive the test.
-func newTestCaptureQueue(t *testing.T) workqueue.TypedRateLimitingInterface[string] {
-	t.Helper()
-	q := workqueue.NewTypedRateLimitingQueueWithConfig(
-		workqueue.DefaultTypedControllerRateLimiter[string](),
-		workqueue.TypedRateLimitingQueueConfig[string]{Name: "capture-contents-test"},
-	)
-	t.Cleanup(q.ShutDown)
-	return q
+// snapshotAlwaysBound stands for a PodSnapshot that is bound to the content.
+func snapshotAlwaysBound(context.Context, *snapshotv1alpha1.PodSnapshotContent) (bool, error) {
+	return true, nil
 }
 
 // makeWorkOrder builds a PodSnapshotContent work order pinned to a node.
@@ -200,8 +194,8 @@ func makeWorkOrder(name, node, suffix string) *snapshotv1alpha1.PodSnapshotConte
 			Labels: map[string]string{snapshotv1alpha1.SnapshotNodeLabel: node},
 		},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "podsnapshot-" + suffix},
-			Source:         snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: types.UID("pod-uid"), Containers: []string{"main"}}, NodeName: node},
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "podsnapshot-" + suffix},
+			Source:         &snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: types.UID("pod-uid"), Containers: []string{"main"}}, NodeName: node},
 		},
 	}
 }
@@ -1261,8 +1255,8 @@ func contentForWorker0(name string, created metav1.Time, terminal string) *snaps
 	c := &snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: name, CreationTimestamp: created},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "snapshot-" + name},
-			Source:         snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: types.UID("pod-uid")}, NodeName: "node-a"},
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "snapshot-" + name},
+			Source:         &snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: types.UID("pod-uid")}, NodeName: "node-a"},
 		},
 	}
 	if terminal != "" {
@@ -1455,4 +1449,59 @@ func TestRunCheckpoint_OverrunButSuccessfulDumpIsStillReady(t *testing.T) {
 	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady),
 		"a committed artifact must be published even if the dump overran its deadline")
 	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
+}
+
+func TestReconcileCapture_WaitsForThePodSnapshotToBeBound(t *testing.T) {
+	for name, snapshot := range map[string]*snapshotv1alpha1.PodSnapshot{
+		"not bound": {ObjectMeta: metav1.ObjectMeta{Namespace: "inference", Name: "podsnapshot-abc"}},
+		"bound to other content": {
+			ObjectMeta: metav1.ObjectMeta{Namespace: "inference", Name: "podsnapshot-abc"},
+			Status:     snapshotv1alpha1.PodSnapshotStatus{BoundPodSnapshotContentName: ptr.To("other")},
+		},
+		"another PodSnapshot of the same name": {
+			ObjectMeta: metav1.ObjectMeta{Namespace: "inference", Name: "podsnapshot-abc", UID: "new-uid"},
+			Status:     snapshotv1alpha1.PodSnapshotStatus{BoundPodSnapshotContentName: ptr.To("podsnapshotcontent-abc")},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+			fc := &fakeCheckpointer{}
+			w := makeNodeController(t, fc, content, makeSourcePod(), snapshot)
+			w.runtime = &fakeRuntime{resolveContainerPID: 7}
+			w.snapshotBoundFn = w.snapshotBoundToContent
+			var requeued time.Duration
+			w.requeueCaptureFn = func(_ string, after time.Duration) { requeued = after }
+
+			require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+			assert.False(t, fc.wasCalled())
+			assert.Empty(t, getContent(t, w, content.Name).Status.Conditions)
+			assert.GreaterOrEqual(t, requeued, unboundContentMinRequeue)
+		})
+	}
+}
+
+func TestReconcileCapture_CheckpointsOnceThePodSnapshotIsBound(t *testing.T) {
+	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+	snapshot := &snapshotv1alpha1.PodSnapshot{ObjectMeta: metav1.ObjectMeta{Namespace: "inference", Name: "podsnapshot-abc"}}
+	fc := &fakeCheckpointer{}
+	w := makeNodeController(t, fc, content, makeSourcePod(), snapshot)
+	w.runtime = &fakeRuntime{resolveContainerPID: 7}
+	w.snapshotBoundFn = w.snapshotBoundToContent
+	w.requeueCaptureFn = func(string, time.Duration) {}
+
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+	require.False(t, fc.wasCalled())
+
+	snapshot.Status.BoundPodSnapshotContentName = ptr.To(content.Name)
+	require.NoError(t, w.client.Update(context.Background(), snapshot))
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+	assert.True(t, fc.wasCalled())
+}
+
+func TestUnboundContentRequeueDelayGrowsWithTheAgeOfTheContent(t *testing.T) {
+	assert.Equal(t, unboundContentMinRequeue, unboundContentRequeueDelay(0))
+	assert.Equal(t, 5*time.Second, unboundContentRequeueDelay(10*time.Second))
+	assert.Equal(t, unboundContentMaxRequeue, unboundContentRequeueDelay(time.Hour))
 }

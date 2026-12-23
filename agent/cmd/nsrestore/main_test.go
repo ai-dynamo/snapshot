@@ -4,17 +4,25 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 
+	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
+	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 )
 
 func TestCustomStorageBrokerOutsidePIDNamespace(t *testing.T) {
@@ -229,6 +237,94 @@ func TestCustomStorageOptionsValidateDescriptors(t *testing.T) {
 					t.Fatalf("descriptor %d is not close-on-exec: %v", descriptor, err)
 				}
 			}
+		})
+	}
+}
+
+func TestRestoreReceivesRelayFromCommandLine(t *testing.T) {
+	for _, mode := range []string{"standalone", "group"} {
+		t.Run(mode, func(t *testing.T) {
+			oldFlags, oldArgs := flag.CommandLine, os.Args
+			t.Cleanup(func() { flag.CommandLine, os.Args = oldFlags, oldArgs })
+			flag.CommandLine = flag.NewFlagSet("nsrestore", flag.ExitOnError)
+			os.Args = []string{"nsrestore", "--checkpoint-path", "/checkpoint"}
+			t.Setenv("PATH", os.Getenv("PATH"))
+			t.Setenv("LD_LIBRARY_PATH", os.Getenv("LD_LIBRARY_PATH"))
+
+			var peer *os.File
+			if mode == "group" {
+				fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+				require.NoError(t, err)
+				peer = os.NewFile(uintptr(fds[0]), "agent")
+				defer peer.Close()
+				os.Args = append(os.Args, "--relay-session-fd", strconv.Itoa(fds[1]),
+					"--relay-args", "--rank 1 --relay-ranks 0,1 --deadline 2000000000")
+			}
+			restored := false
+			run(func(_ context.Context, opts executor.RestoreOptions, _ logr.Logger) (*executor.RestoreInNamespaceResult, error) {
+				restored = true
+				if mode == "standalone" {
+					require.Nil(t, opts.Relay)
+				} else {
+					require.NotNil(t, opts.Relay)
+					defer opts.Relay.Session.Close()
+					require.Equal(t, []string{"--rank", "1", "--relay-ranks", "0,1", "--deadline", "2000000000"}, opts.Relay.Args)
+					_, err := opts.Relay.Session.WriteString("s")
+					require.NoError(t, err)
+				}
+				return &executor.RestoreInNamespaceResult{}, nil
+			})
+			require.True(t, restored)
+			if peer != nil {
+				data := make([]byte, 1)
+				_, _, err := unix.Recvfrom(int(peer.Fd()), data, unix.MSG_DONTWAIT)
+				require.NoError(t, err)
+				require.Equal(t, "s", string(data))
+			}
+		})
+	}
+}
+
+func TestKeepHoldLinksKeepsThemFromTheProcessesItStarts(t *testing.T) {
+	// A descriptor arrives from the agent without close-on-exec, as this copy
+	// is.
+	link, err := unix.Dup(int(os.Stdin.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(link)
+
+	if err := keepHoldLinks([]int{link}); err != nil {
+		t.Fatal(err)
+	}
+	if flags, err := unix.FcntlInt(uintptr(link), unix.F_GETFD, 0); err != nil || flags&unix.FD_CLOEXEC == 0 {
+		t.Fatalf("the link is not close-on-exec: %v", err)
+	}
+}
+
+func TestParseCgroupRoots(t *testing.T) {
+	for _, tc := range []struct {
+		name, legacy, roots string
+		want                []*criurpc.CgroupRoot
+		invalid             bool
+	}{
+		{name: "no remapping", roots: "[]", want: []*criurpc.CgroupRoot{}},
+		{name: "legacy path", legacy: "/destination", roots: "[]", want: []*criurpc.CgroupRoot{{Ctrl: proto.String(""), Path: proto.String("/destination")}}},
+		{name: "legacy path with null entries", legacy: "/destination", roots: "null", want: []*criurpc.CgroupRoot{{Ctrl: proto.String(""), Path: proto.String("/destination")}}},
+		{name: "v1 combined controllers", roots: `[{"ctrl":"cpu,cpuacct","path":"/destination"}]`, want: []*criurpc.CgroupRoot{{Ctrl: proto.String("cpu,cpuacct"), Path: proto.String("/destination")}}},
+		{name: "v2 explicit empty controller", roots: `[{"ctrl":"","path":"/destination"}]`, want: []*criurpc.CgroupRoot{{Ctrl: proto.String(""), Path: proto.String("/destination")}}},
+		{name: "new entries override legacy path", legacy: "/old", roots: `[{"ctrl":"devices","path":"/new"}]`, want: []*criurpc.CgroupRoot{{Ctrl: proto.String("devices"), Path: proto.String("/new")}}},
+		{name: "invalid JSON", roots: "{", invalid: true},
+		{name: "invalid JSON with legacy path", legacy: "/destination", roots: "{", invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			roots, err := parseCgroupRoots(tc.legacy, tc.roots)
+			if tc.invalid {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, roots)
 		})
 	}
 }

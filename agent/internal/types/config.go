@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -19,6 +20,10 @@ import (
 // CheckpointBasePath is the fixed agent-side checkpoint mount. The privileged
 // helper independently enforces the same path.
 const CheckpointBasePath = "/checkpoints"
+
+// ListedClaimsDirectory is the directory in CheckpointBasePath that holds the
+// mounts of the listed claims.
+const ListedClaimsDirectory = ".claims"
 
 // NodeCacheBasePath is the fixed agent-side mount of the node cache. The
 // privileged mount helper enforces the same path.
@@ -57,6 +62,9 @@ func (c *AgentConfig) Validate() error {
 		return &ConfigError{Field: "storage.basePath", Message: fmt.Sprintf("storage.basePath must be %q", CheckpointBasePath)}
 	}
 	c.Storage.BasePath = basePath
+	if err := c.Storage.validateClaimNames(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(c.PageBroker.ControlSocketPath) == "" {
 		return &ConfigError{Field: "pageBroker.controlSocketPath", Message: "pageBroker.controlSocketPath is required"}
 	}
@@ -74,8 +82,17 @@ func (c *AgentConfig) Validate() error {
 			Message: "tcpClose and tcpEstablished cannot both be true",
 		}
 	}
-	if _, err := c.CRIU.CgroupMode(); err != nil {
+	mode, err := c.CRIU.CgroupMode()
+	if err != nil {
 		return err
+	}
+	for _, name := range c.CRIU.CgroupV1DumpControllers {
+		if !cgroupControllerName.MatchString(name) {
+			return &ConfigError{Field: "criu.cgroupV1DumpControllers", Message: fmt.Sprintf("expected an individual controller name, got %q", name)}
+		}
+	}
+	if len(c.CRIU.CgroupV1DumpControllers) > 0 && !PreservesCgroupPolicy(mode) {
+		return &ConfigError{Field: "criu.manageCgroupsMode", Message: "cgroupV1DumpControllers requires soft or none"}
 	}
 	switch strings.ToLower(strings.TrimSpace(c.CRIU.ImageIoMode)) {
 	case "", "writeback", "direct":
@@ -99,6 +116,28 @@ type StorageSpec struct {
 	// NodeCacheEnabled turns on restores from the node cache, which is always
 	// mounted at NodeCacheBasePath.
 	NodeCacheEnabled bool `yaml:"nodeCacheEnabled"`
+
+	// ClaimName is the claim mounted at BasePath. Empty when no claim is
+	// mounted there.
+	ClaimName string `yaml:"claimName"`
+
+	// ClaimNames lists the claims mounted below ListedClaimsDirectory in
+	// BasePath, each in a directory of its name.
+	ClaimNames []string `yaml:"claimNames"`
+}
+
+func (s *StorageSpec) validateClaimNames() error {
+	seen := map[string]bool{}
+	for _, claim := range s.ClaimNames {
+		if claim == "" || claim == "." || claim == ".." || strings.ContainsAny(claim, "/\\") {
+			return &ConfigError{Field: "storage.claimNames", Message: fmt.Sprintf("claim name %q cannot be a directory name", claim)}
+		}
+		if seen[claim] {
+			return &ConfigError{Field: "storage.claimNames", Message: fmt.Sprintf("claim name %q is listed twice", claim)}
+		}
+		seen[claim] = true
+	}
+	return nil
 }
 
 type PageBrokerSpec struct {
@@ -115,8 +154,8 @@ type PageBrokerSpec struct {
 // DefaultCheckpointTimeoutSeconds bounds a dump for a config written before the field existed.
 const DefaultCheckpointTimeoutSeconds = 3600
 
-// DefaultCheckpointRetryLimit keeps retry opt-in, so upgrading changes no existing capture.
-const DefaultCheckpointRetryLimit = 0
+// defaultCheckpointRetryLimit keeps retry opt-in, so upgrading changes no existing capture.
+const defaultCheckpointRetryLimit = 0
 
 // maxTimeoutSeconds is the largest value that survives conversion to a time.Duration, which counts
 // nanoseconds in an int64. Past it the multiplication wraps negative, and a negative timeout reads
@@ -134,7 +173,7 @@ type CheckpointSpec struct {
 	// DefaultRetryLimit is how many times a failed capture may be retried, beyond the first
 	// attempt, for a request that asks for no particular number. It is the default a request
 	// falls back to, not a ceiling on what one may ask for: a request may set its own up to
-	// MaxCheckpointRetryLimit, and so may this. Absent is read as DefaultCheckpointRetryLimit.
+	// MaxCheckpointRetryLimit, and so may this. Absent is read as defaultCheckpointRetryLimit.
 	DefaultRetryLimit *int `yaml:"defaultRetryLimit"`
 }
 
@@ -146,7 +185,7 @@ func (c *CheckpointSpec) ResolveRetryLimit(requested *int32) int {
 		return int(*requested)
 	}
 	if c.DefaultRetryLimit == nil {
-		return DefaultCheckpointRetryLimit
+		return defaultCheckpointRetryLimit
 	}
 	return *c.DefaultRetryLimit
 }
@@ -183,14 +222,31 @@ func (c *CheckpointSpec) Validate() error {
 	return nil
 }
 
+// defaultRestoreRetryLimit keeps restore retry opt-in, so upgrading changes no existing restore.
+const defaultRestoreRetryLimit = 0
+
 // RestoreSpec holds settings for the CRIU restore process.
 type RestoreSpec struct {
+	// TimeoutSeconds bounds a destination container's restore, across all of its attempts.
 	TimeoutSeconds int `yaml:"timeoutSeconds"`
+
+	// DefaultRetryLimit is how many more attempts a destination container gets after its first
+	// restore attempt fails. Absent is read as defaultRestoreRetryLimit. A restore Pod can override
+	// it with podcontract.RestoreRetryLimitAnnotation.
+	DefaultRetryLimit *int `yaml:"defaultRetryLimit"`
 
 	// SkipCompatCheck turns the restore compatibility gate off for every
 	// restore this agent handles. It is the per-node escape hatch, for a
 	// cluster admin who would otherwise be stuck annotating pods one by one.
 	SkipCompatCheck bool `yaml:"skipCompatCheck"`
+}
+
+// ResolveRetryLimit reports the retries a restore may take, defaulting when the config omits it.
+func (c *RestoreSpec) ResolveRetryLimit() int {
+	if c.DefaultRetryLimit == nil {
+		return defaultRestoreRetryLimit
+	}
+	return *c.DefaultRetryLimit
 }
 
 func (c *RestoreSpec) RestoreTimeout() time.Duration {
@@ -201,6 +257,9 @@ func (c *RestoreSpec) RestoreTimeout() time.Duration {
 }
 
 func (c *RestoreSpec) Validate() error {
+	if c.DefaultRetryLimit != nil && *c.DefaultRetryLimit < 0 {
+		return &ConfigError{Field: "restore.defaultRetryLimit", Message: "restore.defaultRetryLimit must not be negative"}
+	}
 	if c.TimeoutSeconds <= 0 {
 		return &ConfigError{Field: "restore.timeoutSeconds", Message: "restore.timeoutSeconds must be greater than zero"}
 	}
@@ -238,6 +297,16 @@ type CRIUSettings struct {
 	LibDir            string `yaml:"libDir"`
 	AllowUprobes      bool   `yaml:"allowUprobes"`
 	SkipInFlight      bool   `yaml:"skipInFlight"`
+
+	CgroupV1DumpControllers []string `yaml:"cgroupV1DumpControllers,omitempty"`
+}
+
+var cgroupControllerName = regexp.MustCompile(`^(name=)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
+
+// PreservesCgroupPolicy reports whether CRIU places tasks in the target
+// hierarchies without replacing the policy of existing groups.
+func PreservesCgroupPolicy(mode criurpc.CriuCgMode) bool {
+	return mode == criurpc.CriuCgMode_SOFT || mode == criurpc.CriuCgMode_CG_NONE
 }
 
 // CgroupMode resolves the mode used for checkpoint and saved for restore.
@@ -256,7 +325,7 @@ func (s *CRIUSettings) CgroupMode() (criurpc.CriuCgMode, error) {
 	default:
 		return 0, &ConfigError{
 			Field:   "criu.manageCgroupsMode",
-			Message: fmt.Sprintf("unknown mode %q (expected soft, none, ignore, full, or strict)", s.ManageCgroupsMode),
+			Message: fmt.Sprintf("invalid manageCgroupsMode %q (expected soft, none, ignore, full, or strict)", s.ManageCgroupsMode),
 		}
 	}
 }

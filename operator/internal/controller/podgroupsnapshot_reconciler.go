@@ -24,6 +24,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -458,7 +459,7 @@ func resolveCheckpointMemberContent(ctx context.Context, reader client.Reader, s
 		if content.UID == binding.UID {
 			return &content, nil
 		}
-	} else if verifyContentBacklink(snap, &content) == nil && ptr.Equal(content.Spec.PodGroup, snap.Spec.PodGroup) {
+	} else if verifyCheckpointContent(snap, &content) == nil && ptr.Equal(content.Spec.PodGroup, snap.Spec.PodGroup) {
 		return &content, nil
 	}
 	return nil, nil
@@ -575,7 +576,7 @@ func renderMemberPodSnapshot(
 	group *snapshotv1alpha1.PodGroupSnapshot, rank int, record *snapshotv1alpha1.PodGroupSnapshotContent, uid types.UID,
 ) *snapshotv1alpha1.PodSnapshot {
 	member := &group.Spec.Members[rank]
-	source := member.Source.PodRef
+	source := *member.Source.PodRef
 	source.UID = uid
 	var podLabels, annotations map[string]string
 	var containers []snapshotv1alpha1.ContainerSnapshotConfig
@@ -624,7 +625,8 @@ func checkpointMemberMatches(group *snapshotv1alpha1.PodGroupSnapshot, member *s
 ) bool {
 	return snap != nil && metav1.IsControlledBy(snap, group) && snap.Spec.PodGroup != nil &&
 		snap.Spec.PodGroup.ObjectIdentity == binding && snap.Spec.PodGroup.MemberID == member.ID &&
-		snapshotv1alpha1.PodGroupMemberSourceMatches(member.Source.PodRef, source, snap.Spec.Source.PodRef)
+		snap.Spec.Source.PodRef != nil &&
+		snapshotv1alpha1.PodGroupMemberSourceMatches(*member.Source.PodRef, source, *snap.Spec.Source.PodRef)
 }
 
 // groupContentName uses the request's UID so requests that share a name have
@@ -791,7 +793,10 @@ func podGroupBoundContentIndex(obj client.Object) []string {
 // SetupWithManager watches the group, its PodSnapshots and contents, and the
 // restore attempts that may hold its finalizer.
 func (r *PodGroupSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	// One elected worker serializes source ownership checks and status binds.
+	// Leader election cannot fence two leaders overlapping during failover.
 	return ctrl.NewControllerManagedBy(mgr).
+		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
 		For(&snapshotv1alpha1.PodGroupSnapshot{}).
 		Watches(&snapshotv1alpha1.PodSnapshot{}, handler.EnqueueRequestsFromMapFunc(memberToPodGroupSnapshot)).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.sourcePodToPodGroupSnapshots),

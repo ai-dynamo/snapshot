@@ -15,6 +15,8 @@ import (
 	"github.com/moby/sys/mountinfo"
 	"github.com/prometheus/procfs"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
 
 const HostCgroupPath = "/sys/fs/cgroup"
@@ -36,12 +38,60 @@ func readCgroups(procRoot string, pid int) ([]procfs.Cgroup, error) {
 		return nil, fmt.Errorf("no cgroups for PID %d", pid)
 	}
 	for i, group := range groups {
-		if group.Path == "" {
-			return nil, fmt.Errorf("empty cgroup path for PID %d", pid)
+		if group.Path != "" {
+			continue
 		}
-		groups[i].Path = filepath.Clean("/" + group.Path)
+		// Keep the unified root convention used by the v2 lookup.
+		if group.HierarchyID == 0 && len(group.Controllers) == 0 {
+			groups[i].Path = "/"
+			continue
+		}
+		return nil, fmt.Errorf("empty cgroup path for PID %d", pid)
 	}
 	return groups, nil
+}
+
+// ResolveDumpControllers preserves the exact hierarchy names used by CRIU.
+// The v1 allowlist tolerates absent controllers but must match at least one
+// hierarchy. Controllers mounted together cannot be captured independently.
+func ResolveDumpControllers(procRoot string, pid int, selected []string, mode criurpc.CriuCgMode) ([]string, error) {
+	if len(selected) == 0 && (types.PreservesCgroupPolicy(mode) || mode == criurpc.CriuCgMode_IGNORE) {
+		return nil, nil
+	}
+	groups, err := readCgroups(procRoot, pid)
+	if err != nil {
+		return nil, err
+	}
+	if len(groups) == 1 && len(groups[0].Controllers) == 0 {
+		return nil, nil
+	}
+	if !types.PreservesCgroupPolicy(mode) {
+		return nil, errors.New("remapping cgroup v1 requires manageCgroupsMode soft or none")
+	}
+	var controllers []string
+	for _, group := range groups {
+		if len(group.Controllers) == 0 {
+			return nil, errors.New("cgroupV1DumpControllers cannot filter a hybrid hierarchy without dropping cgroup v2")
+		}
+		matches := 0
+		for _, name := range group.Controllers {
+			if slices.Contains(selected, name) {
+				matches++
+			}
+		}
+		if matches == 0 {
+			continue
+		}
+		hierarchy := strings.Join(group.Controllers, ",")
+		if matches != len(group.Controllers) {
+			return nil, fmt.Errorf("cgroupV1DumpControllers must select all or none of the co-mounted controllers %q", hierarchy)
+		}
+		controllers = append(controllers, hierarchy)
+	}
+	if len(controllers) == 0 {
+		return nil, fmt.Errorf("cgroupV1DumpControllers %q matched no hierarchy for PID %d", selected, pid)
+	}
+	return controllers, nil
 }
 
 // ResolveCgroupRootsFromProc maps each destination hierarchy to one CRIU root.
@@ -52,10 +102,15 @@ func ResolveCgroupRootsFromProc(procRoot string, pid int) ([]*criurpc.CgroupRoot
 	}
 	roots := make([]*criurpc.CgroupRoot, 0, len(groups))
 	for _, group := range groups {
+		// A relative path outside the observed cgroup namespace cannot safely
+		// be turned into a host path by stripping leading parent components.
+		if slices.Contains(strings.Split(group.Path, "/"), "..") {
+			return nil, fmt.Errorf("cgroup path outside the visible hierarchy for PID %d", pid)
+		}
 		// CRIU uses an explicit empty controller for v2 and nil for a global root.
 		roots = append(roots, &criurpc.CgroupRoot{
 			Ctrl: proto.String(strings.Join(group.Controllers, ",")),
-			Path: proto.String(group.Path),
+			Path: proto.String(filepath.Clean("/" + group.Path)),
 		})
 	}
 	return roots, nil
@@ -91,7 +146,7 @@ func resolveFreezeCgroup(groups []procfs.Cgroup, mounts []*mountinfo.Info, hostR
 		{unified, "cgroup2", "", "cgroup.freeze"},
 		{freezer, "cgroup", "freezer", "freezer.state"},
 	} {
-		if h.path == "" {
+		if h.path == "" || h.path == "/" || slices.Contains(strings.Split(h.path, "/"), "..") {
 			continue
 		}
 		var fallback string
