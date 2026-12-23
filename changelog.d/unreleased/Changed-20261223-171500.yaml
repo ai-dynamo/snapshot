@@ -1,0 +1,8 @@
+kind: Changed
+body: |-
+  With `config.criu.tcpEstablished`, the default, a restore no longer waits
+  for kubelet to publish the restore Pod's IP address, which can take up to a
+  second after the Pod starts. While the API has none, the node agent reads it
+  from the Pod's sandbox in the container runtime. CRI-O uses the same CRI
+  calls, but this path has not been verified on a CRI-O cluster.
+time: 2026-12-23T17:15:00Z
