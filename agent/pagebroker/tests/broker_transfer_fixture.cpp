@@ -15,6 +15,14 @@ namespace {
 // Interrupt transaction directory creation without changing production code. Each
 // worker owns its hook; unrelated filesystem operations remain unchanged.
 thread_local std::function<void(const char*)> mkdir_hook;
+thread_local std::function<void(snapshot::pagebroker::test::CacheIo, const snapshot::pagebroker::Path&)> cache_io_hook;
+thread_local std::function<void(const snapshot::pagebroker::Path&)> remove_staging_hook;
+std::mutex process_remove_mutex;
+struct ProcessRemovalHooks {
+  std::function<void(const snapshot::pagebroker::Path&)> before;
+  std::function<void(const snapshot::pagebroker::Path&)> completed;
+};
+std::shared_ptr<ProcessRemovalHooks> process_remove_hook;
 struct StatvfsOverride {
   snapshot::pagebroker::Path path;
   uintmax_t available;
@@ -47,12 +55,80 @@ extern "C" int __wrap_statvfs(const char* path, struct statvfs* result)
   return 0;
 }
 
+// Symbol read from broker.o with nm; only the unit test binary wraps this call.
+extern "C" void __real__ZN8snapshot10pagebroker18filesystem_storage13RemoveStagingERKNSt10filesystem7__cxx114pathE(
+    const snapshot::pagebroker::Path&);
+extern "C" void __wrap__ZN8snapshot10pagebroker18filesystem_storage13RemoveStagingERKNSt10filesystem7__cxx114pathE(
+    const snapshot::pagebroker::Path& path)
+{
+  std::shared_ptr<ProcessRemovalHooks> hook;
+  if (remove_staging_hook) {
+    remove_staging_hook(path);
+  } else {
+    {
+      std::lock_guard lock(process_remove_mutex);
+      hook = process_remove_hook;
+    }
+    if (hook)
+      hook->before(path);
+  }
+  __real__ZN8snapshot10pagebroker18filesystem_storage13RemoveStagingERKNSt10filesystem7__cxx114pathE(path);
+  if (hook && hook->completed)
+    hook->completed(path);
+}
+
+extern "C" int __real_renameat2(int, const char*, int, const char*, unsigned);
+extern "C" int __wrap_renameat2(int from_fd, const char* from, int to_fd, const char* to, unsigned flags)
+{
+  if (cache_io_hook)
+    cache_io_hook(snapshot::pagebroker::test::CacheIo::Rename, to);
+  return __real_renameat2(from_fd, from, to_fd, to, flags);
+}
+extern "C" int __real_syncfs(int);
+extern "C" int __wrap_syncfs(int fd)
+{
+  if (cache_io_hook)
+    cache_io_hook(snapshot::pagebroker::test::CacheIo::Sync, {});
+  return __real_syncfs(fd);
+}
+extern "C" std::filesystem::file_status __real__ZNSt10filesystem14symlink_statusERKNS_7__cxx114pathE(const snapshot::pagebroker::Path&);
+extern "C" std::filesystem::file_status __wrap__ZNSt10filesystem14symlink_statusERKNS_7__cxx114pathE(const snapshot::pagebroker::Path& path)
+{
+  if (cache_io_hook)
+    cache_io_hook(snapshot::pagebroker::test::CacheIo::Status, path);
+  return __real__ZNSt10filesystem14symlink_statusERKNS_7__cxx114pathE(path);
+}
+
 namespace snapshot::pagebroker::test {
+ScopedCacheIoHook::ScopedCacheIoHook(std::function<void(CacheIo, const Path&)> hook)
+{
+  cache_io_hook = std::move(hook);
+}
+ScopedCacheIoHook::~ScopedCacheIoHook() { cache_io_hook = {}; }
+
 ScopedStatvfsHook::ScopedStatvfsHook(Path path, uintmax_t available, int error)
 {
   statvfs_override = StatvfsOverride{std::move(path), available, error};
 }
 ScopedStatvfsHook::~ScopedStatvfsHook() { statvfs_override.reset(); }
+
+ScopedRemoveStagingHook::ScopedRemoveStagingHook(std::function<void(const Path&)> hook)
+{
+  remove_staging_hook = std::move(hook);
+}
+ScopedRemoveStagingHook::~ScopedRemoveStagingHook() { remove_staging_hook = {}; }
+
+ScopedProcessRemoveStagingHook::ScopedProcessRemoveStagingHook(std::function<void(const Path&)> hook,
+    std::function<void(const Path&)> completed)
+{
+  std::lock_guard lock(process_remove_mutex);
+  process_remove_hook = std::make_shared<ProcessRemovalHooks>(std::move(hook), std::move(completed));
+}
+ScopedProcessRemoveStagingHook::~ScopedProcessRemoveStagingHook()
+{
+  std::lock_guard lock(process_remove_mutex);
+  process_remove_hook.reset();
+}
 
 ScopedMkdirHook::ScopedMkdirHook(std::function<void(const char*)> hook)
 {

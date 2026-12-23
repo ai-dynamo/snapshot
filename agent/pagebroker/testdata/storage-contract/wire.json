@@ -161,6 +161,30 @@
       "type": "Response",
       "text": "request_id: \"request-1\" transaction_id: \"tx-1\" fill_node_cache_complete { size_bytes: 4096 }",
       "wire_hex": "0a09726571756573742d31120474782d31aa0103088020"
+    },
+    {
+      "name": "delete-node-cache-copy",
+      "type": "Request",
+      "text": "request_id: \"request-1\" transaction_id: \"tx-1\" delete_node_cache_copy { content_uid: \"content-1\" }",
+      "wire_hex": "0a09726571756573742d31120474782d31b2010b0a09636f6e74656e742d31"
+    },
+    {
+      "name": "delete-node-cache-copy-complete",
+      "type": "Response",
+      "text": "request_id: \"request-1\" transaction_id: \"tx-1\" delete_node_cache_copy_complete {}",
+      "wire_hex": "0a09726571756573742d31120474782d31b20100"
+    },
+    {
+      "name": "clean-node-cache-fills",
+      "type": "Request",
+      "text": "request_id: \"request-1\" transaction_id: \"tx-1\" clean_node_cache_fills {}",
+      "wire_hex": "0a09726571756573742d31120474782d31ba0100"
+    },
+    {
+      "name": "clean-node-cache-fills-complete",
+      "type": "Response",
+      "text": "request_id: \"request-1\" transaction_id: \"tx-1\" clean_node_cache_fills_complete {}",
+      "wire_hex": "0a09726571756573742d31120474782d31ba0100"
     }
   ]
 }
