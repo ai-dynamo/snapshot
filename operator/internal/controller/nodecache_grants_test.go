@@ -364,13 +364,17 @@ func TestSnapshotNodeCacheFailureOfOneNodeDoesNotBlockTheOthers(t *testing.T) {
 }
 
 func TestSnapshotNodeCacheRejectedGrantAllowsProgress(t *testing.T) {
-	for _, invalid := range []bool{false, true} {
+	resource := schema.GroupResource{Group: "nvidia.com", Resource: "snapshotnodecaches"}
+	for name, rejected := range map[string]error{
+		"bad request": apierrors.NewBadRequest("grant refused"),
+		"bare 400":    &apierrors.StatusError{ErrStatus: metav1.Status{Code: 400}},
+		"forbidden":   apierrors.NewForbidden(resource, "a", errors.New("grant refused")),
+		"not found":   apierrors.NewNotFound(resource, "a"),
+		"conflict":    apierrors.NewConflict(resource, "a", errors.New("status changed")),
+		"invalid":     apierrors.NewInvalid(schema.GroupKind{Group: "nvidia.com", Kind: "SnapshotNodeCache"}, "a", field.ErrorList{field.Forbidden(field.NewPath("spec"), "grant refused")}),
+	} {
 		for _, limit := range []int{1, 2} {
-			t.Run(fmt.Sprintf("invalid-%t/limit-%d", invalid, limit), func(t *testing.T) {
-				rejected := apierrors.NewForbidden(schema.GroupResource{Group: "nvidia.com", Resource: "snapshotnodecaches"}, "a", errors.New("grant refused"))
-				if invalid {
-					rejected = apierrors.NewInvalid(schema.GroupKind{Group: "nvidia.com", Kind: "SnapshotNodeCache"}, "a", field.ErrorList{field.Forbidden(field.NewPath("spec"), "grant refused")})
-				}
+			t.Run(fmt.Sprintf("%s/limit-%d", name, limit), func(t *testing.T) {
 				cl := nodeCacheClient(t, grantObjects(queuedNode{name: "d"}, queuedNode{name: "b"}, queuedNode{name: "a"}, queuedNode{name: "c"})...).WithInterceptorFuncs(interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 					if cache, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok && cache.Name == "a" && cache.Spec.Source != nil {
 						return rejected

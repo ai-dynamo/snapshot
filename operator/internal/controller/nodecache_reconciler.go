@@ -59,6 +59,7 @@ type SnapshotNodeCacheReconciler struct {
 
 	waitingNodes []string
 	lastServed   string
+	grantRetries map[string]grantRetry
 
 	workQueue nodeCacheQueue
 }
@@ -187,6 +188,11 @@ func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context) err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	for name := range r.grantRetries {
+		if caches[name] == nil {
+			delete(r.grantRetries, name)
+		}
 	}
 	r.waitingNodes = nil
 	r.enqueueNodeCache(nodeCacheDispatch)

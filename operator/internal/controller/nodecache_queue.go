@@ -12,6 +12,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -70,9 +71,51 @@ func (r *SnapshotNodeCacheReconciler) setWaiting(name string, eligible bool) boo
 	return false
 }
 
+// Only rejected grants need retry history. A retry never holds a slot.
+type grantRetry struct {
+	uid      types.UID
+	until    time.Time
+	failures int
+}
+
+func (r *SnapshotNodeCacheReconciler) delayGrant(cache *snapshotv1alpha1.SnapshotNodeCache) {
+	if r.grantRetries == nil {
+		r.grantRetries = make(map[string]grantRetry)
+	}
+	retry := r.grantRetries[cache.Name]
+	if retry.uid != cache.UID {
+		retry = grantRetry{uid: cache.UID}
+	}
+	// Double the delay from one second up to one minute.
+	delay := min(time.Second<<retry.failures, time.Minute)
+	retry.failures = min(retry.failures+1, 6)
+	retry.until = r.Now().Add(delay)
+	r.grantRetries[cache.Name] = retry
+	r.grantDelayed(cache.Name)
+}
+
+// An earlier watch event can consume the delayed request. Reapply the remaining delay.
+func (r *SnapshotNodeCacheReconciler) grantDelayed(name string) bool {
+	retry, ok := r.grantRetries[name]
+	if !ok {
+		return false
+	}
+	remaining := retry.until.Sub(r.Now())
+	if remaining <= 0 {
+		return false
+	}
+	if r.workQueue != nil {
+		r.workQueue.AddAfter(nodeCacheRequest(nodeCacheSchedulingWork, name), remaining)
+	}
+	return true
+}
+
 func (r *SnapshotNodeCacheReconciler) updateEligibility(name string, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache) {
 	eligible := cache != nil && node != nil && nextFillIndex(cache, nodeIsReady(node), r.Now()) >= 0
-	if r.setWaiting(name, eligible) {
+	if retry, ok := r.grantRetries[name]; ok && (!eligible || cache.UID != retry.uid) {
+		delete(r.grantRetries, name)
+	}
+	if r.setWaiting(name, eligible && !r.grantDelayed(name)) {
 		r.enqueueNodeCache(nodeCacheDispatch)
 	}
 }
@@ -153,6 +196,7 @@ func (r *SnapshotNodeCacheReconciler) dispatchFills(ctx context.Context) error {
 			return errors.Join(append(failures, err)...)
 		}
 		cache := &holders.Items[i]
+		delete(r.grantRetries, cache.Name)
 		r.setWaiting(cache.Name, false)
 		if !cache.DeletionTimestamp.IsZero() || shouldKeepGrant(cache, r.Now()) {
 			continue
@@ -177,11 +221,17 @@ func (r *SnapshotNodeCacheReconciler) dispatchFills(ctx context.Context) error {
 			return errors.Join(append(failures, err)...)
 		}
 		name := r.popWaitingNode()
+		if r.grantDelayed(name) {
+			continue
+		}
 		candidate, refreshCount, err := r.readCandidate(ctx, name)
 		if err != nil {
 			r.retryNodeCache(nodeCacheSchedulingWork, name)
 			failures = append(failures, err)
 			continue
+		}
+		if candidate == nil {
+			delete(r.grantRetries, name)
 		}
 		if refreshCount {
 			r.enqueueNodeCache(nodeCacheDispatch)
@@ -196,13 +246,14 @@ func (r *SnapshotNodeCacheReconciler) dispatchFills(ctx context.Context) error {
 		if err := r.Update(ctx, candidate); err != nil {
 			failures = append(failures, fmt.Errorf("update SnapshotNodeCache %s: %w", name, err))
 			if grantRejected(err) {
-				r.retryNodeCache(nodeCacheSchedulingWork, name)
+				r.delayGrant(candidate)
 				continue
 			}
 			// The write may still arrive. Let the queue retry with a fresh count.
 			r.setWaiting(name, true)
 			break
 		}
+		delete(r.grantRetries, name)
 		held++
 		r.lastServed = name
 	}
@@ -211,7 +262,7 @@ func (r *SnapshotNodeCacheReconciler) dispatchFills(ctx context.Context) error {
 
 // A definite rejection leaves capacity for another candidate in this pass.
 func grantRejected(err error) bool {
-	return apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsConflict(err) || apierrors.IsNotFound(err)
+	return apierrors.IsBadRequest(err) || apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsConflict(err) || apierrors.IsNotFound(err)
 }
 
 // A nil candidate skips this node. A newly discovered source requires a fresh count.

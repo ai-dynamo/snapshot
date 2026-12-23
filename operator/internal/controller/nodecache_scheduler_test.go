@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -715,6 +716,7 @@ func TestNodeCacheRotatesOnlyAfterConfirmedWrites(t *testing.T) {
 			_, err := selectAndDispatch(ctx, r)
 			require.Error(t, err)
 			fault = false
+			r.Now = func() time.Time { return nodeCacheNow.Add(time.Second) }
 			want := map[string]string{"b": "uid-c1"}
 			if lost {
 				want["c"] = "uid-c1"
@@ -1239,5 +1241,112 @@ func TestNodeCachePeriodicSelectionRepairsLateEvents(t *testing.T) {
 				require.Equal(t, before.Status, after.Status)
 			})
 		}
+	}
+}
+
+func TestNodeCacheRejectedGrantBacksOffAcrossEvents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var attempts, lists int
+		refused := apierrors.NewBadRequest("grant refused")
+		cl := nodeCacheClient(t, grantObjects(queuedNode{name: "a"})...).WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*snapshotv1alpha1.SnapshotNodeCacheList); ok && len(opts) > 0 {
+					lists++
+				}
+				return c.List(ctx, list, opts...)
+			},
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if obj.(*snapshotv1alpha1.SnapshotNodeCache).Spec.Source != nil {
+					attempts++
+					return refused
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}).Build()
+		r := nodeCacheReconciler(cl, 1)
+		start := time.Now()
+		r.Now = func() time.Time { return nodeCacheNow.Add(time.Since(start)) }
+		q := priorityqueue.New[ctrl.Request]("")
+		defer q.ShutDown()
+		r.workQueue = q
+		drain := func() {
+			t.Helper()
+			synctest.Wait()
+			for steps := 0; q.Len() > 0; steps++ {
+				require.Less(t, steps, 10)
+				req, priority, shutdown := q.GetWithPriority()
+				require.False(t, shutdown)
+				_, err := r.Reconcile(t.Context(), req)
+				if err != nil {
+					require.ErrorIs(t, err, refused)
+					q.AddWithOpts(priorityqueue.AddOpts{RateLimited: true, Priority: &priority}, req)
+				} else {
+					q.Forget(req)
+				}
+				q.Done(req)
+				synctest.Wait()
+			}
+		}
+		q.Add(nodeCachePass)
+		drain()
+		for i, seconds := range []int{1, 2, 4, 8, 16, 32, 60, 60} {
+			require.Equal(t, i+1, attempts)
+			time.Sleep(time.Duration(seconds)*time.Second - time.Millisecond)
+			drain()
+			// A watch echo and full selection must respect the original deadline.
+			q.Add(nodeCacheRequest(nodeCacheSchedulingWork, "a"))
+			q.Add(nodeCachePass)
+			drain()
+			require.Equal(t, i+1, attempts)
+			require.LessOrEqual(t, lists, 3*(i+1))
+			time.Sleep(time.Millisecond)
+			drain()
+		}
+		require.Equal(t, 9, attempts)
+	})
+}
+
+func TestNodeCacheGrantRetryResets(t *testing.T) {
+	for _, reset := range []string{"success", "replacement", "not ready", "deletion"} {
+		t.Run(reset, func(t *testing.T) {
+			ctx := t.Context()
+			deny := true
+			cl := nodeCacheClient(t, grantObjects(queuedNode{name: "a"})...).WithInterceptorFuncs(interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if deny && obj.(*snapshotv1alpha1.SnapshotNodeCache).Spec.Source != nil {
+						return apierrors.NewBadRequest("refused")
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+			}).Build()
+			r := nodeCacheReconciler(cl, 1)
+			_, err := selectAndDispatch(ctx, r)
+			require.Error(t, err)
+			require.Contains(t, r.grantRetries, "a")
+			deny = false
+			cache, err := getNodeCache(t, cl, "a")
+			require.NoError(t, err)
+			switch reset {
+			case "success":
+				r.Now = func() time.Time { return nodeCacheNow.Add(time.Second) }
+			case "replacement", "deletion":
+				require.NoError(t, cl.Delete(ctx, cache))
+				if reset == "replacement" {
+					cache.UID, cache.ResourceVersion = "new", ""
+					require.NoError(t, cl.Create(ctx, cache))
+				}
+			case "not ready":
+				node := &corev1.Node{}
+				require.NoError(t, cl.Get(ctx, client.ObjectKey{Name: "a"}, node))
+				node.Status.Conditions[0].Status = corev1.ConditionFalse
+				require.NoError(t, cl.Status().Update(ctx, node))
+			}
+			_, err = selectAndDispatch(ctx, r)
+			require.NoError(t, err)
+			require.Empty(t, r.grantRetries)
+			if reset == "replacement" || reset == "success" {
+				require.Equal(t, map[string]string{"a": "uid-c1"}, storedGrants(t, cl))
+			}
+		})
 	}
 }
