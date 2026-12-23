@@ -40,6 +40,12 @@ adds them here.
 
 ### Added
 
+- `compat.RestoreKey` in the `api` module: a key for a Pod template and its
+  restore target. A snapshot of one template passes, for another template with
+  the same key, the compatibility checks that the key reads. The two templates
+  also run the same workload. An integrator does not write its own key. See
+  [Restore Keys](docs/reference/restore-pod-contract.md#restore-keys).
+
 - vLLM with ModelExpress recipes, for one GPU and for eight GPUs: checkpoint
   vLLM without its model weights. A restored replica reloads them through
   ModelExpress, from a running replica over RDMA or from the model cache. See

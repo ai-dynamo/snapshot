@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -427,8 +428,30 @@ func validateControlMountValue(containerName string, mount *corev1.VolumeMount) 
 	return nil
 }
 
+// controlEnvironment lists the environment variables Build sets on each
+// destination container.
+var controlEnvironment = []string{SnapshotControlDirEnv, LegacySnapshotControlDirEnv}
+
+// IsControlEnvironment reports whether name is an environment variable that
+// Build sets on a restore destination container. A consumer that compares a
+// template with the restore Pod built from it leaves these out.
+func IsControlEnvironment(name string) bool {
+	return slices.Contains(controlEnvironment, name)
+}
+
+// CheckControlEnvironment returns the error Build returns for a container that
+// sets a control variable twice, or to another value than Build sets.
+func CheckControlEnvironment(container *corev1.Container) error {
+	for _, name := range controlEnvironment {
+		if _, err := hasValidControlEnv(container, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func ensureControlEnvironment(container *corev1.Container) error {
-	for _, name := range []string{SnapshotControlDirEnv, LegacySnapshotControlDirEnv} {
+	for _, name := range controlEnvironment {
 		if err := ensureControlEnv(container, name); err != nil {
 			return err
 		}
