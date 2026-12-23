@@ -26,6 +26,15 @@ Every Snapshot installation needs these.
 | Node agent permissions | A cluster that allows a privileged DaemonSet with `hostPID`, `hostIPC`, and `hostNetwork` | See [Allow the Privileged Node Agent](installation.md#allow-the-privileged-node-agent) |
 | Helm | The Helm CLI | |
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:ce39b2abeda4601256433d18cf8ba6f80ba88455d78157568f6627969880c50a -->
+
+To check a restore destination node's cgroup version, see
+[Troubleshoot Restores](../troubleshooting/restores.md#cgroup-v1-error).
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ## Prerequisites by Feature
 
 Some features need more than the baseline. A feature that is not listed needs
