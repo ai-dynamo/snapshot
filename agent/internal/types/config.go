@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/resource"
+
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
@@ -59,6 +61,9 @@ func (c *AgentConfig) Validate() error {
 		return &ConfigError{Field: "storage.basePath", Message: fmt.Sprintf("storage.basePath must be %q", CheckpointBasePath)}
 	}
 	c.Storage.BasePath = basePath
+	if err := c.Storage.validateNodeCache(); err != nil {
+		return err
+	}
 	if err := c.Storage.validateClaimNames(); err != nil {
 		return err
 	}
@@ -100,7 +105,12 @@ type StorageSpec struct {
 
 	// NodeCacheEnabled turns on restores from the node cache, which is always
 	// mounted at NodeCacheBasePath.
-	NodeCacheEnabled bool `yaml:"nodeCacheEnabled"`
+	NodeCacheEnabled     bool    `yaml:"nodeCacheEnabled"`
+	NodeCacheMaxSize     *string `yaml:"nodeCacheMaxSize"`
+	NodeCacheFillTimeout string  `yaml:"nodeCacheFillTimeout"`
+	// Parsed once during startup validation; a nil size preserves manual mode.
+	NodeCacheSize    *resource.Quantity `yaml:"-"`
+	NodeCacheTimeout time.Duration      `yaml:"-"`
 
 	// ClaimName is the claim mounted at BasePath. Empty when no claim is
 	// mounted there.

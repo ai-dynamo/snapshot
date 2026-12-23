@@ -47,6 +47,12 @@ commit-level history for each release is on its
   Deployment, so each new pod restores from the same snapshot. See
   [Restore More Replicas](docs/using-snapshot/restore.md#restore-more-replicas).
 
+- Managed node cache: set `storage.nodeCache.maxSize` and create a
+  `SnapshotCachePolicy` to fill selected nodes. Adds the `SnapshotCachePolicy`
+  and `SnapshotNodeCache` CRDs. Upgrade all components and CRDs together.
+  The default stays off; enabling the cache without a size keeps manual mode.
+  See [Node Cache](docs/operate/configure-storage.md#node-cache).
+
 - `SharedSnapshot` (short name `sharedsnap`) is a new cluster-scoped kind. With
   it, a namespace or a cluster restores a snapshot that it did not take, with
   no new checkpoint and no copy of the data. For a snapshot of the cluster, an

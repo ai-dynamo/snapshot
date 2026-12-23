@@ -19,7 +19,6 @@ import (
 	"github.com/go-logr/logr"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/ai-dynamo/snapshot/agent/internal/controller"
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/logging"
 	"github.com/ai-dynamo/snapshot/agent/internal/nri"
@@ -27,6 +26,7 @@ import (
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 func main() {
@@ -112,8 +112,7 @@ func main() {
 		agentLog.Info("SnapshotStore objects are not read; bound operations wait for store availability", "waited", storeSyncTimeout)
 	}
 	resolver := newStoreResolver(cfg, clients, stores)
-	// A nil Access keeps manual mode until the node cache controller is started.
-	nodeController := controller.NewNodeController(cfg, rt, clients, resolver, nil, rootLog.WithName("controller"))
+	nodeController, cacheController := newNodeControllers(cfg, rt, clients, resolver, rootLog)
 	if podGroups.enabled {
 		discovery, err := podGroups.discovery(rootLog.WithName("podgroups"))
 		if err != nil {
@@ -122,8 +121,8 @@ func main() {
 		nodeController.EnablePodGroups(discovery)
 		agentLog.Info("Pod groups enabled", "coordinator_port", discovery.Port)
 	}
-	// The controller, and the plugin when it registers, run until shutdown. If
-	// either stops early, the agent exits and the DaemonSet restarts it.
+	// The controllers and registered plugin run until shutdown. An early exit
+	// stops their siblings so the DaemonSet can restart the agent.
 	// The plugin registers before the controller runs, so every restore knows
 	// whether the node has the restore proxy.
 	plugin := nri.NewPlugin(nodeController, rootLog.WithName("nri"), os.Getenv(nri.HostNamespaceEnv))
@@ -138,6 +137,11 @@ func main() {
 	group.Go(func() error {
 		return untilShutdown(rootCtx, "snapshot node controller", nodeController.Run(groupCtx))
 	})
+	if cacheController != nil {
+		group.Go(func() error {
+			return untilShutdown(rootCtx, "node cache controller", cacheController.Run(log.IntoContext(groupCtx, rootLog.WithName("nodecache"))))
+		})
+	}
 	if runErr := group.Wait(); runErr != nil {
 		fatal(agentLog, runErr, "Snapshot agent exited with error")
 	}

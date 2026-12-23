@@ -16,16 +16,75 @@ To use them in a checkpoint and restore, follow
 | `PodSnapshotContent` | Cluster    | `podsnapcontent`  | The operator only                            |
 | `SnapshotJob`        | Namespaced | `snapjob`         | The caller                                   |
 | `SnapshotStore`      | Cluster    | `snapstore`       | The administrator, or the operator for the default store |
+| `SnapshotCachePolicy` | Cluster | — | The administrator |
+| `SnapshotNodeCache` | Cluster | — | The operator; named after its Node |
 | `SharedSnapshot`     | Cluster    | `sharedsnap`      | The administrator                            |
 | `PodGroupSnapshot`   | Namespaced | `podgroupsnap`    | The caller                                   |
 | `PodGroupSnapshotContent` | Cluster | `podgroupsnapcontent` | The operator only |
 | `PodGroupRestore`    | Namespaced | `podgrouprestore` | The operator only |
 
-Each resource's `spec` is immutable after creation, except that of a
-`SnapshotStore` and a `SharedSnapshot`. The location fields and the backend of a
-store are immutable. `reclaimPolicy`, `allowedNamespaces` and the S3 access
-settings can be edited. On a `SharedSnapshot`, only `allowedNamespaces` can be
-edited.
+Each resource's `spec` is immutable after creation, except those of
+`SnapshotStore`, `SharedSnapshot`, `SnapshotCachePolicy`, and `SnapshotNodeCache`.
+The location fields and the backend of a store are immutable. You can edit
+`reclaimPolicy`, `allowedNamespaces`, and the S3 access settings. On a
+`SharedSnapshot`, you can edit only `allowedNamespaces`.
+
+### SnapshotCachePolicy
+
+Selects snapshots to copy onto nodes. It has no status. See
+[managed copies](../operate/configure-storage.md#manage-copies-with-policies).
+
+| `spec` field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `nodeSelector` | map[string]string | no | Node labels that must all match; omission selects all nodes. |
+| `snapshots` | list | yes | At least one selection. |
+| `snapshots[].namespace` | string | yes | Namespace of the selected PodSnapshots. |
+| `snapshots[].name` | string | no | Select one PodSnapshot by name; cannot be used with `selector`. |
+| `snapshots[].selector` | map[string]string | no | Nonempty set of PodSnapshot labels that must all match. Omit both name and selector to select the whole namespace. |
+
+### SnapshotNodeCache
+
+The operator owns `spec`; the node agent owns `status`. Each list holds up to
+500 content UIDs. The operator grants at most one fill per node at a time.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `spec.snapshots` | list | Desired copies, keyed by `contentUID`. |
+| `spec.snapshots[].namespace`, `.name` | string | PodSnapshot alias shown for the copy. |
+| `spec.snapshots[].contentName`, `.contentUID` | string | Immutable source content identity. |
+| `spec.snapshots[].policies` | []string | Up to four selecting policy names. |
+| `spec.snapshots[].unlistedPolicyCount` | int32 | Additional selecting policies. |
+| `spec.source` | object | Only this field authorizes a fill. Absent while the node has no grant. |
+| `spec.source.contentUID` | string | Content UID of the listed copy the node may fill. |
+| `spec.source.from` | string | `Store` to read from the snapshot store. |
+| `spec.source.grantedAt` | timestamp, optional | When the operator granted this source. Older grants can omit it. |
+| `spec.unlistedSnapshotCount` | int32 | Selected copies beyond the list limit; these are not filled. |
+| `status.updatedAt` | timestamp | Time of any status write. Periodic heartbeats follow the [grant rules](../operate/configure-storage.md#manage-copies-with-policies). |
+| `status.used`, `.maxSize` | quantity | Accounted Ready and Removing bytes, and configured limit. Shared directories count once per logical copy. |
+| `status.snapshots` | list | Tracked copies, keyed by `contentUID`. |
+| `status.snapshots[].namespace`, `.name` | string | Display alias of the copy. |
+| `status.snapshots[].contentUID` | string | Content UID of the copy. |
+| `status.snapshots[].artifactUID` | string | Optional physical directory UID. Native copies use the content UID; imports use the UID in the artifact handle. |
+| `status.snapshots[].state` | string | `Pending` waits for a fill or retry. `Filling` marks an admitted attempt. `Ready` can serve while selected. `Removing` authorizes cleanup. `Failed` stops automatic attempts. |
+| `status.snapshots[].reason` | string | For Failed: `SizeLimit`, `RetriesExhausted` or `Missing`. |
+| `status.snapshots[].message` | string | Last failure; limited to 256 characters. |
+| `status.snapshots[].attempts` | int32 | Failed attempts, from zero to three. |
+| `status.snapshots[].lastTransitionTime` | timestamp | Time of row creation or the last state change. Older rows can omit it. |
+| `status.snapshots[].lastFailureTime` | timestamp | Time of the last failed attempt; sets the retry deadline. |
+| `status.snapshots[].size` | quantity | Bytes counted while Ready or Removing. |
+
+Rows and selections use the local `PodSnapshotContent` UID. When resolved,
+the agent records `artifactUID` for `Filling` and keeps it for `Ready` and
+`Removing`. It retains the UID on `Failed` with reason `Missing`. Failures
+before identity resolution can omit it.
+
+`Pending` retries one minute after the first failure and five minutes after the
+second. The third failure gives `Failed` with `RetriesExhausted`. Cancellation
+and `SizeLimit` do not add an attempt.
+
+Withdrawal stops new restores from using the copy. After `Removing` is
+confirmed, cleanup continues through reselection and restart. Its bytes stay
+counted until cleanup completes and the row is removed.
 
 ### PodSnapshot
 
