@@ -94,6 +94,12 @@ jobs:
     name: ${{ matrix.case }}
     needs: check
     runs-on: prod-deploy-tester-v1
+    permissions:
+      # The suite slot wait asks GitHub whether the jobs that own the suite
+      # namespaces ahead of it are completed.
+      actions: read
+      contents: read
+      packages: read
     # Above the sum of this job's own step timeout-minutes (336, dominated by
     # the 180-min suite slot wait and the 56-min test step) plus margin: a
     # job-level timeout kills the whole job, including the failure()
@@ -255,6 +261,7 @@ jobs:
         timeout-minutes: 180
         env:
           KUBECONFIG: ${{ steps.host.outputs.kubeconfig }}
+          GH_TOKEN: ${{ github.token }}
         run: uv run --locked --project e2e python -m snapshot_e2e.infra.suite_slot
 
       - name: Validate host GPU cluster
