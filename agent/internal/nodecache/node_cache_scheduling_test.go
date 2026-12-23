@@ -15,6 +15,7 @@ import (
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
@@ -178,4 +179,41 @@ func TestNodeCacheAttemptProbeRejectsWithdrawalAndReplacement(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestNodeCacheTerminalPermissionFailureBecomesIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+		row := cachePending(obj.Spec.Snapshots[0], nil)
+		row.Attempts = 2
+		stamp := metav1.NewTime(time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC))
+		row.LastFailureTime = &stamp
+		obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
+		var h *cacheHarness
+		var gets atomic.Int64
+		h = newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+			if _, ok := result.(*snapshotv1alpha1.SnapshotNodeCache); ok && ctx != h.queryContext {
+				gets.Add(1)
+			}
+			return cl.Get(ctx, key, result, opts...)
+		}})
+		denyCacheInspection(t, h, "manifest")
+		h.start()
+		h.call("clean")
+		failed := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyFailed))
+		require.EqualValues(t, 3, cacheRow(failed, "content-uid").Attempts)
+		h.edit(withdrawCacheGrant)
+		synctest.Wait()
+		for len(h.patches) > 0 {
+			<-h.patches
+		}
+		before := gets.Load()
+		for range 10 {
+			h.clock.Step(time.Minute)
+			synctest.Wait()
+		}
+		require.Equal(t, before, gets.Load())
+		require.Empty(t, h.patches)
+		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+	})
 }
