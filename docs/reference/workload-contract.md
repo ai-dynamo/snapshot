@@ -351,11 +351,13 @@ custom image still has to meet these:
 - **Custom image (reference).** Start from the framework runtime image, add a
   small entrypoint that implements the checkpoint and restore steps, and set it as
   the command. The framework pages in [Using Snapshot](../using-snapshot/README.md) walk through this for
-  vLLM, SGLang, and TensorRT-LLM.
+  vLLM and TensorRT-LLM.
 - **Stock image without an entrypoint.** A server whose own command, readiness
   endpoint and settings meet this contract needs no entrypoint program. The
   [Triton Inference Server](../using-snapshot/supported-frameworks/triton.md)
-  page walks through this.
+  and [SGLang](../using-snapshot/supported-frameworks/sglang.md) pages walk
+  through this. The SGLang restore pod adds a `resume` container that sends the
+  `postRestore` notification to SGLang's `/checkpoint/restore` route.
 - **Any equivalent.** Mounting the entrypoint into a stock image and overriding
   the command, or a framework that implements these steps natively, is equally
   valid, provided the running container satisfies this contract and the runtime
