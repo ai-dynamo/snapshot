@@ -271,7 +271,8 @@ func (c *Controller) acceptRead(ctx context.Context, r cacheReadResult) {
 		c.fill.cancel(errCacheWithdrawn)
 	}
 	for uid := range c.probes {
-		if cacheSelection(r.object, uid) == nil {
+		row := cacheRow(r.object, uid)
+		if cacheSelection(r.object, uid) == nil || row != nil && row.State != snapshotv1alpha1.NodeCacheCopyPending {
 			delete(c.probes, uid)
 		}
 	}
