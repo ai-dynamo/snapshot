@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
@@ -1382,4 +1383,42 @@ func TestCacheRemovalSharedRetryWaitsForDetachedCleanup(t *testing.T) {
 	assert.Equal(t, 1, deletes)
 	_, err := localcopy.Read(h.controller.basePath, "directory-uid", "main")
 	require.NoError(t, err)
+}
+
+func TestCacheRemovalHeartbeatRequiresAnotherGrant(t *testing.T) {
+	for _, granted := range []bool{false, true} {
+		t.Run(fmt.Sprint(granted), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheReadyFixture()
+				obj.Status.Snapshots[0].State = snapshotv1alpha1.NodeCacheCopyRemoving
+				if granted {
+					other := &obj.Spec.Snapshots[0]
+					other.ContentUID, other.ContentName, other.Name = "other", "other", "other"
+					grantCacheCopy(obj, 0)
+				} else {
+					obj.Spec.Snapshots = nil
+				}
+				h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+				// Hold startup cleanup so the persisted removal cannot finish.
+				h.broker.clean = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+				h.start()
+				h.call("clean")
+				synctest.Wait()
+				for len(h.patches) > 0 {
+					<-h.patches
+				}
+				h.clock.Step(time.Minute)
+				synctest.Wait()
+				if !granted {
+					require.Empty(t, h.patches)
+					return
+				}
+				require.Len(t, h.patches, 1)
+				heartbeat := <-h.patches
+				require.True(t, heartbeat.Status.UpdatedAt.Time.Equal(h.clock.Now()))
+				require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyRemoving)(heartbeat))
+				require.EqualValues(t, 10, heartbeat.Status.Used.Value())
+			})
+		})
+	}
 }
