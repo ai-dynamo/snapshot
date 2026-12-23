@@ -78,9 +78,10 @@ func TestResolvePodSandboxIPs(t *testing.T) {
 			statuses:  map[string]*runtimeapi.PodSandboxStatus{"sandbox": readyStatus("10.0.0.7", "fd00::7")},
 		}
 
-		ips, err := resolvePodSandboxIPs(context.Background(), svc, "pod-uid")
+		sandboxID, ips, err := resolvePodSandboxIPs(context.Background(), svc, "pod-uid")
 
 		require.NoError(t, err)
+		assert.Equal(t, "sandbox", sandboxID)
 		assert.Equal(t, []string{"10.0.0.7", "fd00::7"}, ips)
 		assert.Nil(t, svc.filter.GetState(), "sandboxes in every state are listed")
 		assert.Equal(t, map[string]string{kubeletPodUIDLabel: "pod-uid"}, svc.filter.GetLabelSelector())
@@ -98,9 +99,10 @@ func TestResolvePodSandboxIPs(t *testing.T) {
 			},
 		}
 
-		ips, err := resolvePodSandboxIPs(context.Background(), svc, "pod-uid")
+		sandboxID, ips, err := resolvePodSandboxIPs(context.Background(), svc, "pod-uid")
 
 		require.NoError(t, err)
+		assert.Equal(t, "new", sandboxID)
 		assert.Equal(t, []string{"10.0.0.7"}, ips)
 		assert.Equal(t, []string{"new"}, svc.statusIDs)
 	})
@@ -119,9 +121,10 @@ func TestResolvePodSandboxIPs(t *testing.T) {
 			},
 		}
 
-		ips, err := resolvePodSandboxIPs(context.Background(), svc, "pod-uid")
+		sandboxID, ips, err := resolvePodSandboxIPs(context.Background(), svc, "pod-uid")
 
 		require.Error(t, err)
+		assert.Empty(t, sandboxID)
 		assert.Empty(t, ips)
 		assert.Equal(t, []string{"new"}, svc.statusIDs, "the older sandbox is never read")
 	})
@@ -132,9 +135,10 @@ func TestResolvePodSandboxIPs(t *testing.T) {
 			statuses:  map[string]*runtimeapi.PodSandboxStatus{"sandbox": notReadyStatus("10.0.0.7")},
 		}
 
-		ips, err := resolvePodSandboxIPs(context.Background(), svc, "pod-uid")
+		sandboxID, ips, err := resolvePodSandboxIPs(context.Background(), svc, "pod-uid")
 
 		require.Error(t, err)
+		assert.Empty(t, sandboxID)
 		assert.Empty(t, ips)
 	})
 
@@ -145,9 +149,10 @@ func TestResolvePodSandboxIPs(t *testing.T) {
 			statuses:  map[string]*runtimeapi.PodSandboxStatus{"sandbox": notReadyStatus("10.0.0.7")},
 		}
 
-		ips, err := resolvePodSandboxIPs(context.Background(), svc, "pod-uid")
+		sandboxID, ips, err := resolvePodSandboxIPs(context.Background(), svc, "pod-uid")
 
 		require.Error(t, err)
+		assert.Empty(t, sandboxID)
 		assert.Empty(t, ips)
 	})
 
@@ -165,9 +170,10 @@ func TestResolvePodSandboxIPs(t *testing.T) {
 			},
 		}
 
-		ips, err := resolvePodSandboxIPs(context.Background(), svc, "pod-uid")
+		sandboxID, ips, err := resolvePodSandboxIPs(context.Background(), svc, "pod-uid")
 
 		require.NoError(t, err)
+		assert.Equal(t, "sandbox", sandboxID)
 		assert.Equal(t, []string{"10.0.0.7"}, ips)
 		assert.Equal(t, []string{"sandbox"}, svc.statusIDs)
 	})
@@ -178,7 +184,7 @@ func TestResolvePodSandboxIPs(t *testing.T) {
 			statuses:  map[string]*runtimeapi.PodSandboxStatus{"other-pod": readyStatus("10.0.0.8")},
 		}
 
-		_, err := resolvePodSandboxIPs(context.Background(), svc, "pod-uid")
+		_, _, err := resolvePodSandboxIPs(context.Background(), svc, "pod-uid")
 
 		require.Error(t, err)
 		assert.Empty(t, svc.statusIDs)
@@ -192,20 +198,22 @@ func TestResolvePodSandboxIPs(t *testing.T) {
 			},
 		}
 
-		ips, err := resolvePodSandboxIPs(context.Background(), svc, "pod-uid")
+		sandboxID, ips, err := resolvePodSandboxIPs(context.Background(), svc, "pod-uid")
 
 		require.NoError(t, err)
+		assert.Equal(t, "sandbox", sandboxID)
 		assert.Empty(t, ips)
 	})
 
 	for name, svc := range map[string]*fakePodSandboxService{
-		"no sandbox":   {},
-		"list fails":   {listErr: errors.New("unavailable")},
-		"status fails": {sandboxes: []*runtimeapi.PodSandbox{readySandbox("sandbox", "pod-uid", 0, 1)}, statusErr: errors.New("not found")},
-		"no status":    {sandboxes: []*runtimeapi.PodSandbox{readySandbox("sandbox", "pod-uid", 0, 1)}},
+		"no sandbox":    {},
+		"no sandbox ID": {sandboxes: []*runtimeapi.PodSandbox{readySandbox("", "pod-uid", 0, 1)}},
+		"list fails":    {listErr: errors.New("unavailable")},
+		"status fails":  {sandboxes: []*runtimeapi.PodSandbox{readySandbox("sandbox", "pod-uid", 0, 1)}, statusErr: errors.New("not found")},
+		"no status":     {sandboxes: []*runtimeapi.PodSandbox{readySandbox("sandbox", "pod-uid", 0, 1)}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := resolvePodSandboxIPs(context.Background(), svc, "pod-uid")
+			_, _, err := resolvePodSandboxIPs(context.Background(), svc, "pod-uid")
 
 			require.Error(t, err)
 		})
@@ -214,11 +222,83 @@ func TestResolvePodSandboxIPs(t *testing.T) {
 	t.Run("no Pod UID", func(t *testing.T) {
 		svc := &fakePodSandboxService{}
 
-		_, err := resolvePodSandboxIPs(context.Background(), svc, "")
+		_, _, err := resolvePodSandboxIPs(context.Background(), svc, "")
 
 		require.Error(t, err)
 		assert.Nil(t, svc.filter, "an empty UID would select every sandbox")
 	})
+}
+
+type fakeContainerSandboxService struct {
+	containers []*runtimeapi.Container
+	listErr    error
+	filter     *runtimeapi.ContainerFilter
+}
+
+func (f *fakeContainerSandboxService) ListContainers(_ context.Context, filter *runtimeapi.ContainerFilter) ([]*runtimeapi.Container, error) {
+	f.filter = filter
+	return f.containers, f.listErr
+}
+
+func TestResolveContainerSandboxID(t *testing.T) {
+	t.Run("bare container ID", func(t *testing.T) {
+		svc := &fakeContainerSandboxService{
+			containers: []*runtimeapi.Container{{Id: "ctr-1", PodSandboxId: "sb-1"}},
+		}
+
+		got, err := resolveContainerSandboxID(context.Background(), svc, "ctr-1")
+
+		require.NoError(t, err)
+		assert.Equal(t, "sb-1", got)
+		assert.Equal(t, "ctr-1", svc.filter.GetId())
+	})
+
+	t.Run("strips CRI scheme before lookup", func(t *testing.T) {
+		svc := &fakeContainerSandboxService{
+			containers: []*runtimeapi.Container{{Id: "ctr-1", PodSandboxId: "sb-1"}},
+		}
+
+		got, err := resolveContainerSandboxID(context.Background(), svc, "containerd://ctr-1")
+
+		require.NoError(t, err)
+		assert.Equal(t, "sb-1", got)
+		assert.Equal(t, "ctr-1", svc.filter.GetId())
+	})
+
+	t.Run("ignores unrelated containers returned by runtime", func(t *testing.T) {
+		svc := &fakeContainerSandboxService{
+			containers: []*runtimeapi.Container{
+				{Id: "other-ctr", PodSandboxId: "sb-other"},
+				{Id: "ctr-1", PodSandboxId: "sb-1"},
+			},
+		}
+
+		got, err := resolveContainerSandboxID(context.Background(), svc, "ctr-1")
+
+		require.NoError(t, err)
+		assert.Equal(t, "sb-1", got)
+	})
+
+	for name, tc := range map[string]struct {
+		id  string
+		svc *fakeContainerSandboxService
+	}{
+		"empty ID":             {id: "", svc: &fakeContainerSandboxService{}},
+		"scheme without ID":    {id: "containerd://", svc: &fakeContainerSandboxService{}},
+		"not found":            {id: "ctr-1", svc: &fakeContainerSandboxService{}},
+		"only other container": {id: "ctr-1", svc: &fakeContainerSandboxService{containers: []*runtimeapi.Container{{Id: "other", PodSandboxId: "sb-other"}}}},
+		"empty sandbox ID":     {id: "ctr-1", svc: &fakeContainerSandboxService{containers: []*runtimeapi.Container{{Id: "ctr-1"}}}},
+		"list fails":           {id: "ctr-1", svc: &fakeContainerSandboxService{listErr: errors.New("unavailable")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := resolveContainerSandboxID(context.Background(), tc.svc, tc.id)
+
+			require.Error(t, err)
+			if tc.id == "" || tc.id == "containerd://" {
+				assert.Nil(t, tc.svc.filter, "an empty container ID must not query the runtime")
+			}
+		})
+	}
 }
 
 func TestNewestSandboxFirst(t *testing.T) {

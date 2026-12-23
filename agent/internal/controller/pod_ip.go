@@ -26,25 +26,33 @@ const (
 	restorePodIPPollInterval = 100 * time.Millisecond
 )
 
+// resolvedPodIP carries a restore Pod's IP resolved during preflight, along
+// with the sandbox ID it came from when it was read from the container runtime
+// rather than the Kubernetes API.
+type resolvedPodIP struct {
+	ip        string
+	sandboxID string
+}
+
 // preflightPodIP keeps a restore that restores established TCP connections
 // pending until the restore Pod has an IP address. The API's status.podIP
 // comes first. kubelet publishes it only at its next relist after the sandbox
 // starts, up to a second later, so until then the IP comes from the Pod's
-// sandbox in the node runtime. preflightPodIP returns the IP when this pass's
-// copy of the Pod has none, and "" when the copy has one or the restore needs
-// none.
-func (w *NodeController) preflightPodIP(ctx context.Context, pod *corev1.Pod) (string, error) {
+// sandbox in the node runtime. preflightPodIP returns the IP (and its sandbox
+// ID when read from the runtime) when this pass's copy of the Pod has none,
+// and the zero value when the copy has one or the restore needs none.
+func (w *NodeController) preflightPodIP(ctx context.Context, pod *corev1.Pod) (resolvedPodIP, error) {
 	if !w.config.CRIU.TcpEstablished || pod.Status.PodIP != "" {
-		return "", nil
+		return resolvedPodIP{}, nil
 	}
 	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
-	ip, err := w.waitForPodIP(ctx, pod)
+	resolved, err := w.waitForPodIP(ctx, pod)
 	if err != nil {
 		w.log.V(1).Info("Restore Pod has no IP address in the API or its sandbox yet", "pod", podKey, "error", err.Error())
-		return "", newRestorePendingError("PodIPPending", fmt.Sprintf("Waiting for restore Pod %s to receive an IP address", podKey))
+		return resolvedPodIP{}, newRestorePendingError("PodIPPending", fmt.Sprintf("Waiting for restore Pod %s to receive an IP address", podKey))
 	}
-	w.log.V(1).Info("Using the restore Pod's IP address before the pass's copy of the Pod has it", "pod", podKey, "pod_ip", ip)
-	return ip, nil
+	w.log.V(1).Info("Using the restore Pod's IP address before the pass's copy of the Pod has it", "pod", podKey, "pod_ip", resolved.ip)
+	return resolved, nil
 }
 
 // waitForPodIP returns the IP of a Pod whose copy in this pass has none: its
@@ -53,33 +61,42 @@ func (w *NodeController) preflightPodIP(ctx context.Context, pod *corev1.Pod) (s
 // restore whose first pass ran before the sandbox had its network starts as
 // soon as it does. Requeueing the Pod instead would repeat the whole preflight,
 // a status write and an event each time. After the bound, it asks once.
-func (w *NodeController) waitForPodIP(ctx context.Context, pod *corev1.Pod) (string, error) {
+func (w *NodeController) waitForPodIP(ctx context.Context, pod *corev1.Pod) (resolvedPodIP, error) {
 	uid := string(pod.UID)
 	first, _ := w.podIPWaits.LoadOrStore(uid, time.Now())
 	deadline := first.(time.Time).Add(w.podIPWaitTimeout)
 	for {
-		ip, err := w.sandboxPodIP(ctx, pod)
+		lookupCtx := ctx
+		var cancel context.CancelFunc
+		if time.Until(deadline) > 0 {
+			lookupCtx, cancel = context.WithDeadline(ctx, deadline)
+		}
+		resolved, err := w.sandboxPodIP(lookupCtx, pod)
+		if cancel != nil {
+			cancel()
+		}
 		if err == nil {
 			w.podIPWaits.Delete(uid)
-			return ip, nil
+			return resolved, nil
 		}
 		wait := time.Until(deadline)
 		if wait <= 0 {
-			return "", err
+			return resolvedPodIP{}, err
 		}
 		select {
 		case <-ctx.Done():
-			return "", err
+			return resolvedPodIP{}, err
 		case <-time.After(min(wait, restorePodIPPollInterval)):
 		}
 		current, err := w.restorePodLister.Pods(pod.Namespace).Get(pod.Name)
 		if err != nil || current.UID != pod.UID || current.DeletionTimestamp != nil {
-			return "", errors.New("the restore Pod changed while its pass waited for its IP address")
+			return resolvedPodIP{}, errors.New("the restore Pod changed while its pass waited for its IP address")
 		}
 		if current.Status.PodIP != "" {
 			w.podIPWaits.Delete(uid)
-			return current.Status.PodIP, nil
+			return resolvedPodIP{ip: current.Status.PodIP}, nil
 		}
+		pod = current
 	}
 }
 
@@ -88,17 +105,54 @@ func (w *NodeController) waitForPodIP(ctx context.Context, pod *corev1.Pod) (str
 // which kubelet reads only once that sandbox is ready. The runtime knows the
 // Pod by its UID on the node; in a vCluster tenant that UID differs, no
 // sandbox matches, and the restore waits for the API.
-func (w *NodeController) sandboxPodIP(ctx context.Context, pod *corev1.Pod) (string, error) {
+func (w *NodeController) sandboxPodIP(ctx context.Context, pod *corev1.Pod) (resolvedPodIP, error) {
 	if pod.Spec.HostNetwork {
 		// kubelet publishes the node's IP, in the same status update as
 		// status.hostIP; the sandbox has none of its own.
-		return "", errors.New("the Pod uses the node's network")
+		return resolvedPodIP{}, errors.New("the Pod uses the node's network")
 	}
-	ips, err := w.runtime.ResolvePodSandboxIPs(ctx, string(pod.UID))
+	sandboxID, ips, err := w.runtime.ResolvePodSandboxIPs(ctx, string(pod.UID))
 	if err != nil {
-		return "", err
+		return resolvedPodIP{}, err
 	}
-	return primaryPodIP(ips, pod.Status.HostIP)
+	ip, err := primaryPodIP(ips, pod.Status.HostIP)
+	if err != nil {
+		return resolvedPodIP{}, err
+	}
+	return resolvedPodIP{ip: ip, sandboxID: sandboxID}, nil
+}
+
+// verifyContainerSandbox confirms that the resolved destination container
+// belongs to the sandbox whose IP was selected in preflight, when the restore
+// uses a sandbox IP rather than status.podIP. If the sandbox was replaced
+// between preflight and container resolution, the pass stays pending so the
+// next pass reads the new sandbox's IP.
+func (w *NodeController) verifyContainerSandbox(ctx context.Context, pod *corev1.Pod, plan *restorePlan, destination, containerID, podKey string) bool {
+	if pod.Status.PodIP != "" || plan.podSandboxID == "" {
+		return true
+	}
+	sandboxID, err := w.runtime.ResolveContainerSandboxID(ctx, containerID)
+	if err != nil {
+		w.log.V(1).Info("Unable to verify restore container sandbox against preflight IP; retrying",
+			"pod", podKey,
+			"destination", destination,
+			"container_id", containerID,
+			"preflight_sandbox_id", plan.podSandboxID,
+			"error", err.Error(),
+		)
+		return false
+	}
+	if sandboxID != plan.podSandboxID {
+		w.log.V(1).Info("Restore container belongs to a different sandbox than the preflight IP; retrying",
+			"pod", podKey,
+			"destination", destination,
+			"container_id", containerID,
+			"preflight_sandbox_id", plan.podSandboxID,
+			"container_sandbox_id", sandboxID,
+		)
+		return false
+	}
+	return true
 }
 
 // primaryPodIP picks status.podIP from a sandbox's IPs the way kubelet does:

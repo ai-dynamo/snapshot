@@ -236,7 +236,10 @@ type restorePlan struct {
 	postRestorePeriod time.Duration
 	// podIP is the restore Pod's IP when the restore needs one and this
 	// pass's copy of the Pod has none: its sandbox's, or a newer copy's.
-	podIP string
+	// podSandboxID is the sandbox that podIP came from, empty when podIP came
+	// from the API.
+	podIP        string
+	podSandboxID string
 	// postRestoreAction is the checkpoint's lifecycle.postRestore action, or
 	// nil.
 	postRestoreAction *snapshotv1alpha1.PostRestoreAction
@@ -983,7 +986,8 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 		skipCompatCheck:   skipCompatCheck,
 		postRestore:       postRestore,
 		postRestorePeriod: postRestorePeriod,
-		podIP:             podIP,
+		podIP:             podIP.ip,
+		podSandboxID:      podIP.sandboxID,
 		postRestoreAction: action,
 	}, nil
 }
@@ -1464,6 +1468,9 @@ func (w *NodeController) restoreDestinationOnce(
 	}
 	if recorded := record[destination]; recorded != "" && recorded != snapshotruntime.StripCRIScheme(containerID) {
 		w.forgetEarlierAttempts(pod, destination, containerID)
+	}
+	if !w.verifyContainerSandbox(ctx, pod, plan, destination, containerID, podKey) {
+		return result
 	}
 
 	startedAt := time.Now()
