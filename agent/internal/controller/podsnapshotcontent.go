@@ -19,7 +19,6 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
@@ -901,15 +900,7 @@ func reportedContainerID(pod *corev1.Pod, containerName string) string {
 
 // isContentTerminal reports whether the work order already has a terminal condition.
 func isContentTerminal(content *snapshotv1alpha1.PodSnapshotContent) bool {
-	return isContentReady(content) || isContentFailed(content)
-}
-
-func isContentReady(content *snapshotv1alpha1.PodSnapshotContent) bool {
-	return meta.IsStatusConditionTrue(content.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady)
-}
-
-func isContentFailed(content *snapshotv1alpha1.PodSnapshotContent) bool {
-	return meta.IsStatusConditionTrue(content.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+	return snapshotv1alpha1.IsPodSnapshotContentSucceeded(content) || snapshotv1alpha1.IsPodSnapshotContentFailed(content)
 }
 
 // artifactPresent reports whether a completed checkpoint directory already exists on disk. An
@@ -926,7 +917,7 @@ func artifactPresent(destination, contentUID, containerName string) (bool, error
 	if err != nil {
 		return false, artifactLookupError(err)
 	}
-	return manifest.Artifact.ContentUID == contentUID && manifest.Artifact.ContainerName == containerName, nil
+	return manifest.Artifact.Matches(contentUID, containerName), nil
 }
 
 // artifactLookupError keeps an error from the file system, such as a read that a network file

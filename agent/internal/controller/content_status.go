@@ -144,11 +144,11 @@ func (w contentStatus) markCheckpointReadyWithSource(
 				logger.Error(getErr, "Failed to re-read PodSnapshotContent after Ready conflict", "content", content.Name)
 				return getErr
 			}
-			if isContentFailed(current) {
+			if snapshotv1alpha1.IsPodSnapshotContentFailed(current) {
 				logger.Info("Skipping Ready write; work order already failed", "content", content.Name)
 				return nil
 			}
-			if isContentReady(current) {
+			if snapshotv1alpha1.IsPodSnapshotContentSucceeded(current) {
 				return nil
 			}
 			ready = current

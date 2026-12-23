@@ -10,10 +10,13 @@ import (
 	"os"
 	"strings"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
+
 	"github.com/go-logr/logr"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -113,38 +116,19 @@ func (w restoreArtifacts) resolveRestoreArtifact(
 // resolveNodeCacheArtifact looks for a copy in the node cache. It never fails
 // a restore: an absent or unusable copy is reported as a miss.
 func (w restoreArtifacts) resolveNodeCacheArtifact(podKey string, target *restoreTarget) (*restoreArtifact, string) {
-	basePath := w.nodeCacheBasePath
-	if basePath == "" {
-		return nil, ""
-	}
-	path, err := nsmount.ResolveArtifact(basePath, target.ContentUID, target.SourceContainerName)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, "this node holds no copy"
-		}
-		w.log.Error(err, "Unable to inspect node cache copy; restoring from the snapshot store", "pod", podKey)
-		return nil, "the copy on this node could not be read"
-	}
-	manifest, err := types.ReadManifest(path)
-	if err != nil {
-		w.log.Error(err, "Node cache copy has no readable manifest; restoring from the snapshot store", "pod", podKey, "artifact_path", path)
-		return nil, "the copy on this node has no readable manifest"
-	}
-	if manifest.Artifact.ContentUID != target.ContentUID || manifest.Artifact.ContainerName != target.SourceContainerName {
-		w.log.Info("Node cache copy belongs to another checkpoint; restoring from the snapshot store",
-			"pod", podKey, "artifact_path", path,
-			"manifest_content_uid", manifest.Artifact.ContentUID, "manifest_container", manifest.Artifact.ContainerName)
-		return nil, "the copy on this node belongs to another checkpoint"
+	copy, miss := localcopy.ForRestore(w.log, podKey, w.nodeCacheBasePath, target.ContentUID, target.SourceContainerName)
+	if copy == nil {
+		return nil, miss
 	}
 	return &restoreArtifact{
 		SnapshotName:        target.SnapshotName,
 		ContentUID:          target.ContentUID,
 		SourceContainerName: target.SourceContainerName,
-		Path:                path,
+		Path:                copy.Path,
 		NodeCache:           true,
 		BasePath:            w.nodeCacheBasePath,
 		RestoreMode:         restoreModeDirect,
-		Manifest:            manifest,
+		Manifest:            copy.Manifest,
 	}, ""
 }
 
@@ -189,7 +173,11 @@ func (w restoreArtifacts) resolveBoundRestoreArtifact(
 	target *restoreTarget,
 	content *snapshotv1alpha1.PodSnapshotContent,
 ) (*restoreArtifact, error) {
-	storage, err := w.storage.resolveStorage(ctx, content.Spec.Storage)
+	var storage *pagebroker.StorageBackend
+	var err error
+	if w.storage.resolveStorage != nil {
+		storage, err = w.storage.resolveStorage(ctx, content.Spec.Storage)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -202,11 +190,7 @@ func (w restoreArtifacts) resolveBoundRestoreArtifact(
 				SnapshotName:        target.SnapshotName,
 				ContentUID:          target.ContentUID,
 				SourceContainerName: target.SourceContainerName,
-				PublishedArtifact: &pagebroker.PublishedArtifact{
-					StoreId:        content.Spec.Storage.StoreID,
-					ArtifactHandle: published.ArtifactHandle,
-					Storage:        storage,
-				},
+				PublishedArtifact:   snapshotstore.PublishedArtifact(content.Spec.Storage.StoreID, published.ArtifactHandle, storage),
 			}, nil
 		}
 	}

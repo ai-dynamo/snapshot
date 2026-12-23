@@ -23,18 +23,14 @@ import (
 // groupStoreTestAccess resolves a mounted claim or a fixture S3 store.
 func groupStoreTestAccess(backend string) storeAccess {
 	if backend == "pvc" {
-		return storeAccess{
-			resolveStoreFn: pvcStoreOn("team-a", "prod"),
-			claims:         mountedClaims("/checkpoints/.claims/team-a"),
-		}
+		return storeAccess{resolveStorage: testStoreResolver(pvcStoreOn("team-a", "prod"), nil, mountedClaims("/checkpoints/.claims/team-a"))}
 	}
-	return storeAccess{
-		resolveStoreFn: s3StoreWith(snapshotv1alpha1.S3StoreSpec{
-			Endpoint: "https://s3.example.com", Region: "us-east-1", Bucket: "checkpoints", Prefix: "group",
-		}),
-		readS3Fn: func(context.Context, *snapshotv1alpha1.S3StoreSpec) (snapshotstore.S3Access, error) {
+	return storeAccess{resolveStorage: testStoreResolver(s3StoreWith(snapshotv1alpha1.S3StoreSpec{
+		Endpoint: "https://s3.example.com", Region: "us-east-1", Bucket: "checkpoints", Prefix: "group",
+	}),
+		func(context.Context, *snapshotv1alpha1.S3StoreSpec) (snapshotstore.S3Access, error) {
 			return snapshotstore.S3Access{Credentials: []byte("fake-credentials"), CABundle: []byte("fake-ca-bundle")}, nil
-		},
+		}),
 	}
 }
 
@@ -112,19 +108,19 @@ func TestGroupCaptureWaitsForStoreUntilDeadline(t *testing.T) {
 			h.setup().checkpointMember = fc.fnMember
 			lookups := 0
 			access := groupStoreTestAccess("s3")
-			read := access.readS3Fn
-			access.readS3Fn = func(ctx context.Context, spec *snapshotv1alpha1.S3StoreSpec) (snapshotstore.S3Access, error) {
+			read := access.resolveStorage
+			access.resolveStorage = func(ctx context.Context, binding *snapshotv1alpha1.CheckpointStorageBinding) (*pagebroker.StorageBackend, error) {
 				lookups++
 				until, ok := ctx.Deadline()
 				assert.True(t, ok)
 				assert.True(t, deadline.Equal(until), "lookup deadline = %s, want %s", until, deadline)
 				if lookups == 1 {
-					return snapshotstore.S3Access{}, &snapshotstore.UnavailableError{Message: "test store is unavailable"}
+					return nil, &snapshotstore.UnavailableError{Message: "test store is unavailable"}
 				}
 				if tc.timing == expiresDuringLookup {
 					h.at(deadline)
 				}
-				return read(ctx, spec)
+				return read(ctx, binding)
 			}
 			h.setup().storage = &access
 			h.at(deadline.Add(-time.Second))

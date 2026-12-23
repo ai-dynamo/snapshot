@@ -25,6 +25,8 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/nri"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
+	"k8s.io/client-go/rest"
 )
 
 func main() {
@@ -95,11 +97,22 @@ func main() {
 		"criu_version", criuVersion,
 	)
 
-	// The node controller handles both restore and capture paths.
-	nodeController, err := controller.NewNodeController(cfg, rt, rootLog.WithName("controller"))
+	group, groupCtx := errgroup.WithContext(rootCtx)
+	restConfig, err := rest.InClusterConfig()
 	if err != nil {
-		fatal(agentLog, err, "Failed to create snapshot node controller")
+		fatal(agentLog, err, "Failed to read in-cluster Kubernetes configuration")
 	}
+	clients, err := newKubernetesClients(restConfig)
+	if err != nil {
+		fatal(agentLog, err, "Failed to construct Kubernetes clients")
+	}
+	stores, shutdownStores := startStoreSource(groupCtx, clients.Dynamic)
+	defer shutdownStores()
+	if !snapshotstore.WaitSynced(groupCtx, stores, storeSyncTimeout) {
+		agentLog.Info("SnapshotStore objects are not read; bound operations wait for store availability", "waited", storeSyncTimeout)
+	}
+	resolver := newStoreResolver(cfg, clients, stores)
+	nodeController := controller.NewNodeController(cfg, rt, clients, resolver, rootLog.WithName("controller"))
 	if podGroups.enabled {
 		discovery, err := podGroups.discovery(rootLog.WithName("podgroups"))
 		if err != nil {
@@ -110,7 +123,6 @@ func main() {
 	}
 	// The controller, and the plugin when it registers, run until shutdown. If
 	// either stops early, the agent exits and the DaemonSet restarts it.
-	group, groupCtx := errgroup.WithContext(rootCtx)
 	// The plugin registers before the controller runs, so every restore knows
 	// whether the node has the restore proxy.
 	plugin := nri.NewPlugin(nodeController, rootLog.WithName("nri"), os.Getenv(nri.HostNamespaceEnv))

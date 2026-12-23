@@ -14,6 +14,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy/testutil"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -208,7 +209,7 @@ func TestResolveRestoreArtifactOfImportedContentUsesTheNodeCache(t *testing.T) {
 	content := importedContent("imported")
 	target, _, err := validateRestoreTarget(pod, sharedSnapshotUser(content.Name), content)
 	require.NoError(t, err)
-	path := writeNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, importedOriginUID, importedOriginUID)
+	path := testutil.WriteNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, importedOriginUID, importedOriginUID, "main")
 
 	artifact, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod-key", target, content)
 
