@@ -53,7 +53,8 @@ answers. A new option or feature usually alters these:
 5. Architecture: the overview, if the change adds or removes a component, a
    resource, or a step of the checkpoint or restore flow; a detailed page, if it
    changes how a subsystem works. See [Architecture Docs](#architecture-docs).
-6. The CHANGELOG: one entry.
+6. The CHANGELOG: one entry file, as
+   [Changelog Entries](../../changelog.d/README.md) describes.
 
 It rarely alters the answer on these pages, so change them when it does and
 leave them alone when it does not:
@@ -81,7 +82,7 @@ this page.
 | Troubleshooting | One section per symptom, titled as the user sees it: the cause in a sentence or two, commands to confirm it, the fix | About 12 lines |
 | Prerequisites | One table row: the feature, the minimum versions it needs, a link to the page that documents it, and, when it is not obvious, what a node below the minimum shows | 1 row |
 | Limitations | One bullet: the limit, and a link to the workaround if there is one | A bullet |
-| CHANGELOG | What is new or changed, what to do on upgrade, a flag on CRD changes, and a link to the details. Do not restate the details | About 5 lines |
+| CHANGELOG | One file in `changelog.d/`: what is new or changed, what to do on upgrade, a flag on CRD changes, and a link to the details. Do not restate the details | About 5 lines |
 | Guide | Numbered steps with runnable commands on one path. No alternatives, worked examples of options, or production hardening | |
 | Architecture overview | What shows the change: a table row, a diagram edge, or a numbered step | A line |
 | Detailed architecture page | One subsystem or flow: the mechanism, the failure behavior, and a code map | As long as the mechanism needs |
@@ -130,7 +131,7 @@ The feature's own page links to that row and does not repeat the number.
 ## Before You Write
 
 1. Search for the fact:
-   `rg -n '<identifier or phrase>' README.md docs CHANGELOG.md`.
+   `rg -n '<identifier or phrase>' README.md docs CHANGELOG.md changelog.d`.
    If it exists, edit that text. Do not add a second copy.
 2. Write only what the change description, the code, the chart, the CRD, or a
    test states. A value or behavior you were not given is a question for the
@@ -225,7 +226,7 @@ unchanged, including command options. Keep short options as written in guides.
   overview for a detailed architecture page, and
   [docs/README.md](../README.md) for any other page.
 - [ ] A version requirement beyond the baseline has a row in Prerequisites.
-- [ ] A user-visible change has a CHANGELOG entry.
+- [ ] A user-visible change has a CHANGELOG entry file in `changelog.d/`.
 - [ ] Every relative link resolves.
 
 Reviewers, human and AI, check changes against this page.

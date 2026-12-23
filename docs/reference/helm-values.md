@@ -158,7 +158,12 @@ payload checksums.
 
 ## Pod Groups
 
-Pod groups are alpha. See
+> **Do not use pod groups yet.** They are alpha and experimental, and the work
+> continues. Keep `podGroups.enabled` at `false`. The behavior, these values
+> and the group APIs can change in any release, and group resources you create
+> now have no migration path.
+
+See
 [SNEP-324: Coordinated multi-Pod snapshot and restore](https://github.com/ai-dynamo/snapshot/pull/325).
 
 With `podGroups.enabled`, the chart runs the coordinator in the
@@ -208,6 +213,17 @@ The chart also deploys these resources:
 With `rbac.create`, the agent has `patch` on `PodSnapshotContent` for the
 source-cleanup finalizer. The grant stays when pod groups are off so the agent
 can finish recovery for a member that already started.
+
+With `rbac.create`, the chart also creates a ValidatingAdmissionPolicy and its
+binding, both named `<fullname>-agent-content-users`. The agent writes the
+checkpoint result to the status of a `PodSnapshotContent`. The policy refuses
+a status write from the agent's service account that changes
+`status.boundPodSnapshots` or `status.sharedSnapshots`. These two lists decide
+who can restore from the content, and only the operator writes them. With
+`rbac.create: false`, create an equal policy yourself, or the agent's service
+account can change the lists. The agent and the operator must then have
+different service accounts. With one shared account, the policy also refuses
+the list writes of the operator.
 
 With pod groups enabled and no external TLS settings, the operator issues the
 coordinator's certificate under a private CA. It writes three resources in

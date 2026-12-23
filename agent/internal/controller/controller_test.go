@@ -499,7 +499,7 @@ func readySnapshotObjects() (*snapshotv1alpha1.PodSnapshot, *snapshotv1alpha1.Po
 		ObjectMeta: metav1.ObjectMeta{Name: "snapshot-a", Namespace: "inference", UID: ktypes.UID("snapshot-uid")},
 		Spec: snapshotv1alpha1.PodSnapshotSpec{
 			Source: snapshotv1alpha1.PodSnapshotSource{
-				PodRef: snapshotv1alpha1.PodReference{Name: "source", Containers: []string{"main"}},
+				PodRef: &snapshotv1alpha1.PodReference{Name: "source", Containers: []string{"main"}},
 			},
 		},
 		Status: snapshotv1alpha1.PodSnapshotStatus{
@@ -512,8 +512,8 @@ func readySnapshotObjects() (*snapshotv1alpha1.PodSnapshot, *snapshotv1alpha1.Po
 	content := &snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: contentName, UID: ktypes.UID("content-uid")},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "snapshot-a", UID: snapshot.UID},
-			Source: snapshotv1alpha1.PodSnapshotContentSource{
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "snapshot-a", UID: snapshot.UID},
+			Source: &snapshotv1alpha1.PodSnapshotContentSource{
 				PodRef:   snapshotv1alpha1.PodReference{Name: "source", Containers: []string{"main"}},
 				NodeName: "source-node",
 			},
@@ -1609,6 +1609,19 @@ func TestPreflightRestoreValidatesContentBacklink(t *testing.T) {
 		"mismatched UID": func(content *snapshotv1alpha1.PodSnapshotContent) {
 			content.Spec.PodSnapshotRef.UID = "other-uid"
 		},
+		// Once the list has an entry, the list decides, also against the
+		// PodSnapshot that asked for the checkpoint.
+		"list names only another PodSnapshot": func(content *snapshotv1alpha1.PodSnapshotContent) {
+			content.Status.BoundPodSnapshots = []snapshotv1alpha1.BoundPodSnapshot{
+				{Namespace: "other", Name: "consumer", UID: "other-uid"},
+			}
+		},
+		"list names a replaced PodSnapshot": func(content *snapshotv1alpha1.PodSnapshotContent) {
+			ref := content.Spec.PodSnapshotRef
+			content.Status.BoundPodSnapshots = []snapshotv1alpha1.BoundPodSnapshot{
+				{Namespace: ref.Namespace, Name: ref.Name, UID: "replaced-uid"},
+			}
+		},
 	}
 	for name, mutate := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -1617,9 +1630,27 @@ func TestPreflightRestoreValidatesContentBacklink(t *testing.T) {
 			w := makeTestController(t, pod, snapshot, content)
 			_, err := w.preflightRestore(context.Background(), pod)
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), "stale backlink")
+			assert.Contains(t, err.Error(), "does not list PodSnapshot")
 		})
 	}
+}
+
+// A PodSnapshot that the list names is admitted, whatever spec.snapshotRef
+// of the content says.
+func TestPreflightRestoreAdmitsAListedPodSnapshot(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	snapshot, content := readySnapshotObjects()
+	content.Status.BoundPodSnapshots = []snapshotv1alpha1.BoundPodSnapshot{
+		{Namespace: "other", Name: "consumer", UID: "other-uid"},
+		{Namespace: snapshot.Namespace, Name: snapshot.Name, UID: snapshot.UID},
+	}
+	content.Spec.PodSnapshotRef.UID = "an-older-podsnapshot"
+	w := makeTestController(t, pod, snapshot, content)
+
+	listed, err := w.getPodSnapshotContentFromSnapshot(context.Background(), pod, snapshot)
+
+	require.NoError(t, err)
+	assert.Equal(t, content.Name, listed.Name)
 }
 
 func TestPreflightRestoreTerminalStates(t *testing.T) {
