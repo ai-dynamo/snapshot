@@ -158,7 +158,12 @@ payload checksums.
 
 ## Pod Groups
 
-Pod groups are alpha. See
+> **Do not use pod groups yet.** They are alpha and experimental, and the work
+> continues. Keep `podGroups.enabled` at `false`. The behavior, these values
+> and the group APIs can change in any release, and group resources you create
+> now have no migration path.
+
+See
 [SNEP-324: Coordinated multi-Pod snapshot and restore](https://github.com/ai-dynamo/snapshot/pull/325).
 
 With `podGroups.enabled`, the chart runs the coordinator in the

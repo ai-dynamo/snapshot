@@ -1,5 +1,0 @@
-kind: Added
-body: |-
-  A failed CRIU dump records the CRIU version that produced it, which the agent
-  also logs at startup.
-time: 2026-12-14T00:00:23Z
