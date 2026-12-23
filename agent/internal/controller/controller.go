@@ -41,6 +41,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/coldstartstatus"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
@@ -149,6 +150,9 @@ type NodeController struct {
 	// records, and retryStatusStore keeps that status.
 	retryStatusQueue workqueue.TypedRateLimitingInterface[retrystatus.PodRef]
 	retryStatusStore retryStatusStore
+	// coldStartStatus keeps on each restore Pod which destinations the agent held
+	// for a cold start, where a restarted agent reads it back.
+	coldStartStatus *coldstartstatus.AnnotationStore
 
 	storage storeAccess
 
@@ -281,8 +285,12 @@ const (
 	controlVolumeOnDiskReason          = "ControlVolumeOnDisk"
 	restorePodFinalizer                = "snapshot/restore-protection"
 	restoreStatusFieldManager          = targetstatus.RestoreFieldManager
-	snapshotEventComponent             = events.Component
-	restoreSafetyRequeueInterval       = 30 * time.Second
+	// coldStartStatusFieldManager owns the cold start status annotation. It is not
+	// restoreStatusFieldManager, which owns the retry status annotation: an apply
+	// that leaves out an annotation of the same manager removes it.
+	coldStartStatusFieldManager  = "snapshot-agent-restore-cold-start"
+	snapshotEventComponent       = events.Component
+	restoreSafetyRequeueInterval = 30 * time.Second
 	// restoreStoreWaitTimeout is how long a restore in progress is retried
 	// while its store cannot be used.
 	restoreStoreWaitTimeout = 5 * time.Minute
@@ -347,6 +355,7 @@ func newDefaultController(
 		),
 		retryStatusQueue: newRetryStatusQueue(retryStatusRetryDelay),
 		retryStatusStore: retrystatus.NewAnnotationStore(clientset, restoreStatusFieldManager),
+		coldStartStatus:  coldstartstatus.NewAnnotationStore(clientset, coldStartStatusFieldManager),
 
 		restoreFn:               executor.Restore,
 		writeRestoreSentinelFn:  snapshotruntime.WriteRestoreSentinel,
@@ -568,6 +577,7 @@ func (w *NodeController) forgetRestorePod(obj interface{}) {
 	forgetPodContainers(&w.restoreAttemptRecords, pod.UID)
 	w.attemptSeeds.Delete(pod.UID)
 	w.retryStatusStore.Forget(pod.UID)
+	w.coldStartStatus.Forget(pod.UID)
 }
 
 // forgetPodContainers deletes every restoreContainerKey of one Pod.
@@ -716,6 +726,13 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		}
 		return
 	}
+	// A Pod that cold started is out of the restore flow: its container runs its
+	// own command, or soon will. Finish its paperwork and stop, before the skip
+	// request, so that a skip request on it changes nothing.
+	if podColdStarted(pod) {
+		requeue = w.finishColdStartedPod(ctx, pod)
+		return
+	}
 	// Read before containerRestarted, which can keep the annotation's record in memory.
 	handled := w.restoreHandled(pod)
 	if w.skipRequestedAfterRefusal(pod) {
@@ -842,6 +859,11 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 	// captured on is readable, and still before any of the restore is attempted.
 	skipCompatCheck := w.compatibility.skipCompatCheckRequested(pod)
 	if err := w.compatibility.preflightCompatibility(ctx, pod, artifact, mappings, skipCompatCheck); err != nil {
+		var incompatible *compat.IncompatibleError
+		if errors.As(err, &incompatible) {
+			// The refusal keeps the plan, for a cold start.
+			return nil, &preflightRefusalError{incompatible: incompatible, plan: &restorePlan{artifact: artifact, mappings: mappings}}
+		}
 		return nil, err
 	}
 	if w.config.CRIU.TcpEstablished && pod.Status.PodIP == "" {
@@ -1094,6 +1116,7 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 	}
 	workers.Wait()
 
+	w.startPassColdStarts(ctx, pod, results)
 	return w.recordRestoreResults(ctx, pod, plan.artifact, results)
 }
 
@@ -1349,6 +1372,7 @@ func (w *NodeController) restoreDestinationOnce(
 			// Not an outcome: a later pass, or the next agent, carries it on.
 			return result
 		}
+		result.coldStart = coldStartTaskOf(err)
 		var incompatible *compat.IncompatibleError
 		if errors.As(err, &incompatible) {
 			result.state = restoreResultIncompatible
@@ -1452,7 +1476,7 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 		return err
 	}
 	if err != nil {
-		return op.failRestore(ctx, err)
+		return op.failOrHold(ctx, err)
 	}
 	op.announceAttempt(ctx, record)
 
@@ -1480,6 +1504,10 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 			// straight back into the same refusal.
 			if record.RetryLimit > 0 {
 				op.forgetAttempts()
+			}
+			// A refused destination keeps its placeholder: nothing to release.
+			if held := op.holdForColdStart(ctx, incompatible, false); held != nil {
+				return held
 			}
 			return incompatible
 		}
@@ -1859,12 +1887,14 @@ func (w *NodeController) writeRestoreCompletion(ctx context.Context, current *co
 	verdict := completion.verdict
 	var conflict error
 	for range restoreCompletionConflictLimit {
-		// A lost reply may have left the desired condition in the API.
+		// The desired condition can already be in the API: a lost reply left it
+		// there. The completion event was not emitted yet, because it follows
+		// the write that this pass did not make.
 		condition := findRestoredCondition(current)
 		if condition != nil && condition.Status == verdict.status && condition.Reason == verdict.reason && condition.Message == verdict.message {
 			w.restoreCompletions.Delete(completion.request.uid)
 			w.keepRestoreRecord(current, completion.record)
-			return w.finishRestoreFinalizer(ctx, current)
+			return w.finishRestoreReport(ctx, current, verdict.status, verdict.reason, verdict.message, nil)
 		}
 
 		// Use the returned Pod for finalizer cleanup only after the fenced write.
@@ -1982,9 +2012,13 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 		}
 		return w.finishRestore(ctx, pod, nil, corev1.ConditionFalse, podcontract.RestoreReasonIncompatible, message) != nil
 	}
-	var incompatible *compat.IncompatibleError
-	if errors.As(cause, &incompatible) {
-		return w.refuseRestore(ctx, pod, incompatible)
+	// The compatibility check is the only preflight step that refuses a restore as
+	// incompatible, and it always returns the refusal with the plan.
+	if refusal := preflightRefusalOf(cause); refusal != nil {
+		if requeue, handled := w.coldStartAfterRefusal(ctx, pod, refusal); handled {
+			return requeue
+		}
+		return w.refuseRestore(ctx, pod, refusal.incompatible)
 	}
 
 	var unavailable *snapshotstore.UnavailableError
