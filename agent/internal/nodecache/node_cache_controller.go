@@ -43,6 +43,8 @@ const (
 	cacheRetryInterval = time.Second
 	// cacheProbeRetryInterval bounds the delay before inconclusive inspections retry.
 	cacheProbeRetryInterval = 5 * time.Second
+	// cacheCleanRetryMax caps the delay between failed startup cleanup attempts.
+	cacheCleanRetryMax = time.Minute
 	// cacheFirstRetryDelay delays the retry after the first failed fill.
 	cacheFirstRetryDelay = time.Minute
 	// cacheLaterRetryDelay delays retries after later failed fills.
@@ -78,6 +80,7 @@ type Controller struct {
 	cleaned            bool
 	cleaning           bool
 	cleanRetry         time.Time
+	cleanDelay         time.Duration
 	fill               *cacheFill
 	probe              *cacheProbe
 	probes             map[string]cacheProbeResult
@@ -435,6 +438,22 @@ func (c *Controller) prepareCacheFill(ctx context.Context, now time.Time) bool {
 	return true
 }
 
+// Schedule a retry only if the selected copy can be inspected.
+func (c *Controller) inspectable(uid string) bool {
+	row := cacheRow(c.object, uid)
+	if row != nil && row.State != snapshotv1alpha1.NodeCacheCopyPending {
+		return false
+	}
+	if row == nil && len(c.object.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
+		return false
+	}
+	if c.removalExcluded(uid) {
+		return false
+	}
+	return (c.unresolved == nil || c.unresolved.fill.snapshot.ContentUID != uid) &&
+		(c.fill == nil || c.fill.snapshot.ContentUID != uid)
+}
+
 // First inspections precede optional retries. Due retries use the oldest
 // eligibility time, with content UID as a stable tie-breaker.
 func (c *Controller) inspectSelectedCopy(ctx context.Context, now time.Time) {
@@ -464,19 +483,12 @@ func (c *Controller) inspectSelectedCopy(ctx context.Context, now time.Time) {
 	var retryAt time.Time
 	for i := range c.object.Spec.Snapshots {
 		snapshot := &c.object.Spec.Snapshots[i]
-		row := cacheRow(c.object, snapshot.ContentUID)
-		if row != nil && row.State != snapshotv1alpha1.NodeCacheCopyPending {
-			continue
-		}
-		if row == nil && len(c.object.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
-			continue
-		}
-		if c.removalExcluded(snapshot.ContentUID) || c.unresolved != nil && c.unresolved.fill.snapshot.ContentUID == snapshot.ContentUID || c.fill != nil && c.fill.snapshot.ContentUID == snapshot.ContentUID {
+		if !c.inspectable(snapshot.ContentUID) {
 			continue
 		}
 		result, ok := c.probes[snapshot.ContentUID]
 		if !ok {
-			c.startProbe(ctx, *snapshot, row, false)
+			c.startProbe(ctx, *snapshot, cacheRow(c.object, snapshot.ContentUID), false)
 			return
 		}
 		if cacheProbeInconclusive(result) && !now.Before(result.retryAt) && (retry == nil || result.retryAt.Before(retryAt) || result.retryAt.Equal(retryAt) && snapshot.ContentUID < retry.ContentUID) {
@@ -603,7 +615,7 @@ func (c *Controller) nextReadTime(now time.Time) time.Time {
 			earlier(c.unresolved.inspection.retryAt)
 		}
 		for uid, probe := range c.probes {
-			if !c.removalExcluded(uid) && cacheProbeInconclusive(probe) {
+			if cacheProbeInconclusive(probe) && c.inspectable(uid) {
 				earlier(probe.retryAt)
 			}
 		}

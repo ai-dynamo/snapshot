@@ -105,7 +105,10 @@ func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCac
 	if result.absent || result.err != nil {
 		return result
 	}
-	if expected == nil {
+	// With no content to read, the names on disk are the only record of the
+	// containers. Only the recovery of a copy whose content is gone uses them.
+	fromDisk := expected == nil && s.ContentName == ""
+	if expected == nil && !fromDisk {
 		if err := resolve(); err != nil {
 			result.err = err
 			return result
@@ -122,6 +125,11 @@ func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCac
 	actual, err := cacheManagedContainers(root)
 	if err != nil {
 		return cacheInspectionFailure(root, result, err)
+	}
+	if fromDisk {
+		for name := range actual {
+			expected = append(expected, name)
+		}
 	}
 	if len(actual) != len(expected) {
 		result.err = errCacheInvalidCopy
@@ -244,14 +252,17 @@ func (c *Controller) launchProbe(ctx context.Context, p *cacheProbe) {
 	c.probe = p
 	go func() {
 		var result cacheProbeResult
+		canRecover := p.recovery != nil && p.artifactUID != ""
 		switch {
 		case p.missing != nil:
 			result = c.inspectMissing(probeCtx, p)
+		case canRecover && p.snapshot.ContentName == "":
+			result = c.inspectWithdrawnCopy(probeCtx, p.artifactUID)
 		default:
 			result = c.inspectCopy(probeCtx, p.snapshot, p.expected, p.artifactUID)
-		}
-		if p.recovery != nil && p.artifactUID != "" && (p.snapshot.ContentName == "" || apierrors.IsNotFound(result.err)) {
-			result = c.inspectWithdrawnCopy(probeCtx, p.artifactUID)
+			if canRecover && apierrors.IsNotFound(result.err) {
+				result = c.inspectWithdrawnCopy(probeCtx, p.artifactUID)
+			}
 		}
 		if probeCtx.Err() != nil {
 			result.err = probeCtx.Err()
@@ -285,23 +296,7 @@ func (c *Controller) queueReady(s snapshotv1alpha1.NodeCacheSnapshot, before *sn
 // inspectOwnedCopy recovers only a managed root whose manifests establish the
 // recorded physical identity. It grants no permission to alter the tree.
 func (c *Controller) inspectOwnedCopy(ctx context.Context, uid string) cacheProbeResult {
-	root, err := artifact.ResolveContentRoot(c.basePath, uid)
-	if err != nil {
-		return cacheProbeResult{err: errCacheInvalidCopy}
-	}
-	absent, err := localcopy.DirectoryAbsent(root)
-	if absent || err != nil {
-		return cacheProbeResult{artifactUID: uid, absent: absent, err: err}
-	}
-	actual, err := cacheManagedContainers(root)
-	if err != nil {
-		return cacheProbeResult{err: err}
-	}
-	containers := make([]string, 0, len(actual))
-	for name := range actual {
-		containers = append(containers, name)
-	}
-	return c.inspectCopy(ctx, snapshotv1alpha1.NodeCacheSnapshot{}, containers, uid)
+	return c.inspectCopy(ctx, snapshotv1alpha1.NodeCacheSnapshot{}, nil, uid)
 }
 
 func cacheManagedContainers(root string) (map[string]bool, error) {
