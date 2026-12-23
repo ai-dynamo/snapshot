@@ -6,7 +6,7 @@ end-to-end checks against a Kubernetes cluster.
 ## Requirements
 
 - `uv`
-- `kubectl` and `helm`
+- `kubectl` and Helm with `--reset-then-reuse-values` (provided by the pinned toolchain)
 - For CI/vCluster mode: `vcluster`
 - A GPU Kubernetes cluster with `RuntimeClass/nvidia`, GPU Operator `26.3.0+`,
   MIG disabled on the target GPU nodes, kernel-mode driver `580+`, CUDA

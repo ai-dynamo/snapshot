@@ -350,6 +350,7 @@ def helm_set_values_command(
     *,
     chart: str | None = None,
     chart_version: str | None = None,
+    reset_then_reuse_values: bool = False,
 ) -> list[str]:
     """The upgrade command: the given chart, else the chart that setup installed."""
     if chart is None:
@@ -366,7 +367,7 @@ def helm_set_values_command(
         chart,
         "--namespace",
         config.namespace,
-        "--reuse-values",
+        "--reset-then-reuse-values" if reset_then_reuse_values else "--reuse-values",
         "--timeout",
         os.environ.get("SNAPSHOT_E2E_HELM_TIMEOUT", setup.DEFAULT_HELM_TIMEOUT),
     ]
@@ -383,10 +384,12 @@ def helm_set_values(
     *,
     chart: str | None = None,
     chart_version: str | None = None,
+    reset_then_reuse_values: bool = False,
 ) -> None:
     """Changes chart values of the installed release and keeps all others."""
     command = helm_set_values_command(
-        config, assignments, chart=chart, chart_version=chart_version
+        config, assignments, chart=chart, chart_version=chart_version,
+        reset_then_reuse_values=reset_then_reuse_values,
     )
     env = os.environ.copy()
     if config.kubeconfig:

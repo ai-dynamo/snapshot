@@ -159,7 +159,10 @@ class ManagedCache:
             "storage.nodeCache.createIfMissing=true",
             f"storage.nodeCache.maxSize={size if size is not None else 'null'}",
             f"storage.nodeCache.maxStoreFills={self.max_fills}",
-        ])
+        ], reset_then_reuse_values=size is None)
+        # --reuse-values coalesces against the previous effective defaults and
+        # can restore a non-null size after Helm removes the explicit null.
+
         self.max_size = size
         self.wait_rollouts(old)
         self.verify_settings(enabled=True, size=size, path=self.root)

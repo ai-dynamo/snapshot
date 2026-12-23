@@ -429,3 +429,17 @@ def test_s3_objects_returns_the_keys_that_the_client_lists(monkeypatch) -> None:
     ]
     monkeypatch.setattr(stores, "s3_store_exec", lambda config, script, *args: "")
     assert stores.s3_objects(CONFIG, "bucket", "prefix") == []
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_a_null_value_can_reset_defaults_without_losing_the_installed_chart(chart_env, monkeypatch, reset):
+    setup.record_installed_chart("ns", "snapshot", "oci://r/snapshot", "1.2.3")
+    calls = []
+    monkeypatch.setattr(setup, "run", lambda command, **kwargs: calls.append(command))
+    stores.helm_set_values(CONFIG, ["storage.nodeCache.maxSize=null"], reset_then_reuse_values=reset)
+    command, = calls
+    assert command[:4] == ["helm", "upgrade", "snapshot", "oci://r/snapshot"]
+    assert command[command.index("--version") + 1] == "1.2.3"
+    assert ("--reset-then-reuse-values" in command) == reset
+    assert ("--reuse-values" in command) != reset
+    assert command[-2:] == ["--set", "storage.nodeCache.maxSize=null"]
