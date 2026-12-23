@@ -175,10 +175,7 @@ func (c *Controller) Run(ctx context.Context) error {
 			c.drainShutdown(ctx)
 			return nil
 		case <-c.wake:
-			if c.reading {
-				c.readAgain = true
-			}
-			c.nextRead = c.clock.Now()
+			c.readNow()
 		case result := <-c.reads:
 			c.reading = false
 			c.acceptRead(workerCtx, result)
@@ -196,10 +193,7 @@ func (c *Controller) Run(ctx context.Context) error {
 			}
 		case result := <-c.results:
 			c.acceptWork(workerCtx, result)
-			if c.reading {
-				c.readAgain = true
-			}
-			c.nextRead = c.clock.Now()
+			c.readNow()
 		case <-deadline:
 		case <-timer.C():
 		}
@@ -299,33 +293,68 @@ func (c *Controller) resetObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
 	c.changes = make(map[string]*cacheStatusChange)
 }
 
+type passResult uint8
+
+const (
+	passContinue passResult = iota
+	passReadNow
+	passRetryStatus
+)
+
+// Repeat an in-flight read because it can predate the event.
+func (c *Controller) readNow() {
+	if c.reading {
+		c.readAgain = true
+	}
+	c.nextRead = c.clock.Now()
+}
+
+func (c *Controller) readBy(t time.Time) {
+	if !t.IsZero() && (c.nextRead.IsZero() || t.Before(c.nextRead)) {
+		c.nextRead = t
+	}
+}
+
 func (c *Controller) reconcile(ctx context.Context) {
 	c.statusPatched = false
 	c.retireFailures(false)
 	defer c.retireFailures(false)
-	obj := c.object
-	if obj == nil {
+	if c.object == nil {
 		return
 	}
 	now := c.clock.Now()
 	c.nextRead = time.Time{}
-	retryStatus := false
-	defer func() {
-		if retryStatus {
-			return
-		}
-		if next := c.nextReadTime(now); !next.IsZero() && (c.nextRead.IsZero() || next.Before(c.nextRead)) {
-			c.nextRead = next
-		}
-	}()
+	switch c.runPass(ctx, now) {
+	case passRetryStatus:
+		c.nextRead = now.Add(cacheRetryInterval)
+		return
+	case passReadNow:
+		c.nextRead = now
+	}
+	c.readBy(c.nextReadTime(now))
+}
+
+func (c *Controller) runPass(ctx context.Context, now time.Time) passResult {
+	if result := c.persistChanges(ctx); result != passContinue {
+		return result
+	}
+	if err := c.refreshStatus(ctx); err != nil {
+		return passRetryStatus
+	}
+	c.startClean(ctx, now)
+	if c.cleaned && !c.prepareCacheFill(ctx, now) {
+		c.inspectSelectedCopy(ctx, now)
+	}
+	return passContinue
+}
+
+func (c *Controller) persistChanges(ctx context.Context) passResult {
 	// Retry a settled result before admitting another operation. No transfer is
 	// replayed when its status patch conflicts or loses its response.
 	for uid, change := range c.changes {
 		done, accepted := c.persistChange(ctx, uid, change)
 		if !done {
-			retryStatus = true
-			c.nextRead = now.Add(cacheRetryInterval)
-			return
+			return passRetryStatus
 		}
 		delete(c.changes, uid)
 		if accepted && change.start != nil && c.fill == nil && cacheGrantMatches(c.object, change.start.snapshot) {
@@ -333,34 +362,26 @@ func (c *Controller) reconcile(ctx context.Context) {
 			c.startFill(ctx, change.start)
 		}
 		if c.statusPatched {
-			c.nextRead = now
-			return
+			return passReadNow
 		}
 	}
-	if err := c.refreshStatus(ctx); err != nil {
-		retryStatus = true
-		c.nextRead = now.Add(cacheRetryInterval)
+	return passContinue
+}
+
+func (c *Controller) startClean(ctx context.Context, now time.Time) {
+	if c.cleaning || c.cleaned || now.Before(c.cleanRetry) {
 		return
 	}
-	if !c.cleaning && !c.cleaned && !now.Before(c.cleanRetry) {
-		c.cleaning = true
-		go func() {
-			cleanCtx, cancel := context.WithTimeout(ctx, cacheBrokerCallTimeout)
-			defer cancel()
-			err := c.broker.Clean(cleanCtx, uuid.NewString())
-			select {
-			case c.results <- cacheWorkResult{kind: cacheWorkClean, err: err}:
-			case <-ctx.Done():
-			}
-		}()
-	}
-	if !c.cleaned {
-		return
-	}
-	if c.prepareCacheFill(ctx, now) {
-		return
-	}
-	c.inspectSelectedCopy(ctx, now)
+	c.cleaning = true
+	go func() {
+		cleanCtx, cancel := context.WithTimeout(ctx, cacheBrokerCallTimeout)
+		defer cancel()
+		err := c.broker.Clean(cleanCtx, uuid.NewString())
+		select {
+		case c.results <- cacheWorkResult{kind: cacheWorkClean, err: err}:
+		case <-ctx.Done():
+		}
+	}()
 }
 
 // prepareCacheFill gives publication recovery and an eligible grant priority

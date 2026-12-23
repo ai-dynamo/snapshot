@@ -63,7 +63,7 @@ func (c *Controller) queueChange(uid string, change *cacheStatusChange) {
 		change.after = c.transitionRow(change.before, change.after)
 	}
 	c.changes[uid] = change
-	c.nextRead = c.clock.Now()
+	c.readNow()
 }
 
 func (c *Controller) transitionRow(before, after *snapshotv1alpha1.NodeCacheSnapshotStatus) *snapshotv1alpha1.NodeCacheSnapshotStatus {
@@ -327,7 +327,6 @@ func (c *Controller) queueFailure(s snapshotv1alpha1.NodeCacheSnapshot, before *
 		}
 	}
 	c.queueChange(s.ContentUID, change)
-	c.nextRead = c.clock.Now()
 }
 
 func (c *Controller) emitCacheEvent(ctx context.Context, obj *snapshotv1alpha1.SnapshotNodeCache, change *cacheStatusChange) {
