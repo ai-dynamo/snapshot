@@ -108,3 +108,400 @@ tests:
       - matchRegex:
           path: data["config.yaml"]
           pattern: 'restoreMode: "staged"'
+
+  # The schema refuses at install what the agent would refuse at startup, so a
+  # typo fails helm install instead of crash-looping the DaemonSet.
+  - it: refuses an unknown setting the agent would reject at startup
+    set:
+      pageBroker.restoreMode: stage
+    asserts:
+      - failedTemplate:
+          errorPattern: "pageBroker[./]restoreMode"
+
+  - it: refuses an unknown CRIU image I/O mode
+    set:
+      config.criu.imageIoMode: buffered
+    asserts:
+      - failedTemplate:
+          errorPattern: "criu[./]imageIoMode"
+
+  - it: refuses an unknown CRIU cgroup mode
+    set:
+      config.criu.manageCgroupsMode: sofft
+    asserts:
+      - failedTemplate:
+          errorPattern: "criu[./]manageCgroupsMode"
+
+  - it: refuses a zero checkpoint timeout
+    set:
+      config.checkpoint.timeoutSeconds: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: "checkpoint[./]timeoutSeconds"
+
+  - it: refuses a fractional checkpoint timeout
+    set:
+      config.checkpoint.timeoutSeconds: 0.5
+    asserts:
+      - failedTemplate:
+          errorPattern: "checkpoint[./]timeoutSeconds"
+
+  - it: refuses a checkpoint timeout written as a duration
+    set:
+      config.checkpoint.timeoutSeconds: 1h
+    asserts:
+      - failedTemplate:
+          errorPattern: "checkpoint[./]timeoutSeconds"
+
+  - it: refuses a negative restore timeout
+    set:
+      config.restore.timeoutSeconds: -5
+    asserts:
+      - failedTemplate:
+          errorPattern: "restore[./]timeoutSeconds"
+
+  - it: refuses removing the restore timeout, which the agent requires
+    set:
+      config.restore.timeoutSeconds: null
+    asserts:
+      - failedTemplate:
+          errorPattern: "restore.*timeoutSeconds"
+
+  - it: refuses closing and preserving established TCP sockets at once
+    set:
+      config.criu.tcpClose: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "criu[./]tcpEstablished"
+
+  - it: accepts the spellings the agent accepts
+    set:
+      pageBroker.restoreMode: " Staged "
+      config.criu.imageIoMode: WRITEBACK
+      config.criu.manageCgroupsMode: ""
+      config.criu.tcpClose: true
+      config.criu.tcpEstablished: false
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'restoreMode: " Staged "'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'imageIoMode: "WRITEBACK"'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'manageCgroupsMode: ""'
+
+  - it: falls back to the agent defaults when a setting is removed
+    set:
+      pageBroker.restoreMode: null
+      config.criu.manageCgroupsMode: null
+      config.criu.imageIoMode: null
+      config.checkpoint.timeoutSeconds: null
+    asserts:
+      # An empty scalar decodes to the agent's default.
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'restoreMode: *\n'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'manageCgroupsMode: *\n'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'imageIoMode: *\n'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'timeoutSeconds: *\n  checkpointTimeoutSeconds: *\n'
+
+  - it: accepts a checkpoint timeout passed with --set-string
+    set:
+      config.checkpoint.timeoutSeconds: "60"
+      config.restore.timeoutSeconds: "120"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'timeoutSeconds: 60\n  checkpointTimeoutSeconds: 60'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'timeoutSeconds: 120\n  restoreTimeoutSeconds: 120'
+
+  - it: accepts a padded mixed-case CRIU cgroup mode
+    set:
+      config.criu.manageCgroupsMode: " STRICT "
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'manageCgroupsMode: " STRICT "'
+
+  - it: accepts the largest timeout the agent can hold
+    set:
+      config.checkpoint.timeoutSeconds: 9223372036
+      config.restore.timeoutSeconds: 9223372036
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          # A number from a values file renders in exponent form; the agent decodes both.
+          pattern: 'timeoutSeconds: (9223372036|9\.223372036e\+09)\n  checkpointTimeoutSeconds: (9223372036|9\.223372036e\+09)\n'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'timeoutSeconds: (9223372036|9\.223372036e\+09)\n  restoreTimeoutSeconds: (9223372036|9\.223372036e\+09)\n'
+
+  - it: accepts the largest timeout passed with --set-string
+    set:
+      config.checkpoint.timeoutSeconds: "9223372036"
+      config.restore.timeoutSeconds: "9223372036"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'timeoutSeconds: 9223372036\n  checkpointTimeoutSeconds: 9223372036\n'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'timeoutSeconds: 9223372036\n  restoreTimeoutSeconds: 9223372036\n'
+
+  - it: accepts a timeout string with a plus sign
+    set:
+      config.checkpoint.timeoutSeconds: "+60"
+      config.restore.timeoutSeconds: " +120 "
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'timeoutSeconds: \+60\n  checkpointTimeoutSeconds: \+60\n'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'timeoutSeconds:  \+120 \n  restoreTimeoutSeconds:  \+120 \n'
+
+  - it: refuses a checkpoint timeout past the largest Duration, as a number
+    set:
+      config.checkpoint.timeoutSeconds: 9223372037
+    asserts:
+      - failedTemplate:
+          errorPattern: "checkpoint[./]timeoutSeconds"
+
+  - it: refuses a checkpoint timeout past the largest Duration, as a string
+    set:
+      config.checkpoint.timeoutSeconds: "9223372037"
+    asserts:
+      - failedTemplate:
+          errorPattern: "checkpoint[./]timeoutSeconds"
+
+  - it: refuses a checkpoint timeout past the largest Duration, as a string of 11 digits
+    set:
+      config.checkpoint.timeoutSeconds: "10000000000"
+    asserts:
+      - failedTemplate:
+          errorPattern: "checkpoint[./]timeoutSeconds"
+
+  - it: refuses a restore timeout past the largest Duration, as a number
+    set:
+      config.restore.timeoutSeconds: 9223372037
+    asserts:
+      - failedTemplate:
+          errorPattern: "restore[./]timeoutSeconds"
+
+  - it: refuses a restore timeout past the largest Duration, as a string
+    set:
+      config.restore.timeoutSeconds: "9223372037"
+    asserts:
+      - failedTemplate:
+          errorPattern: "restore[./]timeoutSeconds"
+
+  - it: refuses a restore timeout past the largest Duration, as a string of 11 digits
+    set:
+      config.restore.timeoutSeconds: "10000000000"
+    asserts:
+      - failedTemplate:
+          errorPattern: "restore[./]timeoutSeconds"
+
+  - it: refuses an empty restore timeout
+    set:
+      config.restore.timeoutSeconds: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "restore[./]timeoutSeconds"
+
+  - it: leaves the checkpoint timeout at the agent default for ""
+    set:
+      config.checkpoint.timeoutSeconds: ""
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'timeoutSeconds: *\n  checkpointTimeoutSeconds: *\n'
+
+  - it: leaves the checkpoint timeout at the agent default for "null"
+    set:
+      config.checkpoint.timeoutSeconds: "null"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'timeoutSeconds: null\n  checkpointTimeoutSeconds: null\n'
+
+  - it: leaves the checkpoint timeout at the agent default for "~"
+    set:
+      config.checkpoint.timeoutSeconds: "~"
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: leaves the checkpoint timeout at the agent default for "Null"
+    set:
+      config.checkpoint.timeoutSeconds: "Null"
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: leaves the checkpoint timeout at the agent default for "NULL"
+    set:
+      config.checkpoint.timeoutSeconds: "NULL"
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: refuses removing the whole restore block
+    set:
+      config.restore: null
+    asserts:
+      - failedTemplate:
+          errorPattern: "missing property 'restore'|restore is required"
+
+  - it: refuses a string tcpClose with the default tcpEstablished
+    set:
+      config.criu.tcpClose: "true"
+    asserts:
+      - failedTemplate:
+          errorPattern: "criu[./]tcpEstablished"
+
+  - it: refuses string spellings of true on both TCP settings
+    set:
+      config.criu.tcpClose: "True"
+      config.criu.tcpEstablished: "TRUE"
+    asserts:
+      - failedTemplate:
+          errorPattern: "criu[./]tcpEstablished"
+
+  - it: accepts a string true tcpClose with a string false tcpEstablished
+    set:
+      config.criu.tcpClose: "true"
+      config.criu.tcpEstablished: "false"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'tcpClose: true\n  tcpEstablished: false\n'
+
+  - it: refuses a padded string tcpClose with the default tcpEstablished
+    set:
+      config.criu.tcpClose: " true "
+    asserts:
+      - failedTemplate:
+          errorPattern: "criu[./]tcpEstablished"
+
+  - it: refuses a padded string tcpEstablished with tcpClose true
+    set:
+      config.criu.tcpClose: true
+      config.criu.tcpEstablished: "\ttrue "
+    asserts:
+      - failedTemplate:
+          errorPattern: "criu[./]tcpEstablished"
+
+  - it: refuses a newline-terminated string tcpClose, as --set-file passes it
+    set:
+      config.criu.tcpClose: "true\n"
+    asserts:
+      - failedTemplate:
+          errorPattern: "criu[./]tcpEstablished"
+
+  - it: refuses a boolean tcpClose with a string true tcpEstablished
+    set:
+      config.criu.tcpClose: true
+      config.criu.tcpEstablished: "true"
+    asserts:
+      - failedTemplate:
+          errorPattern: "criu[./]tcpEstablished"
+
+  - it: accepts a padded string true tcpClose with a padded string false tcpEstablished
+    set:
+      config.criu.tcpClose: " true "
+      config.criu.tcpEstablished: " false "
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'tcpClose:  true \n  tcpEstablished:  false \n'
+
+  - it: accepts a newline-terminated timeout, as --set-file passes it
+    set:
+      config.checkpoint.timeoutSeconds: "60\n"
+      config.restore.timeoutSeconds: "60\r\n"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'timeoutSeconds: 60\n\n  checkpointTimeoutSeconds: 60\n\n'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'timeoutSeconds: 60\s+restoreTimeoutSeconds: 60\s'
+
+  - it: accepts a newline-terminated empty checkpoint timeout
+    set:
+      config.checkpoint.timeoutSeconds: "null\n"
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: refuses a newline-terminated timeout past the largest Duration
+    set:
+      config.restore.timeoutSeconds: "9223372037\n"
+    asserts:
+      - failedTemplate:
+          errorPattern: "restore[./]timeoutSeconds"
+
+  - it: refuses a newline inside a timeout
+    set:
+      config.restore.timeoutSeconds: "6\n0"
+    asserts:
+      - failedTemplate:
+          errorPattern: "restore[./]timeoutSeconds"
+
+  # --set and --set-string both pass yes and on as strings, and the agent
+  # decodes them as true.
+  - it: refuses YAML 1.1 spellings of true on both TCP settings
+    set:
+      config.criu.tcpClose: "yes"
+      config.criu.tcpEstablished: "on"
+    asserts:
+      - failedTemplate:
+          errorPattern: "criu[./]tcpEstablished"
+
+  - it: refuses a padded YAML 1.1 true tcpEstablished with tcpClose Y
+    set:
+      config.criu.tcpClose: "Y"
+      config.criu.tcpEstablished: " ON "
+    asserts:
+      - failedTemplate:
+          errorPattern: "criu[./]tcpEstablished"
+
+  - it: accepts tcpClose yes with tcpEstablished no
+    set:
+      config.criu.tcpClose: "yes"
+      config.criu.tcpEstablished: "no"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'tcpClose: yes\n  tcpEstablished: no\n'
+
+  - it: accepts tcpClose off with tcpEstablished yes
+    set:
+      config.criu.tcpClose: "off"
+      config.criu.tcpEstablished: "yes"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'tcpClose: off\n  tcpEstablished: yes\n'
+
+  - it: accepts modes padded with the Unicode spaces the agent trims
+    set:
+      pageBroker.restoreMode: " 　direct "
+      config.criu.imageIoMode: "\u0085writeback "
+      config.criu.manageCgroupsMode: " soft "
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: refuses a no-break space inside a restore mode
+    set:
+      pageBroker.restoreMode: "di rect"
+    asserts:
+      - failedTemplate:
+          errorPattern: "restoreMode"
