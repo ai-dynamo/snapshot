@@ -7,7 +7,7 @@
 
 namespace snapshot::pagebroker {
 RestoreTransactionDescriptor::RestoreTransactionDescriptor(Path staging_directory, FileDescriptor source,
-    std::unique_ptr<NodeCacheReader> node_cache_reader)
+    std::unique_ptr<NodeCacheCopyAccess> node_cache_reader)
     : staging_directory_(std::move(staging_directory)), node_cache_reader_(std::move(node_cache_reader)),
       source_(std::move(source))
 {

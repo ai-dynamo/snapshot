@@ -178,12 +178,11 @@ func cacheClearSizeLimits(obj *snapshotv1alpha1.SnapshotNodeCache) {
 
 func (c *Controller) persistChange(ctx context.Context, uid string, change *cacheStatusChange) (done, accepted bool) {
 	for range 3 {
-		live, err := c.readStatusObject(ctx)
-		c.logFailure(ctx, "statusRead", err, "contentUID", uid)
-		if err != nil {
-			return false, false
+		if c.object == nil {
+			return true, false
 		}
-		c.installObject(live)
+		live := c.object.DeepCopy()
+		var err error
 		if live.UID != change.cacheUID || !live.DeletionTimestamp.IsZero() {
 			return true, false
 		}
@@ -232,8 +231,18 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 			if !cacheRowsEqual(actual, change.before) {
 				return true, false
 			}
-			if change.start != nil && !cacheGrantMatches(live, change.start.snapshot) {
-				return true, false
+			if start := change.start; start != nil {
+				if !c.attemptEligible(start.snapshot, c.clock.Now()) {
+					return true, false
+				}
+				free, err := cacheFreeBytes(live, c.maxSize)
+				if err != nil {
+					return false, false
+				}
+				if free == 0 {
+					return true, false
+				}
+				start.freeBytes = free
 			}
 			if change.missing != nil && c.restore.Lookup(uid) != change.missing.decision {
 				return true, false
@@ -253,7 +262,7 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 				}
 				live.Status.Snapshots = append(live.Status.Snapshots, *change.after.DeepCopy())
 			}
-			if change.releaseCapacity {
+			if change.releaseCapacity || live.Status.MaxSize != nil && live.Status.MaxSize.Cmp(c.maxSize) != 0 {
 				cacheClearSizeLimits(live)
 			}
 			err = cacheNormalize(live, c.maxSize)
@@ -267,7 +276,7 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 				if change.missing != nil {
 					change.missingRetry = true
 				}
-				continue
+				return false, false
 			}
 			c.installObject(live)
 		}
@@ -301,7 +310,7 @@ func (c *Controller) refreshStatus(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	heartbeat := cacheGrant(live) != nil && (live.Status.UpdatedAt == nil || c.clock.Now().Sub(live.Status.UpdatedAt.Time) >= cacheHeartbeat)
+	heartbeat := c.heartbeatAllowed(live) && (live.Status.UpdatedAt == nil || c.clock.Now().Sub(live.Status.UpdatedAt.Time) >= cacheHeartbeat)
 	changed := !apiequality.Semantic.DeepEqual(before.Status, live.Status)
 	// An empty new object need not acquire an idle status solely for accounting.
 	if len(live.Spec.Snapshots) == 0 && len(live.Status.Snapshots) == 0 && before.Status.UpdatedAt == nil {
@@ -417,6 +426,7 @@ func (c *Controller) readStatusObject(ctx context.Context) (*snapshotv1alpha1.Sn
 	return c.statusCall(ctx, func() (*snapshotv1alpha1.SnapshotNodeCache, error) { return c.liveObject(ctx) })
 }
 func (c *Controller) patchStatus(ctx context.Context, obj, before *snapshotv1alpha1.SnapshotNodeCache) (*snapshotv1alpha1.SnapshotNodeCache, error) {
+	c.statusPatched = true
 	copy := obj.DeepCopy()
 	now := metav1.NewTime(c.clock.Now())
 	copy.Status.UpdatedAt = &now
@@ -426,4 +436,15 @@ func (c *Controller) patchStatus(ctx context.Context, obj, before *snapshotv1alp
 		err := c.client.Status().Patch(writeCtx, copy, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 		return copy, err
 	})
+}
+
+// Startup prerequisites gate only heartbeat-only writes, never real changes.
+func (c *Controller) heartbeatAllowed(obj *snapshotv1alpha1.SnapshotNodeCache) bool {
+	grant := cacheGrant(obj)
+	if grant == nil {
+		return false
+	}
+	active := c.fill != nil && c.fill.cacheUID == obj.UID && cacheGrantMatches(obj, c.fill.snapshot)
+	unresolved := c.unresolved != nil && c.unresolved.fill.cacheUID == obj.UID && cacheGrantMatches(obj, c.unresolved.fill.snapshot)
+	return active || unresolved || c.cleaned && c.broker.StoreReady()
 }

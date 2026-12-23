@@ -30,18 +30,17 @@ type cacheProbeResult struct {
 	contentName      string
 	artifactUID      string
 	permissionDenied bool
-	attemptChecked   bool
 	size             uint64
 	absent           bool
 	err              error
-	at               time.Time
 	retryAt          time.Time
+	// Optional inspections must not delay a newly eligible transfer attempt.
+	attemptRetryAt time.Time
 }
 type cacheProbe struct {
 	artifactUID string
 	attempt     bool
 	missing     *cacheMiss
-	detached    *cacheDetached
 	recovery    *cacheWorkResult
 	expected    []string
 	cacheUID    ktypes.UID
@@ -50,8 +49,7 @@ type cacheProbe struct {
 	cancel      context.CancelFunc
 }
 
-func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, expected []string, artifactUID string) cacheProbeResult {
-	result := cacheProbeResult{}
+func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, expected []string, artifactUID string) (result cacheProbeResult) {
 	resolve := func() error {
 		if s.ContentName == "" {
 			return errCacheUnavailable
@@ -81,6 +79,22 @@ func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCac
 		}
 	}
 	result.artifactUID = artifactUID
+	// PageBroker owns detached cleanup across object replacement and restart.
+	// Neither a publication nor its absence is conclusive while this path remains.
+	checkDetached := func() bool {
+		absent, err := c.detachedCopyAbsent(artifactUID)
+		if err != nil || !absent {
+			result.err = errCacheUnavailable
+			result.permissionDenied = false
+			result.absent = false
+			return false
+		}
+		return true
+	}
+	if !checkDetached() {
+		return result
+	}
+	defer checkDetached()
 	root, err := artifact.ResolveContentRoot(c.basePath, artifactUID)
 	if err != nil {
 		result.err = errCacheInvalidCopy
@@ -231,8 +245,6 @@ func (c *Controller) launchProbe(ctx context.Context, p *cacheProbe) {
 	go func() {
 		var result cacheProbeResult
 		switch {
-		case p.detached != nil:
-			result.absent, result.err = c.detachedCopyAbsent(p.artifactUID)
 		case p.missing != nil:
 			result = c.inspectMissing(probeCtx, p)
 		default:

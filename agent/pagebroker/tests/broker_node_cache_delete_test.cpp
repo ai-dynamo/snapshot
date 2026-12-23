@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <future>
+#include <sstream>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
@@ -451,8 +452,7 @@ TEST_F(BrokerNodeCacheDeleteTest, FailedRemovalBlocksPublicationEvenAfterClean)
   }
   fill.mutable_commit();
   EXPECT_EQ(broker_.HandleRequest(fill).failure().code(), Failure::UNAVAILABLE);
-  // Clean must not clear the failed removal claim. It does discard the staged
-  // replacement, so start another fill only after the removal is complete.
+  // Clean discards the staged replacement. The detached copy still blocks access.
   EXPECT_TRUE(broker_.HandleRequest(Clean()).has_clean_node_cache_fills_complete());
   EXPECT_EQ(broker_.HandleRequest(OpenCopy("after-clean")).failure().code(), Failure::UNAVAILABLE);
   EXPECT_TRUE(broker_.HandleRequest(Delete()).has_delete_node_cache_copy_complete());
@@ -693,7 +693,25 @@ TEST_F(BrokerNodeCacheDeleteTest, UnrelatedCopiesRemainUsableDuringFillFilesyste
   }
 }
 
-TEST_F(BrokerNodeCacheDeleteTest, FailedPublicationReleasesItsClaimForRetry)
+TEST_F(BrokerNodeCacheDeleteTest, FailedPublicationKeepsExistingReadersProtected)
+{
+  auto fill = Fill("replacement");
+  fill.mutable_fill_node_cache()->set_content_uid("content-uid");
+  ASSERT_TRUE(broker_.HandleRequest(fill).has_fill_node_cache_complete());
+  CreateCopy();
+  auto restore = OpenCopy("existing-copy");
+  ASSERT_TRUE(broker_.HandleRequest(restore).has_direct_restore_ready());
+
+  fill.mutable_commit();
+  EXPECT_EQ(broker_.HandleRequest(fill).failure().code(), Failure::TRANSACTION_CONFLICT);
+  EXPECT_EQ(broker_.HandleRequest(Delete()).failure().code(), Failure::NODE_CACHE_COPY_IN_USE);
+  restore.mutable_commit();
+  ASSERT_TRUE(broker_.HandleRequest(restore).has_commit_complete());
+  ASSERT_TRUE(broker_.HandleRequest(Delete()).has_delete_node_cache_copy_complete());
+  EXPECT_TRUE(broker_.HandleRequest(fill).has_commit_complete());
+}
+
+TEST_F(BrokerNodeCacheDeleteTest, FailedPublicationAllowsRetry)
 {
   auto fill = Fill("failed-rename");
   ASSERT_TRUE(broker_.HandleRequest(fill).has_fill_node_cache_complete());
@@ -713,44 +731,122 @@ TEST_F(BrokerNodeCacheDeleteTest, FailedPublicationReleasesItsClaimForRetry)
 TEST_F(BrokerNodeCacheDeleteTest, RecoverySkipsACompletedDeletionWhileAReplacementIsInUse)
 {
   using namespace std::chrono_literals;
-  // Recovery processes queued UIDs in order. Hold the first until an explicit
-  // delete finishes the middle entry, then wait for the last to be removed.
-  const auto first = cache_ / ".delete/a-first";
-  const auto last = cache_ / ".delete/z-last";
-  for (const auto& path : {first, cache_ / ".delete/content-uid", last})
-    fs::create_directories(path);
-  std::promise<void> entered, release, finished;
+  const auto parent = cache_ / ".delete";
+  fs::create_directories(parent / "one");
+  fs::create_directories(parent / "two");
+  std::promise<Path> entered;
+  std::promise<void> release, finished;
   auto started = entered.get_future();
   auto released = release.get_future();
   auto done = finished.get_future();
   test::ScopedProcessRemoveStagingHook hook([&](const Path& path) {
-    if (path == first) {
-      entered.set_value();
+    if (path == parent / "one" || path == parent / "two") {
+      entered.set_value(path);
       if (released.wait_for(5s) != std::future_status::ready)
         ADD_FAILURE() << "timed out waiting for the replacement reader";
     }
   }, [&](const Path& path) {
-    if (path == last)
+    if (IsCopyRemoval(path))
       finished.set_value();
   });
   Broker managed(staging_, storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, cache_, {},
       kDefaultS3ActiveTransactions, true);
-  EXPECT_EQ(started.wait_for(3s), std::future_status::ready);
-  EXPECT_TRUE(managed.HandleRequest(Delete()).has_delete_node_cache_copy_complete());
+  if (started.wait_for(3s) != std::future_status::ready) {
+    release.set_value();
+    FAIL() << "recovery did not start";
+  }
+  // Whichever entry recovery visits first, replace the other before it gets there.
+  const std::string uid = started.get() == parent / "one" ? "two" : "one";
+  {
+    // Only the recovery thread should pause in the process-wide hook.
+    test::ScopedRemoveStagingHook allow_delete([](const Path&) {});
+    EXPECT_TRUE(managed.HandleRequest(Delete(uid)).has_delete_node_cache_copy_complete());
+  }
   auto fill = Fill("replacement");
-  fill.mutable_fill_node_cache()->set_content_uid("content-uid");
+  fill.mutable_fill_node_cache()->set_content_uid(uid);
   EXPECT_TRUE(managed.HandleRequest(fill).has_fill_node_cache_complete());
   fill.mutable_commit();
   EXPECT_TRUE(managed.HandleRequest(fill).has_commit_complete());
-  EXPECT_TRUE(managed.HandleRequest(OpenCopy("reader")).has_direct_restore_ready());
+  const auto container = cache_ / "artifacts" / uid / "containers/main";
+  auto restore = OpenCopy("reader");
+  restore.mutable_direct_restore()->mutable_source()->mutable_filesystem()->set_directory(container.string());
+  EXPECT_TRUE(managed.HandleRequest(restore).has_direct_restore_ready());
 
+  // A failed delete during this scan must wake another pass after the replacement is skipped.
+  EXPECT_NO_THROW(CreateCopy());
+  test::ScopedRemoveStagingHook fail_delete([](const Path&) {
+    throw std::system_error(EIO, std::generic_category(), "injected delete failure");
+  });
+  EXPECT_EQ(managed.HandleRequest(Delete()).failure().code(), Failure::STORAGE_ERROR);
   ::testing::internal::CaptureStderr();
   release.set_value();
   const auto completed = done.wait_for(3s);
   const auto errors = ::testing::internal::GetCapturedStderr();
   EXPECT_EQ(completed, std::future_status::ready);
   EXPECT_EQ(errors.find("node cache recovery:"), std::string::npos) << errors;
-  EXPECT_TRUE(fs::is_regular_file(container_ / "manifest.yaml"));
+  EXPECT_TRUE(fs::is_regular_file(container / "manifest.yaml"));
+}
+
+TEST_F(BrokerNodeCacheDeleteTest, RecoveryLogsOnceUntilADeletionPassSucceeds)
+{
+  using namespace std::chrono_literals;
+  const auto old = cache_ / ".delete/old";
+  const auto other = cache_ / ".delete/other";
+  fs::create_directories(old);
+  fs::create_directories(other);
+  CreateCopy();
+  std::promise<void> paused, release, finished;
+  auto resume = release.get_future();
+  int old_attempts = 0, new_attempts = 0;
+  test::ScopedProcessRemoveStagingHook hook([&](const Path& path) {
+    if (path == old || path == other) {
+      // Both copies fail twice. Pause on the last removal of the successful pass.
+      if (++old_attempts <= 4)
+        throw std::runtime_error(old_attempts <= 2 ? "injected error A" : "injected error B");
+      if (old_attempts == 5)
+        return;
+      paused.set_value();
+      if (resume.wait_for(5s) != std::future_status::ready)
+        ADD_FAILURE() << "timed out waiting for the new delete";
+    } else if (IsCopyRemoval(path) && ++new_attempts == 1) {
+      throw std::runtime_error("injected error C");
+    }
+  }, [&](const Path& path) {
+    if (IsCopyRemoval(path))
+      finished.set_value();
+  });
+
+  const auto run = [&] {
+    Broker managed(staging_, storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, cache_, {},
+        kDefaultS3ActiveTransactions, true);
+    if (paused.get_future().wait_for(6s) != std::future_status::ready) {
+      release.set_value();
+      FAIL() << "recovery did not retry the old deletion";
+    }
+    // The next failure arrives while recovery is finishing a successful pass.
+    test::ScopedRemoveStagingHook fail_delete([](const Path&) {
+      throw std::system_error(EIO, std::generic_category(), "injected delete failure");
+    });
+    const auto response = managed.HandleRequest(Delete());
+    release.set_value();
+    EXPECT_EQ(response.failure().code(), Failure::STORAGE_ERROR);
+    EXPECT_EQ(finished.get_future().wait_for(5s), std::future_status::ready);
+  };
+
+  ::testing::internal::CaptureStderr();
+  EXPECT_NO_THROW(run());
+  std::istringstream errors(::testing::internal::GetCapturedStderr());
+  EXPECT_EQ(old_attempts, 6);
+  EXPECT_EQ(new_attempts, 2);
+  ExpectNoDetachedCopies();
+  std::vector<std::string> messages;
+  for (std::string line; std::getline(errors, line);)
+    if (line.starts_with("PageBroker: node cache recovery:"))
+      messages.push_back(line);
+  ASSERT_EQ(messages.size(), 2u);
+  EXPECT_TRUE(messages[0] == "PageBroker: node cache recovery: old: injected error A" ||
+              messages[0] == "PageBroker: node cache recovery: other: injected error A") << messages[0];
+  EXPECT_EQ(messages[1], "PageBroker: node cache recovery: content-uid: injected error C");
 }
 
 TEST_F(BrokerNodeCacheDeleteTest, FillRecoveryErrorsDoNotStarveDetachedCopies)

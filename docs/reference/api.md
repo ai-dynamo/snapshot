@@ -59,7 +59,7 @@ The operator owns `spec`; the node agent owns `status`. Each list holds up to
 | `spec.source.from` | string | `Store` to read from the snapshot store. |
 | `spec.source.grantedAt` | timestamp, optional | When the operator granted this source. Older grants can omit it. |
 | `spec.unlistedSnapshotCount` | int32 | Selected copies beyond the list limit; these are not filled. |
-| `status.updatedAt` | timestamp | Last agent status write. The agent sends a heartbeat each minute only while it holds a source. |
+| `status.updatedAt` | timestamp | Time of any status write. Periodic heartbeats follow the [grant rules](../operate/configure-storage.md#manage-copies-with-policies). |
 | `status.used`, `.maxSize` | quantity | Accounted Ready and Removing bytes, and configured limit. Shared directories count once per logical copy. |
 | `status.snapshots` | list | Tracked copies, keyed by `contentUID`. |
 | `status.snapshots[].namespace`, `.name` | string | Display alias of the copy. |
@@ -73,9 +73,10 @@ The operator owns `spec`; the node agent owns `status`. Each list holds up to
 | `status.snapshots[].lastFailureTime` | timestamp | Time of the last failed attempt; sets the retry deadline. |
 | `status.snapshots[].size` | quantity | Bytes counted while Ready or Removing. |
 
-Rows and selections use the local `PodSnapshotContent` UID. The agent saves a
-resolved `artifactUID` before filling. It retains that UID after a `Missing`
-report to identify any remaining files.
+Rows and selections use the local `PodSnapshotContent` UID. When resolved,
+the agent records `artifactUID` for `Filling` and keeps it for `Ready` and
+`Removing`. It retains the UID on `Failed` with reason `Missing`. Failures
+before identity resolution can omit it.
 
 `Pending` retries one minute after the first failure and five minutes after the
 second. The third failure gives `Failed` with `RetriesExhausted`. Cancellation

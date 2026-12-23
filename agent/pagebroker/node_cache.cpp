@@ -15,22 +15,45 @@
 #include <set>
 #include <stdexcept>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "file_descriptor.hpp"
+#include "transaction.hpp"
 #include "transfer/filesystem/filesystem_storage.hpp"
 
 namespace snapshot::pagebroker {
 namespace fs = std::filesystem;
+
+// Restore transactions keep this state alive until they release their readers.
+struct NodeCacheAccessState {
+  struct Entry {
+    unsigned readers = 0;
+    bool changing = false;
+  };
+
+  std::mutex mutex;
+  std::unordered_map<std::string, Entry> copies;
+};
+
 namespace {
+using Operation = NodeCacheCopyAccess::Operation;
 
 // Holds fills in progress and temporary entries awaiting cleanup.
 constexpr char kNodeCacheFillDirectory[] = ".fill";
 constexpr char kNodeCacheDeleteDirectory[] = ".delete";
 constexpr char kManagedCopyMarker[] = ".snapshot-managed";
-// Retry failed authorized cleanup without rescanning published copies.
+// Wait between failed cleanup attempts so a persistent error cannot
+// make the worker retry in a tight loop.
 constexpr auto kRecoveryRetryInterval = std::chrono::seconds(1);
+
+void
+CheckCopyNotChanging(const NodeCacheAccessState::Entry& copy)
+{
+  if (copy.changing)
+    throw TransferError(Failure::UNAVAILABLE, "node cache copy change is in progress");
+}
 
 bool
 NodeCacheDirectoryExists(const Path& directory)
@@ -56,7 +79,7 @@ EnsureNodeCacheDirectory(const Path& directory)
 }
 
 struct FillSource {
-  std::unique_ptr<NodeCacheReader> reader;
+  std::unique_ptr<NodeCacheCopyAccess> reader;
   PreparedRestore publication;
 };
 
@@ -74,7 +97,7 @@ PrepareNodeCacheSources(const NodeCache& cache, const v1::FillNodeCacheRequest& 
     const auto& storage = artifact.storage();
     const auto location = storage.has_s3() ? storage : filesystem_storage::ArtifactDirectory(artifact);
     // Hold an overlapping cache copy before validation checks its manifest.
-    auto reader = cache.HoldReader(location);
+    auto reader = cache.AcquireReadAccess(location);
     cancellation.ThrowIfCancelled();
     engine.ValidateArtifact(artifact, storage);
     cancellation.ThrowIfCancelled();
@@ -91,7 +114,36 @@ PrepareNodeCacheSources(const NodeCache& cache, const v1::FillNodeCacheRequest& 
 
 }  // namespace
 
-NodeCache::NodeCache(Path root) : root_(std::move(root)) {}
+NodeCacheCopyAccess::NodeCacheCopyAccess(
+    std::shared_ptr<NodeCacheAccessState> state, std::string content_uid, Operation operation)
+    : state_(std::move(state)), content_uid_(std::move(content_uid)), operation_(operation)
+{
+  std::lock_guard lock(state_->mutex);
+  auto& copy = state_->copies[content_uid_];
+  CheckCopyNotChanging(copy);
+  if (operation_ == Operation::Remove && copy.readers > 0)
+    throw TransferError(Failure::NODE_CACHE_COPY_IN_USE, "a restore or fill is using the node cache copy");
+
+  if (operation_ == Operation::Read)
+    ++copy.readers;
+  else
+    copy.changing = true;
+}
+
+NodeCacheCopyAccess::~NodeCacheCopyAccess()
+{
+  std::lock_guard lock(state_->mutex);
+  const auto entry = state_->copies.find(content_uid_);
+  auto& copy = entry->second;
+  if (operation_ == Operation::Read)
+    --copy.readers;
+  else
+    copy.changing = false;
+  if (copy.readers == 0 && !copy.changing)
+    state_->copies.erase(entry);
+}
+
+NodeCache::NodeCache(Path root) : root_(std::move(root)), access_state_(std::make_shared<NodeCacheAccessState>()) {}
 
 Path
 NodeCache::FillDirectory(const std::string& content_uid, const std::string& transaction_id) const
@@ -195,17 +247,15 @@ NodeCache::PublishFill(Transaction& transaction, const NodeCacheFillDescriptor& 
   transaction.cancellation().ThrowIfCancelled();
   const auto uid = fill.final_directory.filename().string();
   {
-    NodeCacheCopyClaims::Claim publication(*claims_, uid, NodeCacheCopyClaims::Operation::Publishing);
+    NodeCacheCopyAccess publication(access_state_, uid, Operation::Publish);
     CheckNoDetachedCopy(uid);
     transaction.cancellation().ThrowIfCancelled();
     transaction.RenameStaging(fill.fill_directory, fill.final_directory);
   }
-  // RenameStaging relinquishes the old path. Cleanup now releases only the
-  // transaction slot; the published tree is never transaction-owned.
-  std::error_code error;
-  transaction.CleanupTransfer(error);
-  if (error)
-    throw std::system_error(error, "release node cache fill reservation");
+  // RenameStaging cleared the staging path. Cleanup only releases any S3
+  // slot and cannot remove the published copy.
+  std::error_code ignored;
+  transaction.CleanupTransfer(ignored);
 }
 
 Path
@@ -230,7 +280,12 @@ NodeCache::CheckNoDetachedCopy(const std::string& uid) const
 void
 NodeCache::CheckFillAvailable(const std::string& uid) const
 {
-  claims_->CheckAvailable(uid);
+  {
+    std::lock_guard lock(access_state_->mutex);
+    const auto entry = access_state_->copies.find(uid);
+    if (entry != access_state_->copies.end())
+      CheckCopyNotChanging(entry->second);
+  }
   CheckNoDetachedCopy(uid);
   const Path directory = CopyDirectory(uid);
   if (NodeCacheDirectoryExists(directory.parent_path()) && fs::exists(fs::symlink_status(directory)))
@@ -242,7 +297,7 @@ NodeCache::DeleteCopy(const std::string& content_uid)
 {
   if (!IsSafePathComponent(content_uid))
     throw std::invalid_argument("invalid node cache content UID");
-  NodeCacheCopyClaims::Claim removal(*claims_, content_uid, NodeCacheCopyClaims::Operation::Removing);
+  NodeCacheCopyAccess removal(access_state_, content_uid, Operation::Remove);
   const auto copy = CopyDirectory(content_uid);
   const auto detached = DetachedCopyPath(content_uid);
   const bool published = NodeCacheDirectoryExists(copy.parent_path()) && NodeCacheDirectoryExists(copy);
@@ -258,11 +313,7 @@ NodeCache::DeleteCopy(const std::string& content_uid)
   try {
     filesystem_storage::RemoveStaging(detached);
   } catch (...) {
-    try {
-      QueueDetached(content_uid);
-    } catch (...) {
-      // Preserve the removal error. Another delete or managed startup can retry from disk.
-    }
+    RequestCleanup();
     throw;
   }
 }
@@ -273,22 +324,21 @@ NodeCache::RemoveDetached(const std::string& uid)
 {
   if (!IsSafePathComponent(uid))
     throw TransferError(Failure::STORAGE_ERROR, "unsafe node cache cleanup entry");
-  // An explicit delete can finish before this retry. Leave a replacement's
-  // readers alone, and recheck under the claim before removing anything.
+  // An explicit delete may have finished. Check before taking access and again afterward.
   if (!HasDetachedCopy(uid))
     return;
-  NodeCacheCopyClaims::Claim removal(*claims_, uid, NodeCacheCopyClaims::Operation::Removing);
+  NodeCacheCopyAccess removal(access_state_, uid, Operation::Remove);
   if (HasDetachedCopy(uid))
     filesystem_storage::RemoveStaging(DetachedCopyPath(uid));
 }
 
 void
-NodeCache::QueueDetached(const std::string& uid)
+NodeCache::RequestCleanup()
 {
   if (!managed_)
     return;
   std::lock_guard lock(recovery_mutex_);
-  detached_uids_.insert(uid);
+  cleanup_requested_ = true;
   recovery_ready_.notify_one();
 }
 
@@ -302,86 +352,66 @@ NodeCache::StartRecovery()
   recovery_worker_ = std::jthread([this](std::stop_token stop) { Recover(stop); });
 }
 
-void
-NodeCache::RecoverFills()
-{
-  try {
-    RemoveFillDirectories();
-    recovering_fills_ = false;
-  } catch (const std::exception& error) {
-    std::cerr << "PageBroker: node cache fill recovery: " << error.what() << '\n';
-  }
-}
-
+// A failed deletion leaves its directory in .delete until a later pass succeeds.
 bool
-NodeCache::DiscoverDetachedCopies()
+NodeCache::CleanupDeletedCopies(std::stop_token stop, bool retrying)
 {
+  bool success = true;
   try {
     const auto parent = root_ / kNodeCacheDeleteDirectory;
-    if (NodeCacheDirectoryExists(parent))
-      for (const auto& entry : fs::directory_iterator(parent))
-        QueueDetached(entry.path().filename().string());
-    return true;
+    if (!NodeCacheDirectoryExists(parent))
+      return true;
+    // Advance before removing the current directory. New failures request another scan.
+    fs::directory_iterator entry(parent);
+    while (entry != fs::directory_iterator{} && !stop.stop_requested()) {
+      const auto uid = entry->path().filename().string();
+      ++entry;
+      try {
+        RemoveDetached(uid);
+      } catch (const std::exception& error) {
+        if (!retrying && success)
+          std::cerr << "PageBroker: node cache recovery: " << uid << ": " << error.what() << '\n';
+        success = false;
+      }
+    }
   } catch (const std::exception& error) {
-    std::cerr << "PageBroker: node cache recovery: " << error.what() << '\n';
+    if (!retrying && success)
+      std::cerr << "PageBroker: node cache recovery: " << error.what() << '\n';
     return false;
   }
+  return success;
 }
 
 void
 NodeCache::Recover(std::stop_token stop)
 {
-  bool listed = false;
+  bool fill_failed = false;
+  bool deletion_failed = false;
+  bool scan_deletions = true;
   while (!stop.stop_requested()) {
-    if (RecoveringFills())
-      RecoverFills();
-    if (!listed)
-      listed = DiscoverDetachedCopies();
-
-    // A failed startup sweep must not delay cleanup of known detached copies.
-    const bool startup_pending = RecoveringFills() || !listed;
-    const auto pending = TakeDetachedCopies(stop, startup_pending);
-    const bool removal_failed = RemoveDetachedCopies(stop, pending);
-    if (startup_pending || removal_failed)
-      WaitForRecoveryRetry(stop);
-  }
-}
-
-std::set<std::string>
-NodeCache::TakeDetachedCopies(std::stop_token stop, bool startup_pending)
-{
-  std::set<std::string> pending;
-  std::unique_lock lock(recovery_mutex_);
-  if (!startup_pending)
-    recovery_ready_.wait(lock, stop, [this] { return !detached_uids_.empty(); });
-  pending.swap(detached_uids_);
-  return pending;
-}
-
-bool
-NodeCache::RemoveDetachedCopies(std::stop_token stop, const std::set<std::string>& pending)
-{
-  bool failed = false;
-  for (const auto& uid : pending) {
-    if (stop.stop_requested())
-      break;
-    try {
-      RemoveDetached(uid);
-    } catch (const std::exception& error) {
-      std::cerr << "PageBroker: node cache recovery: " << error.what() << '\n';
-      QueueDetached(uid);
-      failed = true;
+    // Only the startup fill sweep blocks new fills across the cache.
+    if (RecoveringFills()) {
+      try {
+        RemoveFillDirectories();
+        recovering_fills_ = false;
+      } catch (const std::exception& error) {
+        if (!fill_failed)
+          std::cerr << "PageBroker: node cache fill recovery: " << error.what() << '\n';
+        fill_failed = true;
+      }
     }
-  }
-  return failed;
-}
+    if (scan_deletions)
+      deletion_failed = !CleanupDeletedCopies(stop, deletion_failed);
 
-void
-NodeCache::WaitForRecoveryRetry(std::stop_token stop)
-{
-  // Failed UIDs are already queued. Waking on a nonempty queue would retry immediately.
-  std::unique_lock lock(recovery_mutex_);
-  recovery_ready_.wait_for(lock, stop, kRecoveryRetryInterval, [] { return false; });
+    // A request during a scan stays pending until the next pass.
+    std::unique_lock lock(recovery_mutex_);
+    if (RecoveringFills() || deletion_failed)
+      recovery_ready_.wait_for(lock, stop, kRecoveryRetryInterval, [] { return false; });
+    else
+      recovery_ready_.wait(lock, stop, [this] { return cleanup_requested_; });
+    scan_deletions = deletion_failed || cleanup_requested_;
+    cleanup_requested_ = false;
+  }
 }
 
 void
@@ -398,8 +428,8 @@ NodeCache::RemoveFillDirectories() const
   }
 }
 
-std::unique_ptr<NodeCacheReader>
-NodeCache::HoldReader(const StorageBackend& source) const
+std::unique_ptr<NodeCacheCopyAccess>
+NodeCache::AcquireReadAccess(const StorageBackend& source) const
 {
   if (root_.empty() || !source.has_filesystem())
     return {};
@@ -420,7 +450,7 @@ NodeCache::HoldReader(const StorageBackend& source) const
   // The first component under the artifacts directory is the content UID.
   const auto relative = Path(source.filesystem().directory()).lexically_relative(artifacts_root);
   const auto uid = relative.begin()->string();
-  auto reader = std::make_unique<NodeCacheReader>(claims_, uid);
+  auto reader = std::make_unique<NodeCacheCopyAccess>(access_state_, uid, Operation::Read);
   CheckNoDetachedCopy(uid);
   return reader;
 }

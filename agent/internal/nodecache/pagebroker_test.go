@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -360,26 +361,36 @@ type syncingCacheBroker struct {
 func (b *syncingCacheBroker) StoreReady() bool { return b.ready.Load() }
 
 func TestCacheWaitsForStoreSyncWithoutSpendingAnAttempt(t *testing.T) {
-	obj, content := cacheFixture(true)
-	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	broker := &syncingCacheBroker{fakeCacheBroker: h.broker}
-	h.controller.broker = broker
-	h.start()
-	h.call("clean")
-	// The heartbeat proves the owner has completed its local inspection and a
-	// reconciliation while the shared store source is still unavailable.
-	h.status(func(obj *api.SnapshotNodeCache) bool { return obj.Status.UpdatedAt != nil })
-	h.clock.Step(time.Minute)
-	stored := h.status(func(obj *api.SnapshotNodeCache) bool {
-		return obj.Status.UpdatedAt != nil && obj.Status.UpdatedAt.Time.Equal(h.clock.Now())
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		broker := &syncingCacheBroker{fakeCacheBroker: h.broker}
+		h.controller.broker = broker
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		first := &api.SnapshotNodeCache{}
+		require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, first))
+		for len(h.patches) > 0 {
+			<-h.patches
+		}
+		for range 15 {
+			h.clock.Step(5 * time.Second)
+			synctest.Wait()
+		}
+		stored := &api.SnapshotNodeCache{}
+		require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, stored))
+		require.Equal(t, first.Status.UpdatedAt, stored.Status.UpdatedAt)
+		require.Empty(t, h.patches, "an unsynced source cannot keep an idle grant alive")
+		require.Empty(t, stored.Status.Snapshots)
+		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+		broker.ready.Store(true)
+		h.clock.Step(5 * time.Second)
+		synctest.Wait()
+		require.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
+		require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, stored))
+		require.True(t, cacheHasState(api.NodeCacheCopyReady)(stored))
 	})
-	assert.Empty(t, stored.Status.Snapshots)
-	assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
-	broker.ready.Store(true)
-	h.clock.Step(5 * time.Second)
-	h.call("stage")
-	h.call("commit")
-	h.status(cacheHasState(api.NodeCacheCopyReady))
 }
 
 func TestCachePassesUnboundContentToLegacyAdapter(t *testing.T) {
