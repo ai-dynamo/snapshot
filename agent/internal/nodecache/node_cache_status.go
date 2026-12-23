@@ -37,11 +37,13 @@ type cacheStatusChange struct {
 	releaseCapacity     bool
 	withdrawn           bool
 	selectedContentName string
-	refusalFree         *uint64
-	cacheUID            ktypes.UID
-	before, after       *snapshotv1alpha1.NodeCacheSnapshotStatus
-	start               *cacheFill
-	event               string
+	// A size refusal applies only while free space has not increased.
+	refusalFree *uint64
+	cacheUID    ktypes.UID
+	// Replace only a matching row. Retries reuse the transition time in after.
+	before, after *snapshotv1alpha1.NodeCacheSnapshotStatus
+	start         *cacheFill
+	event         string
 }
 
 func cacheRow(obj *snapshotv1alpha1.SnapshotNodeCache, uid string) *snapshotv1alpha1.NodeCacheSnapshotStatus {
@@ -69,7 +71,7 @@ func (c *Controller) queueChange(uid string, change *cacheStatusChange) {
 		change.after = c.transitionRow(change.before, change.after)
 	}
 	c.changes[uid] = change
-	c.nextRead = c.clock.Now()
+	c.readNow()
 }
 
 func (c *Controller) transitionRow(before, after *snapshotv1alpha1.NodeCacheSnapshotStatus) *snapshotv1alpha1.NodeCacheSnapshotStatus {
@@ -159,7 +161,7 @@ func cacheNormalize(obj *snapshotv1alpha1.SnapshotNodeCache, limit resource.Quan
 	obj.Status.MaxSize = &maxSize
 	for i := range obj.Status.Snapshots {
 		row := &obj.Status.Snapshots[i]
-		if row.State != snapshotv1alpha1.NodeCacheCopyReady && row.State != snapshotv1alpha1.NodeCacheCopyFilling && row.State != snapshotv1alpha1.NodeCacheCopyRemoving && row.Reason != snapshotv1alpha1.NodeCacheCopyMissing {
+		if !cacheRowHoldsDirectory(row) {
 			row.ArtifactUID = ""
 		}
 		if selected := cacheSelection(obj, row.ContentUID); selected != nil {
@@ -169,6 +171,13 @@ func cacheNormalize(obj *snapshotv1alpha1.SnapshotNodeCache, limit resource.Quan
 	}
 	sort.Slice(obj.Status.Snapshots, func(i, j int) bool { return obj.Status.Snapshots[i].ContentUID < obj.Status.Snapshots[j].ContentUID })
 	return nil
+}
+
+func cacheRowHoldsDirectory(row *snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
+	return row.State == snapshotv1alpha1.NodeCacheCopyReady ||
+		row.State == snapshotv1alpha1.NodeCacheCopyFilling ||
+		row.State == snapshotv1alpha1.NodeCacheCopyRemoving ||
+		row.Reason == snapshotv1alpha1.NodeCacheCopyMissing
 }
 func cacheClearSizeLimits(obj *snapshotv1alpha1.SnapshotNodeCache) {
 	obj.Status.Snapshots = slices.DeleteFunc(obj.Status.Snapshots, func(row snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
@@ -182,7 +191,6 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 			return true, false
 		}
 		live := c.object.DeepCopy()
-		var err error
 		if live.UID != change.cacheUID || !live.DeletionTimestamp.IsZero() {
 			return true, false
 		}
@@ -222,50 +230,21 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 			change.after = c.transitionRow(change.after, cachePending(change.start.snapshot, change.after))
 			change.start = nil
 			continue
-
 		}
 		if !confirmed {
-			if change.withdrawn && cacheSelection(live, uid) != nil {
+			allowed, err := c.changeAllowed(live, uid, actual, change)
+			if err != nil {
+				return false, false
+			}
+			if !allowed {
 				return true, false
-			}
-			if !cacheRowsEqual(actual, change.before) {
-				return true, false
-			}
-			if start := change.start; start != nil {
-				if !c.attemptEligible(start.snapshot, c.clock.Now()) {
-					return true, false
-				}
-				free, err := cacheFreeBytes(live, c.maxSize)
-				if err != nil {
-					return false, false
-				}
-				if free == 0 {
-					return true, false
-				}
-				start.freeBytes = free
-			}
-			if change.missing != nil && c.restore.Lookup(uid) != change.missing.decision {
-				return true, false
-			}
-			if change.selectedContentName != "" {
-				selected := cacheSelection(live, uid)
-				if selected == nil || selected.ContentName != change.selectedContentName {
-					return true, false
-				}
 			}
 			before := live
 			live = live.DeepCopy()
-			live.Status.Snapshots = slices.DeleteFunc(live.Status.Snapshots, func(row snapshotv1alpha1.NodeCacheSnapshotStatus) bool { return row.ContentUID == uid })
-			if change.after != nil {
-				if len(live.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
-					return false, false
-				}
-				live.Status.Snapshots = append(live.Status.Snapshots, *change.after.DeepCopy())
+			full, err := c.applyStatusChange(live, uid, change)
+			if full {
+				return false, false
 			}
-			if change.releaseCapacity || live.Status.MaxSize != nil && live.Status.MaxSize.Cmp(c.maxSize) != 0 {
-				cacheClearSizeLimits(live)
-			}
-			err = cacheNormalize(live, c.maxSize)
 			c.logFailure(ctx, "normalize", err)
 			if err != nil {
 				return false, false
@@ -286,6 +265,62 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 		return true, true
 	}
 	return false, false
+}
+
+// A newly admitted fill uses the capacity available with this status update.
+func (c *Controller) changeAllowed(
+	live *snapshotv1alpha1.SnapshotNodeCache, uid string,
+	actual *snapshotv1alpha1.NodeCacheSnapshotStatus, change *cacheStatusChange,
+) (bool, error) {
+
+	if change.withdrawn && cacheSelection(live, uid) != nil {
+		return false, nil
+	}
+	if !cacheRowsEqual(actual, change.before) {
+		return false, nil
+	}
+	if start := change.start; start != nil {
+		if !c.attemptEligible(start.snapshot, c.clock.Now()) {
+			return false, nil
+		}
+		free, err := cacheFreeBytes(live, c.maxSize)
+		if err != nil {
+			return false, err
+		}
+		if free == 0 {
+			return false, nil
+		}
+		start.freeBytes = free
+	}
+	if change.missing != nil && c.restore.Lookup(uid) != change.missing.decision {
+		return false, nil
+	}
+	if change.selectedContentName != "" {
+		selected := cacheSelection(live, uid)
+		if selected == nil || selected.ContentName != change.selectedContentName {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// Replace the old row before checking the limit so a full table can still change.
+func (c *Controller) applyStatusChange(
+	live *snapshotv1alpha1.SnapshotNodeCache, uid string, change *cacheStatusChange,
+) (full bool, err error) {
+	live.Status.Snapshots = slices.DeleteFunc(live.Status.Snapshots, func(row snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
+		return row.ContentUID == uid
+	})
+	if change.after != nil {
+		if len(live.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
+			return true, nil
+		}
+		live.Status.Snapshots = append(live.Status.Snapshots, *change.after.DeepCopy())
+	}
+	if change.releaseCapacity || live.Status.MaxSize != nil && live.Status.MaxSize.Cmp(c.maxSize) != 0 {
+		cacheClearSizeLimits(live)
+	}
+	return false, cacheNormalize(live, c.maxSize)
 }
 
 func (c *Controller) liveObject(ctx context.Context) (*snapshotv1alpha1.SnapshotNodeCache, error) {
@@ -350,7 +385,6 @@ func (c *Controller) queueFailure(s snapshotv1alpha1.NodeCacheSnapshot, before *
 		}
 	}
 	c.queueChange(s.ContentUID, change)
-	c.nextRead = c.clock.Now()
 }
 
 func (c *Controller) emitCacheEvent(ctx context.Context, obj *snapshotv1alpha1.SnapshotNodeCache, change *cacheStatusChange) {
@@ -370,7 +404,8 @@ func (c *Controller) emitCacheEvent(ctx context.Context, obj *snapshotv1alpha1.S
 		eventType = corev1.EventTypeWarning
 		message = fmt.Sprintf("Snapshot %s/%s, content %s: attempt %d failed: %s", row.Namespace, row.Name, row.ContentUID, row.Attempts, row.Message)
 		if row.Reason == snapshotv1alpha1.NodeCacheCopySizeLimit {
-			message = fmt.Sprintf("Snapshot %s/%s, content %s: size refused after %d failed attempts; no attempt consumed", row.Namespace, row.Name, row.ContentUID, row.Attempts)
+			message = fmt.Sprintf("Snapshot %s/%s, content %s: size refused after %d failed attempts; no attempt consumed",
+				row.Namespace, row.Name, row.ContentUID, row.Attempts)
 		}
 	}
 	if change.event == eventCopyRemoved {
