@@ -446,6 +446,13 @@ def snapshot_helm_overrides(
         # Other clusters may share the vCluster's nodes: restore only this
         # vCluster's Pods. First, so the user's overrides still win.
         overrides.insert(0, f"daemonset.nriHostNamespace={host_namespace}")
+        # EXPERIMENT, do not merge: cap PageBroker at 2 CPUs to see if the GPU
+        # suites still pass and how much slower they get. The chart default is
+        # a request of 8 and a limit of 32.
+        overrides[:0] = [
+            "pageBroker.resources.requests.cpu=2",
+            "pageBroker.resources.limits.cpu=2",
+        ]
     # Run agents only on nodes the workloads can use, such as the non-MIG pool
     # with SNAPSHOT_E2E_AVOID_MIG. An agent on a node that preflight rejects
     # can crash-loop and break tests that exec into it. --set merges into the
