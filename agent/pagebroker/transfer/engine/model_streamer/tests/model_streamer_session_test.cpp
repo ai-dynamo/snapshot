@@ -1033,6 +1033,20 @@ TEST_F(ModelStreamerSessionTest, RestoreWithoutPreallocationSizesFilesWithoutRes
   }
 }
 
+TEST_F(ModelStreamerSessionTest, NodeCacheFillReservesFilesWhenRestorePreallocationIsOff)
+{
+  auto inventory = Inventory(4);
+  inventory.files[1].size_bytes = 0;
+  auto settings = RestoreSettings(kDefaultRestoreBatchBytes);
+  settings.restore_preallocate = false;
+  ModelStreamerRestore restore({}, kDefaultModelStreamerSubmissionTimeout, settings);
+
+  ASSERT_NO_THROW(restore.Stage(inventory, root_ / "cache", {}, FileReservation::Always));
+  EXPECT_EQ(state.allocation_calls, 3U);
+  EXPECT_EQ(state.submitted, 1U);
+  EXPECT_EQ(fs::file_size(root_ / "cache" / inventory.files[1].relative_path), 0u);
+}
+
 TEST_F(ModelStreamerSessionTest, RestoreReservesFilesByDefault)
 {
   auto inventory = Inventory(4);

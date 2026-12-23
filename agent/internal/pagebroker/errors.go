@@ -104,7 +104,7 @@ func isStorageFailure(code Failure_Code) bool {
 	switch code {
 	case Failure_STORE_MISMATCH, Failure_ACCESS_DENIED, Failure_STORAGE_UNAVAILABLE,
 		Failure_ARTIFACT_NOT_FOUND, Failure_ARTIFACT_CORRUPT, Failure_UNSUPPORTED_ARTIFACT,
-		Failure_OUTCOME_UNKNOWN, Failure_TRANSACTION_EXPIRED:
+		Failure_OUTCOME_UNKNOWN, Failure_TRANSACTION_EXPIRED, Failure_NODE_CACHE_SIZE_LIMIT:
 		return true
 	default:
 		return false
@@ -112,12 +112,12 @@ func isStorageFailure(code Failure_Code) bool {
 }
 
 func failureCode(code Failure_Code) Failure_Code {
+	if isStorageFailure(code) {
+		return code
+	}
 	switch code {
 	case Failure_UNSPECIFIED, Failure_INVALID_REQUEST, Failure_TRANSACTION_NOT_FOUND, Failure_TRANSACTION_CONFLICT,
-		Failure_INSUFFICIENT_STORAGE, Failure_STORAGE_ERROR, Failure_INTERNAL_ERROR, Failure_UNAVAILABLE,
-		Failure_STORE_MISMATCH, Failure_ACCESS_DENIED, Failure_STORAGE_UNAVAILABLE,
-		Failure_ARTIFACT_NOT_FOUND, Failure_ARTIFACT_CORRUPT, Failure_UNSUPPORTED_ARTIFACT,
-		Failure_OUTCOME_UNKNOWN, Failure_TRANSACTION_EXPIRED:
+		Failure_INSUFFICIENT_STORAGE, Failure_STORAGE_ERROR, Failure_INTERNAL_ERROR, Failure_UNAVAILABLE:
 		return code
 	default:
 		return Failure_UNSPECIFIED

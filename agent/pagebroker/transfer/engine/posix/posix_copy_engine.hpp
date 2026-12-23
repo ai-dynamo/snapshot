@@ -8,9 +8,9 @@
 namespace snapshot::pagebroker {
 class PosixCopyEngine final : public TransferEngine {
  public:
-  // Retains the roots that locations are validated against. An empty
-  // storage_root refuses every checkpoint; node_cache_root is only read.
-  explicit PosixCopyEngine(Path storage_root, Path node_cache_root = {});
+  // An empty storage root refuses all checkpoints. The broker supplies the
+  // canonical cache root so restores and fills use the same directory.
+  explicit PosixCopyEngine(const Path& storage_root, Path node_cache_root = {});
 
   // Identifies the POSIX transfer implementation.
   IoEngine type() const override;

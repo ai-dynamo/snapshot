@@ -89,7 +89,12 @@ struct CheckpointInventory {
   }
 };
 
-enum class TransferMode { Staged, Direct };
+enum class TransferMode {
+  Staged,
+  Direct,
+  // Copies every file of a publication, including GPU data, to a local directory.
+  FullCopy
+};
 
 // Preparation retains borrowed local access separately from the files to transfer.
 struct PreparedRestore {
