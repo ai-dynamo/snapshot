@@ -27,6 +27,23 @@
               }
             }
           }
+        },
+        "nodeCache": {
+          "type": ["object", "null"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "path": { "type": "string" },
+            "createIfMissing": { "type": "boolean" },
+            "maxSize": {
+              "type": ["string", "null"],
+              "minLength": 1,
+              "pattern": "^[0-9]+(\\.[0-9]+)?([KMGTPE]i|[kMGTPE]|[eE][+-]?[0-9]+)?$"
+            },
+            "maxStoreFills": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
         }
       }
     },
