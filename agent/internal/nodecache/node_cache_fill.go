@@ -12,6 +12,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
 	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	"github.com/ai-dynamo/snapshot/api/storage/coordination"
+	"github.com/google/uuid"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -36,6 +37,7 @@ type FillRequest struct {
 // classifications. Unclassified backend errors are never copied into status.
 // Abort succeeds for a transaction that PageBroker does not hold.
 type Broker interface {
+	// StoreReady reports that the resolver source has synchronized.
 	StoreReady() bool
 	Clean(context.Context, string) error
 	Stage(context.Context, FillRequest) (uint64, error)
@@ -328,7 +330,6 @@ func cacheSafeFailure(err error) error {
 }
 
 func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
-	r.inspection.at = c.clock.Now()
 	if r.probe != nil {
 		r.inspection.contentName = r.probe.snapshot.ContentName
 	}
@@ -343,7 +344,7 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 		c.logFailure(ctx, "clean", safe)
 		c.cleaning = false
 		c.cleaned = r.err == nil
-		c.cleanRetry = c.clock.Now().Add(cacheRetryInterval)
+		c.cleanRetry = c.clock.Now().Add(cacheProbeRetryInterval)
 	case cacheWorkProbe:
 
 		if c.probe != r.probe {
@@ -375,7 +376,7 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 			return
 		}
 		if cacheProbeInconclusive(r.inspection) {
-			r.inspection.retryAt = r.inspection.at.Add(cacheProbeRetryInterval)
+			r.inspection.retryAt = c.clock.Now().Add(cacheProbeRetryInterval)
 		}
 		if recovery := r.probe.recovery; recovery != nil {
 			if cacheProbeInconclusive(r.inspection) {
@@ -403,16 +404,36 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 			return
 		}
 		selected := cacheSelection(c.object, r.probe.snapshot.ContentUID)
-		if selected == nil {
+		if selected == nil || selected.ContentName != r.probe.snapshot.ContentName {
 			return
 		}
 		if !cacheRowsEqual(cacheRow(c.object, selected.ContentUID), r.probe.before) {
 			return
 		}
-		r.inspection.attemptChecked = r.probe.attempt && cacheGrantMatches(c.object, r.probe.snapshot)
+		if cacheProbeInconclusive(r.inspection) {
+			r.inspection.retryAt = c.clock.Now().Add(cacheProbeRetryInterval)
+			if r.probe.attempt && !r.inspection.permissionDenied {
+				r.inspection.attemptRetryAt = r.inspection.retryAt
+			}
+		}
 		c.probes[selected.ContentUID] = r.inspection
 		if r.inspection.err == nil && !r.inspection.absent {
 			c.queueReady(*selected, r.probe.before, r.inspection.artifactUID, r.inspection.size, false)
+		}
+		if r.probe.attempt && c.changes[selected.ContentUID] == nil && c.attemptEligible(*selected, c.clock.Now()) && (r.inspection.err == nil && r.inspection.absent || errors.Is(r.inspection.err, errCacheInvalidCopy) || r.inspection.permissionDenied) {
+			free, err := cacheFreeBytes(c.object, c.maxSize)
+			if err != nil {
+				return
+			}
+			if free == 0 {
+				c.queueFailure(*selected, r.probe.before, errCacheSizeLimit, true)
+				return
+			}
+			started := cachePending(*selected, r.probe.before)
+			started.State = snapshotv1alpha1.NodeCacheCopyFilling
+			started.ArtifactUID = r.inspection.artifactUID
+			fill := &cacheFill{cacheUID: c.identity, snapshot: *selected.DeepCopy(), transactionID: uuid.NewString(), freeBytes: free, invalid: r.inspection.err != nil, artifactUID: r.inspection.artifactUID}
+			c.queueChange(selected.ContentUID, &cacheStatusChange{cacheUID: c.identity, before: r.probe.before.DeepCopy(), after: started, start: fill})
 		}
 	case cacheWorkFill:
 		if c.fill != r.fill {

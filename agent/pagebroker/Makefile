@@ -29,11 +29,13 @@ MODEL_STREAMER_SESSION_TEST_WRAP_FLAGS := -Wl,--wrap=posix_fallocate,--wrap=mmap
 TRANSFER_FLAGS = $(MODEL_STREAMER_FLAGS)
 CPPFLAGS += -I$(MODEL_STREAMER_INCLUDE_DIR)
 
-BROKER_SOURCES := broker.cpp checkpoint_transaction_descriptor.cpp transfer/engine/posix/posix_copy_engine.cpp restore_transaction_descriptor.cpp transaction.cpp transfer/engine/transfer_engine.cpp
+BROKER_SOURCES := broker.cpp checkpoint_transaction_descriptor.cpp transfer/engine/posix/posix_copy_engine.cpp restore_transaction_descriptor.cpp node_cache.cpp transaction.cpp transfer/engine/transfer_engine.cpp
 FILESYSTEM_SOURCES := transfer/filesystem/filesystem_storage.cpp
-BROKER_TEST_SOURCES := tests/broker_transfer_test.cpp tests/broker_checkpoint_test.cpp tests/broker_filesystem_artifact_test.cpp tests/broker_cleanup_test.cpp tests/broker_transfer_fixture.cpp tests/broker_gpu_test.cpp
+BROKER_TEST_SOURCES := tests/broker_transfer_test.cpp tests/broker_checkpoint_test.cpp tests/broker_filesystem_artifact_test.cpp tests/broker_node_cache_fill_test.cpp tests/broker_node_cache_delete_test.cpp tests/broker_cleanup_test.cpp tests/broker_transfer_fixture.cpp tests/broker_gpu_test.cpp
 # Wrap mkdir and GPU calls to inject failures without requiring CUDA.
-BROKER_TEST_WRAP_FLAGS := -Wl,--wrap=mkdir \
+BROKER_TEST_WRAP_FLAGS := -Wl,--wrap=mkdir,--wrap=statvfs,--wrap=renameat2,--wrap=syncfs \
+	-Wl,--wrap=_ZNSt10filesystem14symlink_statusERKNS_7__cxx114pathE \
+	-Wl,--wrap=_ZN8snapshot10pagebroker18filesystem_storage13RemoveStagingERKNSt10filesystem7__cxx114pathE \
 	-Wl,--wrap=_ZN8snapshot10pagebroker3gpu9GpuEngine10CheckpointERNS1_8ArtifactERKSt6vectorINS1_11ParticipantESaIS6_EERNS0_12CancellationE \
 	-Wl,--wrap=_ZN8snapshot10pagebroker3gpu9GpuEngine7RestoreERNS1_8ArtifactERKSt6vectorINS1_11ParticipantESaIS6_EERNS0_12CancellationE
 COMMON_SOURCES := file_descriptor.cpp $(FILESYSTEM_SOURCES)
@@ -119,7 +121,7 @@ build/pagebroker-test: $(call objects,$(PAGEBROKER_TEST_SOURCES)) $(PROTO_OBJECT
 
 # The test supplies the checkpoint index; no other test of this binary reads an object.
 build/model-streamer-recovery-test: $(call objects,$(MODEL_STREAMER_RECOVERY_TEST_SOURCES)) $(PROTO_OBJECT)
-	$(CXX) $(CXXFLAGS) $^ -Wl,--wrap=_ZN8snapshot10pagebroker8S3Client3GetB5cxx11ERKNS0_16S3ObjectLocationEmNS0_12CancellationE \
+	$(CXX) $(CXXFLAGS) $^ -Wl,--wrap=posix_fallocate -Wl,--wrap=_ZN8snapshot10pagebroker8S3Client3GetB5cxx11ERKNS0_16S3ObjectLocationEmNS0_12CancellationE \
 		-lprotobuf $(GTEST_FLAGS) -o $@
 
 build/model-streamer-session-test: $(call objects,$(MODEL_STREAMER_SESSION_TEST_SOURCES))

@@ -152,6 +152,11 @@ so set `false` only when the staging volume can hold all of these at once:
 
 Without that headroom, keep `true`.
 
+A node cache fill always reserves each file, whatever `restorePreallocate` is,
+because a disk that fills during an unreserved download stops PageBroker. A
+fill uses the same batches and slots as restores, and it is not counted
+against `stagingBytes`.
+
 `false` shortens restores whose staging files are large. On a tmpfs mounted
 with `huge=always`, a restore of a 338 GB checkpoint with two 158.5 GB files
 took 1m16s with `true` and 49s with `false` at the default batching. With
