@@ -15,7 +15,8 @@ import (
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
-// podSandboxIPsTimeout bounds both calls. The restore preflight waits on them.
+// podSandboxIPsTimeout bounds each sandbox lookup against the runtime (both
+// resolvePodSandboxIPs and resolveContainerSandboxID).
 const podSandboxIPsTimeout = 2 * time.Second
 
 type podSandboxService interface {
