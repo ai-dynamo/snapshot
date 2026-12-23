@@ -45,7 +45,11 @@ const (
 	StepConfigureCheckpoint   Step = "configuring CRIU dump and writing checkpoint manifest"
 	StepRecordStart           Step = "recording that the checkpoint started"
 	StepCheckpointGPU         Step = "checkpointing GPU state"
+	StepFreezeSource          Step = "freezing the source container"
+	StepHoldSourceTraffic     Step = "holding the source container's traffic"
 	StepDumpCRIU              Step = "dumping with CRIU"
+	StepReadSecurityLabels    Step = "reading security labels from the dump"
+	StepUpdateManifest        Step = "updating the checkpoint manifest"
 	StepCaptureOverlay        Step = "capturing rootfs diff"
 	StepCommitCheckpoint      Step = "committing PageBroker checkpoint"
 
@@ -54,7 +58,8 @@ const (
 	StepGroupBarrier Step = "waiting for the pod group's other members"
 
 	// A member of a pod group, at restore.
-	StepRecordGroupStart Step = "recording that the member started"
+	StepRecordGroupStart    Step = "recording that the member started"
+	StepKeepPeerConnections Step = "keeping the connections to the pod group's other members"
 )
 
 // StepError carries the step a failure came from. Unwrap keeps the cause

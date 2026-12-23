@@ -204,8 +204,8 @@ class BenchmarkTests(unittest.TestCase):
                 )
                 self.assertEqual(os.environ["TORCHINDUCTOR_COMPILE_THREADS"], "1")
 
-    def test_sglang_guide_keeps_kv_only_policy(self):
-        path = Path(__file__).parents[2] / "docs/using-snapshot/sglang/app.py"
+    def test_sglang_workload_keeps_kv_only_policy(self):
+        path = Path(__file__).parents[2] / "benchmarks/workloads/sglang/app.py"
         fn = next(
             n
             for n in ast.parse(path.read_text()).body
@@ -249,6 +249,8 @@ class BenchmarkTests(unittest.TestCase):
                     gc=gc,
                     traceback=traceback,
                     CONTROL_DIR=control,
+                    READY_FOR_SNAPSHOT=control / "ready-for-snapshot",
+                    RESTORE_COMPLETE=control / "restore-complete",
                     MODEL="test",
                     MAX_NUM_TOKENS=1024,
                     MAX_BATCH_SIZE=1,

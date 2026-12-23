@@ -469,9 +469,11 @@ config:
     manageCgroupsMode: soft # CRIU cgroup management mode (ignore/soft/full/strict)
     imageIoMode: direct     # CRIU image I/O mode (writeback/direct); direct uses O_DIRECT to avoid page-cache double-buffering
 
-    # Restore-specific options (only apply during CRIU restore, not dump)
+    # Restore-side options. They take effect during CRIU restore, but the values
+    # in force at checkpoint time are saved in the snapshot and the restore uses
+    # those: a change applies only to snapshots taken after it.
     rstSibling: true         # Restore as sibling process (required for go-criu swrk mode)
-    mntnsCompatMode: false   # Mount namespace compatibility mode
+    mntnsCompatMode: false   # Mount namespace compatibility mode; see docs/troubleshooting/restores.md
     evasiveDevices: true     # Use any device path if original is inaccessible
     forceIrmap: true         # Force resolving inotify/fsnotify watch names
 
@@ -490,6 +492,8 @@ config:
 # Alpha: pod groups (SNEP-324), which checkpoint a group of cooperating Pods
 # together and restore it. True turns pod groups on, with everything the chart
 # deploys for them. The chart installs their CRDs either way.
+# Experimental and still being built: leave this off. Group resources created
+# now have no migration path.
 podGroups:
   enabled: false
   # Time allowed for a restore after all members form the group.

@@ -179,6 +179,34 @@ def test_restore_proxy_starts_with_0_2(tag: str, proxy: bool) -> None:
     assert scenarios.has_restore_proxy(tag) is proxy
 
 
+# TODO: Temporary until no upgrade test starts from a release before v0.4.0.
+@pytest.mark.parametrize(
+    ("tag", "restore_done"),
+    [
+        ("v0.3.0", "/snapshot-control/restore-complete"),
+        ("v0.4.0-rc.1", "/tmp/snapshot-status/restore-complete"),
+        ("v0.4.0", "/tmp/snapshot-status/restore-complete"),
+        ("v0.0.0-g1a2b3c4d", "/tmp/snapshot-status/restore-complete"),
+    ],
+)
+def test_restore_sentinels_move_to_the_container_with_0_4(tag: str, restore_done: str) -> None:
+    assert scenarios.restore_done_path(tag) == restore_done
+
+
+# TODO: Temporary until no upgrade test starts from a release before v0.4.0.
+@pytest.mark.parametrize(
+    ("tag", "source_ready"),
+    [
+        ("v0.3.0", "/snapshot-control/ready-for-snapshot"),
+        ("v0.4.0-rc.1", "/tmp/snapshot-status/ready-for-snapshot"),
+        ("v0.4.0", "/tmp/snapshot-status/ready-for-snapshot"),
+        ("v0.0.0-g1a2b3c4d", "/tmp/snapshot-status/ready-for-snapshot"),
+    ],
+)
+def test_ready_for_snapshot_moves_to_the_container_with_0_4(tag: str, source_ready: str) -> None:
+    assert scenarios.source_ready_path(tag) == source_ready
+
+
 @pytest.mark.parametrize(
     ("name", "upgraded", "agent"),
     [
@@ -268,6 +296,7 @@ def test_every_generated_crd_has_a_schema_to_compare() -> None:
         "nvidia.com_podgroupsnapshots.yaml",
         "nvidia.com_podsnapshotcontents.yaml",
         "nvidia.com_podsnapshots.yaml",
+        "nvidia.com_sharedsnapshots.yaml",
         "nvidia.com_snapshotjobs.yaml",
         "nvidia.com_snapshotstores.yaml",
     ]
@@ -376,9 +405,16 @@ def test_held_rollouts_patch_with_strategic_merge(env: pytest.MonkeyPatch, name:
     ]
 
 
-def test_in_flight_snapshotjob_waits_for_the_release_file_before_its_workload(env: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("from_tag", "source_ready"),
+    [("v0.3.0", workloads.LEGACY_SOURCE_READY), ("v0.4.0", workloads.SOURCE_READY)],
+)
+def test_in_flight_snapshotjob_waits_for_the_release_file_before_its_workload(
+    env: pytest.MonkeyPatch, from_tag: str, source_ready: str
+) -> None:
+    env.setenv("SNAPSHOT_E2E_UPGRADE_FROM_TAG", from_tag)
     config = k8s.E2EConfig(namespace="snapshot-e2e", release="snapshot", pvc_name="snapshot-pvc", kubeconfig=None)
-    ctx = UpgradeContext(config=config, settings=None)
+    ctx = UpgradeContext(config=config, settings=UpgradeSettings.from_env())
     state = ScenarioState(run=workloads.TestRun.new("upg-sj-inflight"))
 
     command = scenarios.gated_snapshotjob_template(ctx, state)["spec"]["containers"][0]["command"]
@@ -386,7 +422,8 @@ def test_in_flight_snapshotjob_waits_for_the_release_file_before_its_workload(en
     assert command[:2] == ["/bin/bash", "-lc"]
     gate, workload = command[2].split("\n", 1)
     assert gate == f"while [ ! -f {scenarios.SNAPSHOTJOB_GATE} ]; do sleep 1; done"
-    assert workload == workloads.snapshotjob_source_command(state.run.image, False)
+    source = workloads.snapshotjob_source_command(state.run.image, False)
+    assert workload == source.replace(workloads.SOURCE_READY, source_ready)
 
 
 @pytest.mark.parametrize(("config", "applies"), [("full", True), ("agent-first", True), ("operator-first", False)])

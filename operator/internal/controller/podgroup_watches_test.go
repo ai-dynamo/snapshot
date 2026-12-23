@@ -39,8 +39,8 @@ func TestSnapshotDependencyWatches(t *testing.T) {
 
 	t.Log("Ignore agent churn that does not change admission")
 	events := podGroupAgentEvents(r.AgentNamespace, r.AgentSelector)
-	agent := testNodeAgent("node-a", false, ptr.To("v1"))
-	ready := testNodeAgent("node-a", true, ptr.To("v1"))
+	agent := testNodeAgent("node-a", false, ptr.To(podGroupProtocolVersion))
+	ready := testNodeAgent("node-a", true, ptr.To(podGroupProtocolVersion))
 	assert.False(t, events.Update(event.UpdateEvent{ObjectOld: agent, ObjectNew: agent.DeepCopy()}))
 	assert.True(t, events.Update(event.UpdateEvent{ObjectOld: agent, ObjectNew: ready}))
 	assert.False(t, events.Create(event.CreateEvent{Object: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: agent.Namespace}}}))

@@ -80,6 +80,23 @@ coordinator Pods.
 The coordinator listens on its Pod's IP, so other services on the node can
 use the same port numbers.
 
+### Shared Snapshots
+
+The `SharedSnapshot` kind has its own CRD, `sharedsnapshots.nvidia.com`. The
+operator watches the kind in every installation. When you upgrade from a
+release that does not have the kind:
+
+- With `crdUpgrade.enabled=false`, apply the CRDs of the new chart before the
+  upgrade. See [Manage the CRDs Yourself](#manage-the-crds-yourself).
+- With `rbac.create: false`, add the `sharedsnapshots` rules to the role of
+  the operator. See
+  [Install with `rbac.create: false`](configure-storage.md#install-with-rbaccreate-false).
+- Create a `SharedSnapshot` only after the operator and every node agent run
+  the new release. A node agent of an older release refuses a restore from a
+  `PodSnapshot` that names a `SharedSnapshot`.
+
+See [Share Snapshots Across Namespaces and Clusters](share-snapshots.md).
+
 ## Supported Upgrades
 
 <!--
@@ -94,6 +111,19 @@ Review: Oz and Dan to confirm. These points come from the upgrade e2e tests
   and CRDs, while the rollout completes. Until the CRDs are updated, an agent
   that fails an interrupted checkpoint cannot stop its source container. If
   that container stays stopped, delete the source Pod.
+- An upgraded node agent does not restore again a Pod that an older node agent
+  restored. If a destination container of that Pod starts again,
+  `nvidia.com/Restored` becomes `False` with reason `RestoreFailed`, and the
+  message says to delete the Pod. The same occurs when an older node agent
+  restored a Pod built with this release's `podcontract.Build`. Delete the Pod.
+  Its owner creates a new Pod, which restores on an upgraded node agent.
+- An upgraded node agent refuses a restore Pod with a probe that reads
+  `/snapshot-control/restore-complete`, with reason `RestoreFailed`. Build the
+  Pod again with `podcontract.Build`.
+- A container that started before its node agent was upgraded can lose one
+  restore. If the upgraded node agent restores it, the container does not stop
+  when the restored process stops. A liveness probe or a failed restore stops
+  it, and its next container is restored.
 
 ## How the CRDs Are Updated
 
@@ -114,9 +144,10 @@ Applied CRD  {"name": "podgroupsnapshotcontents.nvidia.com", "action": "unchange
 Applied CRD  {"name": "podgroupsnapshots.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podsnapshotcontents.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podsnapshots.nvidia.com", "action": "unchanged"}
+Applied CRD  {"name": "sharedsnapshots.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "snapshotjobs.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "snapshotstores.nvidia.com", "action": "unchanged"}
-CRDs already up to date, no changes applied  {"count": 7}
+CRDs already up to date, no changes applied  {"count": 8}
 ```
 
 The installer runs whenever the operator pod is recreated. A `helm upgrade`

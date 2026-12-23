@@ -33,11 +33,13 @@ from snapshot_e2e import k8s
 from snapshot_e2e import workloads
 
 
-def render_cpu_source(control_dir: Path, state_dir: Path) -> str:
+def render_cpu_source(control_dir: Path, state_dir: Path, sentinel_dir: Path) -> str:
     """Rewrite pod-absolute paths to temp dirs, leaving logic untouched."""
     script = workloads.snapshotjob_source_command("test-image", gpu=False)
-    return script.replace(workloads.CONTROL_DIR, str(control_dir)).replace(
-        workloads.STATE_DIR, str(state_dir)
+    return (
+        script.replace(workloads.SENTINEL_DIR, str(sentinel_dir))
+        .replace(workloads.CONTROL_DIR, str(control_dir))
+        .replace(workloads.STATE_DIR, str(state_dir))
     )
 
 
@@ -47,19 +49,20 @@ def test_snapshotjob_cpu_source_observes_before_ready_and_ignores_sentinel(
 ) -> None:
     control_dir = tmp_path / "snapshot-control"
     state_dir = tmp_path / "e2e-state"
+    sentinel_dir = tmp_path / "snapshot"
     control_dir.mkdir()
 
     token = "unit-source-token"
     env = {**os.environ, workloads.SOURCE_TOKEN_ENV: token}
     proc = subprocess.Popen(
-        ["bash", "-c", render_cpu_source(control_dir, state_dir)],
+        ["bash", "-c", render_cpu_source(control_dir, state_dir, sentinel_dir)],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
     )
     try:
-        ready = control_dir / "ready-for-snapshot"
+        ready = sentinel_dir / "ready-for-snapshot"
         observations = state_dir / "observations.log"
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -93,9 +96,10 @@ def test_cpu_source_logs_and_exits_on_request(tmp_path: Path) -> None:
     # log, and ends the workload through the exit request.
     control_dir = tmp_path / "snapshot-control"
     state_dir = tmp_path / "e2e-state"
+    sentinel_dir = tmp_path / "snapshot"
     control_dir.mkdir()
     proc = subprocess.Popen(
-        ["bash", "-c", render_cpu_source(control_dir, state_dir)],
+        ["bash", "-c", render_cpu_source(control_dir, state_dir, sentinel_dir)],
         env={**os.environ, workloads.SOURCE_TOKEN_ENV: "unit-source-token"},
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -103,7 +107,7 @@ def test_cpu_source_logs_and_exits_on_request(tmp_path: Path) -> None:
     )
     try:
         deadline = time.monotonic() + 10
-        while not (control_dir / "ready-for-snapshot").exists() and time.monotonic() < deadline:
+        while not (sentinel_dir / "ready-for-snapshot").exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         (state_dir / "exit-request").write_text("7\n")
         output, _ = proc.communicate(timeout=15)
@@ -143,6 +147,7 @@ def test_hooks_server_answers_the_lifecycle_hooks(tmp_path: Path) -> None:
     release_dir.mkdir()
     script = (
         workloads.source_command("test-image", gpu=False, hooks_server=True)
+        .replace(workloads.SENTINEL_DIR, str(tmp_path / "snapshot"))
         .replace(workloads.CONTROL_DIR, str(control_dir))
         .replace(workloads.STATE_DIR, str(state_dir))
         .replace(workloads.RELEASE_DIR, str(release_dir))
@@ -223,10 +228,13 @@ def test_cpu_source_exits_with_its_code_on_sigterm_when_asked(tmp_path: Path) ->
     # handled the SIGTERM the restore proxy forwarded.
     control_dir = tmp_path / "snapshot-control"
     state_dir = tmp_path / "e2e-state"
+    sentinel_dir = tmp_path / "snapshot"
     control_dir.mkdir()
     script = workloads.source_command("test-image", gpu=False, handle_sigterm=True)
-    script = script.replace(workloads.CONTROL_DIR, str(control_dir)).replace(
-        workloads.STATE_DIR, str(state_dir)
+    script = (
+        script.replace(workloads.SENTINEL_DIR, str(sentinel_dir))
+        .replace(workloads.CONTROL_DIR, str(control_dir))
+        .replace(workloads.STATE_DIR, str(state_dir))
     )
     proc = subprocess.Popen(
         ["bash", "-c", script],
@@ -237,9 +245,9 @@ def test_cpu_source_exits_with_its_code_on_sigterm_when_asked(tmp_path: Path) ->
     )
     try:
         deadline = time.monotonic() + 10
-        while not (control_dir / "ready-for-snapshot").exists() and time.monotonic() < deadline:
+        while not (sentinel_dir / "ready-for-snapshot").exists() and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert (control_dir / "ready-for-snapshot").exists(), "source never became ready"
+        assert (sentinel_dir / "ready-for-snapshot").exists(), "source never became ready"
         proc.send_signal(signal.SIGTERM)
         # bash runs the trap once the loop's sleep returns.
         proc.communicate(timeout=15)

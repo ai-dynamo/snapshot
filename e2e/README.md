@@ -117,7 +117,14 @@ The single-node job uses a `ReadWriteOnce` claim. The two-node job sets
 `SNAPSHOT_E2E_POD_GROUPS=true`, enables pod groups in the chart, and uses a
 `ReadWriteMany` claim. Its hostPath PV points at the same host directory on both
 k3d nodes. To run this job manually, select `pod_groups` in the CPU workflow.
-The job restores both members on swapped nodes. It also checks coordinator
+The job restores both members on swapped nodes. Its TCP cases check queued
+data, port changes, sidecar reconnection, and cleanup after a member fails.
+The workflow sets `SNAPSHOT_E2E_PAUSE_CRIU=true` to delay CRIU workers on the
+disposable agents. The tests temporarily wrap the CRIU binaries and run one
+case at a time. Enable this only on the disposable two-node CPU cluster named
+by `SNAPSHOT_E2E_K3D_CLUSTER`.
+
+The job also checks coordinator
 reconnection after kubelet token rotation, and refusal of wrong-node,
 wrong-audience, and expired tokens. Allow about ten minutes for token expiry.
 
@@ -228,6 +235,24 @@ differently. `SNAPSHOT_E2E_CHART_REF` and `SNAPSHOT_E2E_CHART_VERSION` name the
 chart that those upgrades use, the same as for the installer. When the installer
 ran with `--chart-ref`, the upgrades use that chart.
 
+`tests/test_shared_snapshot_import.py` checks the import of a snapshot with a
+`SharedSnapshot`. It needs the same install, and the job runs it in the pass
+that is not `serial` and lists it as required. The test takes a snapshot into a
+store with `reclaimPolicy: Retain` and deletes the `PodSnapshot`, so only the
+store holds the snapshot. It imports the snapshot by its artifact handle and
+restores it in a namespace that the `SharedSnapshot` allows. A `PodSnapshot`
+in a namespace that is not allowed stays not `Ready`. At the end the test
+deletes the `SharedSnapshot` and checks that the store kept its files. The
+test creates one namespace, named after the test run, and removes it at the
+end. A second store on the same location is refused, so the test cannot use
+two stores as two clusters do.
+
+`tests/test_shared_snapshot_namespaces.py` checks a `SharedSnapshot` that names
+a `PodSnapshot` of the cluster. The job runs it in the same pass and lists it
+as required. The test restores the snapshot in another namespace. Then it
+deletes the `PodSnapshot` that took the checkpoint and restores again. At the
+end it deletes the last user and waits until the store removed the data.
+
 No test checks that an agent rollout stops at the first pod when a listed claim
 cannot mount. The check needs a cluster with more than one agent node, because
 on one node the first pod is the only pod.
@@ -265,9 +290,10 @@ PodSnapshotContent status and that nothing was written to the checkpoint volume.
 
 The `e2e-s3-stores` job of `e2e.yaml` installs Snapshot against the in-cluster S3
 store, like the `vllm-s3` job, and also sets `SNAPSHOT_E2E_MULTI_STORE=true`.
-It runs `tests/test_snapshot_stores_s3.py`, which skips unless
-`SNAPSHOT_E2E_STORAGE=s3`. The test creates stores in prefixes of the bucket of
-the default store. The job lists it as required.
+It runs `tests/test_snapshot_stores_s3.py` and
+`tests/test_shared_snapshot_import_s3.py`, which skip unless
+`SNAPSHOT_E2E_STORAGE=s3`. The tests create stores in prefixes of the bucket of
+the default store. The job lists them as required.
 
 - `test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore`: two S3 stores
   and a PVC store on the second claim. One S3 store uses the bucket and the
@@ -275,6 +301,10 @@ the default store. The job lists it as required.
   its restores need another session of the native reader. Each store takes a
   checkpoint and restores on another node when the cluster has one. Then each
   snapshot is deleted, and the test waits until its data is gone from its store.
+
+- `test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows`:
+  the import test of `tests/test_shared_snapshot_import.py`, with a store in a
+  prefix of the bucket.
 
 The S3 store of the fixture has no workload identity and no credential endpoint,
 so a store without a Secret is not tested here. The CA bundle check does not
@@ -546,6 +576,15 @@ readiness replaces the sentinel files, and a KServe v2 inference that gives the
 source's output replaces `/generate`. The eight-GPU Triton recipe has no e2e
 case: `SNAPSHOT_E2E_RECIPE` accepts only `glm-5.3` and `deepseek-v4.1-flash`.
 
+Any guide that runs a stock server has no program, so its `FrameworkSpec`
+sets no restore files and names the server's API in `inference_api`, such as
+the OpenAI-compatible `POST /v1/completions`. Its source pod is Ready when the
+server's own readiness probe passes. The test creates the Secrets that the
+framework's `FrameworkSpec` names, with random values, and copies the hooks of
+the guide's `PodSnapshot` if the guide has one. The restored pod's readiness
+takes the place of the restore-ready file, and the `inference_api` route
+takes the place of `POST /generate`.
+
 ```bash
 # one framework (CI runs one per matrix job); omit the variable for all of them
 SNAPSHOT_E2E_FRAMEWORK=vllm \
@@ -608,7 +647,8 @@ The required durations use these stable boundaries:
 - `restore.to_traffic.duration`: the Snapshot agent's timestamp for the
   `RestoreRequested` event until the framework writes its restore-ready
   sentinel, which happens after its API is listening and its first
-  post-restore generation completes.
+  post-restore generation completes. For a stock server, the end is when the
+  restored pod is Ready.
 - `restore.pod_create_to_traffic.duration`: immediately before restore pod
   creation until the same traffic-ready sentinel. This secondary measurement
   includes scheduling and target discovery.
@@ -795,8 +835,8 @@ The framework e2e workloads use the programs and manifests under
 `docs/using-snapshot/<framework>/` (`vllm`, `sglang`, `tensorrt-llm`). Each
 framework runs the upstream image unmodified. The exact image reference is
 `spec.template.spec.containers[0].image` in that framework's own
-capture manifest, with `app.py` mounted from a ConfigMap (`kubectl create
-configmap <framework>-app --from-file=app.py -n
+capture manifest. A guide with a program has its `app.py` mounted from a
+ConfigMap (`kubectl create configmap <framework>-app --from-file=app.py -n
 "${SNAPSHOT_E2E_TEST_NAMESPACE:-snapshot-e2e}"`) rather than baked into a
 Snapshot-built image. `frameworks.framework_image()` reads the engine image
 straight from that capture manifest, and
