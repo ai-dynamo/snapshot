@@ -70,6 +70,19 @@ func TestPodGroupSnapshotAdmission(t *testing.T) {
 				Containers: []snapshotv1.ContainerSnapshotConfig{{Name: "sidecar"}},
 			}
 		}, "podSnapshotTemplate.containers must name containers in source.podRef.containers"},
+		{"member-names-shared-snapshot", func(s *snapshotv1.PodGroupSnapshotSpec) {
+			s.Members[0].Source = snapshotv1.PodSnapshotSource{
+				SharedSnapshotRef: &snapshotv1.SharedSnapshotReference{Name: "shared"},
+			}
+		}, "a member requires source.podRef"},
+		{"member-names-shared-snapshot-with-template", func(s *snapshotv1.PodGroupSnapshotSpec) {
+			s.Members[0].Source = snapshotv1.PodSnapshotSource{
+				SharedSnapshotRef: &snapshotv1.SharedSnapshotReference{Name: "shared"},
+			}
+			s.Members[0].PodSnapshotTemplate = &snapshotv1.PodGroupMemberTemplate{
+				Containers: []snapshotv1.ContainerSnapshotConfig{{Name: "main"}},
+			}
+		}, "a member requires source.podRef"},
 		{"template-sets-snapshotjob-label", func(s *snapshotv1.PodGroupSnapshotSpec) {
 			s.PodSnapshotMetadata = metadataWithLabel(snapshotv1.SnapshotJobOwnerLabel)
 		}, "labels must not set controller-owned label " + snapshotv1.SnapshotJobOwnerLabel},
@@ -724,7 +737,7 @@ func snapshotMembers(n int) []snapshotv1.PodGroupSnapshotMember {
 	for i := range members {
 		members[i] = snapshotv1.PodGroupSnapshotMember{
 			ID: fmt.Sprintf("worker-%d", i),
-			Source: snapshotv1.PodSnapshotSource{PodRef: snapshotv1.PodReference{
+			Source: snapshotv1.PodSnapshotSource{PodRef: &snapshotv1.PodReference{
 				Name:       fmt.Sprintf("llm-worker-%d", i),
 				UID:        types.UID(fmt.Sprintf("source-uid-%d", i)),
 				Containers: []string{"main"},

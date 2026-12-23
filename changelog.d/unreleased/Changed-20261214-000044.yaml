@@ -1,0 +1,12 @@
+kind: Changed
+body: |-
+  **Breaking:** restore sentinels live in each destination container's own
+  filesystem. The node agent writes `restore-complete` and `restore-failed` in
+  `/tmp/snapshot-status`, not in the `snapshot-control` volume. A restore Pod
+  with a probe that reads `/snapshot-control/restore-complete` fails with
+  reason `RestoreFailed`; build it again with `podcontract.Build`. An image that
+  waits on `$SNAPSHOT_CONTROL_DIR/restore-complete` does not resume: move it to
+  a `lifecycle.postRestore` action or the new path, and take its snapshots
+  again. See
+  [Workload Contract](docs/reference/workload-contract.md#restore-restored-workload).
+time: 2026-12-14T00:00:44Z

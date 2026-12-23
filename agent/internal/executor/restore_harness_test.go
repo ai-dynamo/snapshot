@@ -50,7 +50,7 @@ func stubNSRestore(t *testing.T, result *RestoreInNamespaceResult, err error) {
 	t.Helper()
 	original := execNSRestoreFunc
 	t.Cleanup(func() { execNSRestoreFunc = original })
-	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution, *keptConnections) (*RestoreInNamespaceResult, error) {
 		return result, err
 	}
 }
@@ -115,7 +115,7 @@ func servePageBroker(listener *net.UnixListener, exchanges ...pageBrokerExchange
 	result := make(chan error, 1)
 	go func() {
 		for i, exchange := range exchanges {
-			if err := answerPageBroker(listener, exchange); err != nil {
+			if err := answerPageBrokerExchange(listener, exchange); err != nil {
 				result <- fmt.Errorf("PageBroker exchange %d: %w", i+1, err)
 				return
 			}
@@ -125,7 +125,7 @@ func servePageBroker(listener *net.UnixListener, exchanges ...pageBrokerExchange
 	return result
 }
 
-func answerPageBroker(listener *net.UnixListener, exchange pageBrokerExchange) error {
+func answerPageBrokerExchange(listener *net.UnixListener, exchange pageBrokerExchange) error {
 	connection, err := listener.Accept()
 	if err != nil {
 		return err

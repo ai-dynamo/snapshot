@@ -283,6 +283,23 @@ func TestRestoreReceivesRelayFromCommandLine(t *testing.T) {
 	}
 }
 
+func TestKeepHoldLinksKeepsThemFromTheProcessesItStarts(t *testing.T) {
+	// A descriptor arrives from the agent without close-on-exec, as this copy
+	// is.
+	link, err := unix.Dup(int(os.Stdin.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(link)
+
+	if err := keepHoldLinks([]int{link}); err != nil {
+		t.Fatal(err)
+	}
+	if flags, err := unix.FcntlInt(uintptr(link), unix.F_GETFD, 0); err != nil || flags&unix.FD_CLOEXEC == 0 {
+		t.Fatalf("the link is not close-on-exec: %v", err)
+	}
+}
+
 func TestRestoreReceivesTheRestoreLogSocketFromCommandLine(t *testing.T) {
 	oldFlags, oldArgs := flag.CommandLine, os.Args
 	t.Cleanup(func() { flag.CommandLine, os.Args = oldFlags, oldArgs })

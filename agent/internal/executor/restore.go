@@ -120,6 +120,7 @@ type RestoreRequest struct {
 	PodName                     string
 	PodNamespace                string
 	TargetPodIP                 string
+	HostNetwork                 bool
 	ArtifactContainerName       string
 	DestinationContainerName    string
 	Clientset                   kubernetes.Interface
@@ -283,7 +284,18 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		// Every check above only read the artifact and the placeholder, so a
 		// refusal leaves the placeholder as Snapshot found it.
 		admitStart := time.Now()
-		if err := admitRestore(ctx, req.Group, req.TargetPodIP, manifest, snap.TargetGPUUUIDs, checkPlaceholder); err != nil {
+		if err := admitRestore(ctx, req.Group, req.TargetPodIP, manifest, snap.TargetGPUUUIDs, func() error {
+			// The TCP preflight briefly attaches an empty hold to the placeholder's cgroup.
+			if manifest.CRIUDump.CRIU.TcpEstablished {
+				if err := checkPlaceholder(); err != nil {
+					return err
+				}
+			}
+			if err := checkKeptConnections(req.Group, manifest, req.TargetPodIP, req.HostNetwork, snap.CgroupRoot); err != nil {
+				return err
+			}
+			return checkPlaceholder()
+		}); err != nil {
 			return RestoreResult{}, failStep(StepAdmitGroup, err)
 		}
 		groupDuration = time.Since(admitStart)
@@ -375,13 +387,31 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		point:  sourceMount,
 	})
 
+	var kept *keptConnections
 	var result *RestoreInNamespaceResult
 	if req.Group != nil {
-		// Staging and mounting can outlive the container inspected at admission.
+		// Staging and mounting can outlive the placeholder inspected at admission.
 		err = waitForPinnedRestoreContainer(ctx, rt, req.ContainerID, snap.PlaceholderPID)
+		if err == nil {
+			checkpointPath := artifactPath
+			if !direct {
+				checkpointPath = staged
+			}
+			kept, err = keepConnections(ctx, log, req.Group, manifest, req.TargetPodIP, snap, checkpointPath)
+			if err != nil {
+				err = failStep(StepKeepPeerConnections, err)
+			} else {
+				defer kept.close()
+				// Reading the images and installing the hold can outlive the target.
+				err = failStep(StepRunNSRestore, waitForPinnedRestoreContainer(ctx, rt, req.ContainerID, snap.PlaceholderPID))
+			}
+		}
 	}
 	if err == nil {
-		result, err = execNSRestoreFunc(ctx, log, req, snap, bundleMount, containerCheckpointPath, txn.gpu)
+		result, err = execNSRestoreFunc(ctx, log, req, snap, bundleMount, containerCheckpointPath, txn.gpu, kept)
+	}
+	if kept != nil {
+		err = kept.wait(err)
 	}
 	if err != nil {
 		if txn.customStorage && req.Group == nil && containerChanged(err) {
@@ -400,6 +430,12 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 			}
 		}
 		return RestoreResult{}, failStepUnlessNamed(StepRunNSRestore, err)
+	}
+	if kept != nil {
+		// CRIU waited at sockets-restored for the other members, which the
+		// summary counts as the group's time, not CRIU's.
+		result.CRIURestoreDuration -= kept.waited
+		groupDuration += kept.waited
 	}
 	txn.gpuRestored = txn.customStorage
 	pageBrokerCommitDuration = releaseRestoreSource(ctx, log, &txn, &cleanup)
@@ -845,7 +881,7 @@ func waitForPinnedRestoreContainer(ctx context.Context, rt snapshotruntime.Runti
 	return err
 }
 
-func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, snap *types.RestoreContainerSnapshot, mp nsmount.MountPoint, checkpointPath string, gpu *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, snap *types.RestoreContainerSnapshot, mp nsmount.MountPoint, checkpointPath string, gpu *pagebroker.CustomStorageExecution, kept *keptConnections) (*RestoreInNamespaceResult, error) {
 
 	cmd, closeFiles, err := snapshotruntime.CommandInNamespaces(ctx, snap.PlaceholderPID, mp.NsFd(),
 		snap.TargetRoot, filepath.Join(nsmount.SnapshotBinSrc, "nsrestore"))
@@ -882,13 +918,13 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 	if req.RestoreLog != nil {
 		inheritRestoreLogSocket(cmd, req.RestoreLog)
 	}
+	var relay *group.Relay
 	if req.Group != nil {
-		relay, err := req.Group.OpenRelay(ctx)
+		relay, err = req.Group.OpenRelay(ctx)
 		if err != nil {
 			return nil, err
 		}
 		if relay != nil {
-			inheritRelay(cmd, relay)
 			defer func() {
 				if err := relay.Close(); err != nil {
 					log.Error(err, "The cuInterpose relay's session socket failed")
@@ -896,22 +932,19 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 			}()
 		}
 	}
+	var hostProc *os.File
 	if gpu != nil {
-		hostProc, err := os.Open(snapshotruntime.HostProcPath)
+		hostProc, err = os.Open(snapshotruntime.HostProcPath)
 		if err != nil {
 			return nil, fmt.Errorf("open host proc for GPU PID resolution: %w", err)
 		}
 		defer hostProc.Close()
-		closeGPUFiles, err := addCustomStorageFiles(ctx, cmd, gpu, hostProc)
-		if err != nil {
-			return nil, err
-		}
-		defer closeGPUFiles()
-		// addCustomStorageFiles replaces process-group SIGKILL with cooperative
-		// cancellation. Wait for nsrestore to drain GPU work instead of abandoning
-		// it after the default wait delay.
-		cmd.WaitDelay = 0
 	}
+	closeExtra, err := addNSRestoreFiles(ctx, cmd, kept, relay, gpu, hostProc)
+	if err != nil {
+		return nil, err
+	}
+	defer closeExtra()
 	log.V(1).Info("Executing nsenter + nsrestore", "cmd", cmd.String())
 
 	output := newNSRestoreOutput(os.Stderr)
@@ -922,6 +955,10 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 	return output.result()
 }
 
+// firstExtraFileDescriptor is the number that a child process has for the
+// first of its command's extra files. Every descriptor that nsrestore inherits
+// is appended to the extra files and named to nsrestore by the number that
+// follows from its place there, so no two can have the same number.
 const firstExtraFileDescriptor = 3
 
 // inheritRelay gives nsrestore, which cmd runs, the session socket of the
@@ -940,7 +977,21 @@ func inheritRestoreLogSocket(cmd *exec.Cmd, socket *os.File) {
 	cmd.ExtraFiles = append(cmd.ExtraFiles, socket)
 }
 
-func addCustomStorageFiles(ctx context.Context, cmd *exec.Cmd, execution *pagebroker.CustomStorageExecution, hostProc *os.File) (func(), error) {
+// addNSRestoreFiles adds nsrestore's descriptors after the namespace files.
+// The caller owns the supplied files and closes the cancellation pipe with
+// the returned function once nsrestore exits.
+func addNSRestoreFiles(ctx context.Context, cmd *exec.Cmd, kept *keptConnections, relay *group.Relay,
+	execution *pagebroker.CustomStorageExecution, hostProc *os.File,
+) (func(), error) {
+	if kept != nil {
+		kept.inherit(cmd)
+	}
+	if relay != nil {
+		inheritRelay(cmd, relay)
+	}
+	if execution == nil {
+		return func() {}, nil
+	}
 	gpuContext, err := json.Marshal(execution.GPUContext)
 	if err != nil {
 		return nil, fmt.Errorf("encode GPU context: %w", err)
@@ -956,6 +1007,9 @@ func addCustomStorageFiles(ctx context.Context, cmd *exec.Cmd, execution *pagebr
 		_ = cancelWrite.Close()
 		return nil
 	}
+	// Cooperative cancellation lets nsrestore drain GPU work. Do not kill
+	// it after the default wait delay.
+	cmd.WaitDelay = 0
 	inherited := []struct {
 		flag string
 		file *os.File

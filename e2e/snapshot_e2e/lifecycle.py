@@ -34,6 +34,7 @@ from snapshot_e2e.workloads import RELEASE_MARKER
 from snapshot_e2e.workloads import RESTORE_DONE
 from snapshot_e2e.workloads import RESTORE_PROXY
 from snapshot_e2e.workloads import RESTORE_TOKEN_ENV
+from snapshot_e2e.workloads import SENTINEL_DIR
 from snapshot_e2e.workloads import SIGTERM_EXIT
 from snapshot_e2e.workloads import SOURCE_READY
 from snapshot_e2e.workloads import TestRun
@@ -1493,6 +1494,37 @@ PROXY_REGISTERED_LOG = "Registered with the container runtime"
 PROXY_FALLBACK_LOG = "Restoring without the restore proxy"
 
 
+def restart_agent(config: k8s.E2EConfig, node: str, timeout: int = 300) -> None:
+    """Delete the agent pod on node, and wait until its replacement has started.
+
+    The wait ends when the new agent logs whether its restore proxy registered,
+    so a container created next gets the proxy where the node supports it.
+    """
+    old = [
+        pod.metadata.uid
+        for pod in k8s.list_snapshot_pods(config.namespace, config.release, "snapshot-agent")
+        if pod.spec.node_name == node
+    ]
+    k8s.delete_pod(config.namespace, checkpoint_agent_pod(config, node))
+
+    def started() -> bool | None:
+        agents = [
+            pod
+            for pod in k8s.list_snapshot_pods(config.namespace, config.release, "snapshot-agent")
+            if pod.spec.node_name == node
+        ]
+        if len(agents) != 1 or agents[0].metadata.uid in old:
+            return None
+        agent = agents[0]
+        statuses = agent.status.container_statuses or []
+        if agent.status.phase != "Running" or not statuses or not all(s.ready for s in statuses):
+            return None
+        log = k8s.pod_logs(config.namespace, agent.metadata.name, tail_lines=None, container=AGENT_CONTAINER)
+        return True if PROXY_REGISTERED_LOG in log or PROXY_FALLBACK_LOG in log else None
+
+    wait_for(f"the snapshot agent on node {node} to start again", started, timeout)
+
+
 def restore_proxy_on(config: k8s.E2EConfig, node: str) -> bool:
     """Whether restores on node run through the restore proxy.
 
@@ -1523,13 +1555,18 @@ def assert_restored_state(
     gpu: bool,
     container: str | None = None,
     proxy: bool = True,
+    # TODO: Temporary until no upgrade test starts from a release before v0.4.0.
+    restore_done: str | None = None,
 ) -> str:
     """Check the restored workload's state, inside the restored container.
 
     With proxy, also check that the restore proxy is PID 1, and that
     restore-complete names the restored workload. Agents from before the
     proxy, in upgrade tests, and nodes without it restore without it.
+    restore_done is where the restoring agent writes restore-complete, which
+    moved in 0.4.
     """
+    restore_done = restore_done or RESTORE_DONE
     proxy = proxy and restore_proxy()
     expected_gpu = source_token if gpu else "disabled"
     # The restored process: the CUDA program, or the CPU loop, whose script
@@ -1541,7 +1578,7 @@ def assert_restored_state(
     proxy_checks = f"""
     IFS= read -r -d '' pid_1_program < {PROC_ROOT}/1/cmdline
     test "$pid_1_program" = {RESTORE_PROXY}
-    restored_pid="$(sed -n 's/^pid=//p' {RESTORE_DONE})"
+    restored_pid="$(sed -n 's/^pid=//p' {restore_done})"
     test -n "$restored_pid"
     tr '\\0' ' ' < "{PROC_ROOT}/$restored_pid/cmdline" | grep -qF {shlex.quote(restored_command)}
     """
@@ -1550,7 +1587,7 @@ def assert_restored_state(
     source_token={shlex.quote(source_token)}
     restore_token={shlex.quote(restore_token)}
     expected_gpu={shlex.quote(expected_gpu)}
-    test -f {RESTORE_DONE}
+    test -f {restore_done}
     {proxy_checks if proxy else ""}
     test "$(cat {FILE_TOKEN})" = "$source_token"
     grep -F "cpu=$source_token" {OBSERVATIONS}
@@ -2002,22 +2039,26 @@ def _dump_framework_pods(config: k8s.E2EConfig, run: TestRun) -> None:
             pod.status.container_statuses or []
         ):
             print(f"  container {cs.name} ready={cs.ready} restarts={cs.restart_count} state={cs.state}")
-        print(f"control dir: {snapshot_control_listing(config.namespace, name)}")
+        print(f"control dir: {snapshot_control_listing(config.namespace, name, CONTAINER)}")
         # The restored process tree is invisible in the container log; its
         # process list, listening sockets, and any error sentinel are the only
         # in-pod evidence of what it is doing.
         _dump_section(f"runtime state {name}", lambda name=name: _dump_pod_runtime_state(config, name))
-        _dump_section(f"logs {name}", lambda name=name: _dump_pod_logs(config, name))
+        for container in pod.spec.containers:
+            _dump_section(
+                f"logs {name}/{container.name}",
+                lambda name=name, container=container.name: _dump_pod_logs(config, name, container),
+            )
 
 
 def _dump_pod_runtime_state(config: k8s.E2EConfig, name: str) -> None:
     print(f"--- processes / sockets / error sentinels in {name} ---")
-    print(pod_runtime_state(config.namespace, name))
+    print(pod_runtime_state(config.namespace, name, CONTAINER))
 
 
-def _dump_pod_logs(config: k8s.E2EConfig, name: str) -> None:
-    print(f"--- logs {name} (tail 400) ---")
-    print(k8s.pod_logs(config.namespace, name, tail_lines=400))
+def _dump_pod_logs(config: k8s.E2EConfig, name: str, container: str) -> None:
+    print(f"--- logs {name}/{container} (tail 400) ---")
+    print(k8s.pod_logs(config.namespace, name, tail_lines=400, container=container))
 
 
 def _dump_agent_diagnostics(config: k8s.E2EConfig, run: TestRun, source_node: str) -> None:
@@ -2149,7 +2190,7 @@ def bound_content_uid(config: k8s.E2EConfig, snapshot_name: str) -> str | None:
         return None
 
 
-def pod_runtime_state(namespace: str, pod: str) -> str:
+def pod_runtime_state(namespace: str, pod: str, container: str | None = None) -> str:
     """Process list, listening TCP sockets, and control-dir error sentinels, best-effort."""
     command = (
         "ps -eo pid,ppid,stat,etime,rss,cmd --sort=pid 2>/dev/null | cut -c1-200 | head -60 "
@@ -2181,20 +2222,22 @@ def pod_runtime_state(namespace: str, pod: str) -> str:
         "done"
     )
     try:
-        return k8s.exec_command(namespace, pod, command).strip()
+        return k8s.exec_command(namespace, pod, command, container=container).strip()
     except Exception as exc:  # noqa: BLE001 - debug helper must never mask the real failure
         return f"<unavailable: {type(exc).__name__}: {exc}>"
 
 
-def snapshot_control_listing(namespace: str, pod: str) -> str:
-    """Lists the control volume, best-effort.
+def snapshot_control_listing(namespace: str, pod: str, container: str | None = None) -> str:
+    """Lists the control volume and the sentinel directory, best-effort.
 
     Shows whether ready-for-snapshot was written (the quiesce hinge for the
     capture). The snapshot-complete sentinel no longer exists: the capture
     terminates the source process instead of releasing it.
     """
     try:
-        return k8s.exec_command(namespace, pod, f"ls -la {CONTROL_DIR} 2>&1").strip()
+        return k8s.exec_command(
+            namespace, pod, f"ls -la {CONTROL_DIR} {SENTINEL_DIR} 2>&1", container=container
+        ).strip()
     except Exception as exc:  # noqa: BLE001 - debug helper must never mask the real failure
         return f"<unavailable: {type(exc).__name__}: {exc}>"
 

@@ -33,7 +33,7 @@ func stubCRIU(t *testing.T, run func(logPath string) error) {
 	originalExpose, originalRestore := exposeLSMForRestoreFunc, executeCRIURestoreFunc
 	t.Cleanup(func() { exposeLSMForRestoreFunc, executeCRIURestoreFunc = originalExpose, originalRestore })
 	exposeLSMForRestoreFunc = func(string, logr.Logger) (func() error, error) { return func() error { return nil }, nil }
-	executeCRIURestoreFunc = func(opts *criurpc.CriuOpts, m *types.CheckpointManifest, _, _ string, _ func() error,
+	executeCRIURestoreFunc = func(opts *criurpc.CriuOpts, m *types.CheckpointManifest, _, _ string, _ criu.KeepPlan, _, _ func() error,
 		_ logr.Logger) (int32, func() error, time.Duration, time.Duration, error) {
 		err := run(filepath.Join(m.CRIUDump.CRIU.WorkDir, opts.GetLogFile()))
 		return 42, func() error { return nil }, 0, 0, err

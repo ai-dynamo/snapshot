@@ -359,8 +359,9 @@ jobs:
           set -euo pipefail
           # The cases this job exists to prove: a skip would leave it green
           # while it tested no store.
-          SNAPSHOT_E2E_REQUIRED_TESTS="test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore" \
-            uv run --locked --project e2e pytest e2e/tests/test_snapshot_stores_s3.py -vv -s \
+          SNAPSHOT_E2E_REQUIRED_TESTS="test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore,test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows" \
+            uv run --locked --project e2e pytest e2e/tests/test_snapshot_stores_s3.py \
+            e2e/tests/test_shared_snapshot_import_s3.py -vv -s \
             --junitxml="${RUNNER_TEMP}/s3-stores-e2e-junit.xml"
 
       - name: Collect S3 store diagnostics

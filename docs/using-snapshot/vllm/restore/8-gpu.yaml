@@ -54,7 +54,7 @@ spec:
             exec:
               command:
                 - cat
-                - /snapshot-control/vllm-restore-ready
+                - /tmp/vllm-restore-ready
             periodSeconds: 1
             failureThreshold: 3600
           volumeMounts:

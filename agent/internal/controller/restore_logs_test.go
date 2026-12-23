@@ -89,7 +89,7 @@ func TestStandaloneRestoreLogOutcome(t *testing.T) {
 				sendRestoreLog(t, req)
 				return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 77}, tc.restoreErr
 			}
-			w.writeControlSentinelFn = func(_ int, name string, _ []byte) error {
+			w.writeRestoreSentinelFn = func(_ int, name string, _ []byte) error {
 				if name == podcontract.RestoreCompleteFile {
 					return tc.completeErr
 				}
@@ -166,7 +166,7 @@ func TestRunWaitsForTheLogOfAnInterruptedRestore(t *testing.T) {
 	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
 	w := makeTestController(t, pod)
 	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
-	w.writeControlSentinelFn = func(int, string, []byte) error { return nil }
+	w.writeRestoreSentinelFn = func(int, string, []byte) error { return nil }
 	w.dynClient = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
 		podSnapshotContentGVR: "PodSnapshotContentList",
 		snapshotstore.GVR:     "SnapshotStoreList",
