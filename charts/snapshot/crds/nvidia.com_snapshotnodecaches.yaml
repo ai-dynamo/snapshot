@@ -120,6 +120,10 @@ spec:
                     enum:
                     - Store
                     type: string
+                  grantedAt:
+                    description: GrantedAt is when the coordinator granted this source.
+                    format: date-time
+                    type: string
                 required:
                 - contentUID
                 - from
