@@ -459,7 +459,10 @@ pub(crate) fn begin(imports: &[ImportKind]) -> std::result::Result<Reply, String
         .result
 }
 
-pub(crate) fn execute(operation: &Operation) -> std::result::Result<Reply, String> {
+pub(crate) fn execute(
+    operation: &Operation,
+    report_fatal: impl FnOnce(&Error),
+) -> std::result::Result<Reply, String> {
     let mut state = runtime::get().map_err(|_| "cuinterpose state is unavailable")?;
     state
         .phase
@@ -472,7 +475,9 @@ pub(crate) fn execute(operation: &Operation) -> std::result::Result<Reply, Strin
             .select_checkpoint_owners(owners)
             .map_err(|error| format!("{operation}: invalid owner plan: {error}"))?;
     }
-    Ok(runtime::must_complete(state.lifecycle(operation)))
+    Ok(runtime::must_complete(
+        state.lifecycle(operation).inspect_err(report_fatal),
+    ))
 }
 
 /// Keep the carrier until the successful LOAD reply has been sent.

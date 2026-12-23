@@ -103,7 +103,7 @@ unsafe extern "C" fn ensure_cuinterpose_initialized() -> CUresult {
 // the public fallback error code.
 fn cuda_error(error: Error, fallback: CUresult) -> CUresult {
     match error {
-        Error::Cuda(code) => code,
+        Error::Cuda(code) | Error::HostNumaAllocation { code, .. } => code,
         Error::RuntimeFailed => fallback,
         error => {
             eprintln!("cuinterpose: {error}");
