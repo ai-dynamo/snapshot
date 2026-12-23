@@ -329,29 +329,6 @@ func (c *Controller) acceptRemoval(ctx context.Context, result cacheWorkResult) 
 	c.queueChange(removal.uid, &cacheStatusChange{cacheUID: c.identity, before: removal.before.DeepCopy(), event: eventCopyRemoved, releaseCapacity: true})
 }
 
-// This check establishes local identity for removal only. The names on disk
-// cannot prove which containers the original content was expected to contain.
-func (c *Controller) inspectWithdrawnCopy(ctx context.Context, uid string) cacheProbeResult {
-	result := cacheProbeResult{artifactUID: uid}
-	// A detached tree is not a publication. Only a confirmed Removing row
-	// authorizes its cleanup; Filling recovery must keep waiting.
-	detachedAbsent, err := c.detachedCopyAbsent(uid)
-	if err != nil || !detachedAbsent {
-		result.err = errCacheUnavailable
-		return result
-	}
-	result = c.inspectOwnedCopy(ctx, uid)
-	if result.absent && result.err == nil {
-		// A surviving broker can rename between the two probes. Confirm the
-		// private path is absent after observing publication absence.
-		result.absent, result.err = c.detachedCopyAbsent(uid)
-		if result.err == nil && !result.absent {
-			result.err = errCacheUnavailable
-		}
-	}
-	return result
-}
-
 func (c *Controller) reconcileMisses(ctx context.Context) {
 	if c.probe != nil {
 		return

@@ -257,11 +257,11 @@ func (c *Controller) launchProbe(ctx context.Context, p *cacheProbe) {
 		case p.missing != nil:
 			result = c.inspectMissing(probeCtx, p)
 		case canRecover && p.snapshot.ContentName == "":
-			result = c.inspectWithdrawnCopy(probeCtx, p.artifactUID)
+			result = c.inspectOwnedCopy(probeCtx, p.artifactUID)
 		default:
 			result = c.inspectCopy(probeCtx, p.snapshot, p.expected, p.artifactUID)
 			if canRecover && apierrors.IsNotFound(result.err) {
-				result = c.inspectWithdrawnCopy(probeCtx, p.artifactUID)
+				result = c.inspectOwnedCopy(probeCtx, p.artifactUID)
 			}
 		}
 		if probeCtx.Err() != nil {
