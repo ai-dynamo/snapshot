@@ -165,9 +165,17 @@ own.
 
 ## Manage the CRDs Yourself
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8469b0248921165ff585592845935b9b672f5201928f0642d748b3f7cc1e4038 -->
+
 If a GitOps tool or a cluster admin manages the CRDs, set
 `crdUpgrade.enabled=false`. This removes the init container and its extra
-permissions. You then update the CRDs yourself after every chart upgrade:
+permissions. Before upgrading to a release that adds the `SharedSnapshot`
+kind, follow the [Shared Snapshots](#shared-snapshots) upgrade instructions.
+To apply the CRDs for the new chart version:
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```bash
 helm pull oci://ghcr.io/ai-dynamo/snapshot/snapshot --version <version> --untar

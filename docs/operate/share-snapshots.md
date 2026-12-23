@@ -130,6 +130,16 @@ holds the snapshot. There are two cases:
   content does not keep the data: with `Delete`, the operator removes the data
   when it deletes the content that took the snapshot.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:40fe181a9c39a4a2e7b34d35241cccb46c8f337fb20b9d9e49ccdb7dec0a60a0 -->
+
+To reuse existing content, match its `lifecycle` settings in `spec.containers`.
+The operator ignores `checkpointReadinessProbe` when it checks for a match.
+A container entry with only a `name` also counts as no settings.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ## Read the Snapshot in Cluster A
 
 Do these steps in cluster A:
@@ -363,8 +373,14 @@ store and the same artifact handle, use one `PodSnapshotContent`. Use this to gi
 namespaces access to one snapshot. A `PodSnapshot` is checked against the
 `SharedSnapshot` that it names.
 
-For an import, `spec.containers` of the two objects must be equal. If they differ, the second
-object stays not `Ready` with `ContainerSettingsDiffer`.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:1b91e129def0ae67e456afc48fdcdeb3a2ef4f0794c2564d16eb5a78624a4c85 -->
+
+For an import, the restore settings must match the existing content. See
+[Requirements for an Import](#requirements-for-an-import).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Limits
 
@@ -392,6 +408,10 @@ kubectl get sharedsnapshot <name> \
 
 The following table lists the reasons on a `SharedSnapshot`.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:912f09b36dd19ae971a9062a115f3f634c7b4cde06498d647f94eb866eddf171 -->
+
 | Reason | Meaning | What to do |
 | --- | --- | --- |
 | `SnapshotReady` | The snapshot is found, and a `PodSnapshot` can bind | Nothing |
@@ -405,8 +425,10 @@ The following table lists the reasons on a `SharedSnapshot`.
 | `ArtifactHandleInvalid` | The artifact handle does not have the form `artifacts/<uid>/containers/<container>` | Delete the `SharedSnapshot`, and create it again with the handle from cluster A |
 | `ContentNotReady` | The `PodSnapshotContent` of the snapshot is being deleted, or it is not `Ready` | Wait. The operator tries again when the content changes |
 | `ContentNotUsable` | The `PodSnapshotContent` that holds the snapshot cannot be used, or it is gone. The message says why | Follow the message. If it says so, delete the `SharedSnapshot` and create it again |
-| `ContainerSettingsDiffer` | `spec.containers` differs from the settings of the `PodSnapshotContent` that already holds the snapshot | Delete the `SharedSnapshot`, and create it again with the same settings |
+| `ContainerSettingsDiffer` | The restore settings in `spec.containers` do not match those of the existing `PodSnapshotContent` | Delete the `SharedSnapshot` and create it again with the matching `lifecycle` settings. See [Requirements for an Import](#requirements-for-an-import) |
 | `SharedSnapshotLimitReached` | 64 `SharedSnapshot` objects already name the snapshot | Delete a `SharedSnapshot` that you do not need |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 A `PodSnapshot` that names a `SharedSnapshot` is `Ready` or it waits. It does
 not get the `Failed` condition. When the operator binds it, the `PodSnapshot`
