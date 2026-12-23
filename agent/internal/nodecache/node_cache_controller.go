@@ -41,8 +41,6 @@ const (
 	cacheShutdownTimeout = 5 * time.Second
 	// cacheRetryInterval bounds the delay between active work retries.
 	cacheRetryInterval = time.Second
-	// cacheProbeMaxAge bounds reuse of conclusive grant inspections.
-	cacheProbeMaxAge = time.Minute
 	// cacheProbeRetryInterval bounds the delay before inconclusive inspections retry.
 	cacheProbeRetryInterval = 5 * time.Second
 	// cacheFirstRetryDelay delays the retry after the first failed fill.
@@ -56,7 +54,6 @@ type Controller struct {
 	restore            *cacheRestoreState
 	removals           map[string]*cacheRemoval
 	activeRemoval      *cacheRemoval
-	detached           map[string]*cacheDetached
 	lastLogged         map[string]string
 	statusSlot         chan struct{}
 	unresolved         *cacheWorkResult
@@ -76,6 +73,7 @@ type Controller struct {
 	identity           ktypes.UID
 	lastRead, nextRead time.Time
 	readAgain          bool
+	statusPatched      bool
 	reading            bool
 	cleaned            bool
 	cleaning           bool
@@ -152,11 +150,25 @@ func (c *Controller) Run(ctx context.Context) error {
 	}
 	timer := c.clock.NewTicker(cacheRetryInterval)
 	defer timer.Stop()
+	// The initial GET covers notifications delivered before cache synchronization.
+	select {
+	case <-c.wake:
+	default:
+	}
 	c.nextRead = c.clock.Now()
 	c.startRead(workerCtx)
 	for {
+		var deadline <-chan time.Time
+		var readTimer clock.Timer
+		if !c.reading && !c.nextRead.IsZero() {
+			readTimer = c.clock.NewTimer(max(0, c.nextRead.Sub(c.clock.Now())))
+			deadline = readTimer.C()
+		}
 		select {
 		case <-ctx.Done():
+			if readTimer != nil {
+				readTimer.Stop()
+			}
 			if c.fill != nil {
 				c.fill.cancel(errCacheShutdown)
 			}
@@ -187,8 +199,15 @@ func (c *Controller) Run(ctx context.Context) error {
 			}
 		case result := <-c.results:
 			c.acceptWork(workerCtx, result)
+			if c.reading {
+				c.readAgain = true
+			}
 			c.nextRead = c.clock.Now()
+		case <-deadline:
 		case <-timer.C():
+		}
+		if readTimer != nil {
+			readTimer.Stop()
 		}
 		now := c.clock.Now()
 		if c.fill != nil {
@@ -198,7 +217,7 @@ func (c *Controller) Run(ctx context.Context) error {
 		}
 		// A GET that ignores cancellation retains its slot, but cannot keep a fill
 		// alive beyond the independent contact window.
-		if !c.reading && !now.Before(c.nextRead) {
+		if !c.reading && !c.nextRead.IsZero() && !now.Before(c.nextRead) {
 			c.startRead(workerCtx)
 		}
 	}
@@ -238,15 +257,16 @@ func (c *Controller) acceptRead(ctx context.Context, r cacheReadResult) {
 	}
 	if r.err != nil {
 		if apierrors.IsNotFound(r.err) {
+			c.lastRead = r.at
 			c.installObject(nil)
-			c.nextRead = now.Add(cacheHeartbeat)
+			c.nextRead = c.nextReadTime(now)
 		}
 		return
 	}
 	c.lastRead = r.at
 	if !r.object.DeletionTimestamp.IsZero() {
 		c.installObject(nil)
-		c.nextRead = now.Add(cacheHeartbeat)
+		c.nextRead = c.nextReadTime(now)
 		return
 	}
 	c.installObject(r.object)
@@ -269,8 +289,16 @@ func (c *Controller) installObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
 		}
 		for uid, probe := range c.probes {
 			selected := cacheSelection(obj, uid)
-			if selected == nil || selected.ContentName != probe.contentName || c.removalExcluded(uid) {
+			row := cacheRow(obj, uid)
+			if selected == nil || selected.ContentName != probe.contentName || row != nil && row.State != snapshotv1alpha1.NodeCacheCopyPending {
 				delete(c.probes, uid)
+			}
+		}
+	}
+	if obj != nil {
+		for uid, removal := range c.removals {
+			if !cacheRowsEqual(cacheRow(obj, uid), removal.before) {
+				delete(c.removals, uid)
 			}
 		}
 	}
@@ -292,16 +320,13 @@ func (c *Controller) resetObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
 	}
 	c.probes = make(map[string]cacheProbeResult)
 	c.changes = make(map[string]*cacheStatusChange)
-	for uid, removal := range c.removals {
-		if removal.uncertain {
-			c.rememberDetached(uid, cacheRowArtifactUID(removal.before))
-		}
-	}
+
 	c.removals = make(map[string]*cacheRemoval)
 }
 
 func (c *Controller) reconcile(ctx context.Context) {
 	defer c.publishRestoreView()
+	c.statusPatched = false
 	c.retireFailures(false)
 	defer c.retireFailures(false)
 	obj := c.object
@@ -309,13 +334,17 @@ func (c *Controller) reconcile(ctx context.Context) {
 		return
 	}
 	now := c.clock.Now()
-	c.nextRead = now.Add(cacheHeartbeat)
+	c.nextRead = time.Time{}
+	retryStatus := false
 	defer func() {
 		if c.object == nil || c.object.UID != obj.UID {
 			c.nextRead = now
 			return
 		}
-		if next := c.nextReadTime(now); next.Before(c.nextRead) {
+		if retryStatus {
+			return
+		}
+		if next := c.nextReadTime(now); !next.IsZero() && (c.nextRead.IsZero() || next.Before(c.nextRead)) {
 			c.nextRead = next
 		}
 	}()
@@ -327,6 +356,8 @@ func (c *Controller) reconcile(ctx context.Context) {
 			return
 		}
 		if !done {
+			retryStatus = true
+			c.nextRead = now.Add(cacheRetryInterval)
 			return
 		}
 		delete(c.changes, uid)
@@ -344,8 +375,13 @@ func (c *Controller) reconcile(ctx context.Context) {
 			change.start.started = cacheRow(c.object, uid).DeepCopy()
 			c.startFill(ctx, change.start)
 		}
+		if c.statusPatched {
+			c.nextRead = now
+			return
+		}
 	}
 	if err := c.refreshStatus(ctx); err != nil {
+		retryStatus = true
 		c.nextRead = now.Add(cacheRetryInterval)
 		return
 	}
@@ -371,7 +407,6 @@ func (c *Controller) reconcile(ctx context.Context) {
 	if c.prepareCacheFill(ctx, now) {
 		return
 	}
-	c.inspectUnresolvedDeletes(ctx, now)
 	c.reconcileMisses(ctx)
 	c.inspectSelectedCopy(ctx, now)
 }
@@ -386,79 +421,17 @@ func (c *Controller) prepareCacheFill(ctx context.Context, now time.Time) bool {
 		}
 		return false
 	}
-	if c.fill != nil {
-		return false
-	}
-	for _, row := range c.object.Status.Snapshots {
-		if row.State == snapshotv1alpha1.NodeCacheCopyFilling {
-			return false
-		}
-	}
 	granted := cacheGrant(c.object)
-	if granted != nil && c.removalExcluded(granted.ContentUID) {
+	if granted == nil || c.changes[granted.ContentUID] != nil || !c.attemptEligible(*granted, now) {
 		return false
 	}
-	if granted == nil {
+	if probe, ok := c.probes[granted.ContentUID]; ok && now.Before(probe.attemptRetryAt) {
 		return false
 	}
-	row := cacheRow(c.object, granted.ContentUID)
-	if row != nil && (row.State != snapshotv1alpha1.NodeCacheCopyPending || now.Before(cacheRetryAt(row))) {
+	if c.probe != nil {
 		return false
 	}
-	if row == nil && len(c.object.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
-		return false
-	}
-	probe, ok := c.probes[granted.ContentUID]
-	// Only a fresh inspection for this eligible attempt may turn local access
-	// denial into a failed fill. Optional/backoff probes cannot spend an attempt,
-	// and a started attempt must retain its possible publication ownership.
-	deniedAttempt := probe.permissionDenied && probe.attemptChecked && now.Sub(probe.at) < cacheProbeMaxAge && (row == nil || !probe.at.Before(cacheRetryAt(row)))
-	var needsProbe bool
-	switch {
-	case !ok:
-		needsProbe = true
-	case probe.permissionDenied:
-		needsProbe = !deniedAttempt
-	case cacheProbeInconclusive(probe):
-		needsProbe = !now.Before(probe.retryAt)
-	default:
-		needsProbe = now.Sub(probe.at) >= cacheProbeMaxAge
-	}
-	if needsProbe {
-		if c.probe == nil {
-			c.startProbe(ctx, *granted, row, true)
-			return true
-		}
-		return false
-	}
-	if cacheProbeInconclusive(probe) && !deniedAttempt {
-		return false
-	}
-	// Local adoption and recovery need no store. A transfer waits for the shared
-	// source to synchronize without writing a durable attempt start.
-	if !c.broker.StoreReady() {
-		return false
-	}
-	free, err := cacheFreeBytes(c.object, c.maxSize)
-	c.logFailure(ctx, "accounting", err)
-	if err != nil {
-		return false
-	}
-	if deniedAttempt {
-		// A size refusal can clear as soon as another copy is removed.
-		// Recheck permissions before charging the next attempt.
-		delete(c.probes, granted.ContentUID)
-	}
-	if free == 0 {
-		c.queueFailure(*granted, row, errCacheSizeLimit, true)
-		return true
-	}
-	started := cachePending(*granted, row)
-	started.State = snapshotv1alpha1.NodeCacheCopyFilling
-	started.ArtifactUID = probe.artifactUID
-	fill := &cacheFill{cacheUID: c.identity, snapshot: *granted.DeepCopy(), transactionID: uuid.NewString(), freeBytes: free, invalid: probe.err != nil, artifactUID: probe.artifactUID}
-	c.queueChange(granted.ContentUID, &cacheStatusChange{cacheUID: c.identity, before: row.DeepCopy(), after: started, start: fill})
-	c.nextRead = now
+	c.startProbe(ctx, *granted, cacheRow(c.object, granted.ContentUID), true)
 	return true
 }
 
@@ -471,6 +444,9 @@ func (c *Controller) inspectSelectedCopy(ctx context.Context, now time.Time) {
 	if c.fill == nil && c.unresolved == nil {
 		for i := range c.object.Status.Snapshots {
 			row := &c.object.Status.Snapshots[i]
+			if c.removalExcluded(row.ContentUID) {
+				continue
+			}
 			if (row.State != snapshotv1alpha1.NodeCacheCopyFilling && !(row.Reason == snapshotv1alpha1.NodeCacheCopyMissing && cacheSelection(c.object, row.ContentUID) == nil)) || c.changes[row.ContentUID] != nil {
 				continue
 			}
@@ -566,6 +542,11 @@ func (c *Controller) drainShutdown(ctx context.Context) {
 			return
 		}
 	}
+	live, err := c.readStatusObject(cleanup)
+	if err != nil || live.UID != c.identity || !live.DeletionTimestamp.IsZero() {
+		return
+	}
+	c.installObject(live)
 	for uid, change := range c.changes {
 		if change.start != nil {
 			change.before = change.after
@@ -574,66 +555,91 @@ func (c *Controller) drainShutdown(ctx context.Context) {
 		}
 		if done, _ := c.persistChange(cleanup, uid, change); done {
 			delete(c.changes, uid)
+		} else {
+			return
 		}
 	}
 }
 
-// nextReadTime keeps active work responsive without polling idle selections.
+// nextReadTime returns zero when only a watch or worker result can make progress.
 func (c *Controller) nextReadTime(now time.Time) time.Time {
-	next := now.Add(cacheHeartbeat)
+	var next time.Time
 	earlier := func(at time.Time) {
-		if at.After(now) && at.Before(next) {
+		if next.IsZero() || at.Before(next) {
 			next = at
 		}
 	}
-	if c.probe != nil || !c.cleaned || len(c.changes) > 0 || c.unresolved != nil {
-		return now.Add(cacheRetryInterval)
+	if c.fill != nil {
+		earlier(c.lastRead.Add(cacheHeartbeat))
 	}
-	if grant := cacheGrant(c.object); grant != nil {
-		// No event reports that the stores finished syncing. Only a node
-		// with a source waits for them, so only it reads again soon.
-		if !c.broker.StoreReady() {
-			earlier(now.Add(cacheProbeRetryInterval))
-		}
-		if updated := c.object.Status.UpdatedAt; updated != nil {
-			earlier(updated.Add(cacheHeartbeat))
-		}
-		row := cacheRow(c.object, grant.ContentUID)
-		if row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending {
-			earlier(cacheRetryAt(row))
-		}
-		if probe, ok := c.probes[grant.ContentUID]; ok && !cacheProbeInconclusive(probe) {
-			earlier(probe.at.Add(cacheProbeMaxAge))
-		}
+	if c.object == nil {
+		return next
 	}
-	for _, probe := range c.probes {
-		if cacheProbeInconclusive(probe) {
-			earlier(probe.retryAt)
-		}
-	}
-	if c.activeRemoval != nil {
+	if len(c.changes) > 0 {
 		earlier(now.Add(cacheRetryInterval))
 	}
-	for _, removal := range c.removals {
-		if !now.Before(removal.next) {
-			earlier(now.Add(cacheRetryInterval))
-		} else {
-			earlier(removal.next)
+	if c.heartbeatAllowed(c.object) {
+		at := now
+		if updated := c.object.Status.UpdatedAt; updated != nil {
+			at = updated.Add(cacheHeartbeat)
+		}
+		earlier(at)
+	}
+	if !c.cleaned {
+		if !c.cleaning {
+			earlier(c.cleanRetry)
+		}
+		return next
+	}
+	if grant := cacheGrant(c.object); grant != nil {
+		if !c.broker.StoreReady() {
+			earlier(now.Add(cacheProbeRetryInterval))
+		} else if row := cacheRow(c.object, grant.ContentUID); row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending && cacheRetryAt(row).After(now) {
+			earlier(cacheRetryAt(row))
 		}
 	}
-	if at, ok := c.restore.nextMissTime(); ok {
-		if !at.After(now) {
-			earlier(now.Add(cacheRetryInterval))
-		} else {
-			earlier(at)
+	if c.probe == nil {
+		if c.unresolved != nil {
+			earlier(c.unresolved.inspection.retryAt)
+		}
+		for uid, probe := range c.probes {
+			if !c.removalExcluded(uid) && cacheProbeInconclusive(probe) {
+				earlier(probe.retryAt)
+			}
 		}
 	}
-
-	for _, cleanup := range c.detached {
-		earlier(cleanup.next)
+	if c.activeRemoval == nil {
+		for _, removal := range c.removals {
+			earlier(maxTime(now, removal.next))
+		}
 	}
-
+	if c.probe == nil {
+		if at, ok := c.restore.nextMissTime(); ok {
+			earlier(maxTime(now, at))
+		}
+	}
 	return next
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return b
+	}
+	return a
+}
+
+// attemptEligible separates transfer admission from optional local recovery.
+func (c *Controller) attemptEligible(s snapshotv1alpha1.NodeCacheSnapshot, now time.Time) bool {
+	if !c.cleaned || !c.broker.StoreReady() || c.removalExcluded(s.ContentUID) || c.fill != nil || c.unresolved != nil || !cacheGrantMatches(c.object, s) {
+		return false
+	}
+	for _, row := range c.object.Status.Snapshots {
+		if row.State == snapshotv1alpha1.NodeCacheCopyFilling {
+			return false
+		}
+	}
+	row := cacheRow(c.object, s.ContentUID)
+	return row == nil && len(c.object.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots || row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending && !now.Before(cacheRetryAt(row))
 }
 
 // Only the owner calls logFailure. Repeated failures are logged on transitions.
@@ -675,8 +681,7 @@ func (c *Controller) retireFailures(reset bool) {
 			continue
 		}
 		current := c.object != nil && (cacheSelection(c.object, uid) != nil || cacheRow(c.object, uid) != nil)
-		_, pendingDelete := c.detached[uid]
-		deletion := (kind == "delete" || kind == "probe") && (pendingDelete || c.activeRemoval != nil && c.activeRemoval.uid == uid)
+		deletion := (kind == "delete" || kind == "probe") && c.activeRemoval != nil && c.activeRemoval.uid == uid
 		if !deletion && (reset || !current && c.changes[uid] == nil && c.removals[uid] == nil) {
 			delete(c.lastLogged, key)
 		}

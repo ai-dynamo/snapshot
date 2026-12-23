@@ -14,8 +14,10 @@
 
 namespace snapshot::pagebroker {
 namespace {
+// For full copies, let the caller map cancellation and report a full disk
+// as INSUFFICIENT_STORAGE.
 [[noreturn]] void
-RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation, bool node_cache_fill = false)
+RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation, bool full_copy = false)
 {
   try {
     std::rethrow_exception(exception);
@@ -27,13 +29,13 @@ RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation, 
     throw TransferError(Failure::ARTIFACT_CORRUPT, "invalid checkpoint object size");
   }
   catch (const CancellationError& error) {
-    if (node_cache_fill)
+    if (full_copy)
       throw;
     throw TransferError(TransferFailureCode(error), error.what());
   }
   catch (const S3Error& error) {
     if (const auto reason = cancellation.Reason()) {
-      if (node_cache_fill)
+      if (full_copy)
         throw CancellationError(*reason);
       throw TransferError(TransferFailureCode(CancellationError(*reason)), "S3 checkpoint operation cancelled");
     }
@@ -48,8 +50,8 @@ RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation, 
     throw TransferError(Failure::INVALID_REQUEST, "invalid checkpoint request or source");
   }
   catch (const std::system_error& error) {
-    // A fill reserves each file before the download starts.
-    if (node_cache_fill && error.code() == std::errc::no_space_on_device)
+    // A full copy reserves each file before the download starts.
+    if (full_copy && error.code() == std::errc::no_space_on_device)
       throw TransferError(Failure::INSUFFICIENT_STORAGE, "node cache copy does not fit on the disk");
   }
   catch (const std::exception&) {
@@ -170,19 +172,19 @@ ModelStreamerTransferEngine::type() const
 RestoreAccess
 ModelStreamerTransferEngine::StageRestore(PreparedRestore preparation, const Path& destination, Cancellation cancellation) const
 {
-  const bool node_cache_fill = preparation.mode == TransferMode::FullCopy;
+  const bool full_copy = preparation.mode == TransferMode::FullCopy;
   try {
     cancellation.ThrowIfCancelled();
     if (!preparation.s3_connection)
       throw std::invalid_argument("S3 restore requires a prepared S3 store");
     const RunningRestore restore(*this, *preparation.s3_connection);
     restore->Stage(preparation.inventory, destination, cancellation,
-        node_cache_fill ? FileReservation::Always : FileReservation::FromSetting);
+        full_copy ? FileReservation::Always : FileReservation::FromSetting);
     cancellation.ThrowIfCancelled();
     return {destination, destination, filesystem_storage::OpenDirectory(destination)};
   }
   catch (...) {
-    RethrowS3TransferError(std::current_exception(), cancellation, node_cache_fill);
+    RethrowS3TransferError(std::current_exception(), cancellation, full_copy);
   }
 }
 

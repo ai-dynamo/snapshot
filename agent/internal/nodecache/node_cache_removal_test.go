@@ -366,53 +366,56 @@ func TestCacheRemovalKeepsSelectedReadyCopyAfterHistoryIsLost(t *testing.T) {
 }
 
 func TestCacheRemovalRechecksMissAfterCopyReappears(t *testing.T) {
-	obj, content := cacheReadyFixture()
-	var block atomic.Bool
-	entered := make(chan struct{}, 1)
-	reads := make(chan string, 8)
-	release := make(chan struct{})
-	var once sync.Once
-	defer once.Do(func() { close(release) })
-	var h *cacheHarness
-	h = newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
-		if _, ok := result.(*snapshotv1alpha1.SnapshotNodeCache); ok && ctx != h.queryContext && block.Load() {
-			select {
-			case entered <- struct{}{}:
-			default:
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheReadyFixture()
+		var block atomic.Bool
+		entered := make(chan struct{}, 1)
+		reads := make(chan string, 8)
+		release := make(chan struct{})
+		var once sync.Once
+		defer once.Do(func() { close(release) })
+		var h *cacheHarness
+		h = newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+			if _, ok := result.(*snapshotv1alpha1.SnapshotNodeCache); ok && ctx != h.queryContext && block.Load() {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-release
 			}
-			<-release
-		}
-		if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && strings.HasPrefix(key.Name, "barrier-") {
-			reads <- key.Name
-		}
-		return cl.Get(ctx, key, result, opts...)
-	}})
-	h.start()
-	h.call("clean")
-	block.Store(true)
-	_, _ = localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
-	select {
-	case <-entered:
-	case <-time.After(10 * time.Second):
-		t.Fatal("miss did not wake owner")
-	}
-	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
-	addMissingCheckBarrier(t, h, "barrier-reappeared")
-	block.Store(false)
-	once.Do(func() { close(release) })
-	waitMissingCheckBarrier(t, reads, "barrier-reappeared")
-	current := &snapshotv1alpha1.SnapshotNodeCache{}
-	require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, current))
-	assert.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, cacheRow(current, "content-uid").State)
-	assert.Equal(t, int64(10), current.Status.Used.Value())
-	for {
+			if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && strings.HasPrefix(key.Name, "barrier-") {
+				reads <- key.Name
+			}
+			return cl.Get(ctx, key, result, opts...)
+		}})
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		block.Store(true)
+		_, _ = localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 		select {
-		case event := <-h.events:
-			assert.NotEqual(t, "CopyMissing", event.Reason)
-		default:
-			return
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("miss did not wake owner")
 		}
-	}
+		writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+		addMissingCheckBarrier(t, h, "barrier-reappeared")
+		block.Store(false)
+		once.Do(func() { close(release) })
+		waitMissingCheckBarrier(t, reads, "barrier-reappeared")
+		current := &snapshotv1alpha1.SnapshotNodeCache{}
+		require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, current))
+		assert.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, cacheRow(current, "content-uid").State)
+		assert.Equal(t, int64(10), current.Status.Used.Value())
+		for {
+			select {
+			case event := <-h.events:
+				assert.NotEqual(t, "CopyMissing", event.Reason)
+			default:
+				return
+			}
+		}
+	})
 }
 
 func TestCacheRemovalRetainsUnverifiableInterruptedTree(t *testing.T) {
@@ -1320,69 +1323,72 @@ func TestCacheRemovalRetryKeepsNewSharedOwner(t *testing.T) {
 }
 
 func TestCacheRemovalSharedRetryWaitsForDetachedCleanup(t *testing.T) {
-	obj, _ := cacheReadyFixture()
-	obj.Spec.Snapshots = nil
-	obj.Status.Snapshots[0].ArtifactUID = "directory-uid"
-	h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
-	writeManagedCopy(t, h.controller.basePath, "directory-uid", "directory-uid", "main")
-	detached := filepath.Join(h.controller.basePath, cacheDeleteDirectory, "directory-uid")
-	created := make(chan struct{})
-	var once sync.Once
-	h.broker.delete = func(context.Context, string, string) error {
-		if err := os.MkdirAll(detached, 0o700); err != nil {
-			return err
+	synctest.Test(t, func(t *testing.T) {
+		obj, _ := cacheReadyFixture()
+		obj.Spec.Snapshots = nil
+		obj.Status.Snapshots[0].ArtifactUID = "directory-uid"
+		h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
+		writeManagedCopy(t, h.controller.basePath, "directory-uid", "directory-uid", "main")
+		detached := filepath.Join(h.controller.basePath, cacheDeleteDirectory, "directory-uid")
+		created := make(chan struct{})
+		var once sync.Once
+		h.broker.delete = func(context.Context, string, string) error {
+			if err := os.MkdirAll(detached, 0o700); err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(detached, "remaining"), []byte("bytes"), 0o600); err != nil {
+				return err
+			}
+			once.Do(func() { close(created) })
+			return errors.New("cleanup reply lost")
 		}
-		if err := os.WriteFile(filepath.Join(detached, "remaining"), []byte("bytes"), 0o600); err != nil {
-			return err
+		h.start()
+		h.call("delete")
+		select {
+		case <-created:
+		case <-time.After(10 * time.Second):
+			t.Fatal("detached tree was not created")
 		}
-		once.Do(func() { close(created) })
-		return errors.New("cleanup reply lost")
-	}
-	h.start()
-	h.call("delete")
-	select {
-	case <-created:
-	case <-time.After(10 * time.Second):
-		t.Fatal("detached tree was not created")
-	}
-	other := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: "other-uid", ContentName: "other", Namespace: "work", Name: "other", Policies: []string{"policy"}}
-	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
-		o.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{other}
-	})
-	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		other := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: "other-uid", ContentName: "other", Namespace: "work", Name: "other", Policies: []string{"policy"}}
+		h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			o.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{other}
+		})
+		require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			live := &snapshotv1alpha1.SnapshotNodeCache{}
+			if err := h.client.Get(context.Background(), client.ObjectKey{Name: "node-a"}, live); err != nil {
+				return err
+			}
+			live.Status.Snapshots = append(live.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: other.ContentUID, ArtifactUID: "directory-uid", State: snapshotv1alpha1.NodeCacheCopyReady, Size: resource.NewQuantity(10, resource.BinarySI)})
+			return h.client.Status().Update(context.Background(), live)
+		}))
+		synctest.Wait()
+		h.clock.Step(cacheHeartbeat)
+		synctest.Wait()
+		charged := &snapshotv1alpha1.SnapshotNodeCache{}
+		require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, charged))
+		require.NotNil(t, charged.Status.Used)
+		require.EqualValues(t, 20, charged.Status.Used.Value())
+		require.NotNil(t, cacheRow(charged, "content-uid"))
+		// Only managed recovery removes the already detached tree. A retry must not
+		// authorize another Delete against the still-shared published directory.
+		require.NoError(t, os.RemoveAll(detached))
+		h.clock.Step(cacheHeartbeat)
+		synctest.Wait()
 		live := &snapshotv1alpha1.SnapshotNodeCache{}
-		if err := h.client.Get(context.Background(), client.ObjectKey{Name: "node-a"}, live); err != nil {
-			return err
+		require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, live))
+		require.Nil(t, cacheRow(live, "content-uid"))
+		assert.Equal(t, int64(10), live.Status.Used.Value())
+		h.stop()
+		deletes := 0
+		for _, call := range h.broker.recorded() {
+			if call.operation == "delete" {
+				deletes++
+			}
 		}
-		live.Status.Snapshots = append(live.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: other.ContentUID, ArtifactUID: "directory-uid", State: snapshotv1alpha1.NodeCacheCopyReady, Size: resource.NewQuantity(10, resource.BinarySI)})
-		return h.client.Status().Update(context.Background(), live)
-	}))
-	h.tick(cacheHeartbeat)
-	charged := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
-		return o.Status.Used != nil && o.Status.Used.Value() == 20
+		assert.Equal(t, 1, deletes)
+		_, err := localcopy.Read(h.controller.basePath, "directory-uid", "main")
+		require.NoError(t, err)
 	})
-	require.NotNil(t, cacheRow(charged, "content-uid"))
-	// Only managed recovery removes the already detached tree. A retry must not
-	// authorize another Delete against the still-shared published directory.
-	require.NoError(t, os.RemoveAll(detached))
-	live := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
-		if cacheRow(o, "content-uid") == nil {
-			return true
-		}
-		h.tick(time.Second)
-		return false
-	})
-	assert.Equal(t, int64(10), live.Status.Used.Value())
-	h.stop()
-	deletes := 0
-	for _, call := range h.broker.recorded() {
-		if call.operation == "delete" {
-			deletes++
-		}
-	}
-	assert.Equal(t, 1, deletes)
-	_, err := localcopy.Read(h.controller.basePath, "directory-uid", "main")
-	require.NoError(t, err)
 }
 
 func TestCacheRemovalHeartbeatRequiresAnotherGrant(t *testing.T) {
@@ -1399,10 +1405,18 @@ func TestCacheRemovalHeartbeatRequiresAnotherGrant(t *testing.T) {
 					obj.Spec.Snapshots = nil
 				}
 				h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-				// Hold startup cleanup so the persisted removal cannot finish.
-				h.broker.clean = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+				// A blocked removal does not suppress heartbeats after startup is ready.
+				h.broker.delete = func(ctx context.Context, _, _ string) error { <-ctx.Done(); return ctx.Err() }
+				if granted {
+					other := content.DeepCopy()
+					other.Name = "other"
+					other.UID = "other"
+					other.ResourceVersion = ""
+					require.NoError(t, h.client.Create(h.queryContext, other))
+				}
+				h.broker.stage = func(ctx context.Context, _ FillRequest) (uint64, error) { <-ctx.Done(); return 0, ctx.Err() }
 				h.start()
-				h.call("clean")
+				h.call("delete")
 				synctest.Wait()
 				for len(h.patches) > 0 {
 					<-h.patches

@@ -9,16 +9,35 @@
 #include <exception>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <string>
 #include <thread>
 
-#include "node_cache_readers.hpp"
-#include "transaction.hpp"
 #include "transfer/engine/transfer_engine.hpp"
 
 namespace snapshot::pagebroker {
-// Manages local checkpoint copies. The caller owns each fill transaction and holds its mutex.
+struct NodeCacheAccessState;
+struct NodeCacheFillDescriptor;
+class Transaction;
+
+// Protects one cached copy until the read, publication or removal ends.
+class NodeCacheCopyAccess {
+ public:
+  enum class Operation { Read, Publish, Remove };
+
+  NodeCacheCopyAccess(std::shared_ptr<NodeCacheAccessState> state, std::string content_uid, Operation operation);
+  ~NodeCacheCopyAccess();
+
+  NodeCacheCopyAccess(const NodeCacheCopyAccess&) = delete;
+  NodeCacheCopyAccess& operator=(const NodeCacheCopyAccess&) = delete;
+
+ private:
+  std::shared_ptr<NodeCacheAccessState> state_;
+  std::string content_uid_;
+  Operation operation_;
+};
+
+// Manages local checkpoint copies. Readers prevent removal.
+// Only one request can publish or remove a given copy at a time.
 class NodeCache {
  public:
   // An empty root means that the daemon has no node cache.
@@ -49,26 +68,23 @@ class NodeCache {
   // Removes a copy. Refuses while a restore or fill reads it.
   void DeleteCopy(const std::string& content_uid);
 
-  // Returns a reader when the source is a copy in this cache, else null.
-  std::unique_ptr<NodeCacheReader> HoldReader(const StorageBackend& source) const;
+  // Holds a reader to prevent removal. Returns null for sources outside the cache.
+  // Rejects unsafe paths and copies being published, removed or awaiting cleanup.
+  std::unique_ptr<NodeCacheCopyAccess> AcquireReadAccess(const StorageBackend& source) const;
 
  private:
   Path DetachedCopyPath(const std::string& uid) const;
   bool HasDetachedCopy(const std::string& uid) const;
   void CheckNoDetachedCopy(const std::string& uid) const;
 
+  void RequestCleanup();
   void Recover(std::stop_token stop);
-  void RecoverFills();
   void RemoveFillDirectories() const;
-  bool DiscoverDetachedCopies();
-  void QueueDetached(const std::string& uid);
-  std::set<std::string> TakeDetachedCopies(std::stop_token stop, bool startup_pending);
-  bool RemoveDetachedCopies(std::stop_token stop, const std::set<std::string>& pending);
+  bool CleanupDeletedCopies(std::stop_token stop, bool retrying);
   void RemoveDetached(const std::string& uid);
-  void WaitForRecoveryRetry(std::stop_token stop);
 
   Path root_;
-  std::shared_ptr<NodeCacheCopyClaims> claims_ = std::make_shared<NodeCacheCopyClaims>();
+  std::shared_ptr<NodeCacheAccessState> access_state_;
 
   bool managed_ = false;
   // Managed startup sets this before serving requests. Only a successful sweep clears it.
@@ -76,7 +92,7 @@ class NodeCache {
 
   std::mutex recovery_mutex_;
   std::condition_variable_any recovery_ready_;
-  std::set<std::string> detached_uids_;
+  bool cleanup_requested_ = false;
 
   // Stop and join before destroying any state that the worker uses.
   std::jthread recovery_worker_;

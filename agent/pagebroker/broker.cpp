@@ -698,6 +698,8 @@ Broker::FillNodeCache(const Request& request)
   }
   catch (const std::exception& error) {
     const auto code = NodeCache::FailureCode(error);
+    // Map invalid arguments to INVALID_REQUEST until the transaction owns
+    // the fill directory. After that, report STORAGE_ERROR and abort staging.
     if (!transaction->OwnsDirectory(fill_directory)) {
       const auto failure = dynamic_cast<const std::invalid_argument*>(&error) ? Failure::INVALID_REQUEST : code;
       return RejectBeforeOwnership(request, transaction, failure, error.what());
@@ -731,7 +733,7 @@ Broker::CleanNodeCacheFills(const Request& request)
   if (node_cache_.RecoveringFills())
     return Fail(request, Failure::UNAVAILABLE, "node cache cleanup is in progress");
 
-  // Cancel only transactions marked as fills when we check the captured handles.
+  // Capture the transactions, then cancel those marked as fills when checked.
   auto fills = TransactionSnapshot();
   std::erase_if(fills, [](const auto& entry) { return !entry.second->is_node_cache_fill(); });
 
@@ -757,7 +759,7 @@ Response
 Broker::StageRestore(const Request& request, const StorageBackend& source, const TransferEngine& engine,
       const PublishedArtifact* artifact)
 {
-  auto node_cache_reader = node_cache_.HoldReader(source);
+  auto node_cache_reader = node_cache_.AcquireReadAccess(source);
   const Path restore_root = staging_root_ / kRestoreStagingDirectory;
   const bool direct = request.has_direct_restore();
   const auto mode = direct ? TransferMode::Direct : TransferMode::Staged;

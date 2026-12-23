@@ -50,8 +50,8 @@ type fakeCacheCall struct {
 	request            FillRequest
 }
 type fakeCacheBroker struct {
-	storeUnavailable bool
 	delete           func(context.Context, string, string) error
+	storeUnavailable bool
 	now              func() time.Time
 	mu               sync.Mutex
 	history          []fakeCacheCall
@@ -207,7 +207,11 @@ func newCacheHarness(t *testing.T, obj *snapshotv1alpha1.SnapshotNodeCache, cont
 		h.events <- event.DeepCopy()
 		return false, nil, nil
 	})
-	h.controller = New(Config{NodeName: "node-a", BasePath: t.TempDir(), MaxSize: resource.MustParse("1Mi"), AttemptTimeout: 2 * time.Hour}, h.clock, h.client, h.dynamic, eventClient, h.broker)
+	// Subtest names can contain characters forbidden in an artifact base path.
+	basePath, err := os.MkdirTemp("", "snapshot-node-cache-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(basePath)) })
+	h.controller = New(Config{NodeName: "node-a", BasePath: basePath, MaxSize: resource.MustParse("1Mi"), AttemptTimeout: 2 * time.Hour}, h.clock, h.client, h.dynamic, eventClient, h.broker)
 	return h
 }
 func (h *cacheHarness) start() {
@@ -602,32 +606,39 @@ func TestNodeCacheRestartInterruptedAttempt(t *testing.T) {
 	}
 }
 
-func TestNodeCacheBlockedCleanupKeepsHeartbeat(t *testing.T) {
-	obj, content := cacheFixture(true)
-	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	release := make(chan struct{})
-	var once sync.Once
-	defer once.Do(func() { close(release) })
-	h.broker.clean = func(ctx context.Context) error {
-		select {
-		case <-release:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
+func TestNodeCacheBlockedCleanupDoesNotPollOrHeartbeat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+		var gets atomic.Int64
+		var h *cacheHarness
+		h = newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+			if _, ok := result.(*snapshotv1alpha1.SnapshotNodeCache); ok && ctx != h.queryContext {
+				gets.Add(1)
+			}
+			return cl.Get(ctx, key, result, opts...)
+		}})
+		release := make(chan struct{})
+		var once sync.Once
+		defer once.Do(func() { close(release) })
+		h.broker.clean = func(context.Context) error { <-release; return nil }
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		for len(h.patches) > 0 {
+			<-h.patches
 		}
-	}
-	h.start()
-	first := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return o.Status.UpdatedAt != nil })
-	h.call("clean")
-	h.tick(time.Minute)
-	later := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
-		return o.Status.UpdatedAt.After(first.Status.UpdatedAt.Time)
+		before := gets.Load()
+		for range 10 {
+			h.clock.Step(time.Minute)
+			synctest.Wait()
+		}
+		require.Equal(t, before, gets.Load())
+		require.Empty(t, h.patches)
+		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+		once.Do(func() { close(release) })
+		synctest.Wait()
+		require.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
 	})
-	assert.Empty(t, later.Status.Snapshots)
-	once.Do(func() { close(release) })
-	h.call("stage")
-	h.call("commit")
-	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 }
 
 func TestNodeCacheLostCommitReplyVerifiesPublishedTree(t *testing.T) {
@@ -996,67 +1007,75 @@ func TestCacheEventUsesStatusIdentity(t *testing.T) {
 }
 
 func TestNodeCacheIdleWaitDoesNotPollTheAPI(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		obj, content := cacheFixture(false)
-		var gets atomic.Int64
-		h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok {
-				gets.Add(1)
-			}
-			return cl.Get(ctx, key, obj, opts...)
-		}})
-		h.start()
-		var first *snapshotv1alpha1.SnapshotNodeCache
-		select {
-		case first = <-h.patches:
-		case <-time.After(10 * time.Second):
-			t.Fatal("initial accounting update missing")
-		}
-		h.call("clean")
-		// Settle startup and each timer tick before moving the fake clock again.
-		synctest.Wait()
-		before := gets.Load()
-		for range 59 {
-			h.clock.Step(time.Second)
-			synctest.Wait()
-		}
-		between := gets.Load() - before
-		beforeRead := gets.Load()
-		h.clock.Step(time.Second)
-		synctest.Wait()
-		require.Equal(t, beforeRead+1, gets.Load())
-		for range 5 {
-			h.clock.Step(time.Minute)
-			synctest.Wait()
-		}
-		require.Equal(t, beforeRead+6, gets.Load())
-		require.Empty(t, h.patches, "a waiting node only needs safety reads")
-		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
-
-		// Only the live client sees this grant. The next safety read must find it.
-		granted, _ := cacheFixture(true)
-		first.Spec.Source = granted.Spec.Source
-		require.NoError(t, h.client.Update(h.queryContext, first))
-		h.clock.Step(time.Minute)
-		synctest.Wait()
-		require.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
-		synctest.Wait()
-		live := &snapshotv1alpha1.SnapshotNodeCache{}
-		require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))
-		require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyReady)(live))
-		require.True(t, live.Status.UpdatedAt.Time.Equal(h.clock.Now()))
-		h.edit(withdrawCacheGrant)
-		synctest.Wait()
-		require.NotEmpty(t, h.patches)
-		for len(h.patches) > 0 {
-			<-h.patches
-		}
-		h.clock.Step(time.Minute)
-		synctest.Wait()
-		require.Empty(t, h.patches)
-		t.Logf("idle GETs: %d", between)
-		require.LessOrEqual(t, between, int64(3))
-	})
+	for _, mode := range []string{"idle", "absent", "terminating"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheFixture(false)
+				var gets atomic.Int64
+				read := make(chan struct{}, 100)
+				var h *cacheHarness
+				h = newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok && ctx != h.queryContext {
+						gets.Add(1)
+						read <- struct{}{}
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				}})
+				if mode != "idle" {
+					require.NoError(t, h.client.Delete(h.queryContext, obj))
+					if mode == "terminating" {
+						obj.Finalizers = []string{"test/hold"}
+						obj.ResourceVersion = ""
+						require.NoError(t, h.client.Create(h.queryContext, obj))
+						require.NoError(t, h.client.Delete(h.queryContext, obj))
+					}
+				}
+				h.start()
+				select {
+				case <-read:
+				case <-time.After(10 * time.Second):
+					t.Fatal("initial GET missing")
+				}
+				synctest.Wait()
+				for len(h.patches) > 0 {
+					<-h.patches
+				}
+				before := gets.Load()
+				for range 10 {
+					h.clock.Step(time.Minute)
+					synctest.Wait()
+				}
+				require.Equal(t, before, gets.Load(), "idle ticks must not read the API")
+				require.Empty(t, h.patches, "idle ticks must not write status")
+				live := &snapshotv1alpha1.SnapshotNodeCache{}
+				if mode == "terminating" {
+					require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))
+					live.Finalizers = nil
+					require.NoError(t, h.client.Update(h.queryContext, live))
+				}
+				if mode == "idle" {
+					require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))
+					grantCacheCopy(live, 0)
+					require.NoError(t, h.client.Update(h.queryContext, live))
+				} else {
+					live, _ = cacheFixture(true)
+					live.UID = "replacement"
+					require.NoError(t, h.client.Create(h.queryContext, live))
+				}
+				// The live API changes first. Only a matching informer update wakes admission.
+				u, err := runtime.DefaultUnstructuredConverter.ToUnstructured(live)
+				require.NoError(t, err)
+				u["apiVersion"] = snapshotv1alpha1.GroupVersion.String()
+				u["kind"] = "SnapshotNodeCache"
+				_, err = h.dynamic.Resource(snapshotv1alpha1.GroupVersion.WithResource("snapshotnodecaches")).Update(h.queryContext, &unstructured.Unstructured{Object: u}, metav1.UpdateOptions{})
+				require.NoError(t, err)
+				synctest.Wait()
+				require.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
+				require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))
+				require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyReady)(live))
+			})
+		})
+	}
 }
 
 func TestNodeCacheActiveFill(t *testing.T) {
@@ -1383,12 +1402,12 @@ func TestNodeCacheUnsyncedStoreDoesNotPollWithoutASource(t *testing.T) {
 		select {
 		case <-h.patches:
 		case <-time.After(10 * time.Second):
-			t.Fatal("first heartbeat missing")
+			t.Fatal("initial accounting missing")
 		}
 		h.call("clean")
 		synctest.Wait()
 		before := gets.Load()
-		for range 59 {
+		for range 120 {
 			h.clock.Step(time.Second)
 			synctest.Wait()
 		}
