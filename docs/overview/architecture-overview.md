@@ -60,24 +60,43 @@ results, and both watch what the other wrote.
 
 ## Resources
 
-The custom resources use the `nvidia.com/v1alpha1` API. Each `spec` is immutable
-after creation.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:51849ed3d8f5082d3cd80f87653a6551005e3ace81ac3b73600b3e8062a32815 -->
+
+The custom resources use the `nvidia.com/v1alpha1` API. See the
+[API Reference](../reference/api.md#custom-resources) for spec editability.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:07d0a813bbca06047313c6013a075149294d8f74ceb7db06866c9db9d0752196 -->
 
 | Resource | Scope | Created by | Role |
 |---|---|---|---|
-| `PodSnapshot` | Namespaced | Caller | The request and the handle. Names the source pod and the single container to checkpoint; later, the thing a restore points at. |
-| `PodSnapshotContent` | Cluster | Operator | The work order *and* the artifact of record. Pins the source pod UID and its node, and carries the store binding. |
+| `PodSnapshot` | Namespaced | Caller | Requests a checkpoint or binds to a shared snapshot. A restore points at it. |
+| `PodSnapshotContent` | Cluster | Operator | Records a snapshot and its store binding. For a checkpoint, it is also the node-addressed work order. |
+| `SharedSnapshot` | Cluster | Administrator | Makes a snapshot available to allowed namespaces, from a cluster `PodSnapshot` or a store. |
 | `SnapshotJob` | Namespaced | Caller | Runs a pod from a template and checkpoints it once ready, producing a `PodSnapshot`. A self-contained checkpoint job. |
 | `PodGroupSnapshot` | Namespaced | Caller | Requests a coordinated checkpoint of a group of Pods. |
 | `PodGroupSnapshotContent` | Cluster | Operator | Records the member artifacts of a group checkpoint. |
 | `PodGroupRestore` | Namespaced | Operator | Tracks the member Pods, claims, and progress of a group restore attempt. |
 
-`PodSnapshotContent` is cluster-scoped because the artifact outlives the
-namespace that requested it, and because its `nvidia.com/snapshot-node` label is
-what lets each node agent select only its own work. A `PodSnapshot` records the
-binding in `status.boundSnapshotContentName`; both objects share one `Ready` /
-`Failed` condition vocabulary, and the operator mirrors the content's terminal
-result onto the snapshot.
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c37a7b25552c59c42872328f36d18deee5be6b141b500bbe25c4628c49b3c82a -->
+
+`PodSnapshotContent` is cluster-scoped so a snapshot can outlive its requesting
+namespace. A checkpoint work order carries the `nvidia.com/snapshot-node`
+label, which lets a node agent select its own work. A `PodSnapshot` records its
+binding in `status.boundSnapshotContentName`. Once bound, the operator reflects
+the content readiness on the snapshot. For sharing and imports, see
+[Share Snapshots Across Namespaces and Clusters](../operate/share-snapshots.md).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 For single-Pod restore, the Pod names a `PodSnapshot` in its namespace with
 `nvidia.com/restore-from`. See the
@@ -244,12 +263,17 @@ single `ReadWriteMany` PVC, mounted at `/checkpoints` in the agent and in
 PageBroker, or an S3-compatible bucket with `storage.type: s3`. Workload pods
 never mount the PVC.
 
-An artifact is addressed by the `PodSnapshotContent` UID and the checkpointed
-container name, so a deleted-and-recreated content object can never adopt a
-stale artifact. Content bound to a store also carries a backend-neutral
-`storage.storeID`, which is what lets a second backend be added without
-changing how callers address a snapshot. See
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:92734329d4a3ee5af6ff3e493748c65bef7aa5613404baceea717c990937eea8 -->
+
+An artifact from a checkpoint is addressed by the `PodSnapshotContent` UID
+and the checkpointed container name. Imported content uses the artifact handle
+of the snapshot in the store. Content bound to a store also carries a
+backend-neutral `storage.storeID`. See
 [SNEP-237: S3-compatible object storage](../design/237-s3-storage/README.md).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 PageBroker adds a memory-backed staging volume shared with the agent. By default
 CRIU dumps into staging and PageBroker publishes to the snapshot store on
@@ -258,10 +282,19 @@ success. With a PVC, restore reads the artifact directly
 artifact from the bucket first. Staging is RAM, so its cap and the agent's memory
 limit have to be sized together. See [Configure Storage](../operate/configure-storage.md).
 
-Artifact lifetime follows the API object. Deleting a `PodSnapshot` cascades to
-its `PodSnapshotContent`, whose cleanup finalizer hands the artifact to the
-operator's maintenance queue; a periodic scan catches anything the event path
-missed.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:9271db01925f2f3f9c1be5058680cee37cf6a709e75a90c710f9da6107b8eea6 -->
+
+The operator deletes a `PodSnapshotContent` when its last `PodSnapshot` and
+`SharedSnapshot` user is gone. The reclaim policy determines whether stored
+data is removed. See
+[Share Snapshots Across Namespaces and Clusters](../operate/share-snapshots.md#what-a-deletion-removes).
+The [PodSnapshot controller](../../operator/internal/controller/podsnapshot_reconciler.go)
+and [SharedSnapshot controller](../../operator/internal/controller/sharedsnapshot_reconciler.go)
+handle these deletions.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Failures and Retries
 
