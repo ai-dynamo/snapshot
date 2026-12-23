@@ -26,6 +26,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	"github.com/ai-dynamo/snapshot/agent/internal/restorelogs"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
@@ -669,6 +670,11 @@ func configureCheckpoint(
 	overlay.Exclusions = append(overlay.Exclusions, podcontract.StatusDirPath)
 	if req.PostRestoreFile != "" {
 		overlay.Exclusions = append(overlay.Exclusions, req.PostRestoreFile)
+	}
+	// A restore with restore.preserveLogs enabled leaves its CRIU log in the
+	// work directory.
+	if cfg.CRIU.WorkDir != "" {
+		overlay.Exclusions = append(overlay.Exclusions, restorelogs.Pattern(cfg.CRIU.WorkDir))
 	}
 
 	m := types.NewCheckpointManifest(

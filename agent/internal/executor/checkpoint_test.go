@@ -529,6 +529,7 @@ func TestConfigureCheckpointRecordsRootfsExclusions(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		postRestoreFile string
+		workDir         string
 		want            []string
 	}{
 		{
@@ -540,9 +541,15 @@ func TestConfigureCheckpointRecordsRootfsExclusions(t *testing.T) {
 			postRestoreFile: "/run/app/resume",
 			want:            []string{"/var/cache", cuda.CuInterposeSocketPattern, podcontract.StatusDirPath, "/run/app/resume"},
 		},
+		{
+			name:    "kept restore logs in the work directory",
+			workDir: "/tmp/criu-work",
+			want:    []string{"/var/cache", cuda.CuInterposeSocketPattern, podcontract.StatusDirPath, "/tmp/criu-work/restore-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].log"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &types.AgentConfig{Overlay: types.OverlaySettings{Exclusions: []string{"/var/cache"}}}
+			cfg.CRIU.WorkDir = tc.workDir
 			_, data, err := configureCheckpoint(logr.Discard(), &types.CheckpointContainerSnapshot{PID: 42, RootFS: "/", NetNSInode: 7},
 				CheckpointRequest{ContentUID: "content", ContainerName: "main", PostRestoreFile: tc.postRestoreFile}, cfg, t.TempDir(), false)
 			require.NoError(t, err)

@@ -416,8 +416,6 @@ config:
       - "*/.cache/huggingface"
       - "*/__pycache__"
       - "*.pyc"
-      # Logs of earlier restores, with restore.preserveLogs enabled.
-      - /var/criu-work/restore-*.log
 
   checkpoint:
     # Maximum seconds before the agent marks a checkpoint failed. A pod group

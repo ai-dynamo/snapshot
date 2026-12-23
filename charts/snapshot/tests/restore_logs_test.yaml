@@ -28,13 +28,6 @@ tests:
           any: true
         template: templates/daemonset.yaml
 
-  - it: leaves the logs of earlier restores out of a checkpoint
-    asserts:
-      - matchRegex:
-          path: data["config.yaml"]
-          pattern: '- /var/criu-work/restore-\*\.log\n'
-        template: templates/configmap.yaml
-
   - it: treats a missing preserveLogs map as disabled
     set:
       config:

@@ -7,9 +7,12 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io/fs"
+	mathrand "math/rand/v2"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"github.com/go-logr/logr"
 	"golang.org/x/sys/unix"
@@ -128,11 +131,17 @@ func (a *Attempt) receive() (*os.File, error) {
 	return nil, errors.New("receive the restore log: the message holds no file")
 }
 
-var sentName = regexp.MustCompile(`^restore-[0-9]+\.log$`)
+var sentName = regexp.MustCompile(`^restore-[0-9]{10}\.log$`)
 
 // ValidName reports whether name is one that Send can return.
 func ValidName(name string) bool {
 	return sentName.MatchString(name)
+}
+
+// Pattern matches the logs that Send creates in workDir. It is a tar exclusion,
+// where * also matches /, so it uses none.
+func Pattern(workDir string) string {
+	return filepath.Join(workDir, "restore-"+strings.Repeat("[0-9]", 10)+".log")
 }
 
 // Send creates a file in workDir for CRIU to write its log to, sends it to the
@@ -145,7 +154,7 @@ func Send(socket *os.File, workDir string) (string, error) {
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		return "", err
 	}
-	file, err := os.CreateTemp(workDir, "restore-*.log")
+	file, err := createLog(workDir)
 	if err != nil {
 		return "", err
 	}
@@ -155,4 +164,19 @@ func Send(socket *os.File, workDir string) (string, error) {
 		return "", fmt.Errorf("send the restore log: %w", err)
 	}
 	return filepath.Base(file.Name()), nil
+}
+
+// createLog creates a file with a new name in workDir, restore-<number>.log,
+// where the number has ten digits. Like os.CreateTemp, it keeps workDir as it
+// is, as CRIU opens that path.
+func createLog(workDir string) (*os.File, error) {
+	dir := strings.TrimSuffix(workDir, string(os.PathSeparator)) + string(os.PathSeparator)
+	for range 10000 {
+		name := fmt.Sprintf("restore-%010d.log", mathrand.Uint32())
+		file, err := os.OpenFile(dir+name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if !errors.Is(err, fs.ErrExist) {
+			return file, err
+		}
+	}
+	return nil, fmt.Errorf("no free restore log name in %s", workDir)
 }

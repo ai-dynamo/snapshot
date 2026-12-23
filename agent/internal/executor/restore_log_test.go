@@ -150,18 +150,18 @@ func TestDiagnosticsReadOnlyTheAttemptsOwnLog(t *testing.T) {
 	}{
 		{name: "logs not kept", want: "usual log failed"},
 		{name: "logs not kept but a name reported", reported: criu.RestoreLogFilename, want: "usual log failed"},
-		{name: "logs kept", kept: true, reported: "restore-1.log", want: "own log failed"},
+		{name: "logs kept", kept: true, reported: "restore-0000000001.log", want: "own log failed"},
 		{name: "no name", kept: true, want: unavailable},
 		{name: "the usual name when the log was not sent", kept: true, reported: criu.RestoreLogFilename, want: "usual log failed"},
-		{name: "a path", kept: true, reported: "../criu-work/restore-1.log", want: unavailable},
-		{name: "a path after a valid name", kept: true, reported: "restore-1.log/../restore.log", want: unavailable},
+		{name: "a path", kept: true, reported: "../criu-work/restore-0000000001.log", want: unavailable},
+		{name: "a path after a valid name", kept: true, reported: "restore-0000000001.log/../restore.log", want: unavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			targetRoot := t.TempDir()
 			workDir := filepath.Join(targetRoot, "var", "criu-work")
 			require.NoError(t, os.MkdirAll(workDir, 0o755))
 			require.NoError(t, writeAsCRIU(filepath.Join(workDir, criu.RestoreLogFilename), "usual log failed\n"))
-			require.NoError(t, writeAsCRIU(filepath.Join(workDir, "restore-1.log"), "own log failed\n"))
+			require.NoError(t, writeAsCRIU(filepath.Join(workDir, "restore-0000000001.log"), "own log failed\n"))
 			original := validateRestoredProcessFunc
 			t.Cleanup(func() { validateRestoredProcessFunc = original })
 			validateRestoredProcessFunc = func(_ string, pid int, restoreLog string, log logr.Logger) error {

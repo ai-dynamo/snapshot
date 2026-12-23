@@ -306,8 +306,9 @@ With this setting, CRIU writes its log in the container to
 directory do not overwrite each other's logs. The agent does not remove these
 files. They go with the container, but if `config.criu.workDir` is on a shared
 volume, they stay there until you delete them. A later checkpoint of the
-container leaves them out through `config.overlay.exclusions`. If you change that
-list or the work directory, add the files to the list.
+container leaves out the `restore-<number>.log` files in the work directory. If
+you change `config.criu.workDir`, add the files in the old directory to
+`config.overlay.exclusions`.
 
 When the Pod or the agent log is gone, find the copies on each agent. Each line
 is a source for `kubectl cp`:
