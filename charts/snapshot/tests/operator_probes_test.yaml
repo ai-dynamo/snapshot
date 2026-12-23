@@ -1,0 +1,95 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: snapshot operator probes
+templates:
+  - templates/operator-deployment.yaml
+tests:
+  - it: probes the manager's health endpoints
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: health
+            containerPort: 8081
+            protocol: TCP
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe
+          value:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 1
+            failureThreshold: 3
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe
+          value:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 1
+            failureThreshold: 3
+
+  - it: renders configured probe timing
+    set:
+      operator.readinessProbe.periodSeconds: 5
+      operator.livenessProbe.timeoutSeconds: 3
+      operator.livenessProbe.failureThreshold: 6
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe
+          value:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 1
+            failureThreshold: 3
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe
+          value:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 6
+
+  # An upgrade with --reuse-values keeps values from before these settings.
+  - it: probes the endpoints with Kubernetes defaults when the values have no timing
+    set:
+      operator.readinessProbe: null
+      operator.livenessProbe: null
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe
+          value:
+            httpGet:
+              path: /readyz
+              port: health
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe
+          value:
+            httpGet:
+              path: /healthz
+              port: health
+
+  - it: refuses a probe setting other than its timing
+    set:
+      operator.livenessProbe.httpGet.path: /metrics
+    asserts:
+      - failedTemplate:
+          errorPattern: "at '/operator/livenessProbe': additional properties 'httpGet' not allowed"
+
+  - it: refuses a probe period of zero
+    set:
+      operator.readinessProbe.periodSeconds: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: "at '/operator/readinessProbe/periodSeconds': minimum: got 0, want 1"
