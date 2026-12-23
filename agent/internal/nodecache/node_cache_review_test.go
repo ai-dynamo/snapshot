@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
@@ -765,14 +766,14 @@ func TestCacheDetachedRemovalObjectReplacementPreservesNewCopy(t *testing.T) {
 	newCopy := writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 	manual := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "manual", "manual", "main")
 	h.controller.notify()
-	waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.CacheUID == "replacement" && d.Removing })
+	waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.CacheUID == "replacement" && !d.Ready })
 	addMissingCheckBarrier(t, h, "barrier-replacement-held")
 	waitMissingCheckBarrier(t, reads, "barrier-replacement-held")
 	before := deletes.Load()
 	h.tick(cacheProbeRetryInterval)
 	addMissingCheckBarrier(t, h, "barrier-detached-held")
 	waitMissingCheckBarrier(t, reads, "barrier-detached-held")
-	assert.True(t, h.controller.RestoreAccess().Lookup("content-uid").Removing)
+	assert.False(t, h.controller.RestoreAccess().Lookup("content-uid").Ready)
 	assert.Equal(t, before, deletes.Load(), "old work cannot send Delete under new object authority")
 	// Model the broker's detached-only recovery, with a published replacement
 	// present. The agent must permit that replacement after cleanup is known.
@@ -801,6 +802,7 @@ func TestCacheStatusReadStopsOldObjectReconciliation(t *testing.T) {
 			}
 			var arm, changed atomic.Bool
 			observed := make(chan struct{}, 1)
+			authorityChanged := make(chan struct{})
 			replacement := obj.DeepCopy()
 			replacement.UID = "replacement-cache"
 			replacement.ResourceVersion = ""
@@ -822,8 +824,11 @@ func TestCacheStatusReadStopsOldObjectReconciliation(t *testing.T) {
 						return err
 					}
 					if !deleting {
-						return cl.Create(ctx, replacement.DeepCopy())
+						err := cl.Create(ctx, replacement.DeepCopy())
+						close(authorityChanged)
+						return err
 					}
+					close(authorityChanged)
 				}
 				return nil
 			}})
@@ -836,6 +841,14 @@ func TestCacheStatusReadStopsOldObjectReconciliation(t *testing.T) {
 				return 10, nil
 			}
 			h.start()
+			select {
+			case <-authorityChanged:
+			case <-time.After(10 * time.Second):
+				t.Fatal("authority did not change")
+			}
+			if deleting {
+				h.tick(time.Second)
+			}
 			if deleting {
 				select {
 				case <-observed:
@@ -857,4 +870,83 @@ func TestCacheStatusReadStopsOldObjectReconciliation(t *testing.T) {
 			require.NotContains(t, cacheOperations(h.broker), "delete")
 		})
 	}
+}
+
+func TestCacheMissingProbeUsesAcceptedObject(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheReadyFixture()
+		var h *cacheHarness
+		var gets, getsAtMissing atomic.Int64
+		h = newCacheHarness(t, obj, content, interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+				if _, ok := result.(*snapshotv1alpha1.SnapshotNodeCache); ok && ctx != h.queryContext {
+					gets.Add(1)
+				}
+				return cl.Get(ctx, key, result, opts...)
+			},
+			SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, result client.Object, p client.Patch, opts ...client.SubResourcePatchOption) error {
+				if row := cacheRow(result.(*snapshotv1alpha1.SnapshotNodeCache), "content-uid"); row != nil && row.Reason == snapshotv1alpha1.NodeCacheCopyMissing {
+					getsAtMissing.Store(gets.Load())
+				}
+				return cl.SubResource(sub).Patch(ctx, result, p, opts...)
+			},
+		})
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		before := gets.Load()
+		access := h.controller.RestoreAccess()
+		access.ReportMissing(access.Lookup("content-uid"), "main")
+		synctest.Wait()
+		require.EqualValues(t, 2, getsAtMissing.Load()-before, "the report and worker result each wake the owner; the disk probe needs no extra cache GET")
+		live := &snapshotv1alpha1.SnapshotNodeCache{}
+		require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))
+		require.Equal(t, snapshotv1alpha1.NodeCacheCopyMissing, cacheRow(live, "content-uid").Reason)
+		require.Equal(t, "content-uid", cacheRow(live, "content-uid").ArtifactUID)
+		require.True(t, live.Status.Used.IsZero())
+		h.event("CopyMissing")
+		require.Empty(t, h.events)
+	})
+}
+
+func TestCachePendingRemovalRowsUseSeparateStatusPasses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheReadyFixture()
+		obj.Spec.Snapshots = nil
+		for _, uid := range []string{"second", "third"} {
+			row := obj.Status.Snapshots[0]
+			row.ContentUID = uid
+			row.ArtifactUID = uid
+			obj.Status.Snapshots = append(obj.Status.Snapshots, row)
+		}
+		var h *cacheHarness
+		var patchesSinceRead atomic.Int64
+		var repeated atomic.Bool
+		h = newCacheHarness(t, obj, content, interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+				if _, ok := result.(*snapshotv1alpha1.SnapshotNodeCache); ok && ctx != h.queryContext {
+					patchesSinceRead.Store(0)
+				}
+				return cl.Get(ctx, key, result, opts...)
+			},
+			SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, result client.Object, p client.Patch, opts ...client.SubResourcePatchOption) error {
+				if patchesSinceRead.Add(1) > 1 {
+					repeated.Store(true)
+				}
+				return cl.SubResource(sub).Patch(ctx, result, p, opts...)
+			},
+		})
+		h.broker.delete = func(ctx context.Context, _, _ string) error { <-ctx.Done(); return ctx.Err() }
+		h.start()
+		h.call("delete")
+		synctest.Wait()
+		live := &snapshotv1alpha1.SnapshotNodeCache{}
+		require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))
+		require.Len(t, live.Status.Snapshots, 3)
+		for _, row := range live.Status.Snapshots {
+			require.Equal(t, snapshotv1alpha1.NodeCacheCopyRemoving, row.State)
+		}
+		require.False(t, repeated.Load(), "each normal pass must end after one patch")
+		require.EqualValues(t, 30, live.Status.Used.Value())
+	})
 }

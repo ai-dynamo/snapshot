@@ -360,17 +360,7 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 			inspectionErr = r.inspection.err
 		}
 		c.logFailure(ctx, "probe/"+r.probe.snapshot.ContentUID, inspectionErr, "contentUID", r.probe.snapshot.ContentUID)
-		if r.probe.detached != nil {
-			uid := r.probe.snapshot.ContentUID
-			if c.detached[uid] == r.probe.detached {
-				if r.inspection.err == nil && r.inspection.absent {
-					delete(c.detached, uid)
-				} else {
-					r.probe.detached.next = c.clock.Now().Add(cacheProbeRetryInterval)
-				}
-			}
-			return
-		}
+
 		if r.probe.missing != nil {
 			c.acceptMissing(ctx, r.probe, r.inspection)
 			return
@@ -411,12 +401,17 @@ func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 			return
 		}
 		if cacheProbeInconclusive(r.inspection) {
-			r.inspection.retryAt = c.clock.Now().Add(cacheProbeRetryInterval)
 			if r.probe.attempt && !r.inspection.permissionDenied {
 				r.inspection.attemptRetryAt = r.inspection.retryAt
 			}
 		}
 		c.probes[selected.ContentUID] = r.inspection
+		if c.removalExcluded(selected.ContentUID) {
+			r.inspection.err = errCacheUnavailable
+			r.inspection.retryAt = c.clock.Now().Add(cacheProbeRetryInterval)
+			c.probes[selected.ContentUID] = r.inspection
+			return
+		}
 		if r.inspection.err == nil && !r.inspection.absent {
 			c.queueReady(*selected, r.probe.before, r.inspection.artifactUID, r.inspection.size, false)
 		}

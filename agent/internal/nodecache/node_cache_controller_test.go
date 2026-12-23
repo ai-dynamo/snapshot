@@ -207,7 +207,11 @@ func newCacheHarness(t *testing.T, obj *snapshotv1alpha1.SnapshotNodeCache, cont
 		h.events <- event.DeepCopy()
 		return false, nil, nil
 	})
-	h.controller = New(Config{NodeName: "node-a", BasePath: t.TempDir(), MaxSize: resource.MustParse("1Mi"), AttemptTimeout: 2 * time.Hour}, h.clock, h.client, h.dynamic, eventClient, h.broker)
+	// Subtest names can contain characters forbidden in an artifact base path.
+	basePath, err := os.MkdirTemp("", "snapshot-node-cache-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(basePath)) })
+	h.controller = New(Config{NodeName: "node-a", BasePath: basePath, MaxSize: resource.MustParse("1Mi"), AttemptTimeout: 2 * time.Hour}, h.clock, h.client, h.dynamic, eventClient, h.broker)
 	return h
 }
 func (h *cacheHarness) start() {

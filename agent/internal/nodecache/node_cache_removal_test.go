@@ -366,53 +366,56 @@ func TestCacheRemovalKeepsSelectedReadyCopyAfterHistoryIsLost(t *testing.T) {
 }
 
 func TestCacheRemovalRechecksMissAfterCopyReappears(t *testing.T) {
-	obj, content := cacheReadyFixture()
-	var block atomic.Bool
-	entered := make(chan struct{}, 1)
-	reads := make(chan string, 8)
-	release := make(chan struct{})
-	var once sync.Once
-	defer once.Do(func() { close(release) })
-	var h *cacheHarness
-	h = newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
-		if _, ok := result.(*snapshotv1alpha1.SnapshotNodeCache); ok && ctx != h.queryContext && block.Load() {
-			select {
-			case entered <- struct{}{}:
-			default:
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheReadyFixture()
+		var block atomic.Bool
+		entered := make(chan struct{}, 1)
+		reads := make(chan string, 8)
+		release := make(chan struct{})
+		var once sync.Once
+		defer once.Do(func() { close(release) })
+		var h *cacheHarness
+		h = newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+			if _, ok := result.(*snapshotv1alpha1.SnapshotNodeCache); ok && ctx != h.queryContext && block.Load() {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-release
 			}
-			<-release
-		}
-		if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && strings.HasPrefix(key.Name, "barrier-") {
-			reads <- key.Name
-		}
-		return cl.Get(ctx, key, result, opts...)
-	}})
-	h.start()
-	h.call("clean")
-	block.Store(true)
-	_, _ = localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
-	select {
-	case <-entered:
-	case <-time.After(10 * time.Second):
-		t.Fatal("miss did not wake owner")
-	}
-	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
-	addMissingCheckBarrier(t, h, "barrier-reappeared")
-	block.Store(false)
-	once.Do(func() { close(release) })
-	waitMissingCheckBarrier(t, reads, "barrier-reappeared")
-	current := &snapshotv1alpha1.SnapshotNodeCache{}
-	require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, current))
-	assert.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, cacheRow(current, "content-uid").State)
-	assert.Equal(t, int64(10), current.Status.Used.Value())
-	for {
+			if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && strings.HasPrefix(key.Name, "barrier-") {
+				reads <- key.Name
+			}
+			return cl.Get(ctx, key, result, opts...)
+		}})
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		block.Store(true)
+		_, _ = localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 		select {
-		case event := <-h.events:
-			assert.NotEqual(t, "CopyMissing", event.Reason)
-		default:
-			return
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("miss did not wake owner")
 		}
-	}
+		writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+		addMissingCheckBarrier(t, h, "barrier-reappeared")
+		block.Store(false)
+		once.Do(func() { close(release) })
+		waitMissingCheckBarrier(t, reads, "barrier-reappeared")
+		current := &snapshotv1alpha1.SnapshotNodeCache{}
+		require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, current))
+		assert.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, cacheRow(current, "content-uid").State)
+		assert.Equal(t, int64(10), current.Status.Used.Value())
+		for {
+			select {
+			case event := <-h.events:
+				assert.NotEqual(t, "CopyMissing", event.Reason)
+			default:
+				return
+			}
+		}
+	})
 }
 
 func TestCacheRemovalRetainsUnverifiableInterruptedTree(t *testing.T) {
@@ -1399,10 +1402,18 @@ func TestCacheRemovalHeartbeatRequiresAnotherGrant(t *testing.T) {
 					obj.Spec.Snapshots = nil
 				}
 				h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-				// Hold startup cleanup so the persisted removal cannot finish.
-				h.broker.clean = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+				// A blocked removal does not suppress heartbeats after startup is ready.
+				h.broker.delete = func(ctx context.Context, _, _ string) error { <-ctx.Done(); return ctx.Err() }
+				if granted {
+					other := content.DeepCopy()
+					other.Name = "other"
+					other.UID = "other"
+					other.ResourceVersion = ""
+					require.NoError(t, h.client.Create(h.queryContext, other))
+				}
+				h.broker.stage = func(ctx context.Context, _ FillRequest) (uint64, error) { <-ctx.Done(); return 0, ctx.Err() }
 				h.start()
-				h.call("clean")
+				h.call("delete")
 				synctest.Wait()
 				for len(h.patches) > 0 {
 					<-h.patches
