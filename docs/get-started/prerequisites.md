@@ -103,7 +103,10 @@ follow the restored workload. See
 
 ### Pod Groups
 
-Pod groups are alpha and off by default. See
+> **Do not use pod groups yet.** They are alpha and experimental, and the work
+> continues. Keep `podGroups.enabled` at `false`.
+
+Pod groups are off by default. See
 [Pod Groups](../reference/helm-values.md#pod-groups). They require:
 
 - An API server whose `--service-account-issuer` is an `https` URL. Only then

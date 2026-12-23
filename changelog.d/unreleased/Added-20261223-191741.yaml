@@ -1,0 +1,9 @@
+kind: Added
+body: |-
+  Enable the node cache with `storage.nodeCache.enabled=true`. Set a positive
+  `storage.nodeCache.maxSize` and create a `SnapshotCachePolicy` to fill
+  selected nodes. Without a size, the enabled cache stays in manual mode.
+  The cache is off by default. Upgrade all components and CRDs together,
+  including the new `SnapshotCachePolicy` and `SnapshotNodeCache` CRDs.
+  See [Node Cache](docs/operate/configure-storage.md#node-cache).
+time: 2026-12-23T19:17:41Z
