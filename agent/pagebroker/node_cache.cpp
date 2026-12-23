@@ -44,9 +44,6 @@ using Operation = NodeCacheCopyAccess::Operation;
 constexpr char kNodeCacheFillDirectory[] = ".fill";
 constexpr char kNodeCacheDeleteDirectory[] = ".delete";
 constexpr char kManagedCopyMarker[] = ".snapshot-managed";
-// A slash distinguishes the startup steps from individual content UIDs.
-constexpr char kFillSweep[] = "startup/fills";
-constexpr char kDeletionScan[] = "startup/deletions";
 // Wait between failed cleanup attempts so a persistent error cannot
 // make the worker retry in a tight loop.
 constexpr auto kRecoveryRetryInterval = std::chrono::seconds(1);
@@ -316,11 +313,7 @@ NodeCache::DeleteCopy(const std::string& content_uid)
   try {
     filesystem_storage::RemoveStaging(detached);
   } catch (...) {
-    try {
-      QueueDetached(content_uid);
-    } catch (...) {
-      // Preserve the removal error. Another delete or managed startup can retry from disk.
-    }
+    RequestCleanup();
     throw;
   }
 }
@@ -331,8 +324,7 @@ NodeCache::RemoveDetached(const std::string& uid)
 {
   if (!IsSafePathComponent(uid))
     throw TransferError(Failure::STORAGE_ERROR, "unsafe node cache cleanup entry");
-  // An explicit delete may have finished. Skip its replacement and
-  // recheck the detached path after acquiring removal access.
+  // An explicit delete may have finished. Check before taking access and again afterward.
   if (!HasDetachedCopy(uid))
     return;
   NodeCacheCopyAccess removal(access_state_, uid, Operation::Remove);
@@ -341,12 +333,12 @@ NodeCache::RemoveDetached(const std::string& uid)
 }
 
 void
-NodeCache::QueueDetached(const std::string& uid)
+NodeCache::RequestCleanup()
 {
   if (!managed_)
     return;
   std::lock_guard lock(recovery_mutex_);
-  detached_uids_.insert(uid);
+  cleanup_requested_ = true;
   recovery_ready_.notify_one();
 }
 
@@ -360,115 +352,66 @@ NodeCache::StartRecovery()
   recovery_worker_ = std::jthread([this](std::stop_token stop) { Recover(stop); });
 }
 
-void
-NodeCache::ReportRecoveryFailure(const std::string& step, const std::exception& error)
-{
-  const auto [entry, inserted] = reported_failures_.try_emplace(step, error.what());
-  if (!inserted) {
-    if (entry->second == error.what())
-      return;
-    entry->second = error.what();
-  }
-  if (step == kFillSweep) {
-    std::cerr << "PageBroker: node cache fill recovery: " << error.what() << '\n';
-  } else {
-    std::cerr << "PageBroker: node cache recovery: ";
-    if (step != kDeletionScan)
-      std::cerr << step << ": ";
-    std::cerr << error.what() << '\n';
-  }
-}
-
-void
-NodeCache::ClearRecoveryFailure(const std::string& step)
-{
-  reported_failures_.erase(step);
-}
-
-void
-NodeCache::RecoverFills()
-{
-  try {
-    RemoveFillDirectories();
-    recovering_fills_ = false;
-    ClearRecoveryFailure(kFillSweep);
-  } catch (const std::exception& error) {
-    ReportRecoveryFailure(kFillSweep, error);
-  }
-}
-
+// A failed deletion leaves its directory in .delete until a later pass succeeds.
 bool
-NodeCache::DiscoverDetachedCopies()
+NodeCache::CleanupDeletedCopies(std::stop_token stop, bool retrying)
 {
+  bool success = true;
   try {
     const auto parent = root_ / kNodeCacheDeleteDirectory;
-    if (NodeCacheDirectoryExists(parent))
-      for (const auto& entry : fs::directory_iterator(parent))
-        QueueDetached(entry.path().filename().string());
-    ClearRecoveryFailure(kDeletionScan);
-    return true;
+    if (!NodeCacheDirectoryExists(parent))
+      return true;
+    // Advance before removing the current directory. New failures request another scan.
+    fs::directory_iterator entry(parent);
+    while (entry != fs::directory_iterator{} && !stop.stop_requested()) {
+      const auto uid = entry->path().filename().string();
+      ++entry;
+      try {
+        RemoveDetached(uid);
+      } catch (const std::exception& error) {
+        if (!retrying && success)
+          std::cerr << "PageBroker: node cache recovery: " << uid << ": " << error.what() << '\n';
+        success = false;
+      }
+    }
   } catch (const std::exception& error) {
-    ReportRecoveryFailure(kDeletionScan, error);
+    if (!retrying && success)
+      std::cerr << "PageBroker: node cache recovery: " << error.what() << '\n';
     return false;
   }
+  return success;
 }
 
-// Retry startup cleanup and pending removals independently.
-// Only the startup fill sweep blocks new fills across the cache.
 void
 NodeCache::Recover(std::stop_token stop)
 {
-  bool listed = false;
+  bool fill_failed = false;
+  bool deletion_failed = false;
+  bool scan_deletions = true;
   while (!stop.stop_requested()) {
-    if (RecoveringFills())
-      RecoverFills();
-    if (!listed)
-      listed = DiscoverDetachedCopies();
-
-    const bool startup_pending = RecoveringFills() || !listed;
-    const auto pending = TakeDetachedCopies(stop, startup_pending);
-    const bool removal_failed = RemoveDetachedCopies(stop, pending);
-    if (startup_pending || removal_failed)
-      WaitForRecoveryRetry(stop);
-  }
-}
-
-std::set<std::string>
-NodeCache::TakeDetachedCopies(std::stop_token stop, bool startup_pending)
-{
-  std::set<std::string> pending;
-  std::unique_lock lock(recovery_mutex_);
-  if (!startup_pending)
-    recovery_ready_.wait(lock, stop, [this] { return !detached_uids_.empty(); });
-  pending.swap(detached_uids_);
-  return pending;
-}
-
-bool
-NodeCache::RemoveDetachedCopies(std::stop_token stop, const std::set<std::string>& pending)
-{
-  bool failed = false;
-  for (const auto& uid : pending) {
-    if (stop.stop_requested())
-      break;
-    try {
-      RemoveDetached(uid);
-      ClearRecoveryFailure(uid);
-    } catch (const std::exception& error) {
-      ReportRecoveryFailure(uid, error);
-      QueueDetached(uid);
-      failed = true;
+    // Only the startup fill sweep blocks new fills across the cache.
+    if (RecoveringFills()) {
+      try {
+        RemoveFillDirectories();
+        recovering_fills_ = false;
+      } catch (const std::exception& error) {
+        if (!fill_failed)
+          std::cerr << "PageBroker: node cache fill recovery: " << error.what() << '\n';
+        fill_failed = true;
+      }
     }
-  }
-  return failed;
-}
+    if (scan_deletions)
+      deletion_failed = !CleanupDeletedCopies(stop, deletion_failed);
 
-void
-NodeCache::WaitForRecoveryRetry(std::stop_token stop)
-{
-  // Failed UIDs are already queued. Waking on a nonempty queue would retry immediately.
-  std::unique_lock lock(recovery_mutex_);
-  recovery_ready_.wait_for(lock, stop, kRecoveryRetryInterval, [] { return false; });
+    // A request during a scan stays pending until the next pass.
+    std::unique_lock lock(recovery_mutex_);
+    if (RecoveringFills() || deletion_failed)
+      recovery_ready_.wait_for(lock, stop, kRecoveryRetryInterval, [] { return false; });
+    else
+      recovery_ready_.wait(lock, stop, [this] { return cleanup_requested_; });
+    scan_deletions = deletion_failed || cleanup_requested_;
+    cleanup_requested_ = false;
+  }
 }
 
 void

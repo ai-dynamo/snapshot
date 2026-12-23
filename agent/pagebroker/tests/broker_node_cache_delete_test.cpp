@@ -731,86 +731,99 @@ TEST_F(BrokerNodeCacheDeleteTest, FailedPublicationAllowsRetry)
 TEST_F(BrokerNodeCacheDeleteTest, RecoverySkipsACompletedDeletionWhileAReplacementIsInUse)
 {
   using namespace std::chrono_literals;
-  // Recovery processes queued UIDs in order. Hold the first until an explicit
-  // delete finishes the middle entry, then wait for the last to be removed.
-  const auto first = cache_ / ".delete/a-first";
-  const auto last = cache_ / ".delete/z-last";
-  for (const auto& path : {first, cache_ / ".delete/content-uid", last})
-    fs::create_directories(path);
-  std::promise<void> entered, release, finished;
+  const auto parent = cache_ / ".delete";
+  fs::create_directories(parent / "one");
+  fs::create_directories(parent / "two");
+  std::promise<Path> entered;
+  std::promise<void> release, finished;
   auto started = entered.get_future();
   auto released = release.get_future();
   auto done = finished.get_future();
   test::ScopedProcessRemoveStagingHook hook([&](const Path& path) {
-    if (path == first) {
-      entered.set_value();
+    if (path == parent / "one" || path == parent / "two") {
+      entered.set_value(path);
       if (released.wait_for(5s) != std::future_status::ready)
         ADD_FAILURE() << "timed out waiting for the replacement reader";
     }
   }, [&](const Path& path) {
-    if (path == last)
+    if (IsCopyRemoval(path))
       finished.set_value();
   });
   Broker managed(staging_, storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, cache_, {},
       kDefaultS3ActiveTransactions, true);
-  EXPECT_EQ(started.wait_for(3s), std::future_status::ready);
-  EXPECT_TRUE(managed.HandleRequest(Delete()).has_delete_node_cache_copy_complete());
+  if (started.wait_for(3s) != std::future_status::ready) {
+    release.set_value();
+    FAIL() << "recovery did not start";
+  }
+  // Whichever entry recovery visits first, replace the other before it gets there.
+  const std::string uid = started.get() == parent / "one" ? "two" : "one";
+  {
+    // Only the recovery thread should pause in the process-wide hook.
+    test::ScopedRemoveStagingHook allow_delete([](const Path&) {});
+    EXPECT_TRUE(managed.HandleRequest(Delete(uid)).has_delete_node_cache_copy_complete());
+  }
   auto fill = Fill("replacement");
-  fill.mutable_fill_node_cache()->set_content_uid("content-uid");
+  fill.mutable_fill_node_cache()->set_content_uid(uid);
   EXPECT_TRUE(managed.HandleRequest(fill).has_fill_node_cache_complete());
   fill.mutable_commit();
   EXPECT_TRUE(managed.HandleRequest(fill).has_commit_complete());
-  EXPECT_TRUE(managed.HandleRequest(OpenCopy("reader")).has_direct_restore_ready());
+  const auto container = cache_ / "artifacts" / uid / "containers/main";
+  auto restore = OpenCopy("reader");
+  restore.mutable_direct_restore()->mutable_source()->mutable_filesystem()->set_directory(container.string());
+  EXPECT_TRUE(managed.HandleRequest(restore).has_direct_restore_ready());
 
+  // A failed delete during this scan must wake another pass after the replacement is skipped.
+  EXPECT_NO_THROW(CreateCopy());
+  test::ScopedRemoveStagingHook fail_delete([](const Path&) {
+    throw std::system_error(EIO, std::generic_category(), "injected delete failure");
+  });
+  EXPECT_EQ(managed.HandleRequest(Delete()).failure().code(), Failure::STORAGE_ERROR);
   ::testing::internal::CaptureStderr();
   release.set_value();
   const auto completed = done.wait_for(3s);
   const auto errors = ::testing::internal::GetCapturedStderr();
   EXPECT_EQ(completed, std::future_status::ready);
   EXPECT_EQ(errors.find("node cache recovery:"), std::string::npos) << errors;
-  EXPECT_TRUE(fs::is_regular_file(container_ / "manifest.yaml"));
+  EXPECT_TRUE(fs::is_regular_file(container / "manifest.yaml"));
 }
 
-TEST_F(BrokerNodeCacheDeleteTest, RecoveryLogsOnlyChangedErrorsUntilSuccess)
+TEST_F(BrokerNodeCacheDeleteTest, RecoveryLogsOnceUntilADeletionPassSucceeds)
 {
   using namespace std::chrono_literals;
-  const auto first = cache_ / ".delete/content-uid";
-  const auto last = cache_ / ".delete/z-last";
-  fs::create_directories(first);
-  fs::create_directories(last);
-
+  const auto old = cache_ / ".delete/old";
+  const auto other = cache_ / ".delete/other";
+  fs::create_directories(old);
+  fs::create_directories(other);
+  CreateCopy();
   std::promise<void> paused, release, finished;
   auto resume = release.get_future();
-  int first_attempts = 0, last_attempts = 0;
+  int old_attempts = 0, new_attempts = 0;
   test::ScopedProcessRemoveStagingHook hook([&](const Path& path) {
-    if (path == first) {
-      ++first_attempts;
-      if (first_attempts <= 2)
-        throw std::runtime_error("injected error A");
-      if (first_attempts == 3 || first_attempts == 5)
-        throw std::runtime_error("injected error B");
-    } else if (path == last) {
-      if (++last_attempts <= 3)
-        throw std::runtime_error("injected error A");
-      // The worker visits UIDs in order. Removal of the first copy has ended.
+    if (path == old || path == other) {
+      // Both copies fail twice. Pause on the last removal of the successful pass.
+      if (++old_attempts <= 4)
+        throw std::runtime_error(old_attempts <= 2 ? "injected error A" : "injected error B");
+      if (old_attempts == 5)
+        return;
       paused.set_value();
       if (resume.wait_for(5s) != std::future_status::ready)
         ADD_FAILURE() << "timed out waiting for the new delete";
+    } else if (IsCopyRemoval(path) && ++new_attempts == 1) {
+      throw std::runtime_error("injected error C");
     }
   }, [&](const Path& path) {
-    if (path == first && first_attempts == 6)
+    if (IsCopyRemoval(path))
       finished.set_value();
   });
 
   const auto run = [&] {
     Broker managed(staging_, storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, cache_, {},
         kDefaultS3ActiveTransactions, true);
-    if (paused.get_future().wait_for(8s) != std::future_status::ready) {
+    if (paused.get_future().wait_for(6s) != std::future_status::ready) {
       release.set_value();
-      FAIL() << "first deletion did not finish";
+      FAIL() << "recovery did not retry the old deletion";
     }
-    // Queue a new removal for the same UID while the worker is paused.
-    EXPECT_NO_THROW(CreateCopy());
+    // The next failure arrives while recovery is finishing a successful pass.
     test::ScopedRemoveStagingHook fail_delete([](const Path&) {
       throw std::system_error(EIO, std::generic_category(), "injected delete failure");
     });
@@ -823,25 +836,17 @@ TEST_F(BrokerNodeCacheDeleteTest, RecoveryLogsOnlyChangedErrorsUntilSuccess)
   ::testing::internal::CaptureStderr();
   EXPECT_NO_THROW(run());
   std::istringstream errors(::testing::internal::GetCapturedStderr());
-  EXPECT_EQ(first_attempts, 6);
-  EXPECT_EQ(last_attempts, 4);
+  EXPECT_EQ(old_attempts, 6);
+  EXPECT_EQ(new_attempts, 2);
   ExpectNoDetachedCopies();
-
   std::vector<std::string> messages;
-  int repeated = 0;
-  for (std::string line; std::getline(errors, line);) {
-    if (line.ends_with("injected error A"))
-      ++repeated;
-    if (line.find("injected error ") != std::string::npos)
+  for (std::string line; std::getline(errors, line);)
+    if (line.starts_with("PageBroker: node cache recovery:"))
       messages.push_back(line);
-  }
-  EXPECT_EQ(repeated, 2);
-  const std::vector<std::string> expected{
-      "PageBroker: node cache recovery: content-uid: injected error A",
-      "PageBroker: node cache recovery: z-last: injected error A",
-      "PageBroker: node cache recovery: content-uid: injected error B",
-      "PageBroker: node cache recovery: content-uid: injected error B"};
-  EXPECT_EQ(messages, expected);
+  ASSERT_EQ(messages.size(), 2u);
+  EXPECT_TRUE(messages[0] == "PageBroker: node cache recovery: old: injected error A" ||
+              messages[0] == "PageBroker: node cache recovery: other: injected error A") << messages[0];
+  EXPECT_EQ(messages[1], "PageBroker: node cache recovery: content-uid: injected error C");
 }
 
 TEST_F(BrokerNodeCacheDeleteTest, FillRecoveryErrorsDoNotStarveDetachedCopies)

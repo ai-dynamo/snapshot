@@ -7,10 +7,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
-#include <map>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <string>
 #include <thread>
 
@@ -79,17 +77,11 @@ class NodeCache {
   bool HasDetachedCopy(const std::string& uid) const;
   void CheckNoDetachedCopy(const std::string& uid) const;
 
+  void RequestCleanup();
   void Recover(std::stop_token stop);
-  void RecoverFills();
   void RemoveFillDirectories() const;
-  bool DiscoverDetachedCopies();
-  void QueueDetached(const std::string& uid);
-  std::set<std::string> TakeDetachedCopies(std::stop_token stop, bool startup_pending);
-  bool RemoveDetachedCopies(std::stop_token stop, const std::set<std::string>& pending);
+  bool CleanupDeletedCopies(std::stop_token stop, bool retrying);
   void RemoveDetached(const std::string& uid);
-  void WaitForRecoveryRetry(std::stop_token stop);
-  void ReportRecoveryFailure(const std::string& step, const std::exception& error);
-  void ClearRecoveryFailure(const std::string& step);
 
   Path root_;
   std::shared_ptr<NodeCacheAccessState> access_state_;
@@ -100,10 +92,7 @@ class NodeCache {
 
   std::mutex recovery_mutex_;
   std::condition_variable_any recovery_ready_;
-  std::set<std::string> detached_uids_;
-
-  // Only the recovery worker tracks the last error for each step or copy.
-  std::map<std::string, std::string> reported_failures_;
+  bool cleanup_requested_ = false;
 
   // Stop and join before destroying any state that the worker uses.
   std::jthread recovery_worker_;
