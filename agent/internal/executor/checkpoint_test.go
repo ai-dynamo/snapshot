@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/checkpoint-restore/go-criu/v8/crit/images/cgroup"
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
@@ -1264,8 +1265,8 @@ func TestCaptureCheckpointReportsEachRepeat(t *testing.T) {
 	}
 }
 
-// TestDumpCheckpointReportsMetadataErrors injects filesystem failures
-// after a successful dump, through each operation that collects its metadata.
+// TestDumpCheckpointReportsMetadataErrors checks which step reports each
+// failure after CRIU has successfully dumped and stopped the source.
 func TestDumpCheckpointReportsMetadataErrors(t *testing.T) {
 	// A CRIU service-worker reply makes the dump succeed without mutating
 	// any real process. The images in each row then exercise metadata reads.
@@ -1285,8 +1286,11 @@ cat "${0%/*}/reply" >&"$2"
 
 	for _, test := range []struct {
 		name, message string
+		controllers   []string
 		wantStep      Step
 	}{
+		{name: "matching controllers", controllers: []string{"memory"}, message: "core-1.img", wantStep: StepReadSecurityLabels},
+		{name: "mismatched controllers", controllers: []string{"devices"}, message: "cgroup.img contains controllers", wantStep: StepDumpCRIU},
 		{name: "labels", message: "core-1.img", wantStep: StepReadSecurityLabels},
 		{name: "manifest", message: "failed to write checkpoint manifest", wantStep: StepUpdateManifest},
 		{name: "overlay", message: "read the files the dump references", wantStep: StepCaptureOverlay},
@@ -1294,8 +1298,16 @@ cat "${0%/*}/reply" >&"$2"
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
 			state := &types.CheckpointContainerSnapshot{}
+			if len(test.controllers) > 0 {
+				set := &cgroup.CgSetEntry{
+					Id:   proto.Uint32(1),
+					Ctls: []*cgroup.CgMemberEntry{{Name: proto.String("memory"), Path: proto.String("/pod")}},
+				}
+				writeOverlayTestImage(t, dir, "cgroup.img", "CGROUP", &cgroup.CgroupEntry{Sets: []*cgroup.CgSetEntry{set}})
+			}
 			switch test.name {
-			case "labels":
+			case "labels", "matching controllers", "mismatched controllers":
+				// Only a successful controller check should reach this image.
 				require.NoError(t, os.WriteFile(filepath.Join(dir, "core-1.img"), []byte("invalid core image"), 0o600))
 			case "manifest":
 				require.NoError(t, os.Mkdir(filepath.Join(dir, "manifest.yaml"), 0o700))
@@ -1306,7 +1318,8 @@ cat "${0%/*}/reply" >&"$2"
 			manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
 				types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
 			timings := &checkpointPhaseTimings{DumpRetries: 2}
-			err := dumpCheckpoint(t.Context(), &criurpc.CriuOpts{}, &types.CRIUSettings{BinaryPath: binary},
+			opts := &criurpc.CriuOpts{CgroupDumpController: test.controllers}
+			err := dumpCheckpoint(t.Context(), opts, &types.CRIUSettings{BinaryPath: binary},
 				manifest, state, dir, timings, logr.Discard())
 			require.ErrorContains(t, err, test.message)
 			assert.Equal(t, test.wantStep, StepOf(err))

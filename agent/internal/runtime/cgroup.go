@@ -141,7 +141,7 @@ func resolveFreezeCgroup(groups []procfs.Cgroup, mounts []*mountinfo.Info, hostR
 		}
 	}
 
-	// On hybrid hosts, try v2 first and fall back to v1 if cgroup.freeze is absent.
+	// On hybrid hosts, try v2 first and fall back to v1 if cgroup.freeze is unusable.
 	for _, h := range []struct{ path, fsType, controller, file string }{
 		{unified, "cgroup2", "", "cgroup.freeze"},
 		{freezer, "cgroup", "freezer", "freezer.state"},
@@ -160,7 +160,7 @@ func resolveFreezeCgroup(groups []procfs.Cgroup, mounts []*mountinfo.Info, hostR
 				continue
 			}
 			dir := filepath.Join(m.Mountpoint, rel)
-			if _, err := os.Stat(filepath.Join(dir, h.file)); err != nil {
+			if !canOpenFreezer(filepath.Join(dir, h.file)) {
 				continue
 			}
 			if m.Mountpoint == hostRoot || strings.HasPrefix(m.Mountpoint, hostRoot+"/") {
@@ -174,9 +174,20 @@ func resolveFreezeCgroup(groups []procfs.Cgroup, mounts []*mountinfo.Info, hostR
 			return fallback
 		}
 		dir := filepath.Join(hostRoot, h.controller, h.path)
-		if _, err := os.Stat(filepath.Join(dir, h.file)); err == nil {
+		if canOpenFreezer(filepath.Join(dir, h.file)) {
 			return dir
 		}
 	}
+	// Without a usable freezer, the caller can omit --freeze-cgroup.
 	return ""
+}
+
+// Probe the same access CRIU needs without changing the freeze state.
+// A read-only bind mount can expose a control file with writable mode bits.
+func canOpenFreezer(path string) bool {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	return f.Close() == nil
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/moby/sys/mountinfo"
 	"github.com/prometheus/procfs"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func TestResolveCgroupRootsFromProc(t *testing.T) {
@@ -74,6 +75,8 @@ func TestResolveFreezeCgroup(t *testing.T) {
 	}
 
 	external := &mountinfo.Info{FSType: "cgroup", Root: "/", Mountpoint: other, VFSOptions: "rw,freezer"}
+	// A directory exists but cannot be opened read-write, even as root.
+	require.NoError(t, os.MkdirAll(filepath.Join(host, "unusable/cgroup.freeze"), 0o755))
 	mounts := []*mountinfo.Info{
 		{FSType: "cgroup2", Root: "/delegated", Mountpoint: filepath.Join(host, "subtree")},
 		external,
@@ -92,6 +95,7 @@ func TestResolveFreezeCgroup(t *testing.T) {
 		{"v1 default mount", []procfs.Cgroup{v1}, nil, filepath.Join(host, "freezer/pod/main")},
 		{"hybrid prefers usable v2", []procfs.Cgroup{v1, v2}, mounts, filepath.Join(host, "unified/main")},
 		{"hybrid falls back to v1", []procfs.Cgroup{{Path: "/missing"}, v1}, mounts, filepath.Join(host, "custom/main")},
+		{"hybrid skips unusable v2", []procfs.Cgroup{{Path: "/unusable"}, v1}, mounts, filepath.Join(host, "custom/main")},
 		{"skip the hierarchy root", []procfs.Cgroup{{Path: "/"}}, nil, ""},
 		{"skip parent paths", []procfs.Cgroup{{Path: "/../unified/main"}}, nil, ""},
 		{"missing control file", []procfs.Cgroup{{Path: "/missing"}}, mounts, ""},
@@ -100,6 +104,26 @@ func TestResolveFreezeCgroup(t *testing.T) {
 			require.Equal(t, tc.want, resolveFreezeCgroup(tc.groups, tc.mounts, host))
 		})
 	}
+
+	t.Run("read-only bind mount", func(t *testing.T) {
+		if os.Getenv("SNAPSHOT_PRIVILEGED_TESTS") != "1" {
+			t.Skip("set SNAPSHOT_PRIVILEGED_TESTS=1 in a privileged Linux environment")
+		}
+		ro := t.TempDir()
+		require.NoError(t, unix.Mount(host, ro, "", unix.MS_BIND, ""))
+		t.Cleanup(func() { require.NoError(t, unix.Unmount(ro, 0)) })
+		require.NoError(t, unix.Mount("", ro, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""))
+
+		mounts := []*mountinfo.Info{
+			{FSType: "cgroup2", Root: "/", Mountpoint: ro, Options: "ro"},
+			{FSType: "cgroup2", Root: "/", Mountpoint: host, Options: "rw"},
+		}
+		groups := []procfs.Cgroup{v2}
+		want := filepath.Join(host, "unified/main")
+		require.Equal(t, want, resolveFreezeCgroup(groups, mounts, ro), "read-only host mount")
+		require.Equal(t, want, resolveFreezeCgroup(groups, mounts, other), "read-only external mount")
+		require.Empty(t, resolveFreezeCgroup(groups, nil, ro), "read-only default path")
+	})
 }
 
 func TestResolveDumpControllers(t *testing.T) {
