@@ -1,0 +1,16 @@
+kind: Added
+body: |-
+  The operator and PageBroker mark each snapshot directory with `.origin`, the
+  ID of its cluster. A sweep removes only a directory that names its own cluster,
+  so several clusters can share one store. The operator writes `.origin` for
+  content that was bound before the upgrade. A directory that no content uses
+  at the upgrade never gets one, and the sweep does not remove it. Deleting a content removes only the
+  artifacts that it records, and the next sweep removes the rest. A content that
+  records none keeps its data until a sweep removes it. Sweeps run every 10
+  minutes by default, and a sweep removes at most `batchSize` directories per
+  store, so it can take several sweeps. A
+  deletion that finds another cluster's `.origin` leaves the directory and emits
+  `OtherClusterSnapshotsSkipped`. **Before a rollback**, copy retained data out
+  of the store that `storage.*` names: the previous release deletes it. See
+  [Keep Snapshots with Retain](docs/operate/configure-storage.md#keep-snapshots-with-retain).
+time: 2026-12-14T00:00:12Z

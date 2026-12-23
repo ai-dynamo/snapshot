@@ -1,0 +1,5 @@
+kind: Added
+body: |-
+  A cluster supports one Snapshot installation. Non-target artifacts are not
+  supported when the default store is S3.
+time: 2026-12-14T00:00:15Z

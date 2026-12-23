@@ -1,0 +1,6 @@
+kind: Changed
+body: |-
+  `pageBroker.s3.limits` and `pageBroker.transferEngine.modelStreamer` also apply
+  with `storage.type: pvc`, to the S3 stores that requests name. See
+  [Storage](docs/operate/configure-storage.md#other-backends).
+time: 2026-12-14T00:01:01Z

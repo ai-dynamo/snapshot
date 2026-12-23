@@ -1,0 +1,6 @@
+kind: Fixed
+body: |-
+  Checkpoint errors now identify whether the agent failed to read security
+  labels or update the manifest after a successful CRIU dump. See
+  [Checkpoint troubleshooting](docs/troubleshooting/checkpoints.md#reading-security-labels-from-the-dump).
+time: 2026-12-14T00:00:47Z

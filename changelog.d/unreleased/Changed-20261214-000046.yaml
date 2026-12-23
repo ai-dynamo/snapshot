@@ -1,0 +1,18 @@
+kind: Changed
+body: |-
+  Restore semantics: a destination container that starts again after the Pod's
+  restore ended is restored again from the same `PodSnapshot`, in the same Pod,
+  with or without the restore proxy. The `nvidia.com/Restored` condition goes
+  back to `RestoreInProgress` with a `RestoreRepeated` event, and the agent
+  records each destination's container in the new
+  `nvidia.com/restore-container-ids` annotation. Restore Pods no longer need
+  `restartPolicy: Never`. A file `postRestore` action must write in the
+  container's own filesystem, or the workload deletes the file after it reads
+  it. A container that starts again and finds the file, or whose `/tmp` is a
+  volume, is not restored again. With the restore proxy, it exits with code
+  112. See
+  [Restoring Again](docs/reference/restore-pod-contract.md#restoring-again).
+  When a container of a Pod restored before the upgrade starts again, the
+  restore fails with a message that says to delete the Pod. See
+  [Supported Upgrades](docs/operate/upgrade.md#supported-upgrades).
+time: 2026-12-14T00:00:46Z
