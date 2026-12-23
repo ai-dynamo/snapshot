@@ -45,6 +45,7 @@ type CheckpointContainerSnapshot struct {
 
 // RestoreContainerSnapshot holds inspected state for the restore target.
 type RestoreContainerSnapshot struct {
+	CPUTopology    *CPUTopology
 	TargetGPUUUIDs []string
 	PlaceholderPID int
 	TargetRoot     string

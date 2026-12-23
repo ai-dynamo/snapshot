@@ -130,6 +130,7 @@ data:
     # that restarts before the roll reaches it would read this file and find no
     # restoreTimeoutSeconds, which is fatal at validation.
     checkpoint:
+      cpuAffinity: {{ .Values.config.checkpoint.cpuAffinity | default "none" | quote }}
       timeoutSeconds: {{ .Values.config.checkpoint.timeoutSeconds }}
       checkpointTimeoutSeconds: {{ .Values.config.checkpoint.timeoutSeconds }}
       defaultRetryLimit: {{ .Values.config.checkpoint.defaultRetryLimit | default 0 }}

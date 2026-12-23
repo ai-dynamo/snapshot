@@ -16,6 +16,7 @@ import (
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/affinity"
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
@@ -25,6 +26,8 @@ import (
 
 // RestoreOptions holds configuration for an in-namespace restore.
 type RestoreOptions struct {
+	CPUTopology            types.CPUTopology
+	cpuPlan                affinity.Plan
 	CustomStorageExecution *pagebroker.CustomStorageExecution
 	HostProc               *os.File // Host proc remains accessible after CRIU changes mounts.
 	CheckpointPath         string
@@ -111,6 +114,13 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 	m, err := types.ReadManifest(opts.CheckpointPath)
 	if err != nil {
 		return nil, failStep(StepCheckStagedCheckpoint, fmt.Errorf("failed to read manifest: %w", err))
+	}
+	if (m.CUDA.CPUAffinity != nil) != (len(opts.CPUTopology.GPUNodes) > 0) {
+		return nil, failStep(StepCheckStagedCheckpoint, errors.New("staged CPU affinity differs from restore plan"))
+	}
+	opts.cpuPlan, err = affinity.Resolve(m.CUDA.CPUAffinity, opts.CPUTopology)
+	if err != nil {
+		return nil, failStep(StepPrepareCRIURestore, err)
 	}
 	if m.CUDA.CustomStorage && opts.CustomStorageExecution == nil {
 		return nil, failStep(StepCheckStagedCheckpoint, errors.New("CustomStorage checkpoint requires PageBroker execution"))
@@ -361,7 +371,7 @@ func runCRIURestore(
 			log.Error(err, "failed to remove the LSM mounts for CRIU")
 		}
 	}()
-	pid, cleanup, prepare, restore, err := executeCRIURestoreFunc(criuOpts, m, opts.CheckpointPath, opts.BundleDir, opts.Keep, hideLSM, opts.postRestore(), log)
+	pid, cleanup, prepare, restore, err := executeCRIURestoreFunc(criuOpts, m, opts.CheckpointPath, opts.BundleDir, opts.Keep, hideLSM, opts.postRestore(m.CUDA.PIDs), log)
 	if err != nil {
 		return 0, nil, 0, 0, failStep(StepRestoreCRIU, err)
 	}
@@ -447,13 +457,23 @@ func restoreCustomStorage(ctx context.Context, opts RestoreOptions, capturedPIDs
 	return nil
 }
 
-// postRestore returns what runs at CRIU's post-restore: for a group member, the
-// wait for the agent, and nothing for a Pod restored on its own.
-func (o RestoreOptions) postRestore() func() error {
-	if o.PeerSync == nil {
+// Apply and verify CPU masks while the tree is still stopped. A group
+// member must not signal its peers until this succeeds.
+func (o RestoreOptions) postRestore(pids []int) func(int32) error {
+	if o.PeerSync == nil && o.cpuPlan == nil {
 		return nil
 	}
-	return awaitPeers(o.PeerSync)
+	return func(root int32) error {
+		if o.cpuPlan != nil {
+			if err := o.cpuPlan.Apply(int(root), pids); err != nil {
+				return fmt.Errorf("restore CUDA thread affinity: %w", err)
+			}
+		}
+		if o.PeerSync != nil {
+			return awaitPeers(o.PeerSync)()
+		}
+		return nil
+	}
 }
 
 // registerLocalEndpoints waits until the agent has armed every final tuple.

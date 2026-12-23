@@ -228,8 +228,28 @@ func NewOverlayManifest(exclusions OverlaySettings, upperDir string, ociSpec *sp
 	return meta
 }
 
+// CPUAffinity stores namespace thread IDs grouped by their effective
+// CPU mask at the dump boundary.
+type CPUAffinity struct {
+	Source   CPUTopology  `yaml:"source"`
+	CoLocate bool         `yaml:"coLocate,omitempty"`
+	Masks    []ThreadMask `yaml:"masks"`
+}
+
+type ThreadMask struct {
+	CPUs []int `yaml:"cpus,flow"`
+	TIDs []int `yaml:"tids,flow"`
+}
+
+type CPUTopology struct {
+	Allowed  []int         `yaml:"allowed,flow"`
+	GPUNodes []int         `yaml:"gpuNodes,flow"`
+	Local    map[int][]int `yaml:"local"`
+}
+
 // CUDAManifest captures CUDA state from checkpoint time for restore.
 type CUDAManifest struct {
+	CPUAffinity *CPUAffinity `yaml:"cpuAffinity,omitempty"`
 	// CustomStorage stores GPU data through the embedded PageBroker GPU engine.
 	CustomStorage        bool              `yaml:"customStorage,omitempty"`
 	PIDs                 []int             `yaml:"pids"`

@@ -50,7 +50,7 @@ func ExecuteRestore(
 	bundleDir string,
 	keep KeepPlan,
 	preRestore func() error,
-	postRestore func() error,
+	postRestore func(int32) error,
 	log logr.Logger,
 ) (int32, func() error, time.Duration, time.Duration, error) {
 	settings := m.CRIUDump.CRIU
@@ -140,6 +140,9 @@ func ExecuteRestore(
 		// Read before cleanup: without a work dir the log lives in the image dir.
 		lastErr := logging.LastRestoreError(imageDirPath, settings.WorkDir)
 		cleanupAfterError()
+		if notify.postRestoreErr != nil {
+			return 0, nil, prepare, restore, fmt.Errorf("CRIU post-restore: %w", notify.postRestoreErr)
+		}
 		if lastErr != "" {
 			// The RPC error carries CRIU's first logged error, which can be an
 			// earlier non-fatal one; the last one names what stopped restore.
@@ -585,10 +588,11 @@ func closeFiles(files []*os.File) {
 
 type restoreNotify struct {
 	criulib.NoNotify
-	restoredPID int32
-	preRestore  func() error
-	postRestore func() error
-	log         logr.Logger
+	postRestoreErr error
+	restoredPID    int32
+	preRestore     func() error
+	postRestore    func(int32) error
+	log            logr.Logger
 }
 
 // PreRestore runs after CRIU detected the kernel's features and checked its
@@ -605,7 +609,8 @@ func (n *restoreNotify) PostRestore(pid int32) error {
 	n.restoredPID = pid
 	n.log.Info("CRIU post-restore: process restored", "pid", pid)
 	if n.postRestore != nil {
-		return n.postRestore()
+		n.postRestoreErr = n.postRestore(pid)
+		return n.postRestoreErr
 	}
 	return nil
 }

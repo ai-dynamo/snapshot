@@ -95,3 +95,28 @@ can enable FABRIC restore. The node tool still reports only the legacy unicast
 clique. The agent logs that it could check only the legacy clique and proceeds
 if the other placement checks pass. Restore can then fail if the destination
 GPUs lack a common multicast clique.
+
+## CPU Placement
+
+`config.checkpoint.cpuAffinity` applies to CUDA processes in each target
+container. The default is `none`. Existing snapshots keep their old behavior.
+Upgrade all restore agents before you enable this option. Older agents
+ignore the saved masks.
+
+- `preserve` keeps thread masks relative to the GPUs the container receives.
+  If the GPU moves from NUMA node 0 to node 1, the agent maps each CPU to
+  the same position in the sorted list of allowed CPUs on node 1. A thread
+  that could use the entire source CPU set gets the destination CPU set.
+  Snapshot cannot tell which of those threads used to share a socket.
+- `coLocate` puts all CUDA threads in the container on one NUMA node.
+  Use it only when every CUDA thread can use the entire source CPU set.
+  Snapshot rejects a checkpoint with narrower masks in this mode.
+
+Both modes require the container's effective CPU set. On a host with more
+than one CPU NUMA node the agent also needs the PCI NUMA node of each GPU. With pinned threads, restore fails
+if the GPU assignment splits or merges NUMA nodes, or a requested CPU
+has no corresponding CPU. The agent checks each mask before the restored
+processes run, even when you skip compatibility checks.
+
+Neither option reserves cores, moves host pages, restores Linux memory
+policies, or changes CUDA host allocation properties.

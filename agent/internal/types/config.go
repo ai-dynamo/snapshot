@@ -150,6 +150,8 @@ const maxTimeoutSeconds = int64(math.MaxInt64) / int64(time.Second)
 
 // CheckpointSpec holds settings for the CRIU dump.
 type CheckpointSpec struct {
+	CPUAffinity string `yaml:"cpuAffinity"`
+
 	// A pointer so absent and zero are distinguishable: a config predating this field omits it,
 	// as does one still spelling it checkpointTimeoutSeconds, and an agent upgraded ahead of its
 	// ConfigMap has to start — with the guard on.
@@ -184,6 +186,11 @@ func (c *CheckpointSpec) CheckpointTimeout() time.Duration {
 }
 
 func (c *CheckpointSpec) Validate() error {
+	switch c.CPUAffinity {
+	case "", "none", "preserve", "coLocate":
+	default:
+		return &ConfigError{Field: "checkpoint.cpuAffinity", Message: "checkpoint.cpuAffinity must be none, preserve or coLocate"}
+	}
 	// Bounded the same as the spec fields, so the cluster default cannot hand a
 	// request more attempts than the request could have asked for itself.
 	if c.DefaultRetryLimit != nil && (*c.DefaultRetryLimit < 0 || *c.DefaultRetryLimit > snapshotv1alpha1.MaxCheckpointRetryLimit) {
