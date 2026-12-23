@@ -39,9 +39,6 @@
             "path": {
               "type": "string"
             },
-            "createIfMissing": {
-              "type": "boolean"
-            },
             "sources": {
               "type": "array",
               "maxItems": 1,

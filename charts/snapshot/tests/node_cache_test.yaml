@@ -247,6 +247,7 @@ tests:
             name: node-cache
             persistentVolumeClaim:
               claimName: snapshot-node-cache
+              readOnly: true
       - notContains:
           path: spec.template.spec.volumes
           content:
@@ -266,7 +267,7 @@ tests:
           claimName: snapshot-node-cache
     asserts:
       - failedTemplate:
-          errorPattern: "storage.nodeCache.sources supports one source in this release"
+          errorPattern: "maxItems: got 2, want 1"
 
   - it: refuses a pvc source without claimName
     template: templates/daemonset.yaml
@@ -276,7 +277,7 @@ tests:
         - type: pvc
     asserts:
       - failedTemplate:
-          errorPattern: "a pvc source needs claimName"
+          errorPattern: "missing property 'claimName'"
 
   - it: refuses createIfMissing on a pvc source
     template: templates/daemonset.yaml
@@ -288,7 +289,7 @@ tests:
           createIfMissing: true
     asserts:
       - failedTemplate:
-          errorPattern: "createIfMissing applies to hostPath sources only"
+          errorPattern: "'not' failed"
 
   - it: refuses an unknown source type
     template: templates/daemonset.yaml
@@ -299,7 +300,7 @@ tests:
           path: /export/cache
     asserts:
       - failedTemplate:
-          errorPattern: "unknown source type"
+          errorPattern: "value must be one of 'hostPath', 'pvc'"
 
   - it: refuses a pvc source whose claim does not exist
     template: templates/daemonset.yaml
@@ -315,7 +316,14 @@ tests:
             version: v1
             resource: persistentvolumeclaims
           namespaced: true
-      objects: []
+      objects:
+        - apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: some-other-cache
+            namespace: storage-ns
+          status:
+            phase: Bound
     asserts:
       - failedTemplate:
           errorPattern: 'claim "snapshot-node-cache" does not exist in namespace "storage-ns"'
