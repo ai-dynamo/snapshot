@@ -131,20 +131,16 @@ func (c *Controller) enqueue(obj any) {
 // Run has one owner of mutable controller state. There is at most one live GET,
 // one disk probe and one fill/cleanup worker, including when a syscall is stuck.
 func (c *Controller) Run(ctx context.Context) error {
-	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(c.dynamic, 0, metav1.NamespaceAll, func(opts *metav1.ListOptions) {
-		opts.FieldSelector = fields.OneTermEqualSelector("metadata.name", c.node).String()
-	})
-	informer := factory.ForResource(snapshotv1alpha1.GroupVersion.WithResource("snapshotnodecaches")).Informer()
-	if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{AddFunc: c.enqueue, UpdateFunc: func(_, obj any) { c.enqueue(obj) }, DeleteFunc: c.enqueue}); err != nil {
+	workerCtx, cancel := context.WithCancel(ctx)
+	stopWatch, err := c.startWatch(workerCtx)
+	if err != nil {
+		cancel()
 		return err
 	}
-	workerCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	factory.Start(workerCtx.Done())
-	defer factory.Shutdown()
-	if !cache.WaitForCacheSync(ctx.Done(), informer.HasSynced) {
-		return ctx.Err()
-	}
+	defer func() {
+		cancel()
+		stopWatch()
+	}()
 	timer := c.clock.NewTicker(cacheRetryInterval)
 	defer timer.Stop()
 	// The initial GET covers notifications delivered before cache synchronization.
@@ -166,13 +162,7 @@ func (c *Controller) Run(ctx context.Context) error {
 			if readTimer != nil {
 				readTimer.Stop()
 			}
-			if c.fill != nil {
-				c.fill.cancel(errCacheShutdown)
-			}
-			if c.probe != nil {
-				c.probe.cancel()
-			}
-			c.drainShutdown(ctx)
+			c.shutdown(ctx)
 			return nil
 		case <-c.wake:
 			c.readNow()
@@ -185,12 +175,7 @@ func (c *Controller) Run(ctx context.Context) error {
 				c.nextRead = c.clock.Now()
 			}
 		case reply := <-c.capacityRequests:
-			if c.object == nil {
-				reply <- cacheCapacity{err: errCacheWithdrawn}
-			} else {
-				free, err := cacheFreeBytes(c.object, c.maxSize)
-				reply <- cacheCapacity{free: free, err: err}
-			}
+			c.replyCapacity(reply)
 		case result := <-c.results:
 			c.acceptWork(workerCtx, result)
 			c.readNow()
@@ -201,16 +186,57 @@ func (c *Controller) Run(ctx context.Context) error {
 			readTimer.Stop()
 		}
 		now := c.clock.Now()
-		if c.fill != nil {
-			if now.Sub(c.lastRead) >= cacheContactWindow {
-				c.fill.cancel(errCacheWithdrawn)
-			}
-		}
-		// A GET that ignores cancellation retains its slot, but cannot keep a fill
-		// alive beyond the independent contact window.
+		c.cancelFillWithoutContact(now)
 		if !c.reading && !c.nextRead.IsZero() && !now.Before(c.nextRead) {
 			c.startRead(workerCtx)
 		}
+	}
+}
+
+func (c *Controller) startWatch(ctx context.Context) (func(), error) {
+	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(c.dynamic, 0, metav1.NamespaceAll, func(opts *metav1.ListOptions) {
+		opts.FieldSelector = fields.OneTermEqualSelector("metadata.name", c.node).String()
+	})
+	informer := factory.ForResource(snapshotv1alpha1.GroupVersion.WithResource("snapshotnodecaches")).Informer()
+	_, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    c.enqueue,
+		UpdateFunc: func(_, obj any) { c.enqueue(obj) },
+		DeleteFunc: c.enqueue,
+	})
+	if err != nil {
+		return nil, err
+	}
+	factory.Start(ctx.Done())
+	if !cache.WaitForCacheSync(ctx.Done(), informer.HasSynced) {
+		factory.Shutdown()
+		return nil, ctx.Err()
+	}
+	return factory.Shutdown, nil
+}
+
+func (c *Controller) shutdown(ctx context.Context) {
+	if c.fill != nil {
+		c.fill.cancel(errCacheShutdown)
+	}
+	if c.probe != nil {
+		c.probe.cancel()
+	}
+	c.drainShutdown(ctx)
+}
+
+func (c *Controller) replyCapacity(reply chan cacheCapacity) {
+	if c.object == nil {
+		reply <- cacheCapacity{err: errCacheWithdrawn}
+		return
+	}
+	free, err := cacheFreeBytes(c.object, c.maxSize)
+	reply <- cacheCapacity{free: free, err: err}
+}
+
+// A stuck GET must not extend a fill beyond the contact window.
+func (c *Controller) cancelFillWithoutContact(now time.Time) {
+	if c.fill != nil && now.Sub(c.lastRead) >= cacheContactWindow {
+		c.fill.cancel(errCacheWithdrawn)
 	}
 }
 
