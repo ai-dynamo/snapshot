@@ -378,6 +378,9 @@ func TestNodeCacheScansNodesOncePerRelevantEvent(t *testing.T) {
 	r := reselectionReconciler(cl)
 	q := newSelectionQueue(t)
 	h := r.nodeCacheEvents()
+	_, err := r.Reconcile(ctx, nodeCachePass)
+	require.NoError(t, err)
+	scans = 0
 	before := p.DeepCopy()
 	before.Spec.NodeSelector = n.Labels
 	h.Update(ctx, event.UpdateEvent{ObjectOld: before, ObjectNew: &p}, q)
@@ -398,7 +401,7 @@ func TestNodeCacheScansNodesOncePerRelevantEvent(t *testing.T) {
 	require.Equal(t, []api.NodeCacheSnapshot{cacheEntry("team-a", "model", "c", "other", "p")}, cache.Spec.Snapshots)
 }
 
-func TestNodeCacheRetriesCreateAfterInformerMiss(t *testing.T) {
+func TestNodeCacheStaleCreateRetriesAfterInformerCatchesUp(t *testing.T) {
 	ctx := t.Context()
 	n := cacheNode("n", nil)
 	p := cachePolicy("p", nil, api.CachePolicySnapshot{Namespace: "team-a"})
@@ -449,4 +452,36 @@ func TestNodeCacheMissingOldSelectorRequiresFullSelection(t *testing.T) {
 		q.Done(req)
 		require.Equal(t, nodeCachePass, req)
 	}
+}
+
+func TestNodeCacheRetriesCompetingCreateOnce(t *testing.T) {
+	ctx := t.Context()
+	n := cacheNode("n", nil)
+	p := cachePolicy("p", nil, api.CachePolicySnapshot{Namespace: "team-a"})
+	cl := nodeCacheClient(t, &p).Build()
+	r, q := nodeCacheWorker(t, cl, 1)
+	_, err := r.Reconcile(ctx, nodeCachePass)
+	require.NoError(t, err)
+	drainNodeCacheWork(t, r, q)
+	require.NoError(t, cl.Create(ctx, &n))
+	request := nodeCacheRequest(nodeCacheNodeWork, n.Name)
+	attempts := 0
+	r.Client = interceptor.NewClient(cl, interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		attempts++
+		require.NoError(t, c.Create(ctx, &api.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: n.Name}}))
+		return c.Create(ctx, obj, opts...)
+	}})
+	result, err := r.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Equal(t, time.Second, result.RequeueAfter)
+	require.Zero(t, q.Len())
+	existing, err := getNodeCache(t, cl, n.Name)
+	require.NoError(t, err)
+	result, err = r.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Zero(t, result)
+	require.Equal(t, 1, attempts)
+	after, err := getNodeCache(t, cl, n.Name)
+	require.NoError(t, err)
+	require.Equal(t, existing, after)
 }
