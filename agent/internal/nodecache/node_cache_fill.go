@@ -115,51 +115,14 @@ func (c *Controller) startFill(ctx context.Context, fill *cacheFill) {
 
 func (c *Controller) runFill(ctx context.Context, f *cacheFill) cacheWorkResult {
 	result := cacheWorkResult{}
-	staged := false
-	request, err := c.fillRequest(ctx, f)
-	if f.invalid && !errors.Is(err, errCacheWithdrawn) {
-		err = errCacheInvalidCopy
-	}
-	if err == nil {
-		request.Lifetime = f.deadline.Sub(c.clock.Now())
-		if request.Lifetime <= 0 {
-			err = context.DeadlineExceeded
-		} else {
-			staged = true
-			result.size, err = c.broker.Stage(ctx, request)
-		}
-	}
-	if err == nil {
-		// The controller can recover another published copy while Stage runs.
-		// Use its current accounting without fetching the assignment again.
-		reply := make(chan cacheCapacity, 1)
-		select {
-		case c.capacityRequests <- reply:
-			limit := <-reply
-			if limit.err != nil {
-				err = limit.err
-			} else if result.size > limit.free {
-				err = errCacheSizeLimit
-			}
-		case <-ctx.Done():
-			err = ctx.Err()
-		}
-	}
-	if err == nil {
-		if !c.clock.Now().Before(f.deadline) {
-			err = context.DeadlineExceeded
-		} else if ctx.Err() != nil {
-			err = context.Cause(ctx)
-		}
-	}
+	stageCalled, err := c.stageFill(ctx, f, &result)
 	if err == nil {
 		err = c.broker.Commit(ctx, f.transactionID)
 		if err == nil {
 			result.published = true
 			return result
 		}
-		// A commit response can be lost after rename. Resolve this UID after the
-		// broker call has returned; a conflict by itself is not proof of a copy.
+		// Commit can publish the directory before its reply is lost.
 		result.uncertain = true
 	}
 	if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
@@ -170,18 +133,70 @@ func (c *Controller) runFill(ctx context.Context, f *cacheFill) cacheWorkResult 
 	if errors.Is(err, errCacheWithdrawn) {
 		result.cause = errCacheWithdrawn
 	}
+	if stageCalled && !c.abortFill(ctx, f) {
+		result.uncertain = true
+		return result
+	}
+	if result.uncertain || errors.Is(err, errCacheConflict) {
+		c.resolveFillOutcome(ctx, f, &result)
+	}
+	return result
+}
+
+// Stage can fail after creating a transaction. The caller must still abort it.
+func (c *Controller) stageFill(ctx context.Context, f *cacheFill, result *cacheWorkResult) (stageCalled bool, err error) {
+	request, err := c.fillRequest(ctx, f)
+	if f.invalid && !errors.Is(err, errCacheWithdrawn) {
+		return false, errCacheInvalidCopy
+	}
+	if err != nil {
+		return false, err
+	}
+	request.Lifetime = f.deadline.Sub(c.clock.Now())
+	if request.Lifetime <= 0 {
+		return false, context.DeadlineExceeded
+	}
+	stageCalled = true
+	result.size, err = c.broker.Stage(ctx, request)
+	if err != nil {
+		return stageCalled, err
+	}
+	// The controller can recover another published copy while Stage runs.
+	// Use its current accounting without fetching the assignment again.
+	reply := make(chan cacheCapacity, 1)
+	select {
+	case c.capacityRequests <- reply:
+		limit := <-reply
+		if limit.err != nil {
+			return stageCalled, limit.err
+		} else if result.size > limit.free {
+			return stageCalled, errCacheSizeLimit
+		}
+	case <-ctx.Done():
+		return stageCalled, ctx.Err()
+	}
+	if !c.clock.Now().Before(f.deadline) {
+		return stageCalled, context.DeadlineExceeded
+	}
+	if ctx.Err() != nil {
+		return stageCalled, context.Cause(ctx)
+	}
+	return stageCalled, nil
+}
+
+// Keep the slot until Abort succeeds or shutdown stops cleanup.
+func (c *Controller) abortFill(ctx context.Context, f *cacheFill) bool {
 	lastAbortError := ""
-	// Abort uses an independent cleanup context. An uncertain abort retains this
-	// worker's slot; global Clean is never raced with a live transaction.
-	for staged {
+	for {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cacheBrokerCallTimeout)
 		abortErr := c.broker.Abort(cleanupCtx, f.transactionID)
 		cancel()
 		if abortErr == nil {
 			if lastAbortError != "" {
-				log.FromContext(ctx).Info("Node cache abort recovered", "contentUID", f.snapshot.ContentUID, "transactionID", f.transactionID)
+				log.FromContext(ctx).Info("Node cache abort recovered",
+					"contentUID", f.snapshot.ContentUID, "transactionID", f.transactionID)
 			}
-			break
+			return true
 		}
 		key := cacheSafeFailure(abortErr).Error() + fmt.Sprintf("%T", abortErr)
 		if key != lastAbortError {
@@ -189,31 +204,30 @@ func (c *Controller) runFill(ctx context.Context, f *cacheFill) cacheWorkResult 
 			lastAbortError = key
 		}
 		if f.stop.Err() != nil {
-			result.uncertain = true
-			return result
+			return false
 		}
 		timer := c.clock.NewTimer(cacheRetryInterval)
 		select {
 		case <-timer.C():
 		case <-f.stop.Done():
 			timer.Stop()
-			result.uncertain = true
-			return result
+			return false
 		}
 		timer.Stop()
 	}
-	if result.uncertain || errors.Is(err, errCacheConflict) {
-		result.uncertain = true
-		result.inspection = c.inspectCopy(context.WithoutCancel(ctx), f.snapshot, f.expectedContainers, f.artifactUID)
-		if result.inspection.err == nil && !result.inspection.absent {
-			result.published = true
-			result.size = result.inspection.size
-			result.uncertain = false
-		} else if result.inspection.absent || errors.Is(result.inspection.err, errCacheInvalidCopy) {
-			result.uncertain = false
-		}
+}
+
+// A conflict alone cannot tell us whether a usable copy was published.
+func (c *Controller) resolveFillOutcome(ctx context.Context, f *cacheFill, result *cacheWorkResult) {
+	result.uncertain = true
+	result.inspection = c.inspectCopy(context.WithoutCancel(ctx), f.snapshot, f.expectedContainers, f.artifactUID)
+	if result.inspection.err == nil && !result.inspection.absent {
+		result.published = true
+		result.size = result.inspection.size
+		result.uncertain = false
+	} else if result.inspection.absent || errors.Is(result.inspection.err, errCacheInvalidCopy) {
+		result.uncertain = false
 	}
-	return result
 }
 
 func (c *Controller) fillRequest(ctx context.Context, f *cacheFill) (FillRequest, error) {
