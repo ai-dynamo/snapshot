@@ -153,6 +153,44 @@ message GetArtifactMetadataRequest
     ArtifactTarget target = 2;
   }
 }
+// One container of the content and the publication that holds its files.
+message NodeCacheSource
+{
+  string container_name = 1;
+  PublishedArtifact artifact = 2;
+}
+// Copies every container of one content into the node cache. Commit publishes
+// the copy and Abort removes it. The request names no destination path.
+// PageBroker does not add up fills that run together: the caller runs one fill
+// at a time. A copy that already exists fails with TRANSACTION_CONFLICT.
+// S3 fills share local S3 transaction slots, without reserving staging bytes.
+// A full slot pool returns UNAVAILABLE before any store I/O.
+message FillNodeCacheRequest
+{
+  // UID naming the copy directory; for imported content, the UID in its artifact handle.
+  string content_uid = 1;
+  repeated NodeCacheSource sources = 2;
+  uint64 free_bytes = 3;        // Room left under the node cache size limit.
+  uint32 lifetime_seconds = 4;  // 0 selects the default transaction lifetime.
+}
+message FillNodeCacheComplete { uint64 size_bytes = 1; }
+
+// Rename artifacts/<uid> to .delete/<uid> before recursive cleanup. Retries finish
+// the same detached tree. Success means cleanup finished; failed cleanup needs another attempt.
+// Request and transaction IDs are required, but PageBroker keeps no transaction.
+message DeleteNodeCacheCopyRequest
+{
+  // UID naming the copy directory; for imported content, the UID in its artifact handle.
+  string content_uid = 1;
+}
+message DeleteNodeCacheCopyComplete {}
+
+// Returns UNAVAILABLE while managed startup removes interrupted fills.
+// Cancels and drains the captured fills, removes their work and forgets
+// their transactions. Leaves other directories and later fills alone.
+message CleanNodeCacheFillsRequest {}
+message CleanNodeCacheFillsComplete {}
+
 // Captures into a temporary directory beside the destination, which Commit renames into place.
 message PrepareDirectCheckpointRequest
 {
@@ -190,7 +228,7 @@ message Request
   optional string request_id = 1;
   // Snapshot assigns a unique transaction ID before the first request and does not reuse it while PageBroker retains it.
   // The lifetime starts at transfer preparation and includes backend work.
-  // Active transactions expire after the broker's configured lifetime; retries do not extend it.
+  // Active transactions expire after their lifetime; retries do not extend it.
   // Expiry cancels active work. Cleanup waits for active GPU transfers to stop.
   optional string transaction_id = 2;
   // Requests a pidfd for the serving PageBroker on a successful storage
@@ -210,6 +248,9 @@ message Request
     CapabilitiesRequest capabilities = 11;
     // Storage extensions use 20+; 12-19 are reserved for the CUDA workstream.
     GetArtifactMetadataRequest get_artifact_metadata = 20;
+    FillNodeCacheRequest fill_node_cache = 21;
+    DeleteNodeCacheCopyRequest delete_node_cache_copy = 22;
+    CleanNodeCacheFillsRequest clean_node_cache_fills = 23;
   }
 }
 
@@ -259,13 +300,15 @@ message Failure
     TRANSACTION_NOT_FOUND = 2;
     // The transaction ID or checkpoint destination conflicts with an existing transaction or output.
     TRANSACTION_CONFLICT = 3;
-    // Tmpfs staging lacks space. PageBroker did not create staging for this request.
+    // Staging admission was refused, or staging/cache disk space ran out, possibly after work started.
+    // Policy cache size refusal uses NODE_CACHE_SIZE_LIMIT.
     INSUFFICIENT_STORAGE = 4;
     // Storage I/O failed. The caller may Abort the transaction before retrying with a new transaction ID.
     STORAGE_ERROR = 5;
-    // The operation failed or was cancelled. Abort the transaction before retrying.
+    // The operation failed. Abort the transaction before retrying; cleanup may require another attempt.
     INTERNAL_ERROR = 6;
-    // PageBroker is stopping or its GPU handler budget is full. No operation started.
+    // PageBroker is stopping, busy, or performing cache maintenance. Explicit fill cancellation
+    // and maintenance can return this after work starts. Expiry uses TRANSACTION_EXPIRED.
     UNAVAILABLE = 7;
     // Storage extensions use 20+ to avoid the CUDA workstream's failure codes.
     STORE_MISMATCH = 20;       // Descriptor/target names another configured store; no storage I/O.
@@ -278,6 +321,8 @@ message Failure
     // The fixed deadline passed while PageBroker still remembers the transaction; no new storage operations
     // start. Unknown or reaped transactions return TRANSACTION_NOT_FOUND.
     TRANSACTION_EXPIRED = 27;
+    NODE_CACHE_SIZE_LIMIT = 28; // The copy does not fit under the policy cache size limit.
+    NODE_CACHE_COPY_IN_USE = 29; // A restore or fill is reading the copy.
   }
   optional Code code = 1;
   optional string message = 2; // Storage-extension codes: at most 1024 UTF-8 bytes, no credentials or SDK bodies.
@@ -303,6 +348,9 @@ message Response
     GpuComplete gpu_restore_complete = 11;
     Capabilities capabilities = 12;
     GetArtifactMetadataComplete get_artifact_metadata_complete = 20;
+    FillNodeCacheComplete fill_node_cache_complete = 21;
+    DeleteNodeCacheCopyComplete delete_node_cache_copy_complete = 22;
+    CleanNodeCacheFillsComplete clean_node_cache_fills_complete = 23;
   }
 }
 

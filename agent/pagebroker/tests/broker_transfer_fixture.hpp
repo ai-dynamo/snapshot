@@ -20,6 +20,27 @@
 #include "transfer/engine/posix/posix_copy_engine.hpp"
 
 namespace snapshot::pagebroker::test {
+inline void
+ConfigureCacheFill(Request& request, const Path& storage_root)
+{
+  const Path store = storage_root / "claim";
+  const Path handle = "artifacts/source-uid/containers/main";
+  if (!std::filesystem::exists(store / handle)) {
+    std::filesystem::create_directories(store / handle);
+    std::ofstream(store / handle / "manifest.yaml") << "manifest";
+    std::ofstream(store / handle / "image") << "image";
+  }
+  auto* fill = request.mutable_fill_node_cache();
+  fill->set_content_uid("fill-uid");
+  fill->set_free_bytes(4096);
+  auto* source = fill->add_sources();
+  source->set_container_name("main");
+  auto* artifact = source->mutable_artifact();
+  artifact->set_store_id("test-store");
+  artifact->set_artifact_handle(handle.string());
+  artifact->mutable_storage()->mutable_filesystem()->set_directory(store.string());
+}
+
 enum class Boundary { PrepareRestore, StageRestore, ValidateCheckpoint, InspectCheckpoint, PublishCheckpoint };
 
 inline const char* BoundaryName(Boundary boundary)
@@ -40,6 +61,10 @@ class InterruptingEngine : public TransferEngine {
   using Callback = std::function<void(Boundary, Cancellation)>;
   InterruptingEngine(const Path& storage, Callback callback) : posix_(storage), callback_(std::move(callback)) {}
   IoEngine type() const override { return IoEngine::POSIX_COPY; }
+  void ValidateArtifact(const PublishedArtifact& artifact, const StorageBackend& storage) const override
+  {
+    posix_.ValidateArtifact(artifact, storage);
+  }
   PreparedRestore PrepareRestore(const StorageBackend& source, Cancellation cancellation,
       const PublishedArtifact* artifact, bool metadata_only, TransferMode mode) const override
   {
@@ -83,7 +108,37 @@ class InterruptingEngine : public TransferEngine {
   Callback callback_;
 };
 
+// Overrides queries for one cache path on this thread. Other paths use statvfs.
+class ScopedStatvfsHook {
+ public:
+  ScopedStatvfsHook(Path path, uintmax_t available, int error = 0);
+  ~ScopedStatvfsHook();
+};
+
+// Intercepts cleanup on this thread. The hook may fail or pause before removal.
+class ScopedRemoveStagingHook {
+ public:
+  explicit ScopedRemoveStagingHook(std::function<void(const Path&)> hook);
+  ~ScopedRemoveStagingHook();
+};
+
+// Intercepts cleanup across daemon and recovery threads. Join those workers
+// before destroying the hook or the objects captured by its callback.
+class ScopedProcessRemoveStagingHook {
+ public:
+  explicit ScopedProcessRemoveStagingHook(std::function<void(const Path&)> hook,
+      std::function<void(const Path&)> completed = {});
+  ~ScopedProcessRemoveStagingHook();
+};
+
 // Installs the current thread's directory-creation callback for this scope.
+enum class CacheIo { Status, Rename, Sync };
+class ScopedCacheIoHook {
+ public:
+  explicit ScopedCacheIoHook(std::function<void(CacheIo, const Path&)> hook);
+  ~ScopedCacheIoHook();
+};
+
 class ScopedMkdirHook {
  public:
   explicit ScopedMkdirHook(std::function<void(const char*)> hook);
