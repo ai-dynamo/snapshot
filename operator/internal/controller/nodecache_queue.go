@@ -12,6 +12,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -21,17 +22,14 @@ import (
 
 const (
 	nodeCacheSourceField = "spec.source.from"
-	// A node needs a recent heartbeat to get or keep a fill slot.
+	// Allow five minutes for the first heartbeat and between later ones.
 	nodeCacheStatusMaxAge = 5 * time.Minute
 	// A missing heartbeat sends no event. Check active slots once a minute.
 	nodeCacheQueueInterval = time.Minute
 )
 
-// A fresh heartbeat keeps a usable grant even if the node becomes unready.
-func shouldKeepGrant(cache *snapshotv1alpha1.SnapshotNodeCache, now time.Time) bool {
-	if !statusIsFresh(&cache.Status, now) {
-		return false
-	}
+// A completed copy or a full status table can free a slot before expiry.
+func grantStillNeeded(cache *snapshotv1alpha1.SnapshotNodeCache) bool {
 	uid := cache.Spec.Source.ContentUID
 	for _, row := range cache.Status.Snapshots {
 		if row.ContentUID == uid {
@@ -41,9 +39,13 @@ func shouldKeepGrant(cache *snapshotv1alpha1.SnapshotNodeCache, now time.Time) b
 	return len(cache.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots
 }
 
-// statusIsFresh reports whether the last heartbeat is at most nodeCacheStatusMaxAge old.
-func statusIsFresh(status *snapshotv1alpha1.SnapshotNodeCacheStatus, now time.Time) bool {
-	return status.UpdatedAt != nil && now.Sub(status.UpdatedAt.Time) <= nodeCacheStatusMaxAge
+// Older grants without an issue time rely on the last status update alone.
+func grantExpired(cache *snapshotv1alpha1.SnapshotNodeCache, now time.Time) bool {
+	last := cache.Spec.Source.GrantedAt
+	if updated := cache.Status.UpdatedAt; updated != nil && (last == nil || last.Before(updated)) {
+		last = updated
+	}
+	return last == nil || now.Sub(last.Time) > nodeCacheStatusMaxAge
 }
 
 func (r *SnapshotNodeCacheReconciler) enqueueNodeCache(request reconcile.Request) {
@@ -71,26 +73,28 @@ func (r *SnapshotNodeCacheReconciler) setWaiting(name string, eligible bool) boo
 	return false
 }
 
-// Only rejected grants need retry history. A retry never holds a slot.
+// A silent node has zero failures. Delayed retries never hold a slot.
 type grantRetry struct {
 	uid      types.UID
 	until    time.Time
 	failures int
 }
 
-func (r *SnapshotNodeCacheReconciler) delayGrant(cache *snapshotv1alpha1.SnapshotNodeCache) {
+// Double the delay after each rejection, up to one minute.
+func (r *SnapshotNodeCacheReconciler) retryRejectedGrant(cache *snapshotv1alpha1.SnapshotNodeCache) {
+	failures := 0
+	if previous := r.grantRetries[cache.Name]; previous.uid == cache.UID {
+		failures = previous.failures
+	}
+	delay := min(time.Second<<failures, time.Minute)
+	r.delayGrant(cache, delay, min(failures+1, 6))
+}
+
+func (r *SnapshotNodeCacheReconciler) delayGrant(cache *snapshotv1alpha1.SnapshotNodeCache, delay time.Duration, failures int) {
 	if r.grantRetries == nil {
 		r.grantRetries = make(map[string]grantRetry)
 	}
-	retry := r.grantRetries[cache.Name]
-	if retry.uid != cache.UID {
-		retry = grantRetry{uid: cache.UID}
-	}
-	// Double the delay from one second up to one minute.
-	delay := min(time.Second<<retry.failures, time.Minute)
-	retry.failures = min(retry.failures+1, 6)
-	retry.until = r.Now().Add(delay)
-	r.grantRetries[cache.Name] = retry
+	r.grantRetries[cache.Name] = grantRetry{uid: cache.UID, until: r.Now().Add(delay), failures: failures}
 	r.grantDelayed(cache.Name)
 }
 
@@ -111,11 +115,15 @@ func (r *SnapshotNodeCacheReconciler) grantDelayed(name string) bool {
 }
 
 func (r *SnapshotNodeCacheReconciler) updateEligibility(name string, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache) {
-	eligible := cache != nil && node != nil && nextFillIndex(cache, nodeIsReady(node), r.Now()) >= 0
-	if retry, ok := r.grantRetries[name]; ok && (!eligible || cache.UID != retry.uid) {
-		delete(r.grantRetries, name)
+	eligible := cache != nil && node != nil && nextFillIndex(cache, nodeIsReady(node)) >= 0
+	if retry, ok := r.grantRetries[name]; ok {
+		// The informer can still show the source we just withdrew.
+		staleSource := cache != nil && cache.Spec.Source != nil && retry.failures == 0
+		if cache == nil || cache.UID != retry.uid || (!eligible && !staleSource) {
+			delete(r.grantRetries, name)
+		}
 	}
-	if r.setWaiting(name, eligible && !r.grantDelayed(name)) {
+	if r.setWaiting(name, !r.grantDelayed(name) && eligible) {
 		r.enqueueNodeCache(nodeCacheDispatch)
 	}
 }
@@ -127,7 +135,12 @@ func (r *SnapshotNodeCacheReconciler) refreshNodeScheduling(ctx context.Context,
 		return err
 	}
 	cache := &snapshotv1alpha1.SnapshotNodeCache{}
-	if err := r.Get(ctx, client.ObjectKey{Name: name}, cache); err != nil {
+	var reader client.Reader = r.Client
+	// A delayed retry can be the last wakeup after a source withdrawal.
+	if retry, ok := r.grantRetries[name]; ok && retry.failures == 0 && !r.Now().Before(retry.until) {
+		reader = r.NonCacheReadClient
+	}
+	if err := reader.Get(ctx, client.ObjectKey{Name: name}, cache); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return err
 		}
@@ -142,8 +155,8 @@ func (r *SnapshotNodeCacheReconciler) refreshNodeScheduling(ctx context.Context,
 
 // nextFillIndex returns the index of the next snapshot the node can fill, or -1 if no copy
 // can start. A running fill blocks the whole node.
-func nextFillIndex(cache *snapshotv1alpha1.SnapshotNodeCache, ready bool, now time.Time) int {
-	if !ready || !cache.DeletionTimestamp.IsZero() || !statusIsFresh(&cache.Status, now) || cache.Spec.Source != nil {
+func nextFillIndex(cache *snapshotv1alpha1.SnapshotNodeCache, ready bool) int {
+	if !ready || !cache.DeletionTimestamp.IsZero() || cache.Spec.Source != nil {
 		return -1
 	}
 	states := make(map[string]snapshotv1alpha1.NodeCacheCopyState, len(cache.Status.Snapshots))
@@ -198,7 +211,11 @@ func (r *SnapshotNodeCacheReconciler) dispatchFills(ctx context.Context) error {
 		cache := &holders.Items[i]
 		delete(r.grantRetries, cache.Name)
 		r.setWaiting(cache.Name, false)
-		if !cache.DeletionTimestamp.IsZero() || shouldKeepGrant(cache, r.Now()) {
+		if !cache.DeletionTimestamp.IsZero() {
+			continue
+		}
+		needed := grantStillNeeded(cache)
+		if needed && !grantExpired(cache, r.Now()) {
 			continue
 		}
 		cache.Spec.Source = nil
@@ -207,13 +224,18 @@ func (r *SnapshotNodeCacheReconciler) dispatchFills(ctx context.Context) error {
 			continue
 		}
 		held--
+		if needed {
+			// Only silence causes a delay. A normal completion can rotate immediately.
+			r.delayGrant(cache, nodeCacheStatusMaxAge, 0)
+			continue
+		}
 		// The informer may still show the old grant.
 		node, err := r.getNode(ctx, cache.Name)
 		if err != nil {
 			r.retryNodeCache(nodeCacheSchedulingWork, cache.Name)
 			failures = append(failures, err)
 		} else if node != nil {
-			r.setWaiting(cache.Name, nextFillIndex(cache, nodeIsReady(node), r.Now()) >= 0)
+			r.setWaiting(cache.Name, nextFillIndex(cache, nodeIsReady(node)) >= 0)
 		}
 	}
 	for held < r.MaxStoreFills && len(r.waitingNodes) > 0 {
@@ -230,14 +252,12 @@ func (r *SnapshotNodeCacheReconciler) dispatchFills(ctx context.Context) error {
 			failures = append(failures, err)
 			continue
 		}
-		if candidate == nil {
-			delete(r.grantRetries, name)
-		}
 		if refreshCount {
 			r.enqueueNodeCache(nodeCacheDispatch)
 			break
 		}
 		if candidate == nil {
+			delete(r.grantRetries, name)
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -246,7 +266,7 @@ func (r *SnapshotNodeCacheReconciler) dispatchFills(ctx context.Context) error {
 		if err := r.Update(ctx, candidate); err != nil {
 			failures = append(failures, fmt.Errorf("update SnapshotNodeCache %s: %w", name, err))
 			if grantRejected(err) {
-				r.delayGrant(candidate)
+				r.retryRejectedGrant(candidate)
 				continue
 			}
 			// The write may still arrive. Let the queue retry with a fresh count.
@@ -262,17 +282,13 @@ func (r *SnapshotNodeCacheReconciler) dispatchFills(ctx context.Context) error {
 
 // A definite rejection leaves capacity for another candidate in this pass.
 func grantRejected(err error) bool {
-	return apierrors.IsBadRequest(err) || apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsConflict(err) || apierrors.IsNotFound(err)
+	return apierrors.IsBadRequest(err) || apierrors.IsForbidden(err) || apierrors.IsInvalid(err) ||
+		apierrors.IsConflict(err) || apierrors.IsNotFound(err)
 }
 
 // A nil candidate skips this node. A newly discovered source requires a fresh count.
 func (r *SnapshotNodeCacheReconciler) readCandidate(ctx context.Context, name string) (*snapshotv1alpha1.SnapshotNodeCache, bool, error) {
 	key := client.ObjectKey{Name: name}
-	// Skip stale waiters until their next heartbeat.
-	var cached snapshotv1alpha1.SnapshotNodeCache
-	if err := r.Get(ctx, key, &cached); err == nil && cached.Spec.Source == nil && !statusIsFresh(&cached.Status, r.Now()) {
-		return nil, false, nil
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
@@ -291,7 +307,7 @@ func (r *SnapshotNodeCacheReconciler) readCandidate(ctx context.Context, name st
 	if err != nil || node == nil {
 		return nil, false, err
 	}
-	index := nextFillIndex(cache, nodeIsReady(node), r.Now())
+	index := nextFillIndex(cache, nodeIsReady(node))
 	if index < 0 {
 		return nil, false, nil
 	}
@@ -299,6 +315,7 @@ func (r *SnapshotNodeCacheReconciler) readCandidate(ctx context.Context, name st
 	cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{
 		ContentUID: cache.Spec.Snapshots[index].ContentUID,
 		From:       snapshotv1alpha1.NodeCacheSourceFromStore,
+		GrantedAt:  &metav1.Time{Time: r.Now().UTC().Truncate(time.Second)},
 	}
 	return cache, false, nil
 }

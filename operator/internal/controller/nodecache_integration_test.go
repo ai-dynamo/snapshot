@@ -266,7 +266,7 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 		awaitCache(t, "node-b", present(1))
 	})
 
-	t.Run("a Ready node that reports gets a source until its copy is Ready", func(t *testing.T) {
+	t.Run("a Ready node gets a source before its first heartbeat", func(t *testing.T) {
 		hasSource := func(obj *snapshotv1alpha1.SnapshotNodeCache) bool {
 			return obj != nil && obj.Spec.Source != nil
 		}
@@ -274,16 +274,16 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-a"}, ready))
 		ready.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
 		require.NoError(t, cl.Status().Update(ctx, ready))
-		nodeCache := &snapshotv1alpha1.SnapshotNodeCache{}
-		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-a"}, nodeCache))
-		nodeCache.Status.UpdatedAt = &metav1.Time{Time: time.Now()}
-		require.NoError(t, cl.Status().Update(ctx, nodeCache))
-		awaitCache(t, "node-a", hasSource)
+		nodeCache := awaitCache(t, "node-a", hasSource)
 		require.True(t, managed.rejected.Load(), "a rejected grant must retry without another user event")
-
-		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-a"}, nodeCache))
+		require.Nil(t, nodeCache.Status.UpdatedAt)
+		issued := nodeCache.Spec.Source.GrantedAt.DeepCopy()
+		require.NotNil(t, issued)
+		require.Zero(t, issued.Nanosecond())
+		before := nodeCache.DeepCopy()
+		nodeCache.Status.UpdatedAt = &metav1.Time{Time: time.Now()}
 		nodeCache.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: string(content.UID), State: snapshotv1alpha1.NodeCacheCopyFilling}}
-		require.NoError(t, cl.Status().Update(ctx, nodeCache))
+		require.NoError(t, cl.Status().Patch(ctx, nodeCache, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})))
 		// Change the selection while the grant is in use.
 		// Its persisted policy list is the barrier for that manager pass.
 		fillingPolicy := &snapshotv1alpha1.SnapshotCachePolicy{ObjectMeta: metav1.ObjectMeta{Name: "filling-probe"}, Spec: snapshotv1alpha1.SnapshotCachePolicySpec{Snapshots: []snapshotv1alpha1.CachePolicySnapshot{{Namespace: "team-a"}}}}
@@ -292,6 +292,7 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 			return present(1)(obj) && slices.Contains(obj.Spec.Snapshots[0].Policies, fillingPolicy.Name)
 		})
 		require.True(t, hasSource(filling), "the manager retains a fresh Filling source")
+		require.True(t, issued.Equal(filling.Spec.Source.GrantedAt))
 		require.NoError(t, cl.Delete(ctx, fillingPolicy))
 		awaitCache(t, "node-a", func(obj *snapshotv1alpha1.SnapshotNodeCache) bool {
 			return present(1)(obj) && !slices.Contains(obj.Spec.Snapshots[0].Policies, fillingPolicy.Name)
@@ -301,10 +302,6 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-b"}, waiting))
 		waiting.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
 		require.NoError(t, cl.Status().Update(ctx, waiting))
-		waitingCache := &snapshotv1alpha1.SnapshotNodeCache{}
-		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-b"}, waitingCache))
-		waitingCache.Status.UpdatedAt = &metav1.Time{Time: time.Now()}
-		require.NoError(t, cl.Status().Update(ctx, waitingCache))
 		// Wait for selection to observe B while A still holds the slot.
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-b"}, waiting))
 		waiting.Labels = pool
@@ -448,4 +445,21 @@ func testDelayedGrant(t *testing.T, live client.Client) {
 	completeNodeCacheCopy(t, live, "b", "uid-c1")
 	dispatch()
 	require.Equal(t, map[string]string{"c": "uid-c1"}, holders())
+
+	// Restart with a silent grant. Its original issue time survives the restart.
+	r = nodeCacheReconciler(cached, 1)
+	r.NonCacheReadClient = live
+	now := nodeCacheNow.Add(5 * time.Minute)
+	r.Now = func() time.Time { return now }
+	_, err = r.Reconcile(ctx, nodeCacheRequest(nodeCacheSchedulingWork, "b"))
+	require.NoError(t, err)
+	dispatch()
+	holder, err := getNodeCache(t, live, "c")
+	require.NoError(t, err)
+	require.NotNil(t, holder.Spec.Source)
+	require.NotNil(t, holder.Spec.Source.GrantedAt)
+	require.True(t, holder.Spec.Source.GrantedAt.Time.Equal(nodeCacheNow))
+	now = now.Add(time.Second)
+	dispatch()
+	require.Equal(t, map[string]string{"b": "uid-c2"}, holders())
 }

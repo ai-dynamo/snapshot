@@ -60,7 +60,7 @@ func (r *SnapshotNodeCacheReconciler) nodeCacheEvents() handler.EventHandler {
 		case *api.SnapshotNodeCache:
 			old, _ := before.(*api.SnapshotNodeCache)
 			cache, _ := after.(*api.SnapshotNodeCache)
-			r.onNodeCacheChange(old, cache, created, q)
+			onNodeCacheChange(old, cache, created, q)
 		case *api.SnapshotCachePolicy:
 			old, _ := before.(*api.SnapshotCachePolicy)
 			policy, _ := after.(*api.SnapshotCachePolicy)
@@ -129,7 +129,7 @@ func onNodeChange(before, after *corev1.Node, q nodeCacheQueue) {
 }
 
 // A slot change can wake dispatch independently of work for the node.
-func (r *SnapshotNodeCacheReconciler) onNodeCacheChange(before, after *api.SnapshotNodeCache, created bool, q nodeCacheQueue) {
+func onNodeCacheChange(before, after *api.SnapshotNodeCache, created bool, q nodeCacheQueue) {
 	cache := cmp.Or(after, before)
 	if cache == nil {
 		q.Add(nodeCachePass)
@@ -144,7 +144,7 @@ func (r *SnapshotNodeCacheReconciler) onNodeCacheChange(before, after *api.Snaps
 	}
 	if !created && cacheNeedsSelection(before, after) {
 		q.Add(nodeCacheRequest(nodeCacheNodeWork, cache.Name))
-	} else if created || r.schedulingChanged(before, after) {
+	} else if created || schedulingChanged(before, after) {
 		q.Add(nodeCacheRequest(nodeCacheSchedulingWork, cache.Name))
 	}
 }
@@ -177,30 +177,22 @@ func cacheNeedsSelection(before, after *api.SnapshotNodeCache) bool {
 	return cleanupFinished || before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.DeletionTimestamp, after.DeletionTimestamp)
 }
 
-// fillFinished reports whether the granted copy became Ready or Failed in this update.
+// Dispatch promptly when the granted row finishes, starts removal, or loses room.
 func fillFinished(before, after *api.SnapshotNodeCache) bool {
-	if before == nil || after == nil || after.Spec.Source == nil {
+	if before == nil || after == nil || before.Spec.Source == nil || after.Spec.Source == nil {
 		return false
 	}
-	uid := after.Spec.Source.ContentUID
-	finished := func(row api.NodeCacheSnapshotStatus) bool {
-		return row.ContentUID == uid && (row.State == api.NodeCacheCopyReady || row.State == api.NodeCacheCopyFailed)
-	}
-	return slices.ContainsFunc(after.Status.Snapshots, finished) && !slices.ContainsFunc(before.Status.Snapshots, finished)
+	return grantStillNeeded(before) && !grantStillNeeded(after)
 }
 
 // schedulingChanged reports whether the update can change a fill decision. It ignores
-// storage totals, retry details and heartbeats that keep a node fresh.
-func (r *SnapshotNodeCacheReconciler) schedulingChanged(before, after *api.SnapshotNodeCache) bool {
+// storage totals, retry details and heartbeats.
+func schedulingChanged(before, after *api.SnapshotNodeCache) bool {
 	sameCopy := func(a, b api.NodeCacheSnapshotStatus) bool {
 		return a.ContentUID == b.ContentUID && a.State == b.State
 	}
-	if !apiequality.Semantic.DeepEqual(before.Spec, after.Spec) ||
-		!slices.EqualFunc(before.Status.Snapshots, after.Status.Snapshots, sameCopy) {
-		return true
-	}
-	now := r.Now()
-	return !statusIsFresh(&before.Status, now) && statusIsFresh(&after.Status, now)
+	return !apiequality.Semantic.DeepEqual(before.Spec, after.Spec) ||
+		!slices.EqualFunc(before.Status.Snapshots, after.Status.Snapshots, sameCopy)
 }
 
 // onPolicyChange queues the nodes that the policy selects or selected. It includes the old

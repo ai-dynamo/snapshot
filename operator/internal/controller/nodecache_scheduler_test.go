@@ -172,7 +172,7 @@ func TestNodeCacheEventsCoalesceStartupAndClassifyUpdates(t *testing.T) {
 }
 
 func TestNodeCachePrioritizesFinishedFills(t *testing.T) {
-	for _, state := range []snapshotv1alpha1.NodeCacheCopyState{snapshotv1alpha1.NodeCacheCopyReady, snapshotv1alpha1.NodeCacheCopyFailed} {
+	for _, state := range []snapshotv1alpha1.NodeCacheCopyState{snapshotv1alpha1.NodeCacheCopyReady, snapshotv1alpha1.NodeCacheCopyFailed, snapshotv1alpha1.NodeCacheCopyRemoving} {
 		t.Run(string(state), func(t *testing.T) {
 			ctx := t.Context()
 			holder := queuedNode{name: "a", source: "c1", states: map[string]snapshotv1alpha1.NodeCacheCopyState{
@@ -295,7 +295,7 @@ func TestSnapshotNodeCacheCompletionUsesOneFilteredListWithoutWatchEcho(t *testi
 	drainNodeCacheWork(t, r, q)
 	require.Equal(t, map[string]string{"b": "uid-c1"}, storedGrants(t, backing))
 	require.Equal(t, 1, lists)
-	require.Equal(t, []string{"b", "a"}, cachedCacheGets)
+	require.Equal(t, []string{"a"}, cachedCacheGets)
 	require.Equal(t, []string{"a", "b"}, writes)
 	require.Equal(t, 1, liveGets, "read work must stay bounded independently of unrelated nodes")
 	// Deliver delayed source events in reverse order. Dequeue must use current state.
@@ -984,7 +984,7 @@ func TestNodeCacheCountsWaitingSourceBeforeItsEvent(t *testing.T) {
 	}
 }
 
-func TestNodeCacheDispatchSkipsStaleWaitersUntilHeartbeat(t *testing.T) {
+func TestNodeCacheDispatchReadsOnlyTheFirstEligibleWaiter(t *testing.T) {
 	ctx := t.Context()
 	const count = 32
 	nodes := []queuedNode{{name: "holder", source: "c1", states: map[string]snapshotv1alpha1.NodeCacheCopyState{"c2": snapshotv1alpha1.NodeCacheCopyReady}}, {name: "z"}}
@@ -1021,21 +1021,16 @@ func TestNodeCacheDispatchSkipsStaleWaitersUntilHeartbeat(t *testing.T) {
 	cached, live = nil, nil
 	_, err = r.Reconcile(ctx, nodeCacheDispatch)
 	require.NoError(t, err)
-	require.Len(t, cached, count+1)
-	require.Equal(t, []string{"z"}, live)
-	require.Equal(t, map[string]string{"z": "uid-c1"}, storedGrants(t, cl))
+	require.Empty(t, cached)
+	require.Equal(t, []string{"w00"}, live)
+	require.Equal(t, map[string]string{"w00": "uid-c1"}, storedGrants(t, cl))
 	drainNodeCacheWork(t, r, q)
-
 	before, after := refresh("w00")
 	r.nodeCacheEvents().Update(ctx, event.UpdateEvent{ObjectOld: before, ObjectNew: after}, q)
-	drainNodeCacheWork(t, r, q)
-	before, after = completeNodeCacheCopy(t, cl, "z", "uid-c1")
-	r.nodeCacheEvents().Update(ctx, event.UpdateEvent{ObjectOld: before, ObjectNew: after}, q)
-	drainNodeCacheWork(t, r, q)
-	require.Equal(t, map[string]string{"w00": "uid-c1"}, storedGrants(t, cl))
+	require.Zero(t, q.Len(), "a heartbeat alone needs no dispatch")
 }
 
-func TestNodeCacheDispatchFallsBackToLiveRead(t *testing.T) {
+func TestNodeCacheDispatchUsesOnlyLiveCacheRead(t *testing.T) {
 	for _, failure := range []error{apierrors.NewNotFound(schema.GroupResource{Resource: "snapshotnodecaches"}, "a"), errors.New("informer unavailable")} {
 		t.Run(failure.Error(), func(t *testing.T) {
 			cl := nodeCacheClient(t, grantObjects(queuedNode{name: "a"})...).Build()
@@ -1056,7 +1051,7 @@ func TestNodeCacheDispatchFallsBackToLiveRead(t *testing.T) {
 			r.NonCacheReadClient = reader(false)
 			_, err := selectAndDispatch(t.Context(), r)
 			require.NoError(t, err)
-			require.Equal(t, 1, cached)
+			require.Zero(t, cached)
 			require.Equal(t, 1, live)
 			require.Equal(t, map[string]string{"a": "uid-c1"}, storedGrants(t, cl))
 		})

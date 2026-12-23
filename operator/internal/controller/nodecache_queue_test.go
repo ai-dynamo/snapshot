@@ -97,16 +97,16 @@ func TestSnapshotNodeCacheReconcilerQueuesTheFills(t *testing.T) {
 			want:  map[string]string{"n2": "c1"},
 		},
 		{
-			name:  "a node with a status older than five minutes waits",
+			name:  "a node with a status older than five minutes can fill",
 			limit: 1,
 			nodes: []queuedNode{{name: "n1", statusAge: 5*time.Minute + time.Second}, {name: "n2", statusAge: 5 * time.Minute}},
-			want:  map[string]string{"n2": "c1"},
+			want:  map[string]string{"n1": "c1"},
 		},
 		{
-			name:  "a node that never wrote its status waits",
+			name:  "a node that never wrote its status can fill",
 			limit: 1,
 			nodes: []queuedNode{{name: "n1", statusAge: -1}, {name: "n2"}},
-			want:  map[string]string{"n2": "c1"},
+			want:  map[string]string{"n1": "c1"},
 		},
 		{
 			name:  "a Ready copy releases its source before replacement",
@@ -118,6 +118,18 @@ func TestSnapshotNodeCacheReconcilerQueuesTheFills(t *testing.T) {
 			name:  "a Failed copy frees the place for another node",
 			limit: 1,
 			nodes: []queuedNode{{name: "n1", source: "c2", states: states{"c1": ready, "c2": failed}}, {name: "n2"}},
+			want:  map[string]string{"n2": "c1"},
+		},
+		{
+			name:  "a legacy grant with no timestamp expires",
+			limit: 1,
+			nodes: []queuedNode{{name: "n1", source: "c1", statusAge: -1}, {name: "n2"}},
+			want:  map[string]string{"n2": "c1"},
+		},
+		{
+			name:  "a legacy grant remains at five minutes",
+			limit: 1,
+			nodes: []queuedNode{{name: "n1"}, {name: "n2", source: "c1", statusAge: 5 * time.Minute}},
 			want:  map[string]string{"n2": "c1"},
 		},
 		{

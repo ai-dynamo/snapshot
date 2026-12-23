@@ -309,10 +309,10 @@ func TestNodeCacheChangedDropsHeartbeats(t *testing.T) {
 		want   bool
 	}{
 		{name: "fresh heartbeat"},
-		{name: "first heartbeat", before: func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Status.UpdatedAt = nil }, want: true},
+		{name: "first heartbeat", before: func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Status.UpdatedAt = nil }},
 		{name: "stale status becomes fresh", before: func(o *snapshotv1alpha1.SnapshotNodeCache) {
 			o.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow.Add(-nodeCacheStatusMaxAge - time.Second)}
-		}, want: true},
+		}},
 		{name: "status at freshness boundary", before: func(o *snapshotv1alpha1.SnapshotNodeCache) {
 			o.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow.Add(-nodeCacheStatusMaxAge)}
 		}},
@@ -375,7 +375,7 @@ func TestNodeCacheChangedDropsHeartbeats(t *testing.T) {
 			o.Status.Used = resource.NewQuantity(10, resource.BinarySI)
 		}, after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
 			o.Status.Used = resource.NewQuantity(20, resource.BinarySI)
-		}, want: true},
+		}},
 		{name: "maximum size increases and a SizeLimit failure clears", before: func(o *snapshotv1alpha1.SnapshotNodeCache) {
 			o.Status.MaxSize = resource.NewQuantity(10, resource.BinarySI)
 			o.Status.Snapshots[0].State = snapshotv1alpha1.NodeCacheCopyFailed
