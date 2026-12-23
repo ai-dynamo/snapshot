@@ -51,40 +51,51 @@ const (
 	cacheLaterRetryDelay = 5 * time.Minute
 )
 
-// Controller manages this node's cache copies. Construction starts no work.
+// Controller manages one node's cache. Run owns scheduling and accepted
+// status. Workers report results to the loop.
 type Controller struct {
-	restore            *cacheRestoreState
-	removals           map[string]*cacheRemoval
-	activeRemoval      *cacheRemoval
-	lastLogged         map[string]string
-	statusSlot         chan struct{}
-	unresolved         *cacheWorkResult
-	node, basePath     string
-	maxSize            resource.Quantity
-	attemptTimeout     time.Duration
-	clock              clock.WithTicker
-	client             client.Client
-	dynamic            dynamic.Interface
-	events             kubernetes.Interface
-	broker             Broker
-	wake               chan struct{}
-	results            chan cacheWorkResult
-	capacityRequests   chan chan cacheCapacity
-	reads              chan cacheReadResult
-	object             *snapshotv1alpha1.SnapshotNodeCache
-	identity           ktypes.UID
-	lastRead, nextRead time.Time
+	node, basePath string
+	maxSize        resource.Quantity
+	attemptTimeout time.Duration
+	clock          clock.WithTicker
+	client         client.Client
+	dynamic        dynamic.Interface
+	events         kubernetes.Interface
+	broker         Broker
+
+	wake             chan struct{}
+	reads            chan cacheReadResult
+	results          chan cacheWorkResult
+	capacityRequests chan chan cacheCapacity
+	statusSlot       chan struct{}
+
+	// Only accepted API state can authorize work.
+	object        *snapshotv1alpha1.SnapshotNodeCache
+	identity      ktypes.UID
+	changes       map[string]*cacheStatusChange
+	statusPatched bool
+	lastLogged    map[string]string
+
+	reading bool
+	// An event arrived while the current GET was in flight.
 	readAgain          bool
-	statusPatched      bool
-	reading            bool
-	cleaned            bool
-	cleaning           bool
-	cleanRetry         time.Time
-	cleanDelay         time.Duration
-	fill               *cacheFill
-	probe              *cacheProbe
-	probes             map[string]cacheProbeResult
-	changes            map[string]*cacheStatusChange
+	lastRead, nextRead time.Time
+
+	cleaned    bool
+	cleaning   bool
+	cleanRetry time.Time
+	cleanDelay time.Duration
+
+	probe  *cacheProbe
+	probes map[string]cacheProbeResult
+	fill   *cacheFill
+	// Hold the fill slot until inspection settles an uncertain outcome.
+	unresolved *cacheWorkResult
+
+	removals      map[string]*cacheRemoval
+	activeRemoval *cacheRemoval
+	// Restore callers share this view under its own lock.
+	restore *cacheRestoreState
 }
 
 type Config struct {
@@ -134,23 +145,18 @@ func (c *Controller) enqueue(obj any) {
 	}
 }
 
-// Run has one owner of mutable controller state. There is at most one live GET,
-// one disk probe and one fill/cleanup worker, including when a syscall is stuck.
+// Run watches this node and starts work after reading its current assignment.
 func (c *Controller) Run(ctx context.Context) error {
-	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(c.dynamic, 0, metav1.NamespaceAll, func(opts *metav1.ListOptions) {
-		opts.FieldSelector = fields.OneTermEqualSelector("metadata.name", c.node).String()
-	})
-	informer := factory.ForResource(snapshotv1alpha1.GroupVersion.WithResource("snapshotnodecaches")).Informer()
-	if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{AddFunc: c.enqueue, UpdateFunc: func(_, obj any) { c.enqueue(obj) }, DeleteFunc: c.enqueue}); err != nil {
+	workerCtx, cancel := context.WithCancel(ctx)
+	stopWatch, err := c.startWatch(workerCtx)
+	if err != nil {
+		cancel()
 		return err
 	}
-	workerCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	factory.Start(workerCtx.Done())
-	defer factory.Shutdown()
-	if !cache.WaitForCacheSync(ctx.Done(), informer.HasSynced) {
-		return ctx.Err()
-	}
+	defer func() {
+		cancel()
+		stopWatch()
+	}()
 	timer := c.clock.NewTicker(cacheRetryInterval)
 	defer timer.Stop()
 	// The initial GET covers notifications delivered before cache synchronization.
@@ -172,19 +178,10 @@ func (c *Controller) Run(ctx context.Context) error {
 			if readTimer != nil {
 				readTimer.Stop()
 			}
-			if c.fill != nil {
-				c.fill.cancel(errCacheShutdown)
-			}
-			if c.probe != nil {
-				c.probe.cancel()
-			}
-			c.drainShutdown(ctx)
+			c.shutdown(ctx)
 			return nil
 		case <-c.wake:
-			if c.reading {
-				c.readAgain = true
-			}
-			c.nextRead = c.clock.Now()
+			c.readNow()
 		case result := <-c.reads:
 			c.reading = false
 			c.acceptRead(workerCtx, result)
@@ -194,18 +191,10 @@ func (c *Controller) Run(ctx context.Context) error {
 				c.nextRead = c.clock.Now()
 			}
 		case reply := <-c.capacityRequests:
-			if c.object == nil {
-				reply <- cacheCapacity{err: errCacheWithdrawn}
-			} else {
-				free, err := cacheFreeBytes(c.object, c.maxSize)
-				reply <- cacheCapacity{free: free, err: err}
-			}
+			c.replyCapacity(reply)
 		case result := <-c.results:
 			c.acceptWork(workerCtx, result)
-			if c.reading {
-				c.readAgain = true
-			}
-			c.nextRead = c.clock.Now()
+			c.readNow()
 		case <-deadline:
 		case <-timer.C():
 		}
@@ -213,16 +202,57 @@ func (c *Controller) Run(ctx context.Context) error {
 			readTimer.Stop()
 		}
 		now := c.clock.Now()
-		if c.fill != nil {
-			if now.Sub(c.lastRead) >= cacheContactWindow {
-				c.fill.cancel(errCacheWithdrawn)
-			}
-		}
-		// A GET that ignores cancellation retains its slot, but cannot keep a fill
-		// alive beyond the independent contact window.
+		c.cancelFillWithoutContact(now)
 		if !c.reading && !c.nextRead.IsZero() && !now.Before(c.nextRead) {
 			c.startRead(workerCtx)
 		}
+	}
+}
+
+func (c *Controller) startWatch(ctx context.Context) (func(), error) {
+	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(c.dynamic, 0, metav1.NamespaceAll, func(opts *metav1.ListOptions) {
+		opts.FieldSelector = fields.OneTermEqualSelector("metadata.name", c.node).String()
+	})
+	informer := factory.ForResource(snapshotv1alpha1.GroupVersion.WithResource("snapshotnodecaches")).Informer()
+	_, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    c.enqueue,
+		UpdateFunc: func(_, obj any) { c.enqueue(obj) },
+		DeleteFunc: c.enqueue,
+	})
+	if err != nil {
+		return nil, err
+	}
+	factory.Start(ctx.Done())
+	if !cache.WaitForCacheSync(ctx.Done(), informer.HasSynced) {
+		factory.Shutdown()
+		return nil, ctx.Err()
+	}
+	return factory.Shutdown, nil
+}
+
+func (c *Controller) shutdown(ctx context.Context) {
+	if c.fill != nil {
+		c.fill.cancel(errCacheShutdown)
+	}
+	if c.probe != nil {
+		c.probe.cancel()
+	}
+	c.drainShutdown(ctx)
+}
+
+func (c *Controller) replyCapacity(reply chan cacheCapacity) {
+	if c.object == nil {
+		reply <- cacheCapacity{err: errCacheWithdrawn}
+		return
+	}
+	free, err := cacheFreeBytes(c.object, c.maxSize)
+	reply <- cacheCapacity{free: free, err: err}
+}
+
+// A stuck GET must not extend a fill beyond the contact window.
+func (c *Controller) cancelFillWithoutContact(now time.Time) {
+	if c.fill != nil && now.Sub(c.lastRead) >= cacheContactWindow {
+		c.fill.cancel(errCacheWithdrawn)
 	}
 }
 
@@ -327,6 +357,28 @@ func (c *Controller) resetObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
 	c.removals = make(map[string]*cacheRemoval)
 }
 
+type passResult uint8
+
+const (
+	passContinue passResult = iota
+	passReadNow
+	passRetryStatus
+)
+
+// Repeat an in-flight read because it can predate the event.
+func (c *Controller) readNow() {
+	if c.reading {
+		c.readAgain = true
+	}
+	c.nextRead = c.clock.Now()
+}
+
+func (c *Controller) readBy(t time.Time) {
+	if !t.IsZero() && (c.nextRead.IsZero() || t.Before(c.nextRead)) {
+		c.nextRead = t
+	}
+}
+
 func (c *Controller) reconcile(ctx context.Context) {
 	defer c.publishRestoreView()
 	c.statusPatched = false
@@ -338,30 +390,53 @@ func (c *Controller) reconcile(ctx context.Context) {
 	}
 	now := c.clock.Now()
 	c.nextRead = time.Time{}
-	retryStatus := false
-	defer func() {
-		if c.object == nil || c.object.UID != obj.UID {
-			c.nextRead = now
-			return
-		}
-		if retryStatus {
-			return
-		}
-		if next := c.nextReadTime(now); !next.IsZero() && (c.nextRead.IsZero() || next.Before(c.nextRead)) {
-			c.nextRead = next
-		}
-	}()
+	result := c.runPass(ctx, obj, now)
+	switch {
+	case c.object == nil || c.object.UID != obj.UID:
+		c.nextRead = now
+		return
+	case result == passRetryStatus:
+		c.nextRead = now.Add(cacheRetryInterval)
+		return
+	case result == passReadNow:
+		c.nextRead = now
+	}
+	c.readBy(c.nextReadTime(now))
+}
+
+func (c *Controller) runPass(ctx context.Context, obj *snapshotv1alpha1.SnapshotNodeCache, now time.Time) passResult {
+	if result := c.persistChanges(ctx, obj); result != passContinue {
+		return result
+	}
+	if err := c.refreshStatus(ctx); err != nil {
+		return passRetryStatus
+	}
+	if c.object == nil || c.object.UID != obj.UID {
+		return passReadNow
+	}
+	c.startClean(ctx, now)
+	if !c.cleaned {
+		return passContinue
+	}
+	c.reconcileRemovals(ctx)
+	if c.prepareCacheFill(ctx, now) {
+		return passContinue
+	}
+	c.reconcileMisses(ctx)
+	c.inspectSelectedCopy(ctx, now)
+	return passContinue
+}
+
+func (c *Controller) persistChanges(ctx context.Context, obj *snapshotv1alpha1.SnapshotNodeCache) passResult {
 	// Retry a settled result before admitting another operation. No transfer is
 	// replayed when its status patch conflicts or loses its response.
 	for uid, change := range c.changes {
 		done, accepted := c.persistChange(ctx, uid, change)
 		if c.object == nil || c.object.UID != obj.UID {
-			return
+			return passReadNow
 		}
 		if !done {
-			retryStatus = true
-			c.nextRead = now.Add(cacheRetryInterval)
-			return
+			return passRetryStatus
 		}
 		delete(c.changes, uid)
 		if change.after == nil {
@@ -379,39 +454,26 @@ func (c *Controller) reconcile(ctx context.Context) {
 			c.startFill(ctx, change.start)
 		}
 		if c.statusPatched {
-			c.nextRead = now
-			return
+			return passReadNow
 		}
 	}
-	if err := c.refreshStatus(ctx); err != nil {
-		retryStatus = true
-		c.nextRead = now.Add(cacheRetryInterval)
+	return passContinue
+}
+
+func (c *Controller) startClean(ctx context.Context, now time.Time) {
+	if c.cleaning || c.cleaned || now.Before(c.cleanRetry) {
 		return
 	}
-	if c.object == nil || c.object.UID != obj.UID {
-		return
-	}
-	if !c.cleaning && !c.cleaned && !now.Before(c.cleanRetry) {
-		c.cleaning = true
-		go func() {
-			cleanCtx, cancel := context.WithTimeout(ctx, cacheBrokerCallTimeout)
-			defer cancel()
-			err := c.broker.Clean(cleanCtx, uuid.NewString())
-			select {
-			case c.results <- cacheWorkResult{kind: cacheWorkClean, err: err}:
-			case <-ctx.Done():
-			}
-		}()
-	}
-	if !c.cleaned {
-		return
-	}
-	c.reconcileRemovals(ctx)
-	if c.prepareCacheFill(ctx, now) {
-		return
-	}
-	c.reconcileMisses(ctx)
-	c.inspectSelectedCopy(ctx, now)
+	c.cleaning = true
+	go func() {
+		cleanCtx, cancel := context.WithTimeout(ctx, cacheBrokerCallTimeout)
+		defer cancel()
+		err := c.broker.Clean(cleanCtx, uuid.NewString())
+		select {
+		case c.results <- cacheWorkResult{kind: cacheWorkClean, err: err}:
+		case <-ctx.Done():
+		}
+	}()
 }
 
 // prepareCacheFill gives publication recovery and an eligible grant priority
@@ -466,7 +528,9 @@ func (c *Controller) inspectSelectedCopy(ctx context.Context, now time.Time) {
 			if c.removalExcluded(row.ContentUID) {
 				continue
 			}
-			if (row.State != snapshotv1alpha1.NodeCacheCopyFilling && !(row.Reason == snapshotv1alpha1.NodeCacheCopyMissing && cacheSelection(c.object, row.ContentUID) == nil)) || c.changes[row.ContentUID] != nil {
+			recoverable := row.State == snapshotv1alpha1.NodeCacheCopyFilling ||
+				row.Reason == snapshotv1alpha1.NodeCacheCopyMissing && cacheSelection(c.object, row.ContentUID) == nil
+			if !recoverable || c.changes[row.ContentUID] != nil {
 				continue
 			}
 			snapshot := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: row.ContentUID, Namespace: row.Namespace, Name: row.Name}
@@ -491,7 +555,11 @@ func (c *Controller) inspectSelectedCopy(ctx context.Context, now time.Time) {
 			c.startProbe(ctx, *snapshot, cacheRow(c.object, snapshot.ContentUID), false)
 			return
 		}
-		if cacheProbeInconclusive(result) && !now.Before(result.retryAt) && (retry == nil || result.retryAt.Before(retryAt) || result.retryAt.Equal(retryAt) && snapshot.ContentUID < retry.ContentUID) {
+		if !cacheProbeInconclusive(result) || now.Before(result.retryAt) {
+			continue
+		}
+		if retry == nil || result.retryAt.Before(retryAt) ||
+			result.retryAt.Equal(retryAt) && snapshot.ContentUID < retry.ContentUID {
 			retry = snapshot
 			retryAt = result.retryAt
 		}
@@ -651,7 +719,10 @@ func (c *Controller) attemptEligible(s snapshotv1alpha1.NodeCacheSnapshot, now t
 		}
 	}
 	row := cacheRow(c.object, s.ContentUID)
-	return row == nil && len(c.object.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots || row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending && !now.Before(cacheRetryAt(row))
+	if row == nil {
+		return len(c.object.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots
+	}
+	return row.State == snapshotv1alpha1.NodeCacheCopyPending && !now.Before(cacheRetryAt(row))
 }
 
 // Only the owner calls logFailure. Repeated failures are logged on transitions.
