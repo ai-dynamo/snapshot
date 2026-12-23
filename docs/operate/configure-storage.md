@@ -568,6 +568,10 @@ rm -rf /mnt/nvme/snapshot-cache/.removing-<uid>
 
 A restore that selected the copy just before the rename can still fail.
 
+With a shared PVC cache, the rename is visible on every agent node at once,
+and the wait covers restores on every node — not only the node you run the
+commands on.
+
 Snapshot does not limit the size of the directory, so remove copies that are
 no longer needed.
 

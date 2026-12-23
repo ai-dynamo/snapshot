@@ -192,6 +192,7 @@ tests:
             name: node-cache
             persistentVolumeClaim:
               claimName: snapshot-node-cache
+              readOnly: true
       - contains:
           path: spec.template.spec.containers[0].volumeMounts
           content:

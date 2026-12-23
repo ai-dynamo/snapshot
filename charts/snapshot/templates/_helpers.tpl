@@ -623,6 +623,9 @@ hostPath:
 {{- else -}}
 persistentVolumeClaim:
   claimName: {{ $source.claimName | quote }}
+  # Forces read-only even if a mount forgets it: Snapshot never writes the
+  # cache.
+  readOnly: true
 {{- end -}}
 {{- end -}}
 
