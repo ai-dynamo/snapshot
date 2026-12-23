@@ -1,8 +1,9 @@
 kind: Fixed
 body: |-
-  Files that the workload deleted from the container image stay deleted after
-  restore. To preserve deletions missing from an older snapshot, take a new
-  checkpoint. If the agent cannot record deletions, the checkpoint now fails
+  Restore now applies individual file deletions from the container image.
+  Files hidden by a directory that the workload removed and recreated can
+  still reappear. To preserve individual deletions, take a new checkpoint.
+  If the agent cannot record deletions, the checkpoint now fails
   after the dump stops the source. Correct the error and retry with a fresh
   replica. See
   [Restore a Pod](docs/using-snapshot/restore.md#how-the-restore-works) and

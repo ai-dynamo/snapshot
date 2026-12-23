@@ -848,6 +848,19 @@ func TestApplyDeletedFiles(t *testing.T) {
 		checkpointDir := t.TempDir()
 		dir := t.TempDir()
 
+		// The fixture must be reachable from / without crossing a mount.
+		fd, err := unix.Openat2(unix.AT_FDCWD, dir, &unix.OpenHow{
+			Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+			Resolve: unix.RESOLVE_NO_XDEV,
+		})
+		if errors.Is(err, unix.EXDEV) {
+			t.Skip("temporary directory is on another mount; deletion replay stays on the destination root mount")
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		unix.Close(fd)
+
 		file := filepath.Join(dir, "stale.lock")
 		if err := os.WriteFile(file, []byte("data"), 0644); err != nil {
 			t.Fatalf("write target file: %v", err)
