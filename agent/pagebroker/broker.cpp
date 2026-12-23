@@ -684,9 +684,8 @@ Broker::FillNodeCache(const Request& request)
     node_cache_.CheckFillAvailable(fill.content_uid());
 
     const auto lifetime = fill.lifetime_seconds() == 0 ? lifetime_ : std::chrono::seconds(fill.lifetime_seconds());
-    transaction->PrepareTransfer(
-        is_s3 ? ResourcesFor(fill.sources(0).artifact().storage(), false) : nullptr,
-        0, nullptr, lifetime, {}, Transaction::Admission::SlotOnly);
+    transaction->PrepareNodeCacheFill(
+        is_s3 ? ResourcesFor(fill.sources(0).artifact().storage(), false) : nullptr, lifetime);
     transaction->set_state(Transaction::State::PREPARING);
     const auto& engine = is_s3 ? ArtifactEngine() : FilesystemArtifactEngine();
     const auto size_bytes = node_cache_.StageFill(fill, engine, *transaction, fill_directory);
@@ -711,8 +710,6 @@ Response
 Broker::DeleteNodeCacheCopy(const Request& request)
 {
   const auto& uid = request.delete_node_cache_copy().content_uid();
-  if (!IsSafePathComponent(uid))
-    throw std::invalid_argument("invalid node cache content UID");
   if (!node_cache_.enabled())
     throw std::invalid_argument("node cache root is required");
 
@@ -730,8 +727,11 @@ Broker::CleanNodeCacheFills(const Request& request)
   if (!node_cache_.enabled())
     return response;
 
-  // No fill starts and no delete runs until the sweep ends.
-  const auto maintenance_lock = node_cache_.BlockFillsAndDeletes();
+  // The agent retries Clean without spending a fill attempt.
+  if (node_cache_.RecoveringFills())
+    return Fail(request, Failure::UNAVAILABLE, "node cache cleanup is in progress");
+
+  // Cancel only transactions marked as fills when we check the captured handles.
   auto fills = TransactionSnapshot();
   std::erase_if(fills, [](const auto& entry) { return !entry.second->is_node_cache_fill(); });
 
@@ -750,7 +750,6 @@ Broker::CleanNodeCacheFills(const Request& request)
     EraseTransaction(id, transaction);
   }
 
-  node_cache_.RemoveFillDirectories();
   return response;
 }
 
@@ -962,9 +961,7 @@ Broker::Commit(const Request& request)
   }
 
   if (const auto* fill = std::get_if<NodeCacheFillDescriptor>(&transaction->descriptor())) {
-    // The fill synced the files before it reported success. A crash leaves the
-    // copy whole, either published or under the fill directory. A crash can
-    // also lose the rename, which leaves the copy under the fill directory.
+    // A process crash leaves the complete copy staged or published.
     try {
       node_cache_.PublishFill(*transaction, *fill);
     }

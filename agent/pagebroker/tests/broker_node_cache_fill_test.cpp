@@ -11,6 +11,7 @@
 #include <future>
 #include <initializer_list>
 #include <iterator>
+#include <stdexcept>
 #include <system_error>
 #include <thread>
 
@@ -232,11 +233,13 @@ TEST_F(BrokerNodeCacheFillTest, CommitPublishesAllContainersTogether)
   ASSERT_TRUE(filled.has_fill_node_cache_complete()) << filled.DebugString();
   EXPECT_EQ(filled.fill_node_cache_complete().size_bytes(), 36u);
   EXPECT_FALSE(fs::exists(published_));
+  EXPECT_TRUE(fs::is_regular_file(fills_ / "content-uid.fill/.snapshot-managed"));
   EXPECT_EQ(Contents(fills_ / "content-uid.fill/containers/main/gpu/memory"), "gpu bytes");
 
   request.mutable_commit();
   const auto committed = broker_.HandleRequest(request);
   ASSERT_TRUE(committed.has_commit_complete()) << committed.DebugString();
+  EXPECT_EQ(fs::file_size(published_ / ".snapshot-managed"), 0u);
   EXPECT_EQ(Contents(published_ / "containers/main/manifest.yaml"), "manifest");
   EXPECT_EQ(Contents(published_ / "containers/main/pages.img"), "main");
   EXPECT_EQ(Contents(published_ / "containers/main/gpu/memory"), "gpu bytes");
@@ -309,6 +312,28 @@ TEST_F(BrokerNodeCacheFillTest, ExpiryAtTheCopyBoundaryRemovesTheStagedFiles)
   EXPECT_EQ(filled.failure().code(), Failure::TRANSACTION_EXPIRED) << filled.DebugString();
   EXPECT_TRUE(fs::is_empty(fills_));
   EXPECT_FALSE(fs::exists(published_));
+}
+
+TEST_F(BrokerNodeCacheFillTest, InvalidArgumentDependsOnStagingOwnership)
+{
+  const auto artifact = Publish("main");
+  const auto source = Path(filesystem_storage::ArtifactDirectory(artifact).filesystem().directory()) / "pages.img";
+  for (const auto boundary : {test::Boundary::PrepareRestore, test::Boundary::StageRestore}) {
+    const bool preparing = boundary == test::Boundary::PrepareRestore;
+    SCOPED_TRACE(preparing ? "before directory creation" : "after directory creation");
+    auto request = Fill({{"main", artifact}});
+    request.set_transaction_id(preparing ? "prepare" : "stage");
+    Intercept(broker_, [boundary](test::Boundary current, Cancellation) {
+      if (current == boundary)
+        throw std::invalid_argument("injected invalid argument");
+    });
+
+    const auto response = broker_.HandleRequest(request);
+    EXPECT_EQ(response.failure().code(), preparing ? Failure::INVALID_REQUEST : Failure::STORAGE_ERROR);
+    EXPECT_TRUE(!fs::exists(fills_) || fs::is_empty(fills_));
+    EXPECT_FALSE(fs::exists(published_));
+    EXPECT_EQ(Contents(source), "main");
+  }
 }
 
 TEST_F(BrokerNodeCacheFillTest, DiskFullWhileCopyingRemovesTheStagedFiles)
@@ -548,6 +573,67 @@ TEST_F(BrokerNodeCacheFillTest, ZeroS3SlotsRefuseFillsBeforeEngineIOInBothStartu
     EXPECT_EQ(observed->validations, 0u);
     EXPECT_FALSE(fs::exists(fills_));
   }
+}
+
+TEST_F(BrokerNodeCacheFillTest, LegacyCheckpointDescriptorSurvivesMetadataCleanupAndFillsTheCache)
+{
+  const Path store = storage_ / "legacy-claim";
+  const Path destination = store / "artifacts/content-uid/containers/main";
+  auto checkpoint = RequestFor("legacy-checkpoint");
+  auto* prepare = checkpoint.mutable_prepare_staged_checkpoint();
+  test::Configure(prepare->mutable_destination(), prepare->mutable_io_engine(), destination);
+  const auto prepared = broker_.HandleRequest(checkpoint);
+  ASSERT_TRUE(prepared.has_staged_checkpoint_directory()) << prepared.DebugString();
+  const Path output(prepared.staged_checkpoint_directory().image_directory());
+  const std::string manifest = "artifact:\n  contentUID: content-uid\n  containerName: main\n";
+  std::ofstream(output / "manifest.yaml") << manifest;
+  std::ofstream(output / "pages.img") << "legacy pages";
+  checkpoint.mutable_commit();
+  ASSERT_TRUE(broker_.HandleRequest(checkpoint).has_commit_complete());
+
+  auto metadata = RequestFor("legacy-metadata");
+  auto* target = metadata.mutable_get_artifact_metadata()->mutable_target();
+  target->set_store_id("legacy-store");
+  target->mutable_artifact()->set_artifact_uid("content-uid");
+  target->mutable_artifact()->set_container_name("main");
+  target->mutable_storage()->mutable_filesystem()->set_directory(store.string());
+  const auto looked_up = broker_.HandleRequest(metadata);
+  ASSERT_TRUE(looked_up.has_get_artifact_metadata_complete()) << looked_up.DebugString();
+  const auto& complete = looked_up.get_artifact_metadata_complete();
+  const auto artifact = complete.artifact();
+  const Path metadata_directory(complete.manifest_directory());
+  EXPECT_EQ(artifact.store_id(), "legacy-store");
+  EXPECT_EQ(Contents(metadata_directory / "manifest.yaml"), manifest);
+  metadata.mutable_abort();
+  ASSERT_TRUE(broker_.HandleRequest(metadata).has_abort_complete());
+  EXPECT_FALSE(fs::exists(metadata_directory));
+  EXPECT_TRUE(fs::is_regular_file(destination / "pages.img"));
+
+  auto fill = Fill({{"main", artifact}});
+  const auto staged = broker_.HandleRequest(fill);
+  ASSERT_TRUE(staged.has_fill_node_cache_complete()) << staged.DebugString();
+  fill.mutable_commit();
+  ASSERT_TRUE(broker_.HandleRequest(fill).has_commit_complete());
+  EXPECT_EQ(Contents(published_ / "containers/main/manifest.yaml"), manifest);
+  EXPECT_EQ(Contents(published_ / "containers/main/pages.img"), "legacy pages");
+}
+
+TEST_F(BrokerNodeCacheFillTest, BoundHandleCanNameADifferentUIDFromTheLocalCopy)
+{
+  auto artifact = Publish("main");
+  const Path store(artifact.storage().filesystem().directory());
+  const Path relocated = store / "artifacts/source-uid/containers/main";
+  fs::create_directories(relocated.parent_path());
+  fs::rename(store / artifact.artifact_handle(), relocated);
+  artifact.set_artifact_handle("artifacts/source-uid/containers/main");
+  auto fill = Fill({{"main", artifact}});
+  const auto staged = broker_.HandleRequest(fill);
+  ASSERT_TRUE(staged.has_fill_node_cache_complete()) << staged.DebugString();
+  fill.mutable_commit();
+  ASSERT_TRUE(broker_.HandleRequest(fill).has_commit_complete());
+  EXPECT_TRUE(fs::is_regular_file(published_ / "containers/main/manifest.yaml"));
+  EXPECT_EQ(Contents(published_ / "containers/main/pages.img"), "main");
+  EXPECT_TRUE(fs::is_regular_file(relocated / "pages.img"));
 }
 
 TEST_F(BrokerNodeCacheFillTest, S3FillAndRestoreShareSlotsInBothStartupModes)

@@ -85,21 +85,18 @@ class Transaction {
   bool retain_terminal();
   bool expired(std::chrono::steady_clock::time_point now) const;
 
-  enum class Admission { Staging, SlotOnly };
-
-  // SlotOnly shares transaction slots without charging cache files to staging.
+  // Node cache fills share S3 transaction slots but use the cache disk for staging.
+  void PrepareNodeCacheFill(std::shared_ptr<TransactionResources> resources, std::chrono::steady_clock::duration lifetime);
   // Admission and initial byte reservation share one resource lock when limits are enabled.
   void PrepareTransfer(std::shared_ptr<TransactionResources> resources, uintmax_t initial_bytes,
       const PublishedArtifact* artifact = nullptr,
-      std::chrono::steady_clock::duration lifetime = kDefaultTransactionLifetime, std::string origin = {},
-      Admission admission = Admission::Staging);
+      std::chrono::steady_clock::duration lifetime = kDefaultTransactionLifetime, std::string origin = {});
   // Records exclusive ownership after the capture directory has been created.
   void OwnDirectory(const Path& directory);
   // Renames an owned directory and drops ownership of its former name.
   void RenameStaging(const Path& directory, const Path& destination);
 
-  // Mark the fill under the maintenance lock so cleanup can
-  // identify it before staging starts.
+  // Mark before staging so Clean can signal cancellation without taking the transaction lock.
   void MarkNodeCacheFill() { node_cache_fill_.store(true); }
   bool is_node_cache_fill() const { return node_cache_fill_.load(); }
 

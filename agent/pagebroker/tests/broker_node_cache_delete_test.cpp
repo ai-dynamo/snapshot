@@ -3,11 +3,13 @@
 
 #include "tests/broker_transfer_fixture.hpp"
 
+#include <atomic>
 #include <future>
+#include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <system_error>
 #include <vector>
-#include <stop_token>
 
 namespace snapshot::pagebroker {
 class BrokerNodeCacheDeleteTest : public BrokerTransferTest {
@@ -54,24 +56,52 @@ class BrokerNodeCacheDeleteTest : public BrokerTransferTest {
 
   Request Fill(const std::string& id)
   {
-    const Path store = storage_ / "claim";
-    const Path handle = "artifacts/source-uid/containers/main";
-    if (!fs::exists(store / handle)) {
-      fs::create_directories(store / handle);
-      std::ofstream(store / handle / "manifest.yaml") << "manifest";
-      std::ofstream(store / handle / "image") << "image";
-    }
     auto request = RequestFor(id);
-    auto* fill = request.mutable_fill_node_cache();
-    fill->set_content_uid("fill-uid");
-    fill->set_free_bytes(4096);
-    auto* source = fill->add_sources();
-    source->set_container_name("main");
-    auto* artifact = source->mutable_artifact();
-    artifact->set_store_id("test-store");
-    artifact->set_artifact_handle(handle.string());
-    artifact->mutable_storage()->mutable_filesystem()->set_directory(store.string());
+    test::ConfigureCacheFill(request, storage_);
     return request;
+  }
+
+  Response RunWhileCleanWaits(const Request& other)
+  {
+    using namespace std::chrono_literals;
+    const auto fill = Fill("active");
+    const auto clean = Clean();
+    std::promise<void> copying, cancelled, release;
+    auto started = copying.get_future();
+    auto interrupted = cancelled.get_future();
+    auto resume = release.get_future();
+    std::atomic<bool> first{true};
+    Intercept(broker_, [&](test::Boundary boundary, Cancellation cancellation) {
+      if (boundary != test::Boundary::StageRestore || !first.exchange(false))
+        return;
+      std::stop_callback on_stop(cancellation.Token(), [&] { cancelled.set_value(); });
+      copying.set_value();
+      if (resume.wait_for(10s) != std::future_status::ready)
+        throw std::runtime_error("timed out waiting to release the first fill");
+    });
+    auto filling = std::async(std::launch::async, [&] { return broker_.HandleRequest(fill); });
+    if (started.wait_for(3s) != std::future_status::ready) {
+      release.set_value();
+      ADD_FAILURE() << "fill did not reach staging: " << filling.get().DebugString();
+      return {};
+    }
+
+    auto cleaning = std::async(std::launch::async, [&] { return broker_.HandleRequest(clean); });
+    const auto signalled = interrupted.wait_for(3s);
+    auto concurrent = std::async(std::launch::async, [&] { return broker_.HandleRequest(other); });
+    const auto completed = concurrent.wait_for(3s);
+    const auto waiting = cleaning.wait_for(0s);
+    release.set_value();
+
+    EXPECT_EQ(signalled, std::future_status::ready);
+    EXPECT_EQ(completed, std::future_status::ready);
+    EXPECT_EQ(waiting, std::future_status::timeout);
+    EXPECT_EQ(filling.get().failure().code(), Failure::UNAVAILABLE);
+    const auto cleaned = cleaning.get();
+    EXPECT_TRUE(cleaned.has_clean_node_cache_fills_complete()) << cleaned.DebugString();
+    EXPECT_FALSE(fs::exists(fills_ / "fill-uid.active"));
+    EXPECT_FALSE(fs::exists(cache_ / "artifacts/fill-uid"));
+    return concurrent.get();
   }
 
   bool IsCopyRemoval(const Path& path) const
@@ -192,7 +222,7 @@ TEST_F(BrokerNodeCacheDeleteTest, RefusesUnsafeContentUIDs)
   EXPECT_TRUE(fs::is_regular_file(container_ / "image"));
 }
 
-TEST_F(BrokerNodeCacheDeleteTest, CleanRemovesStagedAndLeftoverFillsButKeepsPublishedCopies)
+TEST_F(BrokerNodeCacheDeleteTest, CleanRemovesOnlyTheStagedFillItOwns)
 {
   CreateCopy();
   const auto leftover = fills_ / "interrupted";
@@ -200,70 +230,62 @@ TEST_F(BrokerNodeCacheDeleteTest, CleanRemovesStagedAndLeftoverFillsButKeepsPubl
   std::ofstream(leftover / "partial") << "partial";
   auto fill = Fill("stage");
   ASSERT_TRUE(broker_.HandleRequest(fill).has_fill_node_cache_complete());
+  ASSERT_TRUE(fs::is_directory(fills_ / "fill-uid.stage"));
 
-  const auto cleaned = broker_.HandleRequest(Clean());
-  EXPECT_TRUE(cleaned.has_clean_node_cache_fills_complete()) << cleaned.DebugString();
-  ExpectNoDetachedCopies();
+  ASSERT_TRUE(broker_.HandleRequest(Clean()).has_clean_node_cache_fills_complete());
+  EXPECT_FALSE(fs::exists(fills_ / "fill-uid.stage"));
+  EXPECT_TRUE(fs::is_regular_file(leftover / "partial"));
   EXPECT_TRUE(fs::is_regular_file(container_ / "image"));
-
   fill.mutable_commit();
   EXPECT_EQ(broker_.HandleRequest(fill).failure().code(), Failure::TRANSACTION_NOT_FOUND);
 }
 
-TEST_F(BrokerNodeCacheDeleteTest, CleanRefusesASymbolicLinkForTheFillDirectory)
+TEST_F(BrokerNodeCacheDeleteTest, CleanRetriesFailedCleanupOfAnOwnedFill)
 {
-  const auto outside = root_.path() / "outside";
-  fs::create_directory(outside);
-  std::ofstream(outside / "keep") << "keep";
-  fs::create_directory_symlink(outside, fills_);
-
-  EXPECT_EQ(broker_.HandleRequest(Clean()).failure().code(), Failure::STORAGE_ERROR);
-  EXPECT_TRUE(fs::is_regular_file(outside / "keep"));
+  auto fill = Fill("retry");
+  ASSERT_TRUE(broker_.HandleRequest(fill).has_fill_node_cache_complete());
+  const auto staged = fills_ / "fill-uid.retry";
+  fs::create_directory(fills_ / "unrelated");
+  {
+    test::ScopedRemoveStagingHook fault([&](const Path& path) {
+      if (path == staged)
+        throw fs::filesystem_error("cannot remove fill", path, std::make_error_code(std::errc::io_error));
+    });
+    EXPECT_EQ(broker_.HandleRequest(Clean()).failure().code(), Failure::STORAGE_ERROR);
+    EXPECT_TRUE(fs::is_directory(staged));
+  }
+  ASSERT_TRUE(broker_.HandleRequest(Clean()).has_clean_node_cache_fills_complete());
+  EXPECT_FALSE(fs::exists(staged));
+  EXPECT_TRUE(fs::is_directory(fills_ / "unrelated"));
+  fill.mutable_commit();
+  EXPECT_EQ(broker_.HandleRequest(fill).failure().code(), Failure::TRANSACTION_NOT_FOUND);
 }
 
-TEST_F(BrokerNodeCacheDeleteTest, CleanCancelsAnActiveFillBeforeSweeping)
+TEST_F(BrokerNodeCacheDeleteTest, FillStagedWhileCleanDrainsAnEarlierFillCanCommitAfterward)
 {
-  const auto fill = Fill("active");
-  const auto late_fill = Fill("late");
-  const auto clean = Clean();
+  auto late = Fill("late");
+  const auto staged = RunWhileCleanWaits(late);
+  ASSERT_TRUE(staged.has_fill_node_cache_complete()) << staged.DebugString();
+  ASSERT_TRUE(fs::is_directory(fills_ / "fill-uid.late"));
 
-  std::promise<void> copying;
-  std::promise<void> cancelled;
-  std::promise<void> release_copy;
-  auto copy_started = copying.get_future();
-  auto copy_cancelled = cancelled.get_future();
-  auto release = release_copy.get_future();
-  Intercept(broker_, [&](test::Boundary boundary, Cancellation cancellation) {
-    if (boundary == test::Boundary::StageRestore) {
-      std::stop_callback on_stop(cancellation.Token(), [&] { cancelled.set_value(); });
-      copying.set_value();
-      release.wait();
-    }
-  });
-  auto filling = std::async(std::launch::async, [&] { return broker_.HandleRequest(fill); });
-  const auto timeout = std::chrono::seconds(3);
-  if (copy_started.wait_for(timeout) != std::future_status::ready) {
-    release_copy.set_value();
-    ADD_FAILURE() << "fill did not reach the copy boundary: " << filling.get().DebugString();
-    return;
-  }
-
-  auto cleaning = std::async(std::launch::async, [&] { return broker_.HandleRequest(clean); });
-  const auto signalled = copy_cancelled.wait_for(timeout);
-  auto late = std::async(std::launch::async, [&] { return broker_.HandleRequest(late_fill); });
-  const auto late_done = late.wait_for(timeout);
-  release_copy.set_value();
-
-  const auto interrupted = filling.get();
-  const auto cleaned = cleaning.get();
-  const auto rejected = late.get();
-  EXPECT_EQ(signalled, std::future_status::ready);
-  EXPECT_EQ(late_done, std::future_status::ready);
-  EXPECT_EQ(rejected.failure().code(), Failure::UNAVAILABLE);
-  EXPECT_EQ(interrupted.failure().code(), Failure::UNAVAILABLE) << interrupted.DebugString();
-  EXPECT_TRUE(cleaned.has_clean_node_cache_fills_complete()) << cleaned.DebugString();
+  late.mutable_commit();
+  ASSERT_TRUE(broker_.HandleRequest(late).has_commit_complete());
+  const auto published = cache_ / "artifacts/fill-uid/containers/main";
+  std::string manifest, image;
+  std::ifstream(published / "manifest.yaml") >> manifest;
+  std::ifstream(published / "image") >> image;
+  EXPECT_EQ(manifest, "manifest");
+  EXPECT_EQ(image, "image");
   ExpectNoDetachedCopies();
-  EXPECT_FALSE(fs::exists(cache_ / "artifacts/fill-uid"));
+}
+
+TEST_F(BrokerNodeCacheDeleteTest, UnrelatedDeleteFinishesWhileCleanDrainsAFill)
+{
+  CreateCopy();
+  const auto removed = RunWhileCleanWaits(Delete());
+  ASSERT_TRUE(removed.has_delete_node_cache_copy_complete()) << removed.DebugString();
+  EXPECT_FALSE(fs::exists(copy_));
+  ExpectNoDetachedCopies();
 }
 
 TEST_F(BrokerNodeCacheDeleteTest, CleanSucceedsAndDeleteFailsWithoutANodeCacheRoot)
@@ -272,6 +294,7 @@ TEST_F(BrokerNodeCacheDeleteTest, CleanSucceedsAndDeleteFailsWithoutANodeCacheRo
   EXPECT_TRUE(without_cache.HandleRequest(Clean()).has_clean_node_cache_fills_complete());
   EXPECT_EQ(without_cache.HandleRequest(Delete()).failure().code(), Failure::INVALID_REQUEST);
 }
+
 TEST_F(BrokerNodeCacheDeleteTest, FailedRemovalRetriesWithTheSameOrANewTransaction)
 {
   for (const bool new_transaction : {false, true}) {
@@ -759,10 +782,12 @@ TEST_F(BrokerNodeCacheDeleteTest, FillRecoveryErrorsDoNotStarveDetachedCopies)
   EXPECT_EQ(removal.wait_for(3s), std::future_status::ready);
   EXPECT_FALSE(fs::exists(healthy));
   EXPECT_TRUE(fs::exists(old_fill));
+  EXPECT_EQ(managed.HandleRequest(Clean()).failure().code(), Failure::UNAVAILABLE);
   EXPECT_EQ(managed.HandleRequest(fill).failure().code(), Failure::UNAVAILABLE);
   fault = false;
   EXPECT_EQ(recovery.wait_for(3s), std::future_status::ready);
   EXPECT_FALSE(fs::exists(old_fill));
+  EXPECT_TRUE(managed.HandleRequest(Clean()).has_clean_node_cache_fills_complete());
   EXPECT_TRUE(managed.HandleRequest(fill).has_fill_node_cache_complete());
 }
 }  // namespace snapshot::pagebroker

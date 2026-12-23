@@ -54,8 +54,9 @@ using snapshot::pagebroker::Response;
 namespace {
 constexpr char kStorageConfigOption[] = "--storage-config";
 constexpr char kModelStreamerConfigOption[] = "--model-streamer-config";
-constexpr char kManageNodeCacheOn[] = "on";
-constexpr char kManageNodeCacheOff[] = "off";
+constexpr char kOptionOn[] = "on";
+constexpr char kOptionOff[] = "off";
+constexpr char kCustomStorageEngineOption[] = "--custom-storage-engine";
 constexpr char kManageNodeCacheOption[] = "--manage-node-cache";
 constexpr char kNodeCacheRootOption[] = "--node-cache-root";
 constexpr char kFilesystemStoreRootOption[] = "--filesystem-store-root";
@@ -748,11 +749,11 @@ ParseDaemonOptions(std::span<const std::string_view> arguments)
     const auto input = arguments[index];
     if (input.empty())
       throw std::invalid_argument("empty value for " + std::string(option));
-    if (option == "--custom-storage-engine") {
-      if (input != kManageNodeCacheOn && input != kManageNodeCacheOff) {
+    if (option == kCustomStorageEngineOption) {
+      if (input != kOptionOn && input != kOptionOff) {
         throw std::invalid_argument("invalid value for --custom-storage-engine: " + std::string(input));
       }
-      options.enable_gpu = input == "on";
+      options.enable_gpu = input == kOptionOn;
     } else if (option == "--max-concurrent-requests") {
       options.max_concurrent_requests = ParseSize(option, input, false);
     } else if (option == "--custom-storage-staging-bytes-per-gpu") {
@@ -767,9 +768,9 @@ ParseDaemonOptions(std::span<const std::string_view> arguments)
     } else if (option == kModelStreamerConfigOption) {
       options.model_streamer_config = input;
     } else if (option == kManageNodeCacheOption) {
-      if (input != kManageNodeCacheOn && input != kManageNodeCacheOff)
+      if (input != kOptionOn && input != kOptionOff)
         throw std::invalid_argument("invalid node cache management mode");
-      options.manage_node_cache = input == kManageNodeCacheOn;
+      options.manage_node_cache = input == kOptionOn;
     } else if (option == kNodeCacheRootOption || option == kFilesystemStoreRootOption) {
       // Paths are compared lexically against these roots, so a root must be
       // absolute and normalized for that comparison to mean containment.
