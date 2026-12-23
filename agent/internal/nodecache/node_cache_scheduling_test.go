@@ -15,6 +15,8 @@ import (
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -215,5 +217,67 @@ func TestNodeCacheTerminalPermissionFailureBecomesIdle(t *testing.T) {
 		require.Equal(t, before, gets.Load())
 		require.Empty(t, h.patches)
 		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+	})
+}
+
+func TestNodeCacheFullRowTableDoesNotReadForACopyItCannotInspect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(false)
+		for i := range snapshotv1alpha1.NodeCacheMaxSnapshots - 1 {
+			obj.Status.Snapshots = append(obj.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{
+				ContentUID: fmt.Sprintf("old-%03d", i), State: snapshotv1alpha1.NodeCacheCopyReady,
+				Size: resource.NewQuantity(1, resource.BinarySI),
+			})
+		}
+		var reads, inspections, stopAt atomic.Int64
+		var h *cacheHarness
+		h = newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, o client.Object, opts ...client.GetOption) error {
+			if _, ok := o.(*snapshotv1alpha1.PodSnapshotContent); ok {
+				inspections.Add(1)
+				return apierrors.NewServiceUnavailable("content read unavailable")
+			}
+			if _, ok := o.(*snapshotv1alpha1.SnapshotNodeCache); ok && ctx != h.queryContext {
+				// Stop a read loop so that the assertion below reports it.
+				if n := reads.Add(1); n == stopAt.Load() {
+					h.cancel()
+				}
+			}
+			return cl.Get(ctx, key, o, opts...)
+		}})
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		require.Positive(t, inspections.Load(), "the selected copy has an inconclusive inspection")
+
+		setRows := func(edit func(*snapshotv1alpha1.SnapshotNodeCache)) {
+			live := &snapshotv1alpha1.SnapshotNodeCache{}
+			require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))
+			edit(live)
+			require.NoError(t, h.client.Status().Update(h.queryContext, live))
+			h.controller.notify()
+			synctest.Wait()
+		}
+		setRows(func(live *snapshotv1alpha1.SnapshotNodeCache) {
+			live.Status.Snapshots = append(live.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{
+				ContentUID: "old-499", State: snapshotv1alpha1.NodeCacheCopyReady,
+				Size: resource.NewQuantity(1, resource.BinarySI),
+			})
+		})
+
+		readsBefore, inspectionsBefore := reads.Load(), inspections.Load()
+		stopAt.Store(readsBefore + 8)
+		for range 12 {
+			h.clock.Step(cacheProbeRetryInterval)
+			synctest.Wait()
+		}
+		t.Logf("full table: %d cache reads, %d content reads", reads.Load()-readsBefore, inspections.Load()-inspectionsBefore)
+		require.Equal(t, readsBefore, reads.Load(), "a full row table must not cause API reads")
+		require.Equal(t, inspectionsBefore, inspections.Load())
+
+		setRows(func(live *snapshotv1alpha1.SnapshotNodeCache) {
+			live.Status.Snapshots = live.Status.Snapshots[:len(live.Status.Snapshots)-1]
+		})
+		t.Logf("after freeing a row: %d content reads", inspections.Load()-inspectionsBefore)
+		require.Equal(t, inspectionsBefore+1, inspections.Load(), "the inspection retries when a row is free")
 	})
 }
