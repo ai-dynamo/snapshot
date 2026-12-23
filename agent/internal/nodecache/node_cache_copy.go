@@ -32,19 +32,22 @@ type cacheProbeResult struct {
 	size             uint64
 	absent           bool
 	err              error
-	retryAt          time.Time
+	// Earliest retry of an inconclusive inspection.
+	retryAt time.Time
 	// Optional inspections must not delay a newly eligible transfer attempt.
 	attemptRetryAt time.Time
 }
+
 type cacheProbe struct {
 	artifactUID string
-	attempt     bool
-	recovery    *cacheWorkResult
-	expected    []string
-	cacheUID    ktypes.UID
-	snapshot    snapshotv1alpha1.NodeCacheSnapshot
-	before      *snapshotv1alpha1.NodeCacheSnapshotStatus
-	cancel      context.CancelFunc
+	// Only an inspection for a granted attempt can start a transfer.
+	attempt  bool
+	recovery *cacheWorkResult
+	expected []string
+	cacheUID ktypes.UID
+	snapshot snapshotv1alpha1.NodeCacheSnapshot
+	before   *snapshotv1alpha1.NodeCacheSnapshotStatus
+	cancel   context.CancelFunc
 }
 
 func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot,

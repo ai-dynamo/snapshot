@@ -48,14 +48,16 @@ type cacheFill struct {
 	artifactUID        string
 	invalid            bool
 	expectedContainers []string
-	stop               context.Context
-	cacheUID           ktypes.UID
-	snapshot           snapshotv1alpha1.NodeCacheSnapshot
-	started            *snapshotv1alpha1.NodeCacheSnapshotStatus
-	transactionID      string
-	deadline           time.Time
-	freeBytes          uint64
-	cancel             context.CancelCauseFunc
+	// Shutdown stops cleanup. Withdrawal only cancels the transfer.
+	stop     context.Context
+	cacheUID ktypes.UID
+	snapshot snapshotv1alpha1.NodeCacheSnapshot
+	// The confirmed Filling row anchors the final status update.
+	started       *snapshotv1alpha1.NodeCacheSnapshotStatus
+	transactionID string
+	deadline      time.Time
+	freeBytes     uint64
+	cancel        context.CancelCauseFunc
 }
 
 type cacheWorkKind int
@@ -72,14 +74,16 @@ type cacheCapacity struct {
 }
 
 type cacheWorkResult struct {
-	kind                 cacheWorkKind
-	fill                 *cacheFill
-	probe                *cacheProbe
-	inspection           cacheProbeResult
-	size                 uint64
+	kind       cacheWorkKind
+	fill       *cacheFill
+	probe      *cacheProbe
+	inspection cacheProbeResult
+	size       uint64
+	// An uncertain result needs inspection before another fill can start.
 	published, uncertain bool
-	err, cause           error
-	errorType            string
+	// err is safe to report. cause records why the fill was cancelled.
+	err, cause error
+	errorType  string
 }
 
 func (c *Controller) startFill(ctx context.Context, fill *cacheFill) {

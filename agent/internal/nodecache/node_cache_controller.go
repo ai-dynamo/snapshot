@@ -51,37 +51,46 @@ const (
 	cacheLaterRetryDelay = 5 * time.Minute
 )
 
-// Controller manages this node's cache copies. Construction starts no work.
+// Controller manages one node's cache. Run owns scheduling and accepted
+// status. Workers report results to the loop.
 type Controller struct {
-	lastLogged         map[string]string
-	statusSlot         chan struct{}
-	unresolved         *cacheWorkResult
-	node, basePath     string
-	maxSize            resource.Quantity
-	attemptTimeout     time.Duration
-	clock              clock.WithTicker
-	client             client.Client
-	dynamic            dynamic.Interface
-	events             kubernetes.Interface
-	broker             Broker
-	wake               chan struct{}
-	results            chan cacheWorkResult
-	capacityRequests   chan chan cacheCapacity
-	reads              chan cacheReadResult
-	object             *snapshotv1alpha1.SnapshotNodeCache
-	identity           ktypes.UID
-	lastRead, nextRead time.Time
+	node, basePath string
+	maxSize        resource.Quantity
+	attemptTimeout time.Duration
+	clock          clock.WithTicker
+	client         client.Client
+	dynamic        dynamic.Interface
+	events         kubernetes.Interface
+	broker         Broker
+
+	wake             chan struct{}
+	reads            chan cacheReadResult
+	results          chan cacheWorkResult
+	capacityRequests chan chan cacheCapacity
+	statusSlot       chan struct{}
+
+	// Only accepted API state can authorize work.
+	object        *snapshotv1alpha1.SnapshotNodeCache
+	identity      ktypes.UID
+	changes       map[string]*cacheStatusChange
+	statusPatched bool
+	lastLogged    map[string]string
+
+	reading bool
+	// An event arrived while the current GET was in flight.
 	readAgain          bool
-	statusPatched      bool
-	reading            bool
-	cleaned            bool
-	cleaning           bool
-	cleanRetry         time.Time
-	cleanDelay         time.Duration
-	fill               *cacheFill
-	probe              *cacheProbe
-	probes             map[string]cacheProbeResult
-	changes            map[string]*cacheStatusChange
+	lastRead, nextRead time.Time
+
+	cleaned    bool
+	cleaning   bool
+	cleanRetry time.Time
+	cleanDelay time.Duration
+
+	probe  *cacheProbe
+	probes map[string]cacheProbeResult
+	fill   *cacheFill
+	// Hold the fill slot until inspection settles an uncertain outcome.
+	unresolved *cacheWorkResult
 }
 
 type Config struct {
@@ -128,8 +137,7 @@ func (c *Controller) enqueue(obj any) {
 	}
 }
 
-// Run has one owner of mutable controller state. There is at most one live GET,
-// one disk probe and one fill/cleanup worker, including when a syscall is stuck.
+// Run watches this node and starts work after reading its current assignment.
 func (c *Controller) Run(ctx context.Context) error {
 	workerCtx, cancel := context.WithCancel(ctx)
 	stopWatch, err := c.startWatch(workerCtx)

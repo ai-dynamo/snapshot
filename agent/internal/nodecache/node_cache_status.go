@@ -31,11 +31,13 @@ const (
 
 type cacheStatusChange struct {
 	selectedContentName string
-	refusalFree         *uint64
-	cacheUID            ktypes.UID
-	before, after       *snapshotv1alpha1.NodeCacheSnapshotStatus
-	start               *cacheFill
-	event               string
+	// A size refusal applies only while free space has not increased.
+	refusalFree *uint64
+	cacheUID    ktypes.UID
+	// Replace only a matching row. Retries reuse the transition time in after.
+	before, after *snapshotv1alpha1.NodeCacheSnapshotStatus
+	start         *cacheFill
+	event         string
 }
 
 func cacheRow(obj *snapshotv1alpha1.SnapshotNodeCache, uid string) *snapshotv1alpha1.NodeCacheSnapshotStatus {
