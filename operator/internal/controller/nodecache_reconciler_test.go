@@ -136,17 +136,26 @@ func TestSnapshotNodeCacheReconcilerChangesNothingWhenAListFails(t *testing.T) {
 	listFailed := errors.New("list failed")
 	cl := nodeCacheClient(t, cache).WithInterceptorFuncs(interceptor.Funcs{
 		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-			if _, ok := list.(*corev1.NodeList); ok {
+			if _, ok := list.(*corev1.NodeList); ok && listFailed != nil {
 				return listFailed
 			}
 			return cl.List(ctx, list, opts...)
 		},
 	}).Build()
 
-	_, err := nodeCacheReconciler(cl, 2).Reconcile(t.Context(), nodeCachePass)
+	r := nodeCacheReconciler(cl, 2)
+	result, err := r.Reconcile(t.Context(), nodeCachePass)
 	require.ErrorIs(t, err, listFailed)
+	require.Zero(t, result)
 	_, err = getNodeCache(t, cl, "n1")
-	assert.NoError(t, err)
+	require.NoError(t, err)
+	listFailed = nil
+	result, err = r.Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	require.Equal(t, 30*time.Minute, result.RequeueAfter)
+	result, err = r.Reconcile(t.Context(), nodeCacheRequest(nodeCacheNodeWork, "n1"))
+	require.NoError(t, err)
+	require.Zero(t, result)
 }
 
 func TestNodeSelectionChangedPassesLabelAndReadyChanges(t *testing.T) {
@@ -431,7 +440,7 @@ func TestSnapshotNodeCacheIdleNeedsOnlyPolicyAndCacheLists(t *testing.T) {
 	r := nodeCacheReconciler(cl, 2)
 	result, err := r.Reconcile(t.Context(), nodeCachePass)
 	require.NoError(t, err)
-	require.Zero(t, result)
+	require.Equal(t, 30*time.Minute, result.RequeueAfter)
 	require.Zero(t, writes)
 	require.Len(t, lists, 2)
 	require.IsType(t, &snapshotv1alpha1.SnapshotCachePolicyList{}, lists[0])

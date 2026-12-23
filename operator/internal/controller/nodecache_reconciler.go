@@ -25,6 +25,9 @@ import (
 
 const snapshotNodeCacheControllerName = "snapshotnodecache"
 
+// Repair missed selection changes even when no grants are active.
+const nodeCacheSelectionInterval = 30 * time.Minute
+
 // A request carries the work kind in Namespace and the node name in Name.
 const (
 	nodeCacheSelectionWork  = "selection"
@@ -73,6 +76,9 @@ func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctr
 	switch request.Namespace {
 	case nodeCacheSelectionWork:
 		err = r.reconcileAllNodes(ctx)
+		if err == nil {
+			return ctrl.Result{RequeueAfter: nodeCacheSelectionInterval}, nil
+		}
 	case nodeCacheNodeWork:
 		err = r.reconcileNamedNode(ctx, request.Name)
 		if apierrors.IsAlreadyExists(err) {

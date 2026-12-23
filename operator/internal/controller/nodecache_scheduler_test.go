@@ -1182,3 +1182,62 @@ func TestNodeCacheUnexpectedGrantRequiresAnotherList(t *testing.T) {
 	require.Equal(t, 2, lists)
 	require.Equal(t, map[string]string{"a": "uid-c1"}, storedGrants(t, cl))
 }
+
+func TestNodeCachePeriodicSelectionRepairsLateEvents(t *testing.T) {
+	for _, update := range []bool{false, true} {
+		for _, active := range []bool{false, true} {
+			t.Run(fmt.Sprintf("update=%t/active=%t", update, active), func(t *testing.T) {
+				ctx := t.Context()
+				node := cacheNode("a", nil)
+				cl := nodeCacheClient(t, &node).Build()
+				r, q := nodeCacheWorker(t, cl, 1)
+				h := r.nodeCacheEvents()
+				result, err := r.Reconcile(ctx, nodeCachePass)
+				require.NoError(t, err)
+				require.Equal(t, 30*time.Minute, result.RequeueAfter)
+				drainNodeCacheWork(t, r, q)
+
+				// The withdrawal arrives before the earlier selection write becomes visible.
+				policy := cachePolicy("p", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"})
+				late := queuedNode{name: "a"}.objects()[1].(*snapshotv1alpha1.SnapshotNodeCache)
+				if !active {
+					node.Status.Conditions[0].Status = corev1.ConditionFalse
+					require.NoError(t, cl.Status().Update(ctx, &node))
+				}
+				if update {
+					require.NoError(t, cl.Create(ctx, &policy))
+					empty := late.DeepCopy()
+					empty.Spec.Snapshots = nil
+					require.NoError(t, cl.Create(ctx, empty))
+					old := boundSnapshot("team-a", "first", "c1", nil)
+					h.Delete(ctx, event.DeleteEvent{Object: &old}, q)
+					drainNodeCacheWork(t, r, q)
+					late.ResourceVersion = empty.ResourceVersion
+					require.NoError(t, cl.Update(ctx, late))
+					h.Update(ctx, event.UpdateEvent{ObjectOld: empty, ObjectNew: late}, q)
+				} else {
+					h.Delete(ctx, event.DeleteEvent{Object: &policy}, q)
+					drainNodeCacheWork(t, r, q)
+					require.NoError(t, cl.Create(ctx, late))
+					h.Create(ctx, event.CreateEvent{Object: late}, q)
+				}
+				late.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyPending}}
+				require.NoError(t, cl.Status().Update(ctx, late))
+				drainNodeCacheWork(t, r, q)
+				before, err := getNodeCache(t, cl, "a")
+				require.NoError(t, err)
+				require.NotEmpty(t, before.Spec.Snapshots)
+				require.Equal(t, active, before.Spec.Source != nil)
+
+				r.Now = func() time.Time { return nodeCacheNow.Add(result.RequeueAfter) }
+				q.Add(nodeCachePass)
+				drainNodeCacheWork(t, r, q)
+				after, err := getNodeCache(t, cl, "a")
+				require.NoError(t, err)
+				require.Empty(t, after.Spec.Snapshots)
+				require.Nil(t, after.Spec.Source)
+				require.Equal(t, before.Status, after.Status)
+			})
+		}
+	}
+}
