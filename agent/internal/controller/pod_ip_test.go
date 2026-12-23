@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	clientgotesting "k8s.io/client-go/testing"
@@ -121,6 +122,8 @@ func TestPreflightRestorePrefersTheAPIPodIP(t *testing.T) {
 	runtime := &fakeRuntime{sandboxIPs: []string{"10.0.0.7"}}
 	w, pod := tcpRestore(t, runtime)
 	pod.Status.PodIP = "10.0.0.9"
+	_, err := w.clientset.CoreV1().Pods(pod.Namespace).UpdateStatus(context.Background(), pod, metav1.UpdateOptions{})
+	require.NoError(t, err)
 	targets := targetPodIPs(w)
 
 	plan, err := w.preflightRestore(context.Background(), pod)
@@ -195,14 +198,18 @@ type sandboxReadyAfter struct {
 	calls int
 }
 
-func (r *sandboxReadyAfter) ResolvePodSandboxIPs(context.Context, string) ([]string, error) {
+func (r *sandboxReadyAfter) ResolvePodSandboxIPs(context.Context, string) (string, []string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.calls++
 	if r.calls <= r.failures {
-		return nil, errors.New("pod has no ready sandbox")
+		return "", nil, errors.New("pod has no ready sandbox")
 	}
-	return []string{"10.0.0.7"}, nil
+	return "sandbox-1", []string{"10.0.0.7"}, nil
+}
+
+func (r *sandboxReadyAfter) ResolveContainerSandboxID(context.Context, string) (string, error) {
+	return "sandbox-1", nil
 }
 
 func (r *sandboxReadyAfter) lookups() int {
@@ -238,6 +245,7 @@ func podIPPendingApplied(w *NodeController) bool {
 func TestNewDefaultControllerWaitsForThePodIP(t *testing.T) {
 	w := newDefaultController(&types.AgentConfig{}, fake.NewClientset(), nil, nil, &fakeRuntime{}, noopInjector{}, testr.New(t))
 	t.Cleanup(w.restoreQueue.ShutDown)
+	t.Cleanup(w.retryStatusQueue.ShutDown)
 
 	assert.Equal(t, restorePodIPWaitTimeout, w.podIPWaitTimeout)
 }
@@ -350,4 +358,129 @@ func TestHostNetworkRestoreDoesNotAskTheSandbox(t *testing.T) {
 
 	assert.Equal(t, "PodIPPending", pendingRestoreReason(t, err))
 	assert.Empty(t, runtime.sandboxPodUIDs)
+}
+
+// If the Pod sandbox is replaced between preflight and container resolution,
+// the pass must not restore the new container with the old sandbox's IP.
+func TestRestoreWaitsWhenDestinationContainerBelongsToAnotherSandbox(t *testing.T) {
+	t.Run("mismatched sandbox requeues and next pass uses new IP", func(t *testing.T) {
+		runtime := &fakeRuntime{
+			resolveContainerPID: 1234,
+			sandboxID:           "sandbox-old",
+			sandboxIPs:          []string{"10.0.0.7"},
+			containerSandboxID:  "sandbox-new",
+		}
+		w, pod := tcpRestore(t, runtime)
+		targets := targetPodIPs(w)
+
+		requeue := w.reconcileRestorePod(context.Background(), pod)
+
+		assert.True(t, requeue)
+		assert.Empty(t, *targets, "must not restore with a stale sandbox IP")
+
+		runtime.mu.Lock()
+		runtime.sandboxID = "sandbox-new"
+		runtime.sandboxIPs = []string{"10.0.0.8"}
+		runtime.mu.Unlock()
+
+		updated, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+
+		requeue = w.reconcileRestorePod(context.Background(), updated)
+
+		assert.False(t, requeue)
+		assert.Equal(t, []string{"10.0.0.8"}, *targets)
+	})
+
+	t.Run("container sandbox lookup failure stays pending", func(t *testing.T) {
+		runtime := &fakeRuntime{
+			sandboxID:           "sandbox-1",
+			sandboxIPs:          []string{"10.0.0.7"},
+			containerSandboxErr: errors.New("runtime unavailable"),
+		}
+		w, pod := tcpRestore(t, runtime)
+		w.restoreFn = noRestoreExpected(t)
+
+		requeue := w.reconcileRestorePod(context.Background(), pod)
+
+		assert.True(t, requeue)
+	})
+}
+
+// When status.hostIP arrives during the wait while status.podIP is still empty,
+// dual-stack IP selection uses the refreshed Pod on the next poll.
+func TestRestoreUsesRefreshedHostIPDuringPodIPWait(t *testing.T) {
+	runtime := &fakeRuntime{
+		sandboxID:  "sandbox-1",
+		sandboxIPs: []string{"fd00::7", "10.0.0.7"},
+	}
+	w, pod := tcpRestore(t, runtime)
+	w.podIPWaitTimeout = restorePodIPWaitTimeout
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, indexer.Add(pod))
+	w.restorePodLister = corev1listers.NewPodLister(indexer)
+	targets := targetPodIPs(w)
+
+	go func() {
+		time.Sleep(2 * restorePodIPPollInterval)
+		updated := pod.DeepCopy()
+		updated.Status.HostIP = "192.168.0.1"
+		assert.NoError(t, indexer.Update(updated))
+	}()
+
+	start := time.Now()
+	requeue := w.reconcileRestorePod(context.Background(), pod)
+
+	assert.False(t, requeue)
+	assert.Equal(t, []string{"10.0.0.7"}, *targets)
+	assert.Less(t, time.Since(start), restorePodIPWaitTimeout/2)
+}
+
+type blockingSandboxRuntime struct {
+	*fakeRuntime
+	mu           sync.Mutex
+	hasDeadlines []bool
+}
+
+func (r *blockingSandboxRuntime) ResolvePodSandboxIPs(ctx context.Context, _ string) (string, []string, error) {
+	_, ok := ctx.Deadline()
+	r.mu.Lock()
+	r.hasDeadlines = append(r.hasDeadlines, ok)
+	r.mu.Unlock()
+	if !ok {
+		return "", nil, errors.New("no ready sandbox")
+	}
+	<-ctx.Done()
+	return "", nil, ctx.Err()
+}
+
+// A slow runtime lookup near the end of the in-pass wait window is bounded by
+// the remaining wait time, while the single lookup after the bound keeps the
+// caller's context uncapped.
+func TestRestoreBoundsSandboxLookupToRemainingWait(t *testing.T) {
+	runtime := &blockingSandboxRuntime{fakeRuntime: &fakeRuntime{}}
+	w, pod := tcpRestore(t, &fakeRuntime{})
+	w.runtime = runtime
+	w.podIPWaitTimeout = 2 * restorePodIPPollInterval
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, indexer.Add(pod))
+	w.restorePodLister = corev1listers.NewPodLister(indexer)
+
+	start := time.Now()
+	_, err := w.preflightRestore(context.Background(), pod)
+
+	assert.Equal(t, "PodIPPending", pendingRestoreReason(t, err))
+	assert.Less(t, time.Since(start), 5*restorePodIPPollInterval)
+
+	// After the bound expires, the single lookup per pass is not capped by the
+	// expired wait deadline.
+	_, err = w.preflightRestore(context.Background(), pod)
+	assert.Equal(t, "PodIPPending", pendingRestoreReason(t, err))
+
+	runtime.mu.Lock()
+	deadlines := append([]bool(nil), runtime.hasDeadlines...)
+	runtime.mu.Unlock()
+	require.Len(t, deadlines, 2)
+	assert.True(t, deadlines[0], "in-window lookup must be bounded by the wait deadline")
+	assert.False(t, deadlines[1], "post-bound single lookup must keep the normal context")
 }

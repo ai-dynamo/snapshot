@@ -50,8 +50,12 @@ func (r *ContainerdRuntime) ResolveContainerPodUID(ctx context.Context, containe
 	return resolveContainerPodUID(ctx, r.cri, containerID)
 }
 
-func (r *ContainerdRuntime) ResolvePodSandboxIPs(ctx context.Context, podUID string) ([]string, error) {
+func (r *ContainerdRuntime) ResolvePodSandboxIPs(ctx context.Context, podUID string) (string, []string, error) {
 	return resolvePodSandboxIPs(ctx, r.cri, podUID)
+}
+
+func (r *ContainerdRuntime) ResolveContainerSandboxID(ctx context.Context, containerID string) (string, error) {
+	return resolveContainerSandboxID(ctx, r.cri, containerID)
 }
 
 func (r *ContainerdRuntime) ContainerRunning(ctx context.Context, containerID string) (bool, error) {
