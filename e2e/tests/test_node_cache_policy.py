@@ -102,6 +102,7 @@ def _lifecycle(value):
     # Management must recover on the same root before the fixture withdraws policy.
     value.configure(size="1Gi")
     _ready(value, saved)
+    assert _restore(value, saved, label="recovered") == "Restoring from the node cache"
 
 
 def _capacity(value):
@@ -252,12 +253,20 @@ def _manual(value):
 def test_node_cache_policy_two_nodes_selection(two_node_cache):
     value = two_node_cache
     saved = _save(value)
-    _select(value, saved)
-    _, row = _ready(value, saved)
+    # Establish that both nodes actually processed the policy first. Then an
+    # observed withdrawal proves exclusion converged, beyond initial absence.
+    _select(value, saved, nodes=value.nodes)
+    _ready(value, saved)
     other = value.nodes[1]
-    assert cache.row_for(cache.cache_object(other), saved.uid) is None
-    assert not cache.selected(cache.cache_object(other), saved.uid)
-    value.publication(other, row["artifactUID"], present=False)
+    _, other_row = _ready(value, saved, other)
+    value.choose_nodes([value.nodes[0]])
+    snap.wait_for("only the chosen node remains selected", lambda: True if (
+        cache.selected(cache.cache_object(value.nodes[0]), saved.uid)
+        and not cache.selected(cache.cache_object(other), saved.uid)
+    ) else None, 180)
+    value.wait_untracked(other, saved.uid)
+    value.publication(other, other_row["artifactUID"], present=False)
+    _ready(value, saved)
     assert _restore(value, saved) == "Restoring from the node cache"
 
 
