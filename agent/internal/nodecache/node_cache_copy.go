@@ -47,23 +47,16 @@ type cacheProbe struct {
 	cancel      context.CancelFunc
 }
 
-func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, expected []string, artifactUID string) cacheProbeResult {
-	result := cacheProbeResult{}
+func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot,
+	expected []string, artifactUID string,
+) (result cacheProbeResult) {
+
 	resolve := func() error {
-		if s.ContentName == "" {
-			return errCacheUnavailable
-		}
-		content := &snapshotv1alpha1.PodSnapshotContent{}
-		readCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
-		defer cancel()
-		if err := c.client.Get(readCtx, client.ObjectKey{Name: s.ContentName}, content); err != nil {
+		uid, containers, err := c.copyIdentity(ctx, s)
+		if err != nil {
 			return err
 		}
-		if string(content.UID) != s.ContentUID {
-			return errCacheInvalidCopy
-		}
-		uid, containers, err := cacheContentIdentity(content)
-		if err != nil || artifactUID != "" && artifactUID != uid {
+		if artifactUID != "" && artifactUID != uid {
 			return errCacheInvalidCopy
 		}
 		artifactUID, expected = uid, containers
@@ -124,25 +117,61 @@ func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCac
 			return result
 		}
 	}
-	result.artifactUID = artifactUID
+
+	if err := c.checkManifests(ctx, artifactUID, expected); err != nil {
+		return cacheInspectionFailure(root, result, err)
+	}
+	result.size, err = copySize(ctx, root)
+	if err != nil {
+		return cacheInspectionFailure(root, result, err)
+	}
+	return result
+}
+
+func (c *Controller) copyIdentity(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot) (string, []string, error) {
+	if s.ContentName == "" {
+		return "", nil, errCacheUnavailable
+	}
+	content := &snapshotv1alpha1.PodSnapshotContent{}
+	readCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
+	defer cancel()
+	if err := c.client.Get(readCtx, client.ObjectKey{Name: s.ContentName}, content); err != nil {
+		return "", nil, err
+	}
+	if string(content.UID) != s.ContentUID {
+		return "", nil, errCacheInvalidCopy
+	}
+	uid, containers, err := cacheContentIdentity(content)
+
+	if err != nil {
+		return "", nil, errCacheInvalidCopy
+	}
+	return uid, containers, nil
+}
+
+func (c *Controller) checkManifests(ctx context.Context, artifactUID string, expected []string) error {
 	seen := make(map[string]bool)
 	for _, container := range expected {
 		if err := ctx.Err(); err != nil {
-			result.err = err
-			return result
+			return err
 		}
 		if seen[container] {
-			result.err = errCacheInvalidCopy
-			return result
+			return errCacheInvalidCopy
 		}
 		seen[container] = true
 		if _, err := localcopy.Read(c.basePath, artifactUID, container); err != nil {
-			return cacheInspectionFailure(root, result, err)
+			return err
 		}
 	}
+
+	return nil
+}
+
+func copySize(ctx context.Context, root string) (uint64, error) {
+	var size uint64
 	directory, err := os.OpenRoot(root)
 	if err != nil {
-		return cacheInspectionFailure(root, result, err)
+		return 0, err
 	}
 	defer directory.Close()
 	err = fs.WalkDir(directory.FS(), ".", func(path string, entry fs.DirEntry, walkErr error) error {
@@ -165,19 +194,16 @@ func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCac
 		if !info.Mode().IsRegular() || info.Size() < 0 {
 			return errCacheInvalidCopy
 		}
-		if uint64(info.Size()) > math.MaxInt64-result.size {
+		if uint64(info.Size()) > math.MaxInt64-size {
 			return errCacheInvalidCopy
 		}
-		result.size += uint64(info.Size())
+		size += uint64(info.Size())
 		return nil
 	})
 	if err == nil {
 		err = ctx.Err()
 	}
-	if err != nil {
-		return cacheInspectionFailure(root, result, err)
-	}
-	return result
+	return size, err
 }
 
 // A failed read is not evidence of an invalid publication. Only a confirmed
