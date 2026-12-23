@@ -495,6 +495,8 @@ config:
 # Alpha: pod groups (SNEP-324), which checkpoint a group of cooperating Pods
 # together and restore it. True turns pod groups on, with everything the chart
 # deploys for them. The chart installs their CRDs either way.
+# Experimental and still being built: leave this off. Group resources created
+# now have no migration path.
 podGroups:
   enabled: false
   # Time allowed for a restore after all members form the group.

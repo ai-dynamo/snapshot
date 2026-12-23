@@ -5,12 +5,33 @@ package controller
 
 import (
 	"context"
+	"errors"
 
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
+
+// preflightRefusalError is the refusal of the compatibility check before a restore
+// starts. It keeps the plan, so a cold start can find the destinations.
+type preflightRefusalError struct {
+	incompatible *compat.IncompatibleError
+	plan         *restorePlan
+}
+
+func (e *preflightRefusalError) Error() string { return e.incompatible.Error() }
+func (e *preflightRefusalError) Unwrap() error { return e.incompatible }
+
+// preflightRefusalOf returns the refusal that err carries, or nil when err is
+// not a refusal.
+func preflightRefusalOf(err error) *preflightRefusalError {
+	var refusal *preflightRefusalError
+	if errors.As(err, &refusal) {
+		return refusal
+	}
+	return nil
+}
 
 // refuseRestore records a restore this node will not attempt. It is terminal
 // like any other restore failure and reports through the same condition, with
