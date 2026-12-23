@@ -120,6 +120,12 @@ struct ModelStreamerRestoreResources {
   RestoreBatchSlots batch_slots;
 };
 
+// Whether a restore reserves the disk space of each file before the download.
+enum class FileReservation {
+  FromSetting,  // Follows the restore_preallocate setting.
+  Always
+};
+
 // Materializes restore inventories through Model Streamer while one worker
 // coordinates multiple in-flight submissions and their responses. Concurrent
 // Stage calls must use separate destinations. Healthy native sessions stay open
@@ -148,7 +154,8 @@ class ModelStreamerRestore {
   // Creates the destination tree and blocks until all planned data is restored.
   // Requires validated, unique relative paths, parent-first directories and S3 sources.
   // Production inventories come from S3StorageBackend::PrepareRestore().
-  void Stage(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation = {});
+  void Stage(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation = {},
+      FileReservation reservation = FileReservation::FromSetting);
 
  private:
   friend class ModelStreamerRestoreTestPeer;
@@ -239,7 +246,8 @@ class ModelStreamerRestore {
   // Restores files in batches using a byte budget; an oversized file forms its
   // own batch. Retains the configured number of batches, preparing ahead here.
   // Drains all native access before returning or unwinding to the inventory owner.
-  void RestoreFiles(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation);
+  void RestoreFiles(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation,
+      bool reserve_files);
   // Observe retained outcomes in FIFO order before checking child cancellation.
   static void CheckRestoreProgress(RestoreProgress& progress);
   // Own and prepare one batch. Report whether a nonempty back record was added.

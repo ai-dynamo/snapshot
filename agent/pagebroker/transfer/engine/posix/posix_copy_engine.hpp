@@ -9,7 +9,7 @@ namespace snapshot::pagebroker {
 class PosixCopyEngine final : public TransferEngine {
  public:
   // Retains the roots that locations are validated against. An empty
-  // storage_root refuses every checkpoint; node_cache_root is only read.
+  // storage_root refuses every checkpoint. node_cache_root can supply restore sources.
   explicit PosixCopyEngine(Path storage_root, Path node_cache_root = {});
 
   // Identifies the POSIX transfer implementation.
