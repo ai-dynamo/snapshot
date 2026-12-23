@@ -58,10 +58,17 @@ PosixCopyEngine::PrepareRestore(const StorageBackend& source, Cancellation cance
 RestoreAccess
 PosixCopyEngine::StageRestore(PreparedRestore preparation, const Path& destination, Cancellation cancellation) const
 {
-  if (preparation.mode == TransferMode::Staged)
-    filesystem_storage::StageRestore(preparation.inventory, destination, cancellation);
-  else
-    cancellation.ThrowIfCancelled();
+  switch (preparation.mode) {
+    case TransferMode::Staged:
+      filesystem_storage::StageRestore(preparation.inventory, destination, cancellation);
+      break;
+    case TransferMode::FullCopy:
+      filesystem_storage::CopyPublication(preparation.inventory, destination, cancellation);
+      break;
+    case TransferMode::Direct:
+      cancellation.ThrowIfCancelled();
+      break;
+  }
   return filesystem_storage::CompleteRestore(std::move(preparation), destination);
 }
 

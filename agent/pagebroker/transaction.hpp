@@ -33,6 +33,11 @@ struct TransactionResources {
   std::set<std::string> destinations;
 };
 
+struct NodeCacheFillDescriptor {
+  Path fill_directory;
+  Path final_directory;
+};
+
 class Transaction {
  public:
   Transaction() = default;
@@ -40,7 +45,8 @@ class Transaction {
   Transaction(const Transaction&) = delete;
   Transaction& operator=(const Transaction&) = delete;
   enum class State { NEW, PREPARING, STAGED, ABORTING, COMMITTED, ABORTED };
-  using Descriptor = std::variant<std::monostate, RestoreTransactionDescriptor, CheckpointTransactionDescriptor>;
+  using Descriptor =
+      std::variant<std::monostate, RestoreTransactionDescriptor, CheckpointTransactionDescriptor, NodeCacheFillDescriptor>;
 
   struct GpuRequest {
     gpu::Direction direction;
@@ -78,12 +84,18 @@ class Transaction {
   bool retain_terminal();
   bool expired(std::chrono::steady_clock::time_point now) const;
 
+  // Node cache fills share S3 transaction slots but use the cache disk for staging.
+  void PrepareNodeCacheFill(std::shared_ptr<TransactionResources> resources, std::chrono::steady_clock::duration lifetime);
   // Admission and initial byte reservation share one resource lock when limits are enabled.
   void PrepareTransfer(std::shared_ptr<TransactionResources> resources, uintmax_t initial_bytes,
       const PublishedArtifact* artifact = nullptr,
       std::chrono::steady_clock::duration lifetime = kDefaultTransactionLifetime, std::string origin = {});
   // Records exclusive ownership after the capture directory has been created.
   void OwnDirectory(const Path& directory);
+  // The caller holds mutex() and starts with no owned directory. Record
+  // ownership without allocating after exclusive creation succeeds.
+  void CreateFillDirectory(Path directory);
+  bool OwnsDirectory(const Path& directory) const;
 
   void Reserve(uintmax_t bytes);
   Cancellation cancellation() const { return cancellation_.WithDeadline(deadline_); }

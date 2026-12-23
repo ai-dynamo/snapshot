@@ -213,6 +213,7 @@ S3StorageBackend::PrepareRestore(const PublishedArtifact& storage, bool metadata
   if (mode == TransferMode::Direct)
     throw std::invalid_argument("S3 restores require staging");
   PreparedRestore prepared;
+  prepared.mode = mode;
   prepared.inventory = LoadCheckpointInventory(storage, metadata_only, cancellation);
   return prepared;
 }

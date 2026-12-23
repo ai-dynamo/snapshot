@@ -340,6 +340,8 @@ CommandName(Request::CommandCase command)
       return "abort";
     case Request::kGetArtifactMetadata:
       return "get_artifact_metadata";
+    case Request::kFillNodeCache:
+      return "fill_node_cache";
     default:
       return "invalid";
   }
@@ -369,6 +371,8 @@ ResultName(const Response& response)
       return "aborted";
     case Response::kGetArtifactMetadataComplete:
       return "artifact_metadata";
+    case Response::kFillNodeCacheComplete:
+      return "node_cache_filled";
     case Response::kFailure:
       return "failed";
     default:
