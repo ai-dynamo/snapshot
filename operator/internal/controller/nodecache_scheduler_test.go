@@ -941,45 +941,6 @@ func TestNodeCacheCoalescesCompletionsAcrossSelection(t *testing.T) {
 	}
 }
 
-func TestNodeCacheGrantRechecksBindingAfterSelection(t *testing.T) {
-	ctx := t.Context()
-	backing := nodeCacheClient(t, grantObjects(queuedNode{name: "a", notReady: true})...).Build()
-	r, q := nodeCacheWorker(t, backing, 1)
-	_, err := selectAndDispatch(ctx, r)
-	require.NoError(t, err)
-	drainNodeCacheWork(t, r, q)
-	var before corev1.Node
-	require.NoError(t, backing.Get(ctx, client.ObjectKey{Name: "a"}, &before))
-	after := before.DeepCopy()
-	after.Status.Conditions[0].Status = corev1.ConditionTrue
-	require.NoError(t, backing.Status().Update(ctx, after))
-	after.Labels = map[string]string{"pool": "gpu"}
-	require.NoError(t, backing.Update(ctx, after))
-	changed := false
-	r.Client = interceptor.NewClient(backing, interceptor.Funcs{List: func(ctx context.Context, cl client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
-		if err := cl.List(ctx, l, opts...); err != nil {
-			return err
-		}
-		if snaps, ok := l.(*snapshotv1alpha1.PodSnapshotList); ok && !changed {
-			for i := range snaps.Items {
-				if snaps.Items[i].Name == "first" {
-					s := snaps.Items[i].DeepCopy()
-					s.Status.BoundPodSnapshotContentName = nil
-					changed = true
-					return cl.Update(ctx, s)
-				}
-			}
-		}
-		return nil
-	}})
-	r.nodeCacheEvents().Update(ctx, event.UpdateEvent{ObjectOld: &before, ObjectNew: after}, q)
-	require.NoError(t, runNextSelection(t, r, q))
-	require.True(t, changed)
-	require.Empty(t, storedGrants(t, backing))
-	drainNodeCacheWork(t, r, q)
-	require.Equal(t, map[string]string{"a": "uid-c2"}, storedGrants(t, backing))
-}
-
 func completeNodeCacheCopy(t *testing.T, cl client.Client, name, uid string) (*snapshotv1alpha1.SnapshotNodeCache, *snapshotv1alpha1.SnapshotNodeCache) {
 	t.Helper()
 	before, err := getNodeCache(t, cl, name)

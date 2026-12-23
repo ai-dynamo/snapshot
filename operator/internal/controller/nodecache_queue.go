@@ -12,7 +12,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -245,77 +244,10 @@ func (r *SnapshotNodeCacheReconciler) readCandidate(ctx context.Context, name st
 	if index < 0 {
 		return nil, false, nil
 	}
-	updated, err := r.prepareFillGrant(ctx, node, cache, index)
-	return updated, false, err
-}
-
-// validateFillCandidate reports whether the snapshot is still bound to the same usable
-// content and a policy still selects it for this node. It reads the informer cache.
-func (r *SnapshotNodeCacheReconciler) validateFillCandidate(ctx context.Context, node *corev1.Node, entry *snapshotv1alpha1.NodeCacheSnapshot) (bool, error) {
-	var snapshot snapshotv1alpha1.PodSnapshot
-	if err := r.Get(ctx, client.ObjectKey{Namespace: entry.Namespace, Name: entry.Name}, &snapshot); err != nil {
-		return false, client.IgnoreNotFound(err)
-	}
-	if snapshot.Status.BoundPodSnapshotContentName == nil || *snapshot.Status.BoundPodSnapshotContentName != entry.ContentName {
-		return false, nil
-	}
-	var content snapshotv1alpha1.PodSnapshotContent
-	if err := r.Get(ctx, client.ObjectKey{Name: entry.ContentName}, &content); err != nil {
-		return false, client.IgnoreNotFound(err)
-	}
-	if string(content.UID) != entry.ContentUID || !content.DeletionTimestamp.IsZero() || !snapshotv1alpha1.IsPodSnapshotContentSucceeded(&content) {
-		return false, nil
-	}
-	matches := func(policy *snapshotv1alpha1.SnapshotCachePolicy) bool {
-		return labels.SelectorFromSet(policy.Spec.NodeSelector).Matches(labels.Set(node.Labels)) && policySelectsSnapshot(policy, &snapshot)
-	}
-	for _, name := range entry.Policies {
-		var policy snapshotv1alpha1.SnapshotCachePolicy
-		if err := r.Get(ctx, client.ObjectKey{Name: name}, &policy); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			return false, err
-		}
-		if matches(&policy) {
-			return true, nil
-		}
-	}
-	// An unlisted policy may be the only one matching this snapshot name.
-	if entry.UnlistedPolicyCount > 0 {
-		var policies snapshotv1alpha1.SnapshotCachePolicyList
-		if err := r.List(ctx, &policies); err != nil {
-			return false, err
-		}
-		for i := range policies.Items {
-			if matches(&policies.Items[i]) {
-				return true, nil
-			}
-		}
-	}
-	// Another snapshot name may still select this content.
-	return false, nil
-}
-
-// prepareFillGrant checks the binding and policy again and returns a copy of the cache with
-// the grant set. It returns nil if the fill is no longer valid or the heartbeat expired.
-func (r *SnapshotNodeCacheReconciler) prepareFillGrant(ctx context.Context, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache, index int) (*snapshotv1alpha1.SnapshotNodeCache, error) {
-	valid, err := r.validateFillCandidate(ctx, node, &cache.Spec.Snapshots[index])
-	if err != nil {
-		return nil, err
-	}
-	if !valid {
-		r.enqueueNodeCache(nodeCacheRequest(nodeCacheNodeWork, cache.Name))
-		return nil, nil
-	}
-	updated := cache.DeepCopy()
-	updated.Spec.Source = &snapshotv1alpha1.NodeCacheSource{
-		ContentUID: updated.Spec.Snapshots[index].ContentUID,
+	// Selection withdraws the source if the copy is deselected after this grant.
+	cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{
+		ContentUID: cache.Spec.Snapshots[index].ContentUID,
 		From:       snapshotv1alpha1.NodeCacheSourceFromStore,
 	}
-	// The heartbeat may have expired during validation.
-	if !statusIsFresh(&cache.Status, r.Now()) {
-		return nil, nil
-	}
-	return updated, nil
+	return cache, false, nil
 }
