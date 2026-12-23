@@ -1,0 +1,8 @@
+kind: Changed
+body: |-
+  The chart lowers `pageBroker.staging.sizeLimit` when it does not leave the
+  container that writes the staging volume room to survive filling it, as
+  before. `helm install` and `helm upgrade` now warn in the release notes when
+  that happens, naming the value configured and the one rendered. See
+  [How the Cap Is Chosen](docs/operate/configure-storage.md#how-the-cap-is-chosen).
+time: 2026-12-23T07:28:58Z
