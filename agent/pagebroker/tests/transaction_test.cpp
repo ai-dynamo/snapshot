@@ -615,7 +615,7 @@ TEST(TransactionTest, SlotOnlyAdmissionIgnoresBytesAndReleasesExactlyOnce)
   auto expect_full = [&] {
     Transaction blocked;
     try {
-      blocked.PrepareTransfer(resources, 0, nullptr, kDefaultTransactionLifetime, {}, Transaction::Admission::SlotOnly);
+      blocked.PrepareNodeCacheFill(resources, kDefaultTransactionLifetime);
       ADD_FAILURE() << "fill bypassed shared slot limit";
     } catch (const TransferError& error) {
       EXPECT_EQ(error.code, Failure::UNAVAILABLE);
@@ -623,7 +623,7 @@ TEST(TransactionTest, SlotOnlyAdmissionIgnoresBytesAndReleasesExactlyOnce)
   };
   {
     Transaction fill;
-    ASSERT_NO_THROW(fill.PrepareTransfer(resources, 0, nullptr, kDefaultTransactionLifetime, {}, Transaction::Admission::SlotOnly));
+    ASSERT_NO_THROW(fill.PrepareNodeCacheFill(resources, kDefaultTransactionLifetime));
     EXPECT_EQ(resources->active, 2u);
     EXPECT_EQ(resources->reserved, 4u);
     expect_full();
@@ -635,7 +635,7 @@ TEST(TransactionTest, SlotOnlyAdmissionIgnoresBytesAndReleasesExactlyOnce)
   EXPECT_EQ(resources->active, 1u);
   EXPECT_EQ(resources->reserved, 4u);
   Transaction replacement;
-  ASSERT_NO_THROW(replacement.PrepareTransfer(resources, 0, nullptr, kDefaultTransactionLifetime, {}, Transaction::Admission::SlotOnly));
+  ASSERT_NO_THROW(replacement.PrepareNodeCacheFill(resources, kDefaultTransactionLifetime));
   expect_full();
 }
 
@@ -647,7 +647,7 @@ TEST(TransactionTest, SlotOnlyExpiryRetainsItsSlotUntilFailedCleanupIsRetried)
   const auto staged = parent / "fill";
   auto resources = std::make_shared<TransactionResources>(0, 1);
   Transaction fill;
-  fill.PrepareTransfer(resources, 0, nullptr, kDefaultTransactionLifetime, {}, Transaction::Admission::SlotOnly);
+  fill.PrepareNodeCacheFill(resources, kDefaultTransactionLifetime);
   fs::create_directories(staged);
   fill.OwnDirectory(staged);
   fill.set_state(Transaction::State::STAGED);
@@ -665,7 +665,7 @@ TEST(TransactionTest, SlotOnlyExpiryRetainsItsSlotUntilFailedCleanupIsRetried)
   ExpectCleanup(fill);
   EXPECT_EQ(resources->active, 0u);
   Transaction replacement;
-  EXPECT_NO_THROW(replacement.PrepareTransfer(resources, 0, nullptr, kDefaultTransactionLifetime, {}, Transaction::Admission::SlotOnly));
+  EXPECT_NO_THROW(replacement.PrepareNodeCacheFill(resources, kDefaultTransactionLifetime));
 }
 
 }  // namespace snapshot::pagebroker

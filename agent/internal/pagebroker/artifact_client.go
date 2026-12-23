@@ -293,7 +293,8 @@ func (c Client) DeleteNodeCacheCopy(ctx context.Context, transactionID, contentU
 	return nil
 }
 
-// CleanNodeCacheFills cancels active fills and removes temporary node cache directories.
+// CleanNodeCacheFills drains the captured fills and removes only their work.
+// Retry on UNAVAILABLE while PageBroker cleans up interrupted fills at startup.
 func (c Client) CleanNodeCacheFills(ctx context.Context, transactionID string) error {
 	response, err := c.request(ctx, transactionID, &Request_CleanNodeCacheFills{
 		CleanNodeCacheFills: &CleanNodeCacheFillsRequest{},

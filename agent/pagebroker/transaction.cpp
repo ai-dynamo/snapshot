@@ -96,8 +96,22 @@ Transaction::~Transaction()
 }
 
 void
+Transaction::PrepareNodeCacheFill(
+    std::shared_ptr<TransactionResources> resources, std::chrono::steady_clock::duration lifetime)
+{
+  deadline_ = Cancellation::Clock::now() + lifetime;
+  if (!resources)
+    return;
+  std::lock_guard lock(resources->mutex);
+  if (resources->active >= resources->transaction_limit)
+    throw TransferError(Failure::UNAVAILABLE, "S3 transaction admission limit reached");
+  resources_ = std::move(resources);
+  ++resources_->active;
+}
+
+void
 Transaction::PrepareTransfer(std::shared_ptr<TransactionResources> resources, uintmax_t initial_bytes,
-    const PublishedArtifact* artifact, std::chrono::steady_clock::duration lifetime, std::string origin, Admission admission)
+    const PublishedArtifact* artifact, std::chrono::steady_clock::duration lifetime, std::string origin)
 {
   deadline_ = Cancellation::Clock::now() + lifetime;
   if (artifact)
@@ -106,14 +120,9 @@ Transaction::PrepareTransfer(std::shared_ptr<TransactionResources> resources, ui
   if (!resources)
     return;
   std::lock_guard lock(resources->mutex);
-  const bool slot_only = admission == Admission::SlotOnly;
-  if (slot_only && initial_bytes != 0)
-    throw std::invalid_argument("slot-only admission requires zero staging bytes");
-  if (resources->active >= resources->transaction_limit ||
-      (!slot_only && (resources->reserved >= resources->byte_limit ||
-          initial_bytes > resources->byte_limit - resources->reserved)))
-    throw TransferError(slot_only ? Failure::UNAVAILABLE : Failure::INSUFFICIENT_STORAGE,
-        slot_only ? "S3 transaction admission limit reached" : "staging admission limit reached");
+  if (resources->active >= resources->transaction_limit || resources->reserved >= resources->byte_limit ||
+      initial_bytes > resources->byte_limit - resources->reserved)
+    throw TransferError(Failure::INSUFFICIENT_STORAGE, "staging admission limit reached");
   if (publication_ && !resources->destinations.insert(publication_->artifact.artifact_handle()).second)
     throw TransferError(Failure::TRANSACTION_CONFLICT, "checkpoint ID is already owned by a transaction");
   resources_ = std::move(resources);

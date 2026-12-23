@@ -1637,9 +1637,9 @@ func (*DeleteNodeCacheCopyComplete) Descriptor() ([]byte, []int) {
 	return file_v1_pagebroker_proto_rawDescGZIP(), []int{22}
 }
 
-// Cancels active fills and removes temporary node cache directories. PageBroker
-// forgets every fill, also a finished one, and keeps no transaction for the
-// request. A fill that arrives during the cleanup fails with UNAVAILABLE.
+// Returns UNAVAILABLE while managed startup removes interrupted fills.
+// Cancels and drains the captured fills, removes their work and forgets
+// their transactions. Leaves other directories and later fills alone.
 type CleanNodeCacheFillsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields

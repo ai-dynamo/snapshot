@@ -20,6 +20,27 @@
 #include "transfer/engine/posix/posix_copy_engine.hpp"
 
 namespace snapshot::pagebroker::test {
+inline void
+ConfigureCacheFill(Request& request, const Path& storage_root)
+{
+  const Path store = storage_root / "claim";
+  const Path handle = "artifacts/source-uid/containers/main";
+  if (!std::filesystem::exists(store / handle)) {
+    std::filesystem::create_directories(store / handle);
+    std::ofstream(store / handle / "manifest.yaml") << "manifest";
+    std::ofstream(store / handle / "image") << "image";
+  }
+  auto* fill = request.mutable_fill_node_cache();
+  fill->set_content_uid("fill-uid");
+  fill->set_free_bytes(4096);
+  auto* source = fill->add_sources();
+  source->set_container_name("main");
+  auto* artifact = source->mutable_artifact();
+  artifact->set_store_id("test-store");
+  artifact->set_artifact_handle(handle.string());
+  artifact->mutable_storage()->mutable_filesystem()->set_directory(store.string());
+}
+
 enum class Boundary { PrepareRestore, StageRestore, ValidateCheckpoint, InspectCheckpoint, PublishCheckpoint };
 
 inline const char* BoundaryName(Boundary boundary)

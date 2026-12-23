@@ -11,6 +11,7 @@
 #include <future>
 #include <initializer_list>
 #include <iterator>
+#include <stdexcept>
 #include <system_error>
 #include <thread>
 
@@ -311,6 +312,28 @@ TEST_F(BrokerNodeCacheFillTest, ExpiryAtTheCopyBoundaryRemovesTheStagedFiles)
   EXPECT_EQ(filled.failure().code(), Failure::TRANSACTION_EXPIRED) << filled.DebugString();
   EXPECT_TRUE(fs::is_empty(fills_));
   EXPECT_FALSE(fs::exists(published_));
+}
+
+TEST_F(BrokerNodeCacheFillTest, InvalidArgumentDependsOnStagingOwnership)
+{
+  const auto artifact = Publish("main");
+  const auto source = Path(filesystem_storage::ArtifactDirectory(artifact).filesystem().directory()) / "pages.img";
+  for (const auto boundary : {test::Boundary::PrepareRestore, test::Boundary::StageRestore}) {
+    const bool preparing = boundary == test::Boundary::PrepareRestore;
+    SCOPED_TRACE(preparing ? "before directory creation" : "after directory creation");
+    auto request = Fill({{"main", artifact}});
+    request.set_transaction_id(preparing ? "prepare" : "stage");
+    Intercept(broker_, [boundary](test::Boundary current, Cancellation) {
+      if (current == boundary)
+        throw std::invalid_argument("injected invalid argument");
+    });
+
+    const auto response = broker_.HandleRequest(request);
+    EXPECT_EQ(response.failure().code(), preparing ? Failure::INVALID_REQUEST : Failure::STORAGE_ERROR);
+    EXPECT_TRUE(!fs::exists(fills_) || fs::is_empty(fills_));
+    EXPECT_FALSE(fs::exists(published_));
+    EXPECT_EQ(Contents(source), "main");
+  }
 }
 
 TEST_F(BrokerNodeCacheFillTest, DiskFullWhileCopyingRemovesTheStagedFiles)
