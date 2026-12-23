@@ -569,8 +569,10 @@ check is skipped there, as for the store claims.
 {{- if or (not (hasPrefix "/" $path)) (ne (clean $path) $path) (eq $path "/") -}}
 {{- fail (printf "storage.nodeCache.sources: hostPath must be an absolute path to a directory, got %q" $path) -}}
 {{- end -}}
-{{- $cim := false -}}
-{{- if $entry.createIfMissing -}}{{- $cim = true -}}{{- end -}}
+{{- $cim := true -}}
+{{- if hasKey $entry "createIfMissing" -}}
+{{- if $entry.createIfMissing -}}{{- $cim = true -}}{{- else -}}{{- $cim = false -}}{{- end -}}
+{{- end -}}
 {{- $source = dict "type" "hostPath" "path" $path "createIfMissing" $cim -}}
 {{- else if eq $type "pvc" -}}
 {{- $claim := $entry.claimName | default "" -}}
