@@ -280,9 +280,15 @@ checkpointed and restored only with its group. Membership is immutable.
 
 ### PodGroupSnapshot
 
-> [!NOTE]
-> Pod groups are alpha. See
-> [SNEP-324: Coordinated multi-Pod snapshot and restore](https://github.com/ai-dynamo/snapshot/pull/325).
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6ad9955cd418bf253b86b1a9b064ba21496b98fddad8c2b790bfb90760593809 -->
+
+> [!WARNING]
+> Do not create pod group resources yet. See
+> [Pod Groups](helm-values.md#pod-groups).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 A `PodGroupSnapshot` checkpoints a fixed group of Pods together. Its
 `metadata.name` must be at most 63 characters.
