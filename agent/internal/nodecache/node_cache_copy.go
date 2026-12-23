@@ -29,12 +29,12 @@ const managedCopyMarker = ".snapshot-managed"
 type cacheProbeResult struct {
 	artifactUID      string
 	permissionDenied bool
-	attemptChecked   bool
 	size             uint64
 	absent           bool
 	err              error
-	at               time.Time
 	retryAt          time.Time
+	// Optional inspections must not delay a newly eligible transfer attempt.
+	attemptRetryAt time.Time
 }
 type cacheProbe struct {
 	artifactUID string

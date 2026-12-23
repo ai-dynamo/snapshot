@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
@@ -45,64 +46,68 @@ func cacheOperations(b *fakeCacheBroker) []string {
 func TestCacheInspectionFailureDoesNotStarveGrantedUID(t *testing.T) {
 	for _, kind := range []string{"dangling root", "transient metadata"} {
 		t.Run(kind, func(t *testing.T) {
-			obj, content := cacheFixture(true)
-			bad := *obj.Spec.Snapshots[0].DeepCopy()
-			bad.ContentUID = "bad"
-			bad.ContentName = "bad"
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheFixture(true)
+				bad := *obj.Spec.Snapshots[0].DeepCopy()
+				bad.ContentUID = "bad"
+				bad.ContentName = "bad"
 
-			obj.Spec.Snapshots = append([]snapshotv1alpha1.NodeCacheSnapshot{bad}, obj.Spec.Snapshots...)
-			var allow atomic.Bool
-			var badReads, cacheReads atomic.Int32
-			runaway := make(chan struct{}, 1)
-			h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
-				if _, ok := result.(*snapshotv1alpha1.SnapshotNodeCache); ok && cacheReads.Add(1) == 100 {
-					runaway <- struct{}{}
-				}
-				if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && key.Name == "bad" {
-					badReads.Add(1)
-					if !allow.Load() {
-						return errors.New("metadata temporarily unavailable")
+				obj.Spec.Snapshots = append([]snapshotv1alpha1.NodeCacheSnapshot{bad}, obj.Spec.Snapshots...)
+				var allow atomic.Bool
+				var badReads, cacheReads atomic.Int32
+				runaway := make(chan struct{}, 1)
+				h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+					if _, ok := result.(*snapshotv1alpha1.SnapshotNodeCache); ok && cacheReads.Add(1) == 100 {
+						runaway <- struct{}{}
 					}
+					if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && key.Name == "bad" {
+						badReads.Add(1)
+						if !allow.Load() {
+							return errors.New("metadata temporarily unavailable")
+						}
+					}
+					return cl.Get(ctx, key, result, opts...)
+				}})
+				if kind == "dangling root" {
+					root := filepath.Join(h.controller.basePath, "artifacts", "bad")
+					require.NoError(t, os.MkdirAll(filepath.Dir(root), 0o700))
+					require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "missing"), root))
+				} else {
+					writeManagedCopy(t, h.controller.basePath, "bad", "bad", "main")
+					other := content.DeepCopy()
+					other.Name = "bad"
+					other.UID = "bad"
+					other.ResourceVersion = ""
+					require.NoError(t, h.client.Create(context.Background(), other))
 				}
-				return cl.Get(ctx, key, result, opts...)
-			}})
-			if kind == "dangling root" {
-				root := filepath.Join(h.controller.basePath, "artifacts", "bad")
-				require.NoError(t, os.MkdirAll(filepath.Dir(root), 0o700))
-				require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "missing"), root))
-			} else {
-				writeManagedCopy(t, h.controller.basePath, "bad", "bad", "main")
-				other := content.DeepCopy()
-				other.Name = "bad"
-				other.UID = "bad"
-				other.ResourceVersion = ""
-				require.NoError(t, h.client.Create(context.Background(), other))
-			}
-			staged := make(chan FillRequest, 1)
-			h.broker.stage = func(_ context.Context, r FillRequest) (uint64, error) { staged <- r; return 10, nil }
-			h.start()
-			select {
-			case request := <-staged:
-				assert.Equal(t, "content-uid", request.ArtifactUID)
-			case <-runaway:
-				t.Fatal("inspection loop starved the granted copy with frozen time")
-			case <-time.After(10 * time.Second):
-				t.Fatal("granted copy did not reach Stage")
-			}
-			ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
-			assert.Equal(t, int64(10), ready.Status.Used.Value())
-			assert.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
-			if kind == "transient metadata" {
-				assert.Equal(t, int32(1), badReads.Load())
-				allow.Store(true)
-				h.tick(5 * time.Second)
-				adopted := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
-					r := cacheRow(o, "bad")
-					return r != nil && r.State == snapshotv1alpha1.NodeCacheCopyReady
-				})
-				assert.Greater(t, adopted.Status.Used.Value(), int64(10))
-				assert.Equal(t, int32(2), badReads.Load())
-			}
+				staged := make(chan FillRequest, 1)
+				h.broker.stage = func(_ context.Context, r FillRequest) (uint64, error) { staged <- r; return 10, nil }
+				h.start()
+				select {
+				case request := <-staged:
+					assert.Equal(t, "content-uid", request.ArtifactUID)
+				case <-runaway:
+					t.Fatal("inspection loop starved the granted copy with frozen time")
+				case <-time.After(10 * time.Second):
+					t.Fatal("granted copy did not reach Stage")
+				}
+				ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+				synctest.Wait()
+				assert.Equal(t, int64(10), ready.Status.Used.Value())
+				assert.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
+				if kind == "transient metadata" {
+					assert.Equal(t, int32(1), badReads.Load())
+					allow.Store(true)
+					h.clock.Step(5 * time.Second)
+					synctest.Wait()
+					adopted := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+						r := cacheRow(o, "bad")
+						return r != nil && r.State == snapshotv1alpha1.NodeCacheCopyReady
+					})
+					assert.Greater(t, adopted.Status.Used.Value(), int64(10))
+					assert.Equal(t, int32(2), badReads.Load())
+				}
+			})
 		})
 	}
 }

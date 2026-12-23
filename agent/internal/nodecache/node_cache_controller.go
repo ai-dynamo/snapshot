@@ -41,8 +41,6 @@ const (
 	cacheShutdownTimeout = 5 * time.Second
 	// cacheRetryInterval bounds the delay between active work retries.
 	cacheRetryInterval = time.Second
-	// cacheProbeMaxAge bounds reuse of conclusive grant inspections.
-	cacheProbeMaxAge = time.Minute
 	// cacheProbeRetryInterval bounds the delay before inconclusive inspections retry.
 	cacheProbeRetryInterval = 5 * time.Second
 	// cacheFirstRetryDelay delays the retry after the first failed fill.
@@ -72,6 +70,7 @@ type Controller struct {
 	identity           ktypes.UID
 	lastRead, nextRead time.Time
 	readAgain          bool
+	statusPatched      bool
 	reading            bool
 	cleaned            bool
 	cleaning           bool
@@ -145,11 +144,25 @@ func (c *Controller) Run(ctx context.Context) error {
 	}
 	timer := c.clock.NewTicker(cacheRetryInterval)
 	defer timer.Stop()
+	// The initial GET covers notifications delivered before cache synchronization.
+	select {
+	case <-c.wake:
+	default:
+	}
 	c.nextRead = c.clock.Now()
 	c.startRead(workerCtx)
 	for {
+		var deadline <-chan time.Time
+		var readTimer clock.Timer
+		if !c.reading && !c.nextRead.IsZero() {
+			readTimer = c.clock.NewTimer(max(0, c.nextRead.Sub(c.clock.Now())))
+			deadline = readTimer.C()
+		}
 		select {
 		case <-ctx.Done():
+			if readTimer != nil {
+				readTimer.Stop()
+			}
 			if c.fill != nil {
 				c.fill.cancel(errCacheShutdown)
 			}
@@ -180,8 +193,15 @@ func (c *Controller) Run(ctx context.Context) error {
 			}
 		case result := <-c.results:
 			c.acceptWork(workerCtx, result)
+			if c.reading {
+				c.readAgain = true
+			}
 			c.nextRead = c.clock.Now()
+		case <-deadline:
 		case <-timer.C():
+		}
+		if readTimer != nil {
+			readTimer.Stop()
 		}
 		now := c.clock.Now()
 		if c.fill != nil {
@@ -191,7 +211,7 @@ func (c *Controller) Run(ctx context.Context) error {
 		}
 		// A GET that ignores cancellation retains its slot, but cannot keep a fill
 		// alive beyond the independent contact window.
-		if !c.reading && !now.Before(c.nextRead) {
+		if !c.reading && !c.nextRead.IsZero() && !now.Before(c.nextRead) {
 			c.startRead(workerCtx)
 		}
 	}
@@ -231,15 +251,16 @@ func (c *Controller) acceptRead(ctx context.Context, r cacheReadResult) {
 	}
 	if r.err != nil {
 		if apierrors.IsNotFound(r.err) {
+			c.lastRead = r.at
 			c.resetObject(nil)
-			c.nextRead = now.Add(cacheHeartbeat)
+			c.nextRead = c.nextReadTime(now)
 		}
 		return
 	}
 	c.lastRead = r.at
 	if !r.object.DeletionTimestamp.IsZero() {
 		c.resetObject(nil)
-		c.nextRead = now.Add(cacheHeartbeat)
+		c.nextRead = c.nextReadTime(now)
 		return
 	}
 	if c.identity != r.object.UID {
@@ -275,6 +296,7 @@ func (c *Controller) resetObject(obj *snapshotv1alpha1.SnapshotNodeCache) {
 }
 
 func (c *Controller) reconcile(ctx context.Context) {
+	c.statusPatched = false
 	c.retireFailures(false)
 	defer c.retireFailures(false)
 	obj := c.object
@@ -282,9 +304,13 @@ func (c *Controller) reconcile(ctx context.Context) {
 		return
 	}
 	now := c.clock.Now()
-	c.nextRead = now.Add(cacheHeartbeat)
+	c.nextRead = time.Time{}
+	retryStatus := false
 	defer func() {
-		if next := c.nextReadTime(now); next.Before(c.nextRead) {
+		if retryStatus {
+			return
+		}
+		if next := c.nextReadTime(now); !next.IsZero() && (c.nextRead.IsZero() || next.Before(c.nextRead)) {
 			c.nextRead = next
 		}
 	}()
@@ -293,6 +319,8 @@ func (c *Controller) reconcile(ctx context.Context) {
 	for uid, change := range c.changes {
 		done, accepted := c.persistChange(ctx, uid, change)
 		if !done {
+			retryStatus = true
+			c.nextRead = now.Add(cacheRetryInterval)
 			return
 		}
 		delete(c.changes, uid)
@@ -300,8 +328,13 @@ func (c *Controller) reconcile(ctx context.Context) {
 			change.start.started = cacheRow(c.object, uid).DeepCopy()
 			c.startFill(ctx, change.start)
 		}
+		if c.statusPatched {
+			c.nextRead = now
+			return
+		}
 	}
 	if err := c.refreshStatus(ctx); err != nil {
+		retryStatus = true
 		c.nextRead = now.Add(cacheRetryInterval)
 		return
 	}
@@ -336,71 +369,17 @@ func (c *Controller) prepareCacheFill(ctx context.Context, now time.Time) bool {
 		}
 		return false
 	}
-	if c.fill != nil {
-		return false
-	}
-	for _, row := range c.object.Status.Snapshots {
-		if row.State == snapshotv1alpha1.NodeCacheCopyFilling {
-			return false
-		}
-	}
 	granted := cacheGrant(c.object)
-	if granted == nil {
+	if granted == nil || c.changes[granted.ContentUID] != nil || !c.attemptEligible(*granted, now) {
 		return false
 	}
-	row := cacheRow(c.object, granted.ContentUID)
-	if row != nil && (row.State != snapshotv1alpha1.NodeCacheCopyPending || now.Before(cacheRetryAt(row))) {
+	if probe, ok := c.probes[granted.ContentUID]; ok && now.Before(probe.attemptRetryAt) {
 		return false
 	}
-	if row == nil && len(c.object.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
+	if c.probe != nil {
 		return false
 	}
-	probe, ok := c.probes[granted.ContentUID]
-	// Only a fresh inspection for this eligible attempt may turn local access
-	// denial into a failed fill. Optional/backoff probes cannot spend an attempt,
-	// and a started attempt must retain its possible publication ownership.
-	deniedAttempt := probe.permissionDenied && probe.attemptChecked && now.Sub(probe.at) < cacheProbeMaxAge && (row == nil || !probe.at.Before(cacheRetryAt(row)))
-	var needsProbe bool
-	switch {
-	case !ok:
-		needsProbe = true
-	case probe.permissionDenied:
-		needsProbe = !deniedAttempt
-	case cacheProbeInconclusive(probe):
-		needsProbe = !now.Before(probe.retryAt)
-	default:
-		needsProbe = now.Sub(probe.at) >= cacheProbeMaxAge
-	}
-	if needsProbe {
-		if c.probe == nil {
-			c.startProbe(ctx, *granted, row, true)
-			return true
-		}
-		return false
-	}
-	if cacheProbeInconclusive(probe) && !deniedAttempt {
-		return false
-	}
-	free, err := cacheFreeBytes(c.object, c.maxSize)
-	c.logFailure(ctx, "accounting", err)
-	if err != nil {
-		return false
-	}
-	if deniedAttempt {
-		// A size refusal can clear as soon as another copy is removed.
-		// Recheck permissions before charging the next attempt.
-		delete(c.probes, granted.ContentUID)
-	}
-	if free == 0 {
-		c.queueFailure(*granted, row, errCacheSizeLimit, true)
-		return true
-	}
-	started := cachePending(*granted, row)
-	started.State = snapshotv1alpha1.NodeCacheCopyFilling
-	started.ArtifactUID = probe.artifactUID
-	fill := &cacheFill{cacheUID: c.identity, snapshot: *granted.DeepCopy(), transactionID: uuid.NewString(), freeBytes: free, invalid: probe.err != nil, artifactUID: probe.artifactUID}
-	c.queueChange(granted.ContentUID, &cacheStatusChange{cacheUID: c.identity, before: row.DeepCopy(), after: started, start: fill})
-	c.nextRead = now
+	c.startProbe(ctx, *granted, cacheRow(c.object, granted.ContentUID), true)
 	return true
 }
 
@@ -508,6 +487,11 @@ func (c *Controller) drainShutdown(ctx context.Context) {
 			return
 		}
 	}
+	live, err := c.readStatusObject(cleanup)
+	if err != nil || live.UID != c.identity || !live.DeletionTimestamp.IsZero() {
+		return
+	}
+	c.object = live
 	for uid, change := range c.changes {
 		if change.start != nil {
 			change.before = change.after
@@ -516,39 +500,74 @@ func (c *Controller) drainShutdown(ctx context.Context) {
 		}
 		if done, _ := c.persistChange(cleanup, uid, change); done {
 			delete(c.changes, uid)
+		} else {
+			return
 		}
 	}
 }
 
-// nextReadTime keeps active work responsive without polling idle selections.
+// nextReadTime returns zero when only a watch or worker result can make progress.
 func (c *Controller) nextReadTime(now time.Time) time.Time {
-	next := now.Add(cacheHeartbeat)
+	var next time.Time
 	earlier := func(at time.Time) {
-		if at.After(now) && at.Before(next) {
+		if next.IsZero() || at.Before(next) {
 			next = at
 		}
 	}
-	if c.probe != nil || !c.cleaned || len(c.changes) > 0 || c.unresolved != nil {
-		return now.Add(cacheRetryInterval)
+	if c.fill != nil {
+		earlier(c.lastRead.Add(cacheHeartbeat))
+	}
+	if c.object == nil {
+		return next
+	}
+	if len(c.changes) > 0 {
+		earlier(now.Add(cacheRetryInterval))
+	}
+	if c.heartbeatAllowed(c.object) {
+		at := now
+		if updated := c.object.Status.UpdatedAt; updated != nil {
+			at = updated.Add(cacheHeartbeat)
+		}
+		earlier(at)
+	}
+	if !c.cleaned {
+		if !c.cleaning {
+			earlier(c.cleanRetry)
+		}
+		return next
 	}
 	if grant := cacheGrant(c.object); grant != nil {
-		if updated := c.object.Status.UpdatedAt; updated != nil {
-			earlier(updated.Add(cacheHeartbeat))
-		}
-		row := cacheRow(c.object, grant.ContentUID)
-		if row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending {
+		if !c.broker.StoreReady() {
+			earlier(now.Add(cacheProbeRetryInterval))
+		} else if row := cacheRow(c.object, grant.ContentUID); row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending && cacheRetryAt(row).After(now) {
 			earlier(cacheRetryAt(row))
 		}
-		if probe, ok := c.probes[grant.ContentUID]; ok && !cacheProbeInconclusive(probe) {
-			earlier(probe.at.Add(cacheProbeMaxAge))
-		}
 	}
-	for _, probe := range c.probes {
-		if cacheProbeInconclusive(probe) {
-			earlier(probe.retryAt)
+	if c.probe == nil {
+		if c.unresolved != nil {
+			earlier(c.unresolved.inspection.retryAt)
+		}
+		for _, probe := range c.probes {
+			if cacheProbeInconclusive(probe) {
+				earlier(probe.retryAt)
+			}
 		}
 	}
 	return next
+}
+
+// attemptEligible separates transfer admission from optional local recovery.
+func (c *Controller) attemptEligible(s snapshotv1alpha1.NodeCacheSnapshot, now time.Time) bool {
+	if !c.cleaned || !c.broker.StoreReady() || c.fill != nil || c.unresolved != nil || !cacheGrantMatches(c.object, s) {
+		return false
+	}
+	for _, row := range c.object.Status.Snapshots {
+		if row.State == snapshotv1alpha1.NodeCacheCopyFilling {
+			return false
+		}
+	}
+	row := cacheRow(c.object, s.ContentUID)
+	return row == nil && len(c.object.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots || row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending && !now.Before(cacheRetryAt(row))
 }
 
 // Only the owner calls logFailure. Repeated failures are logged on transitions.

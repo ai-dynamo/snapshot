@@ -1,0 +1,181 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package nodecache
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+)
+
+func TestNodeCacheCleanupRetriesAtFiveSecondsWithoutHeartbeat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		var cleans atomic.Int64
+		h.broker.clean = func(context.Context) error { cleans.Add(1); return errors.New("cleanup unavailable") }
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		for len(h.patches) > 0 {
+			<-h.patches
+		}
+		for attempt := int64(1); attempt <= 15; attempt++ {
+			require.Equal(t, attempt, cleans.Load())
+			h.clock.Step(4 * time.Second)
+			synctest.Wait()
+			require.Equal(t, attempt, cleans.Load())
+			require.Empty(t, h.patches)
+			h.clock.Step(time.Second)
+			synctest.Wait()
+		}
+		require.NotContains(t, cacheOperations(h.broker), "stage")
+		live := &snapshotv1alpha1.SnapshotNodeCache{}
+		require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))
+		require.Empty(t, live.Status.Snapshots)
+	})
+}
+
+func TestNodeCacheUnsyncedGrantWithdrawalBeforeReadiness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		h.broker.storeUnavailable = true
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		for len(h.patches) > 0 {
+			<-h.patches
+		}
+		for range 15 {
+			h.clock.Step(5 * time.Second)
+			synctest.Wait()
+		}
+		require.Empty(t, h.patches)
+		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+		h.edit(withdrawCacheGrant)
+		synctest.Wait()
+		h.broker.storeUnavailable = false
+		h.clock.Step(2 * time.Minute)
+		synctest.Wait()
+		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+		h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { grantCacheCopy(o, 0) })
+		synctest.Wait()
+		require.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
+	})
+}
+
+func TestNodeCacheStatusPassUsesAcceptedRead(t *testing.T) {
+	for _, failure := range []string{"none", "conflict", "lost reply"} {
+		t.Run(failure, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheFixture(false)
+				var h *cacheHarness
+				var gets, patches atomic.Int64
+				var extraRead atomic.Bool
+				h = newCacheHarness(t, obj, content, interceptor.Funcs{
+					Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+						if _, ok := result.(*snapshotv1alpha1.SnapshotNodeCache); ok && ctx != h.queryContext {
+							gets.Add(1)
+						}
+						return cl.Get(ctx, key, result, opts...)
+					},
+					SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, result client.Object, p client.Patch, opts ...client.SubResourcePatchOption) error {
+						n := patches.Add(1)
+						// The accounting patch is the first operation after the initial owner GET.
+						if n != gets.Load() {
+							extraRead.Store(true)
+						}
+						if n == 1 && failure == "conflict" {
+							return errors.New("conflict")
+						}
+						err := cl.SubResource(sub).Patch(ctx, result, p, opts...)
+						if n == 1 && failure == "lost reply" {
+							return errors.New("response lost")
+						}
+						return err
+					},
+				})
+				// Keep startup from producing an independent worker-result read.
+				release := make(chan struct{})
+				h.broker.clean = func(context.Context) error { <-release; return nil }
+				defer close(release)
+				h.start()
+				select {
+				case <-h.patches:
+				case <-time.After(10 * time.Second):
+					t.Fatal("initial patch missing")
+				}
+				synctest.Wait()
+				require.EqualValues(t, 1, gets.Load())
+				require.EqualValues(t, 1, patches.Load())
+				h.clock.Step(time.Second)
+				synctest.Wait()
+				require.False(t, extraRead.Load(), "one fresh GET authorizes one status patch")
+				if failure == "conflict" {
+					require.EqualValues(t, 2, patches.Load())
+				} else {
+					require.EqualValues(t, 1, patches.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestNodeCacheAttemptProbeRejectsWithdrawalAndReplacement(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replace-%t", replace), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheFixture(true)
+				entered, release := make(chan struct{}), make(chan struct{})
+				var once sync.Once
+				defer once.Do(func() { close(release) })
+				var first atomic.Bool
+				h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+					if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && !first.Swap(true) {
+						close(entered)
+						<-release
+					}
+					return cl.Get(ctx, key, result, opts...)
+				}})
+				h.start()
+				h.call("clean")
+				select {
+				case <-entered:
+				case <-time.After(10 * time.Second):
+					t.Fatal("attempt probe did not start")
+				}
+				if replace {
+					require.NoError(t, h.client.Delete(h.queryContext, obj))
+					replacement := obj.DeepCopy()
+					replacement.UID = "new-cache"
+					replacement.ResourceVersion = ""
+					replacement.Spec.Snapshots = nil
+					replacement.Spec.Source = nil
+					require.NoError(t, h.client.Create(h.queryContext, replacement))
+					h.controller.notify()
+				} else {
+					h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots = nil; o.Spec.Source = nil })
+				}
+				synctest.Wait()
+				once.Do(func() { close(release) })
+				synctest.Wait()
+				live := &snapshotv1alpha1.SnapshotNodeCache{}
+				require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))
+				require.Empty(t, live.Status.Snapshots)
+				require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+			})
+		})
+	}
+}
