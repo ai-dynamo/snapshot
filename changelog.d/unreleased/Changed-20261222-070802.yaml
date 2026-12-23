@@ -1,0 +1,8 @@
+kind: Changed
+body: |-
+  A deleted `PodSnapshot` no longer stays `Terminating` until its
+  `PodSnapshotContent` is gone. The operator starts the delete of the content
+  and removes the `PodSnapshot`. The content then removes the snapshot from
+  the store as before. A cleanup that cannot finish shows on the
+  `PodSnapshotContent` (#740).
+time: 2026-12-22T07:08:02Z

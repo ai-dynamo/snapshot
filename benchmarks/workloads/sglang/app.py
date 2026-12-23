@@ -18,6 +18,9 @@ from pathlib import Path
 from typing import Any
 
 CONTROL_DIR = Path(os.environ.get("SNAPSHOT_CONTROL_DIR", "/snapshot-control"))
+READY_FOR_SNAPSHOT = Path("/tmp/snapshot-status/ready-for-snapshot")
+RESTORE_COMPLETE = Path("/tmp/snapshot-status/restore-complete")
+RESTORE_READY = Path("/tmp/sglang-restore-ready")
 
 
 def parse_args() -> argparse.Namespace:
@@ -130,7 +133,7 @@ def serve_api(engine: Any, restored_text: str) -> None:
             self.wfile.write(body)
 
     server = HTTPServer(("0.0.0.0", 8000), GenerateHandler)
-    CONTROL_DIR.joinpath("sglang-restore-ready").write_text(
+    RESTORE_READY.write_text(
         restored_text + "\n",
         encoding="utf-8",
     )
@@ -143,7 +146,7 @@ def main() -> None:
     snapshot_mode = args.mode == "snapshot"
     if snapshot_mode:
         configure_capture_environment()
-        CONTROL_DIR.joinpath("ready-for-snapshot").unlink(missing_ok=True)
+        READY_FOR_SNAPSHOT.unlink(missing_ok=True)
 
     mark("engine_init_begin")
     engine = create_engine(args.engine_args, snapshot_mode)
@@ -179,17 +182,18 @@ def main() -> None:
             continue_generation(engine)
             raise
 
-        CONTROL_DIR.joinpath("ready-for-snapshot").write_text(
+        READY_FOR_SNAPSHOT.parent.mkdir(parents=True, exist_ok=True)
+        READY_FOR_SNAPSHOT.write_text(
             "ready\n",
             encoding="utf-8",
         )
 
-        while not CONTROL_DIR.joinpath("restore-complete").exists():
+        while not RESTORE_COMPLETE.exists():
             time.sleep(1)
 
         # The restore connects this process's output to the restore
         # container's log. Also record a failure in the control directory,
-        # next to the success sentinel, where tools can read it.
+        # where tools can read it.
         try:
             progress = CONTROL_DIR.joinpath("sglang-restore-progress")
             with phase("wake"):

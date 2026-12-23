@@ -172,12 +172,12 @@ With the vLLM with ModelExpress recipe, a new replica copies the weights from a
 running replica. To check it, see
 [Confirm the RDMA Transfer](supported-frameworks/vllm-modelexpress.md#confirm-the-rdma-transfer).
 
-## One Restore per Pod
+## Restoring Again
 
-A pod gets one restore. The supported frameworks use a Deployment, which restarts
-containers, so if the restored process exits, the container ends in
-`CrashLoopBackOff` instead of starting again. Delete the pod to restore a new
-replica.
+The supported frameworks use a Deployment, which restarts containers. If the
+restored process exits, its container starts again and is restored again from
+the same snapshot, in the same pod. See
+[Restoring Again](../reference/restore-pod-contract.md#restoring-again).
 
 ## Generate Restore Pods Programmatically
 
@@ -187,3 +187,6 @@ serving platform, implement the
 [Restore Pod Contract](../reference/restore-pod-contract.md). It specifies the
 required annotations, control volume and `SNAPSHOT_CONTROL_DIR`, plus the optional
 startup gate and seccomp profile a restored pod may carry.
+
+To deploy model revisions through Argo CD, follow
+[Deploy Model Revisions With Argo CD](../operate/argocd.md).

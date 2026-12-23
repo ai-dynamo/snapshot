@@ -52,7 +52,7 @@ spec:
             exec:
               command:
                 - cat
-                - /snapshot-control/restore-complete
+                - /tmp/snapshot-status/restore-complete
             periodSeconds: 1
             failureThreshold: 1800
           readinessProbe:

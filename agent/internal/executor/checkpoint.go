@@ -145,6 +145,7 @@ type CheckpointRequest struct {
 	PodNamespace  string
 	PodUID        string
 	PodIP         string
+	HostNetwork   bool
 	Clientset     kubernetes.Interface
 
 	// StoreID binds this capture to a configured store; empty means legacy.
@@ -163,7 +164,7 @@ type CheckpointRequest struct {
 
 	// DumpRetriesRemaining is what is left of the capture's retry budget, spent repeating
 	// the dump while the workload is still suspended and still dumpable. A member of a pod
-	// group never repeats its dump, whatever the budget: see captureCheckpoint.
+	// group never repeats its dump.
 	DumpRetriesRemaining int
 
 	// DumpWorthRepeating reports whether repeating could reach a different outcome,
@@ -181,6 +182,9 @@ type CheckpointRequest struct {
 	// CuInterposeRequested is the workload's explicit opt-in. Capture then fails unless
 	// every CUDA process loaded the shim. Without it, a loaded shim is still captured.
 	CuInterposeRequested bool
+	// PostRestoreFile is the path of the snapshot's file-form postRestore action,
+	// or empty. It is left out of the rootfs diff.
+	PostRestoreFile string
 
 	// Group, for a member of a pod group, runs the capture as the member's part
 	// in the group's capture. Nil for a Pod captured on its own. The caller joins
@@ -208,6 +212,9 @@ type checkpointPhaseTimings struct {
 	// GroupDuration is the time a pod group member spent at the group's
 	// barriers, mostly waiting for the other members.
 	GroupDuration time.Duration
+	// NetworkPreparationDuration includes the freeze, socket inventory and
+	// exchange, filter attachment and keepalive suspension.
+	NetworkPreparationDuration time.Duration
 }
 
 // Checkpoint captures a container through PageBroker and commits its artifact.
@@ -352,10 +359,9 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	}
 	var admitDuration time.Duration
 	if req.Group != nil {
-		// Every step above only read the source or wrote to the capture's own
-		// staging, so a refusal leaves the source as Snapshot found it.
 		admitStart := time.Now()
-		fabricPeers, err := admitCapture(ctx, req.Group, req.PodIP, req.PodUID, req.ContainerName, state, checkProcesses)
+		fabricPeers, err := admitCapture(ctx, req.Group, req.PodIP, req.PodUID, req.ContainerName,
+			req.HostNetwork, cfg.CRIU.TcpEstablished, state, checkProcesses)
 		if err != nil {
 			return result, failStep(StepAdmitGroup, err)
 		}
@@ -424,6 +430,7 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 		captureTimings.OverlayCaptureDuration,
 		switchDuration,
 		groupDuration,
+		captureTimings.NetworkPreparationDuration,
 	)
 	phases := map[string]string{
 		"gpu_device_map":                gpuDeviceMapDuration.String(),
@@ -435,6 +442,7 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	}
 	if req.Group != nil {
 		phases["group"] = groupDuration.String()
+		phases["network_preparation"] = captureTimings.NetworkPreparationDuration.String()
 	}
 	summary := map[string]any{
 		"duration": wall.String(),
@@ -656,6 +664,12 @@ func configureCheckpoint(
 	// GNU tar already skips sockets. The pattern keeps coordinator endpoints out of
 	// the rootfs diff regardless.
 	overlay.Exclusions = append(slices.Clone(overlay.Exclusions), cuda.CuInterposeSocketPattern)
+	// A restored source holds its restore sentinels and its postRestore file.
+	// A restore of this checkpoint would take either as its own.
+	overlay.Exclusions = append(overlay.Exclusions, podcontract.StatusDirPath)
+	if req.PostRestoreFile != "" {
+		overlay.Exclusions = append(overlay.Exclusions, req.PostRestoreFile)
+	}
 
 	m := types.NewCheckpointManifest(
 		req.ContentUID,
@@ -755,6 +769,8 @@ func removeDirectCapture(dir, transactionID string) error {
 // against a live process tree, which a unit test cannot satisfy.
 var captureCheckpointFunc = captureCheckpoint
 
+// captureCheckpoint checkpoints the GPU state, coordinates grouped TCP streams,
+// and dumps the source.
 func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSettings *types.CRIUSettings, data *types.CheckpointManifest, state *types.CheckpointContainerSnapshot, checkpointDir, cudaJobFile string, log logr.Logger, gpu *pagebroker.CustomStorageExecution, req CheckpointRequest, checkProcesses func() error) (*checkpointPhaseTimings, error) {
 	timings := &checkpointPhaseTimings{}
 	retriesRemaining := req.DumpRetriesRemaining
@@ -766,31 +782,71 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 	}
 	timings.CUDACheckpointDuration = gpuDuration
 
+	dump := func() error {
+		return withDumpDirectory(dumpCheckpointFunc(ctx, criuOpts, criuSettings, data, state, checkpointDir, timings, log), checkpointDir)
+	}
 	if req.Group != nil {
-		// No member's network freezes while another member still has a step
-		// that needs it. CRIU then drops the Pod's traffic once it freezes the
-		// processes, and keeps it dropped after the dump ends them.
-		//
-		// A member does not repeat a failed dump. CRIU unlocks the Pod's network
-		// and resumes its processes when a dump fails, while a peer that already
-		// dumped stays behind its own lock. Keepalive or an application timeout
-		// could then close a connection on this side only, which the restore would
-		// keep on the other. Until a two-Pod test shows repeats are safe, a failed
-		// dump fails the attempt.
-		retriesRemaining = 0
-		barrierStart := time.Now()
-		if err := req.Group.Barrier(ctx, group.NetFreeze); err != nil {
-			return nil, failStep(StepGroupBarrier, err)
+		barrier := func(name string) error {
+			start := time.Now()
+			if err := req.Group.Barrier(ctx, name); err != nil {
+				return failStep(StepGroupBarrier, err)
+			}
+			timings.GroupDuration += time.Since(start)
+			if err := checkProcesses(); err != nil {
+				return failStep(StepInspectSource, err)
+			}
+			// A barrier can report an earlier release after cancellation.
+			if err := ctx.Err(); err != nil {
+				return failStep(StepGroupBarrier, fmt.Errorf("the capture ended before its dump started: %w", err))
+			}
+			return nil
 		}
-		if err := checkProcesses(); err != nil {
-			return nil, failStep(StepInspectSource, err)
+		if err := barrier(group.NetFreeze); err != nil {
+			return nil, err
 		}
-		// A released barrier may return success even after cancellation,
-		// and CRIU cannot cancel a dump once it starts.
-		if ctx.Err() != nil {
-			return nil, failStep(StepGroupBarrier, fmt.Errorf("the capture ended before its dump started: %w", ctx.Err()))
+		networkStart := time.Now()
+		selected, err := selectSourceConnections(ctx, req.Group, criuSettings.TcpEstablished, state.HostCgroupPath, state.PID)
+		if err != nil {
+			return nil, err
 		}
-		timings.GroupDuration = time.Since(barrierStart)
+		if len(selected.sockets) > 0 {
+			// A restore can protect these sockets only in the destination
+			// container's cgroup. Fail before any member starts its dump.
+			moves, err := criu.RestoresIntoCgroupRoot(criuSettings.ManageCgroupsMode)
+			if err != nil {
+				return nil, failStep(StepHoldSourceTraffic, err)
+			}
+			if !moves {
+				return nil, failStep(StepHoldSourceTraffic, errors.New("manageCgroupsMode ignore prevents restoring kept TCP connections in the container's cgroup, use soft"))
+			}
+			hold, err := installSourceHoldFunc(state.HostCgroupPath, selected.sockets)
+			if err != nil {
+				return nil, failStep(StepHoldSourceTraffic, err)
+			}
+			installed := time.Now()
+			log.Info("Holding the source container's connections",
+				"sockets", len(selected.sockets), "crossMember", selected.crossMember)
+			defer releaseAfterSourceEnd(log, state.HostCgroupPath, hold, installed)
+			// The hold takes the place of CRIU's network lock. A member that
+			// holds nothing keeps CRIU's lock for its dump.
+			criu.SkipNetworkLock(criuOpts)
+			if err := suspendSelectedFunc(ctx, state.HostCgroupPath, state.PID, selected.sockets); err != nil {
+				return nil, failStep(StepHoldSourceTraffic, err)
+			}
+		}
+		timings.NetworkPreparationDuration = time.Since(networkStart)
+		if err := barrier(group.NetHeld); err != nil {
+			return nil, err
+		}
+		// A failed member ends the attempt. Only standalone captures retry here.
+		if err := dump(); err != nil {
+			return timings, err
+		}
+		if criuSettings.TcpEstablished {
+			err = validateDumpedConnectionsFunc(checkpointDir, selected.image)
+			return timings, withDumpDirectory(failStep(StepDumpCRIU, err), checkpointDir)
+		}
+		return timings, nil
 	}
 
 	// Recorded once the workload is suspended, so a later probe compares against
@@ -805,7 +861,7 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 	}
 
 	for attempt := 0; ; attempt++ {
-		err := withDumpDirectory(dumpCheckpointFunc(ctx, criuOpts, criuSettings, data, state, checkpointDir, timings, log), checkpointDir)
+		err := dump()
 		if err == nil {
 			return timings, nil
 		}
@@ -887,11 +943,11 @@ func dumpCheckpoint(
 	// attempt's, has passed: go-criu takes no context, and stopping CRIU
 	// mid-dump would leave the tree as CRIU had it, possibly frozen in its
 	// cgroup or running CRIU's parasite code, with the Pod's network locked.
-	// A dump that succeeds kills the tree and keeps the network lock, so the
-	// Pod's traffic stays dropped, as after any capture. One that fails
-	// resumes the tree and unlocks the network. Past the deadline, the
-	// capture then fails at its commit, the first step after the dump that
-	// takes ctx.
+	// A dump that succeeds kills the tree. One that fails resumes it. The
+	// Pod's traffic is dropped meanwhile by CRIU's network lock, which a
+	// successful dump keeps and a failed one removes, or by the agent's hold
+	// in its place. Past the deadline, the capture
+	// then fails at its commit, the first step after the dump that takes ctx.
 	criuDumpDuration, err := criu.ExecuteDump(criuOpts, checkpointDir, criuSettings, log)
 	if err != nil {
 		return failStep(StepDumpCRIU, err)
@@ -903,10 +959,10 @@ func dumpCheckpoint(
 	// dump did rather than what the node was expected to allow.
 	data.CRIUDump.LSMLabels, err = criu.RecordedLSMLabels(checkpointDir)
 	if err != nil {
-		return fmt.Errorf("read the dump's security labels: %w", err)
+		return failStep(StepReadSecurityLabels, err)
 	}
 	if err := types.WriteManifest(checkpointDir, data); err != nil {
-		return fmt.Errorf("failed to write checkpoint manifest: %w", err)
+		return failStep(StepUpdateManifest, err)
 	}
 
 	if state.UpperDir != "" {

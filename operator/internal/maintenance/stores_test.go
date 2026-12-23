@@ -6,6 +6,7 @@ package maintenance
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -52,18 +53,17 @@ func readyStore(name, storeID string) *snapshotv1alpha1.SnapshotStore {
 
 func storeContent(name, uid, store, storeID string, policy snapshotv1alpha1.ReclaimPolicy) *snapshotv1alpha1.PodSnapshotContent {
 	now := metav1.Now()
-	return &snapshotv1alpha1.PodSnapshotContent{
+	return tookCheckpoint(&snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name, UID: types.UID(uid), ResourceVersion: "1", DeletionTimestamp: &now,
 			Finalizers: []string{PodSnapshotContentArtifactCleanupFinalizer},
 		},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "team", Name: "snap"},
 			Storage: &snapshotv1alpha1.CheckpointStorageBinding{
 				StoreID: storeID, SnapshotStoreName: store, ReclaimPolicy: policy,
 			},
 		},
-	}
+	})
 }
 
 func origin(t *testing.T, cluster string) []byte {
@@ -575,4 +575,57 @@ func TestSweepTargetsAreTheStoresAloneWhenTheConfiguredBackendHasNoImplementatio
 	require.NoError(t, err)
 	require.Len(t, targets, 1)
 	assert.Equal(t, "team-a", targets[0].name)
+}
+
+// writeArtifactIn writes a complete artifact of container main below base.
+func writeArtifactIn(t *testing.T, base, uid string) {
+	t.Helper()
+	root := writeDirectory(t, base, uid, nil)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "containers", "main", "manifest.yaml"), []byte("x"), 0o644))
+}
+
+func TestArtifactExistsReadsTheLocationOfTheNamedStore(t *testing.T) {
+	const handle = "artifacts/uid-of-another-cluster/containers/main"
+	stores := pvcStores{"store-a": t.TempDir(), "store-b": t.TempDir()}
+	storeA, storeB := readyStore("store-a", "id-a"), readyStore("store-b", "id-b")
+	q, _ := storeQueue(t, stores, storeA, storeB)
+	writeArtifactIn(t, stores["store-a"], "uid-of-another-cluster")
+
+	exists, err := q.ArtifactExists(context.Background(), storeA, handle)
+	require.NoError(t, err)
+	assert.True(t, exists)
+
+	exists, err = q.ArtifactExists(context.Background(), storeB, handle)
+	require.NoError(t, err)
+	assert.False(t, exists, "the artifact is in the other store")
+
+	_, err = q.ArtifactExists(context.Background(), storeA, "artifacts/uid-of-another-cluster")
+	require.ErrorIs(t, err, ErrInvalidHandle)
+}
+
+// unreachableStores builds no Backend.
+type unreachableStores struct{ err error }
+
+func (u unreachableStores) BackendFor(context.Context, *snapshotv1alpha1.SnapshotStore) (Backend, error) {
+	return nil, u.err
+}
+
+func TestArtifactExistsFailsWhenTheStoreCannotBeReached(t *testing.T) {
+	q, _ := newTestQueue(t, t.TempDir())
+	q.UseStores(unreachableStores{err: errors.New("no credentials")})
+
+	_, err := q.ArtifactExists(context.Background(), readyStore("store-a", "id-a"), "artifacts/uid-1/containers/main")
+
+	require.ErrorContains(t, err, `reach SnapshotStore "store-a"`)
+}
+
+func TestArtifactExistsFailsWhenTheOperatorServesNoStores(t *testing.T) {
+	base := t.TempDir()
+	q, _ := newTestQueue(t, base)
+	writeArtifactIn(t, base, "uid-1")
+
+	exists, err := q.ArtifactExists(context.Background(), readyStore("store-a", "id-a"), "artifacts/uid-1/containers/main")
+
+	require.ErrorContains(t, err, "does not serve SnapshotStores")
+	assert.False(t, exists, "the store of the installation is not read in place of the named store")
 }

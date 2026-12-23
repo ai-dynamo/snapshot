@@ -65,9 +65,10 @@ Snapshot control volume at `/snapshot-control`, and mount the same model cache
 at `/hf-cache`.
 
 SGLang writes nothing to the control volume. Snapshot writes `restore-complete`
-there, and the restore pod's startup probe reads it to know when the restore is
-complete. The recipe manifests already mount it. If you write your own
-manifest, see
+in `/tmp/snapshot-status`, in the container's own filesystem, and the restore
+pod's startup probe reads it to know when the restore is complete. The recipe
+manifests already mount the control volume. If you write your own manifest,
+see
 [Pod Requirements](../../reference/workload-contract.md#pod-requirements).
 
 ## Create the Admin API Key Secret

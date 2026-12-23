@@ -63,13 +63,13 @@ tests:
       - notExists:
           path: spec.updateStrategy
 
-  - it: advertises pod group protocol v1
+  - it: advertises pod group protocol v3
     set:
       podGroups.enabled: true
     asserts:
       - equal:
           path: spec.template.metadata.annotations["nvidia.com/snapshot-podgroup-protocols"]
-          value: v1
+          value: v3
 
   - it: does not let podAnnotations override the pod group protocols
     set:
@@ -80,7 +80,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.metadata.annotations["nvidia.com/snapshot-podgroup-protocols"]
-          value: v1
+          value: v3
       - equal:
           path: spec.template.metadata.annotations["example.com/kept"]
           value: "yes"
@@ -94,7 +94,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.metadata.annotations["nvidia.com/snapshot-podgroup-protocols"]
-          value: v1
+          value: v3
       - equal:
           path: spec.template.metadata.annotations["openshift.io/required-scc"]
           value: privileged
