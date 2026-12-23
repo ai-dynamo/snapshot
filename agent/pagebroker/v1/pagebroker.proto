@@ -175,6 +175,22 @@ message FillNodeCacheRequest
 }
 message FillNodeCacheComplete { uint64 size_bytes = 1; }
 
+// Rename artifacts/<uid> to .delete/<uid> before recursive cleanup. Retries finish
+// the same detached tree. Success means cleanup finished; failed cleanup needs another attempt.
+// Request and transaction IDs are required, but PageBroker keeps no transaction.
+message DeleteNodeCacheCopyRequest
+{
+  // UID naming the copy directory; for imported content, the UID in its artifact handle.
+  string content_uid = 1;
+}
+message DeleteNodeCacheCopyComplete {}
+
+// Returns UNAVAILABLE while managed startup removes interrupted fills.
+// Cancels and drains the captured fills, removes their work and forgets
+// their transactions. Leaves other directories and later fills alone.
+message CleanNodeCacheFillsRequest {}
+message CleanNodeCacheFillsComplete {}
+
 // Captures into a temporary directory beside the destination, which Commit renames into place.
 message PrepareDirectCheckpointRequest
 {
@@ -233,6 +249,8 @@ message Request
     // Storage extensions use 20+; 12-19 are reserved for the CUDA workstream.
     GetArtifactMetadataRequest get_artifact_metadata = 20;
     FillNodeCacheRequest fill_node_cache = 21;
+    DeleteNodeCacheCopyRequest delete_node_cache_copy = 22;
+    CleanNodeCacheFillsRequest clean_node_cache_fills = 23;
   }
 }
 
@@ -287,9 +305,10 @@ message Failure
     INSUFFICIENT_STORAGE = 4;
     // Storage I/O failed. The caller may Abort the transaction before retrying with a new transaction ID.
     STORAGE_ERROR = 5;
-    // The operation failed or was cancelled. Abort the transaction before retrying.
+    // The operation failed. Abort the transaction before retrying; cleanup may require another attempt.
     INTERNAL_ERROR = 6;
-    // PageBroker is stopping or its GPU handler budget is full. No operation started.
+    // PageBroker is stopping, busy, or performing cache maintenance. Explicit fill cancellation
+    // and maintenance can return this after work starts. Expiry uses TRANSACTION_EXPIRED.
     UNAVAILABLE = 7;
     // Storage extensions use 20+ to avoid the CUDA workstream's failure codes.
     STORE_MISMATCH = 20;       // Descriptor/target names another configured store; no storage I/O.
@@ -303,6 +322,7 @@ message Failure
     // start. Unknown or reaped transactions return TRANSACTION_NOT_FOUND.
     TRANSACTION_EXPIRED = 27;
     NODE_CACHE_SIZE_LIMIT = 28; // The copy does not fit under the policy cache size limit.
+    NODE_CACHE_COPY_IN_USE = 29; // A restore or fill is reading the copy.
   }
   optional Code code = 1;
   optional string message = 2; // Storage-extension codes: at most 1024 UTF-8 bytes, no credentials or SDK bodies.
@@ -329,6 +349,8 @@ message Response
     Capabilities capabilities = 12;
     GetArtifactMetadataComplete get_artifact_metadata_complete = 20;
     FillNodeCacheComplete fill_node_cache_complete = 21;
+    DeleteNodeCacheCopyComplete delete_node_cache_copy_complete = 22;
+    CleanNodeCacheFillsComplete clean_node_cache_fills_complete = 23;
   }
 }
 
