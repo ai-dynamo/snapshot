@@ -443,6 +443,15 @@ def snapshot_helm_overrides(
         # Other clusters may share the vCluster's nodes: restore only this
         # vCluster's Pods. First, so the user's overrides still win.
         overrides.insert(0, f"daemonset.nriHostNamespace={host_namespace}")
+        if not os.environ.get("SNAPSHOT_E2E_UPGRADE_FROM_TAG"):
+            # The chart requests 8 CPUs for PageBroker on every GPU node, sized
+            # for production. That request, not GPUs, set the number of GPU
+            # suite slots. The GPU suites passed with PageBroker capped at 2
+            # CPUs, at the same speed. Only the request is lowered; the chart's
+            # limit stays. An upgrade suite first installs a released chart, so
+            # it keeps that chart's values. SUITE_CPU in suite_slot.py is the
+            # agent request plus this value.
+            overrides.insert(0, "pageBroker.resources.requests.cpu=2")
     # Run agents only on nodes the workloads can use, such as the non-MIG pool
     # with SNAPSHOT_E2E_AVOID_MIG. An agent on a node that preflight rejects
     # can crash-loop and break tests that exec into it. --set merges into the

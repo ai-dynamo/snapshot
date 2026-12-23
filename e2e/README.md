@@ -70,6 +70,9 @@ Each suite's vCluster control plane requests 500m CPU and 1 GiB of memory. The
 scheduler puts it on a node with no other suite's control plane when it can.
 The slot count uses only the room on the GPU nodes.
 
+The GPU suites install PageBroker with a CPU request of 2, not the chart's 8,
+so more suites fit on a node. The chart's CPU limit does not change.
+
 ### Pull requests
 
 Pull requests are tested by `e2e-pr.yaml` on their copy-pr-bot mirror branch
