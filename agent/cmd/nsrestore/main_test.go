@@ -16,9 +16,11 @@ import (
 	"syscall"
 	"testing"
 
+	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 )
@@ -297,5 +299,32 @@ func TestKeepHoldLinksKeepsThemFromTheProcessesItStarts(t *testing.T) {
 	}
 	if flags, err := unix.FcntlInt(uintptr(link), unix.F_GETFD, 0); err != nil || flags&unix.FD_CLOEXEC == 0 {
 		t.Fatalf("the link is not close-on-exec: %v", err)
+	}
+}
+
+func TestParseCgroupRoots(t *testing.T) {
+	for _, tc := range []struct {
+		name, legacy, roots string
+		want                []*criurpc.CgroupRoot
+		invalid             bool
+	}{
+		{name: "no remapping", roots: "[]", want: []*criurpc.CgroupRoot{}},
+		{name: "legacy path", legacy: "/destination", roots: "[]", want: []*criurpc.CgroupRoot{{Ctrl: proto.String(""), Path: proto.String("/destination")}}},
+		{name: "legacy path with null entries", legacy: "/destination", roots: "null", want: []*criurpc.CgroupRoot{{Ctrl: proto.String(""), Path: proto.String("/destination")}}},
+		{name: "v1 combined controllers", roots: `[{"ctrl":"cpu,cpuacct","path":"/destination"}]`, want: []*criurpc.CgroupRoot{{Ctrl: proto.String("cpu,cpuacct"), Path: proto.String("/destination")}}},
+		{name: "v2 explicit empty controller", roots: `[{"ctrl":"","path":"/destination"}]`, want: []*criurpc.CgroupRoot{{Ctrl: proto.String(""), Path: proto.String("/destination")}}},
+		{name: "new entries override legacy path", legacy: "/old", roots: `[{"ctrl":"devices","path":"/new"}]`, want: []*criurpc.CgroupRoot{{Ctrl: proto.String("devices"), Path: proto.String("/new")}}},
+		{name: "invalid JSON", roots: "{", invalid: true},
+		{name: "invalid JSON with legacy path", legacy: "/destination", roots: "{", invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			roots, err := parseCgroupRoots(tc.legacy, tc.roots)
+			if tc.invalid {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, roots)
+		})
 	}
 }

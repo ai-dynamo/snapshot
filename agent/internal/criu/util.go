@@ -15,26 +15,6 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
 
-// parseManageCgroupsMode normalizes and validates the CRIU cgroup mode setting.
-func parseManageCgroupsMode(raw string) (criurpc.CriuCgMode, string, error) {
-	mode := strings.ToLower(strings.TrimSpace(raw))
-	switch mode {
-	case "":
-		// Default to SOFT when unset (matches Helm default of "soft")
-		return criurpc.CriuCgMode_SOFT, "soft", nil
-	case "ignore":
-		return criurpc.CriuCgMode_IGNORE, "ignore", nil
-	case "soft":
-		return criurpc.CriuCgMode_SOFT, mode, nil
-	case "full":
-		return criurpc.CriuCgMode_FULL, mode, nil
-	case "strict":
-		return criurpc.CriuCgMode_STRICT, mode, nil
-	default:
-		return criurpc.CriuCgMode_IGNORE, "", fmt.Errorf("invalid manageCgroupsMode %q", raw)
-	}
-}
-
 // parseImageIoMode normalizes and validates the CRIU image I/O mode setting.
 // Empty defaults to DIRECT (O_DIRECT), matching the Helm default.
 func parseImageIoMode(raw string) (criurpc.CriuImageIoMode, error) {
@@ -52,17 +32,9 @@ func parseImageIoMode(raw string) (criurpc.CriuImageIoMode, error) {
 // manageCgroupsMode mode moves the restored processes into the cgroup root
 // that it is given. Otherwise CRIU leaves them in its own cgroup.
 func RestoresIntoCgroupRoot(mode string) (bool, error) {
-	cgMode, _, err := parseManageCgroupsMode(mode)
-	return shouldSetCgroupRoot(cgMode), err
-}
-
-func shouldSetCgroupRoot(cgMode criurpc.CriuCgMode) bool {
-	switch cgMode {
-	case criurpc.CriuCgMode_SOFT, criurpc.CriuCgMode_FULL, criurpc.CriuCgMode_STRICT:
-		return true
-	default:
-		return false
-	}
+	settings := types.CRIUSettings{ManageCgroupsMode: mode}
+	cgMode, err := settings.CgroupMode()
+	return err == nil && cgMode != criurpc.CriuCgMode_IGNORE, err
 }
 
 // applyCommonSettings sets CRIU options shared between dump and restore.
@@ -80,9 +52,9 @@ func applyCommonSettings(opts *criurpc.CriuOpts, settings *types.CRIUSettings) e
 	opts.LinkRemap = proto.Bool(settings.LinkRemap)
 
 	opts.ManageCgroups = proto.Bool(true)
-	cgMode, _, err := parseManageCgroupsMode(settings.ManageCgroupsMode)
+	cgMode, err := settings.CgroupMode()
 	if err != nil {
-		return fmt.Errorf("invalid cgroup mode: %w", err)
+		return err
 	}
 	opts.ManageCgroupsMode = &cgMode
 

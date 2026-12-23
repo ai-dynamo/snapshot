@@ -153,6 +153,9 @@ data:
       extUnixSk: {{ .Values.config.criu.extUnixSk }}
       linkRemap: {{ .Values.config.criu.linkRemap }}
       extMasters: {{ .Values.config.criu.extMasters }}
+      {{- with .Values.config.criu.cgroupV1DumpControllers }}
+      cgroupV1DumpControllers: {{ . | toJson }}
+      {{- end }}
       manageCgroupsMode: {{ .Values.config.criu.manageCgroupsMode | quote }}
       imageIoMode: {{ .Values.config.criu.imageIoMode | quote }}
       rstSibling: {{ .Values.config.criu.rstSibling }}

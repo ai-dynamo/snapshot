@@ -4,6 +4,7 @@
 package types
 
 import (
+	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 
 	"github.com/ai-dynamo/snapshot/api/compat"
@@ -48,7 +49,7 @@ type RestoreContainerSnapshot struct {
 	TargetGPUUUIDs []string
 	PlaceholderPID int
 	TargetRoot     string
-	CgroupRoot     string
+	CgroupRoots    []*criurpc.CgroupRoot
 	// LSMProfile is the placeholder container's AppArmor profile or SELinux
 	// label, as CRIU's lsm_profile takes it ("apparmor:<name>" or
 	// "selinux:<label>"), or criu.LSMProfileNone ("none:") when it has none.
@@ -113,4 +114,15 @@ func (f GPUFabric) MulticastCliques() (ids []uint32, reported bool) {
 // Ready reports that the GPU has registered with its fabric.
 func (f GPUFabric) Ready() bool {
 	return f.State == "Completed" && f.Status == "Success"
+}
+
+// UnifiedCgroupRoot returns the v2 path used for the grouped TCP hold.
+// A v1 freezer or network hierarchy cannot host that filter.
+func (s *RestoreContainerSnapshot) UnifiedCgroupRoot() string {
+	for _, root := range s.CgroupRoots {
+		if root != nil && root.Ctrl != nil && root.GetCtrl() == "" {
+			return root.GetPath()
+		}
+	}
+	return ""
 }

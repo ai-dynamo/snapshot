@@ -1,0 +1,6 @@
+kind: Added
+body: |-
+  The node agent can checkpoint and restore containers on cgroup v1 and
+  hybrid nodes. Use `soft` or `none` to keep the destination resource limits.
+  See [Cgroup Modes](docs/reference/helm-values.md#cgroup-modes).
+time: 2026-12-23T09:02:35Z

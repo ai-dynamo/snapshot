@@ -14,7 +14,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
 	"golang.org/x/sys/unix"
 
@@ -23,6 +23,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/logging"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
+	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 )
 
 func main() {
@@ -45,7 +46,8 @@ func run(restore func(context.Context, executor.RestoreOptions, logr.Logger) (*e
 	flag.StringVar(&customStorage.pageBrokerTransactionID, "pagebroker-transaction", "", "PageBroker storage transaction")
 	cudaDeviceMap := flag.String("cuda-device-map", "", "CUDA device map for cuda-checkpoint-helper restore")
 	gpuMountAliases := flag.String("gpu-mount-aliases", "{}", "Checkpoint path to destination GPU path JSON")
-	cgroupRoot := flag.String("cgroup-root", "", "CRIU cgroup root remap path")
+	cgroupRoot := flag.String("cgroup-root", "", "Deprecated: use --cgroup-roots for per-hierarchy paths")
+	cgroupRootsJSON := flag.String("cgroup-roots", "[]", "CRIU cgroup root remap entries JSON")
 	lsmProfile := flag.String("lsm-profile", "", "CRIU lsm_profile for the restored processes")
 	lsmMountContext := flag.String("lsm-mount-context", "", "CRIU lsm_mount_context for the mounts CRIU recreates")
 	targetPodIP := flag.String("target-pod-ip", "", "Restore pod IP for CRIU TCP socket remapping")
@@ -75,7 +77,6 @@ func run(restore func(context.Context, executor.RestoreOptions, logr.Logger) (*e
 	opts := executor.RestoreOptions{
 		CheckpointPath:  *checkpointPath,
 		CUDADeviceMap:   *cudaDeviceMap,
-		CgroupRoot:      *cgroupRoot,
 		LSMProfile:      *lsmProfile,
 		LSMMountContext: *lsmMountContext,
 		TargetPodIP:     *targetPodIP,
@@ -113,6 +114,10 @@ func run(restore func(context.Context, executor.RestoreOptions, logr.Logger) (*e
 	}
 
 	var err error
+	opts.CgroupRoots, err = parseCgroupRoots(*cgroupRoot, *cgroupRootsJSON)
+	if err != nil {
+		fatal(log, err, "invalid cgroup roots")
+	}
 	opts.CustomStorageExecution, opts.HostProc, err = parseCustomStorageOptions(flag.CommandLine, customStorage)
 	if err != nil {
 		fatal(log, err, "invalid CustomStorage options")
@@ -286,4 +291,18 @@ func useInjectedBundle(bundleDir string) error {
 		return err
 	}
 	return nil
+}
+
+// The old single-path flag represented a unified v2 root. Keep it scoped
+// to v2 so it cannot override unrelated v1 hierarchies on hybrid nodes.
+func parseCgroupRoots(legacyRoot, rootsJSON string) ([]*criurpc.CgroupRoot, error) {
+	var roots []*criurpc.CgroupRoot
+	if err := json.Unmarshal([]byte(rootsJSON), &roots); err != nil {
+		return nil, err
+	}
+	if len(roots) == 0 && legacyRoot != "" {
+		v2 := ""
+		roots = []*criurpc.CgroupRoot{{Ctrl: &v2, Path: &legacyRoot}}
+	}
+	return roots, nil
 }

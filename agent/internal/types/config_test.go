@@ -84,6 +84,16 @@ func TestAgentConfigValidateRequiresPageBrokerControlSocket(t *testing.T) {
 	}
 }
 
+func TestAgentConfigCgroupMode(t *testing.T) {
+	cfg := validAgentConfig()
+	for _, mode := range []string{"", "soft", "none", "ignore", "full", "strict"} {
+		cfg.CRIU.ManageCgroupsMode = mode
+		require.NoError(t, cfg.Validate(), mode)
+	}
+	cfg.CRIU.ManageCgroupsMode = "invalid"
+	require.ErrorContains(t, cfg.Validate(), "criu.manageCgroupsMode")
+}
+
 func TestPageBrokerRestoreMode(t *testing.T) {
 	for _, tc := range []struct {
 		input string
@@ -236,4 +246,17 @@ func TestCheckpointSpecBoundsTheDefaultRetryLimit(t *testing.T) {
 			t.Errorf("defaultRetryLimit %d should not validate", tc.limit)
 		}
 	}
+}
+
+func TestAgentConfigCgroupControllers(t *testing.T) {
+	cfg := validAgentConfig()
+	cfg.CRIU.CgroupV1DumpControllers = []string{"cpu", "cpuacct", "name=systemd"}
+	require.NoError(t, cfg.Validate())
+	for _, value := range []string{"", "cpu,cpuacct", "memory ", "name=", "../memory"} {
+		cfg.CRIU.CgroupV1DumpControllers = []string{value}
+		require.ErrorContains(t, cfg.Validate(), "cgroupV1DumpControllers")
+	}
+	cfg.CRIU.CgroupV1DumpControllers = []string{"memory"}
+	cfg.CRIU.ManageCgroupsMode = "ignore"
+	require.ErrorContains(t, cfg.Validate(), "requires soft or none")
 }

@@ -21,15 +21,19 @@ func busyTaskInOwnCgroup(t *testing.T) (string, *exec.Cmd) {
 	if os.Getenv("SNAPSHOT_PRIVILEGED_TESTS") != "1" {
 		t.Skip("set SNAPSHOT_PRIVILEGED_TESTS=1 in a privileged Linux environment")
 	}
-	own, err := ResolveCgroupRootFromHostPID(os.Getpid())
+	groups, err := readCgroups("/proc", os.Getpid())
 	if err != nil {
-		// HostProcPath is the host's /proc in the agent. Here the test's own
-		// /proc serves.
-		data, readErr := os.ReadFile("/proc/self/cgroup")
-		if readErr != nil {
-			t.Fatal(err)
+		t.Fatal(err)
+	}
+	var own string
+	for _, group := range groups {
+		if len(group.Controllers) == 0 {
+			own = group.Path
+			break
 		}
-		own = strings.TrimPrefix(strings.TrimSpace(string(data)), "0::")
+	}
+	if own == "" {
+		t.Skip("the TCP hold requires cgroup v2")
 	}
 	cgroup, err := os.MkdirTemp(filepath.Join(HostCgroupPath, own), "freeze-test-")
 	if err != nil {

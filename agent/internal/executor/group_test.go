@@ -1916,7 +1916,7 @@ func TestGroupRestoreHoldsTheConnectionsOfMembersOnSwappedNodes(t *testing.T) {
 		[2]netip.AddrPort{netip.MustParseAddrPort("10.244.1.1:40001"), netip.MustParseAddrPort("10.0.0.2:6001")},
 		[2]netip.AddrPort{netip.MustParseAddrPort("10.0.0.1:40002"), netip.MustParseAddrPort("10.0.0.2:10250")})
 	cgroupPath, held := stubInstallHold(t, &fakeHold{})
-	snap := &types.RestoreContainerSnapshot{CgroupRoot: "/kubepods.slice/cri-containerd-5256.scope"}
+	snap := &types.RestoreContainerSnapshot{CgroupRoots: []*criurpc.CgroupRoot{{Ctrl: proto.String(""), Path: proto.String("/kubepods.slice/cri-containerd-5256.scope")}}}
 
 	k, err := keepConnections(ctx, testr.New(t), member, manifest, "10.0.0.2", snap, staging)
 	require.NoError(t, err)
@@ -1925,7 +1925,7 @@ func TestGroupRestoreHoldsTheConnectionsOfMembersOnSwappedNodes(t *testing.T) {
 	// started.
 	defer func() { _ = k.wait(errors.New("nsrestore did not run")) }()
 
-	assert.Equal(t, "/sys/fs/cgroup"+snap.CgroupRoot, *cgroupPath, "the cgroup of the hold")
+	assert.Equal(t, "/sys/fs/cgroup"+snap.UnifiedCgroupRoot(), *cgroupPath, "the cgroup of the hold")
 	assert.Equal(t, []criu.TCPConnection{keptConnection("10.0.0.2:40000", "10.0.0.1:6001")}, *held,
 		"the connections the agent holds")
 	cmd := &exec.Cmd{}
@@ -1978,7 +1978,7 @@ func TestGroupRestoreRefusesToPublishMoreConnectionsThanAValueHolds(t *testing.T
 	}
 	writeConnectionsImage(t, staging, connections...)
 	stubInstallHold(t, &fakeHold{})
-	snap := &types.RestoreContainerSnapshot{CgroupRoot: "/kubepods.slice/cri-containerd-5256.scope"}
+	snap := &types.RestoreContainerSnapshot{CgroupRoots: []*criurpc.CgroupRoot{{Ctrl: proto.String(""), Path: proto.String("/kubepods.slice/cri-containerd-5256.scope")}}}
 
 	_, err := keepConnections(ctx, testr.New(t), member, manifest, "10.0.0.1", snap, staging)
 

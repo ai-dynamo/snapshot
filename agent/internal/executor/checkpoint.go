@@ -486,8 +486,10 @@ func inspectContainer(ctx context.Context, rt snapshotruntime.Runtime, log logr.
 	}
 
 	var hostCgroupPath string
-	if cgPath, err := snapshotruntime.ResolveCgroupRootFromHostPID(pid); err == nil && cgPath != "" {
-		hostCgroupPath = filepath.Join(snapshotruntime.HostCgroupPath, cgPath)
+	if cgPath, err := snapshotruntime.ResolveFreezeCgroupFromHostPID(pid); err == nil && cgPath != "" {
+		hostCgroupPath = cgPath
+	} else if err != nil {
+		log.V(1).Info("Failed to resolve cgroup freezer path; proceeding without --freeze-cgroup", "pid", pid, "error", err)
 	}
 
 	rootFS, err := snapshotruntime.GetRootFS(pid)
@@ -655,6 +657,12 @@ func configureCheckpoint(
 	customStorage bool,
 ) (*criurpc.CriuOpts, *types.CheckpointManifest, error) {
 	criuOpts, err := criu.BuildDumpOptions(state, &cfg.CRIU, checkpointDir, log)
+	if err != nil {
+		return nil, nil, err
+	}
+	criuOpts.CgroupDumpController, err = snapshotruntime.ResolveDumpControllers(
+		hostProcPath, state.PID, cfg.CRIU.CgroupV1DumpControllers, criuOpts.GetManageCgroupsMode(),
+	)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -954,6 +962,11 @@ func dumpCheckpoint(
 	}
 	timings.CRIUDumpDuration = criuDumpDuration
 	timings.SourceEnded = true
+	if selected := criuOpts.GetCgroupDumpController(); len(selected) > 0 {
+		if err := criu.VerifyDumpControllers(checkpointDir, selected); err != nil {
+			return failStep(StepDumpCRIU, err)
+		}
+	}
 
 	// Recorded from the images CRIU wrote, so the manifest states what the
 	// dump did rather than what the node was expected to allow.

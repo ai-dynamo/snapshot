@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"regexp"
 	"strings"
 	"time"
+
+	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -78,6 +81,18 @@ func (c *AgentConfig) Validate() error {
 			Field:   "criu",
 			Message: "tcpClose and tcpEstablished cannot both be true",
 		}
+	}
+	mode, err := c.CRIU.CgroupMode()
+	if err != nil {
+		return err
+	}
+	for _, name := range c.CRIU.CgroupV1DumpControllers {
+		if !cgroupControllerName.MatchString(name) {
+			return &ConfigError{Field: "criu.cgroupV1DumpControllers", Message: fmt.Sprintf("expected an individual controller name, got %q", name)}
+		}
+	}
+	if len(c.CRIU.CgroupV1DumpControllers) > 0 && !PreservesCgroupPolicy(mode) {
+		return &ConfigError{Field: "criu.manageCgroupsMode", Message: "cgroupV1DumpControllers requires soft or none"}
 	}
 	switch strings.ToLower(strings.TrimSpace(c.CRIU.ImageIoMode)) {
 	case "", "writeback", "direct":
@@ -282,6 +297,37 @@ type CRIUSettings struct {
 	LibDir            string `yaml:"libDir"`
 	AllowUprobes      bool   `yaml:"allowUprobes"`
 	SkipInFlight      bool   `yaml:"skipInFlight"`
+
+	CgroupV1DumpControllers []string `yaml:"cgroupV1DumpControllers,omitempty"`
+}
+
+var cgroupControllerName = regexp.MustCompile(`^(name=)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
+
+// PreservesCgroupPolicy reports whether CRIU places tasks in the target
+// hierarchies without replacing the policy of existing groups.
+func PreservesCgroupPolicy(mode criurpc.CriuCgMode) bool {
+	return mode == criurpc.CriuCgMode_SOFT || mode == criurpc.CriuCgMode_CG_NONE
+}
+
+// CgroupMode resolves the mode used for checkpoint and saved for restore.
+func (s *CRIUSettings) CgroupMode() (criurpc.CriuCgMode, error) {
+	switch strings.ToLower(strings.TrimSpace(s.ManageCgroupsMode)) {
+	case "", "soft":
+		return criurpc.CriuCgMode_SOFT, nil
+	case "none":
+		return criurpc.CriuCgMode_CG_NONE, nil
+	case "ignore":
+		return criurpc.CriuCgMode_IGNORE, nil
+	case "full":
+		return criurpc.CriuCgMode_FULL, nil
+	case "strict":
+		return criurpc.CriuCgMode_STRICT, nil
+	default:
+		return 0, &ConfigError{
+			Field:   "criu.manageCgroupsMode",
+			Message: fmt.Sprintf("invalid manageCgroupsMode %q (expected soft, none, ignore, full, or strict)", s.ManageCgroupsMode),
+		}
+	}
 }
 
 // OverlaySettings is the static config for rootfs exclusions.

@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	containerdapi "github.com/containerd/containerd/api/services/containers/v1"
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/testr"
@@ -71,6 +72,23 @@ func TestRestoreUsesSavedCUDAFormat(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestRestoreRejectsMissingCgroupImageBeforeRunningCRIU(t *testing.T) {
+	dir := t.TempDir()
+	manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{
+		ExtMnt: map[string]string{"/": "/"},
+	}, types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
+	if err := types.WriteManifest(dir, manifest); err != nil {
+		t.Fatal(err)
+	}
+	_, err := RestoreInNamespace(context.Background(), RestoreOptions{
+		CheckpointPath: dir,
+		CgroupRoots:    []*criurpc.CgroupRoot{{Ctrl: proto.String("devices"), Path: proto.String("/destination")}},
+	}, testr.New(t))
+	if err == nil || !strings.Contains(err.Error(), "cgroup.img") {
+		t.Fatalf("expected cgroup image error, got %v", err)
 	}
 }
 
@@ -194,12 +212,15 @@ func TestInspectCompatibilityManagedCuInterposeMount(t *testing.T) {
 	}
 }
 
-// TestMain reports the restore proxy as every container's PID 1, and drops
-// the refresh environment: the fake runtimes return PIDs that do not exist on
-// the test machine.
+// TestMain reports the restore proxy as every container's PID 1, drops the
+// refresh environment, and stubs host cgroup resolution: the fake runtimes
+// return PIDs that do not exist on the test machine.
 func TestMain(m *testing.M) {
 	readInitCmdline = func(int) (string, error) { return podcontract.RestoreProxyPath, nil }
 	writeRefreshEnvironmentFunc = func(int, *specs.Process) error { return nil }
+	resolveCgroupRoots = func(string, int) ([]*criurpc.CgroupRoot, error) {
+		return []*criurpc.CgroupRoot{{Ctrl: proto.String(""), Path: proto.String("/kubepods/restore/main")}}, nil
+	}
 	os.Exit(m.Run())
 }
 
@@ -322,41 +343,85 @@ func TestInspectRestoreUsesContainerIDWhenProvided(t *testing.T) {
 	}
 }
 
-func TestInspectRestoreRejectsCgroupV1(t *testing.T) {
-	original := resolveCgroupRootFromHostPID
-	t.Cleanup(func() { resolveCgroupRootFromHostPID = original })
-	resolveCgroupRootFromHostPID = func(pid int) (string, error) {
-		if pid != 123 {
-			t.Fatalf("resolved cgroup for PID %d, want destination PID 123", pid)
+func TestInspectRestoreCgroupRoots(t *testing.T) {
+	t.Run("only the unified root can hold TCP connections", func(t *testing.T) {
+		snap := &types.RestoreContainerSnapshot{CgroupRoots: []*criurpc.CgroupRoot{
+			{Ctrl: proto.String("net_cls,net_prio"), Path: proto.String("/shared")},
+		}}
+		if got := snap.UnifiedCgroupRoot(); got != "" {
+			t.Fatalf("v1 path used for TCP hold: %s", got)
 		}
-		return "", fmt.Errorf("destination membership: %w", snapshotruntime.ErrCgroupV1Unsupported)
-	}
-	for _, skipCompatCheck := range []bool{false, true} {
+		snap.CgroupRoots = append(snap.CgroupRoots, &criurpc.CgroupRoot{Ctrl: proto.String(""), Path: proto.String("/target")})
+		if got := snap.UnifiedCgroupRoot(); got != "/target" {
+			t.Fatalf("TCP hold path = %q", got)
+		}
+	})
+	t.Run("ignore skips destination cgroup lookup", func(t *testing.T) {
+		original := resolveCgroupRoots
+		t.Cleanup(func() { resolveCgroupRoots = original })
+		resolveCgroupRoots = func(string, int) ([]*criurpc.CgroupRoot, error) {
+			t.Fatal("ignore must not look up destination cgroups")
+			return nil, nil
+		}
+		manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{
+			CRIU: types.CRIUSettings{ManageCgroupsMode: " IGNORE "},
+		}, types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
+		snap, _, err := inspectRestore(context.Background(), &restoreFakeRuntime{}, testr.New(t), RestoreRequest{
+			ContainerID: "placeholder-id",
+		}, manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snap.CgroupRoots) != 0 {
+			t.Fatalf("ignore returned cgroup roots %v", snap.CgroupRoots)
+		}
+	})
+
+	t.Run("resolves multi-controller cgroup v1 roots", func(t *testing.T) {
+		original := resolveCgroupRoots
+		t.Cleanup(func() { resolveCgroupRoots = original })
+		want := []*criurpc.CgroupRoot{
+			{Ctrl: proto.String("devices"), Path: proto.String("/kubepods/restore/target")},
+			{Ctrl: proto.String("net_cls,net_prio"), Path: proto.String("/network-qos-group")},
+		}
+		resolveCgroupRoots = func(_ string, pid int) ([]*criurpc.CgroupRoot, error) {
+			if pid != 123 {
+				t.Fatalf("resolved cgroup for PID %d, want 123", pid)
+			}
+			return want, nil
+		}
 		manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
 			types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
 		snap, _, err := inspectRestore(context.Background(), &restoreFakeRuntime{}, testr.New(t), RestoreRequest{
-			ContainerID: "placeholder-id", SkipCompatCheck: skipCompatCheck,
+			ContainerID: "placeholder-id",
 		}, manifest)
-		if snap != nil || !errors.Is(err, snapshotruntime.ErrCgroupV1Unsupported) {
-			t.Fatalf("inspectRestore(skipCompatCheck=%t) = %v, %v; want unsupported cgroup v1", skipCompatCheck, snap, err)
+		if err != nil {
+			t.Fatalf("inspectRestore: %v", err)
 		}
-	}
-}
+		if !reflect.DeepEqual(snap.CgroupRoots, want) {
+			t.Fatalf("cgroup roots = %+v, want %+v", snap.CgroupRoots, want)
+		}
+	})
 
-func TestInspectRestorePreservesCgroupV2Root(t *testing.T) {
-	original := resolveCgroupRootFromHostPID
-	t.Cleanup(func() { resolveCgroupRootFromHostPID = original })
-	resolveCgroupRootFromHostPID = func(int) (string, error) {
-		return "/kubepods/restore/main", nil
-	}
-	manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
-		types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
-	snap, _, err := inspectRestore(context.Background(), &restoreFakeRuntime{}, testr.New(t), RestoreRequest{
-		ContainerID: "placeholder-id",
-	}, manifest)
-	if err != nil || snap == nil || snap.CgroupRoot != "/kubepods/restore/main" {
-		t.Fatalf("inspectRestore = %v, %v; want destination cgroup v2 root", snap, err)
-	}
+	t.Run("fails fast when destination cgroup lookup fails", func(t *testing.T) {
+		original := resolveCgroupRoots
+		t.Cleanup(func() { resolveCgroupRoots = original })
+		resolveCgroupRoots = func(string, int) ([]*criurpc.CgroupRoot, error) {
+			return nil, errors.New("cgroup unreadable")
+		}
+		for _, skipCompatCheck := range []bool{false, true} {
+			manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
+				types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
+			snap, _, err := inspectRestore(context.Background(), &restoreFakeRuntime{}, testr.New(t), RestoreRequest{
+				ContainerID:     "placeholder-id",
+				SkipCompatCheck: skipCompatCheck,
+			}, manifest)
+			if snap != nil || err == nil || !strings.Contains(err.Error(), "placeholder cgroup roots") {
+				t.Fatalf("inspectRestore(skipCompatCheck=%t) = %v, %v; want cgroup root error", skipCompatCheck, snap, err)
+			}
+		}
+	})
+
 }
 
 func TestInspectRestoreComparesRuntimeImageID(t *testing.T) {

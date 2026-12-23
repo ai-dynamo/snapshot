@@ -351,7 +351,8 @@ restarts the agent pod on each node.
 | `extUnixSk`         | `true`                                 | External Unix sockets.                                                                   |
 | `linkRemap`         | `true`                                 | Support deleted-but-open files (e.g. `/dev/shm` semaphores).                             |
 | `extMasters`        | `true`                                 | External bind-mount masters.                                                             |
-| `manageCgroupsMode` | `soft`                                 | CRIU cgroup mode: `ignore` / `soft` / `full` / `strict`.                                 |
+| `cgroupV1DumpControllers` | `[]` | Individual v1 controller names to save. An empty list saves all hierarchies. |
+| `manageCgroupsMode` | `soft`                                 | CRIU cgroup mode. See [Cgroup Modes](#cgroup-modes) below.                             |
 | `imageIoMode`       | `direct`                               | CRIU image I/O: `writeback` or `direct`.                                                 |
 | `rstSibling`        | `true`                                 | Restore as a sibling process (required for go-criu swrk mode).                           |
 | `mntnsCompatMode`   | `false`                                | Mount-namespace compatibility mode for restore. A snapshot keeps the value set when it was checkpointed, so a change applies only to new snapshots. See [Troubleshoot Restores](../troubleshooting/restores.md#a-restore-fails-with-mnt-v2-failed-to-copy-sharing). |
@@ -362,3 +363,33 @@ restarts the agent pod on each node.
 | `libDir`            | `/usr/local/lib/snapshot/criu-plugins` | CRIU plugin directory used by the chart.                                                 |
 | `allowUprobes`      | `true`                                 | Kernel/userspace probe compatibility.                                                    |
 | `skipInFlight`      | `true`                                 | Skip in-flight TCP connections.                                                          |
+
+### Cgroup Modes
+
+The agent checks `config.criu.manageCgroupsMode` at startup. An empty value
+defaults to `soft`. Restore uses the mode saved in the snapshot, so changing
+the Helm value affects future checkpoints only.
+
+Use `soft` or `none` to map cgroup v1 or hybrid hierarchies. The destination
+must have each saved hierarchy. Controllers mounted together on the source
+must stay together on the destination. Their order can differ.
+
+To keep a node-managed hierarchy out of a checkpoint, set
+`config.criu.cgroupV1DumpControllers` to the controllers to keep. For example,
+`[cpu, cpuacct, memory, devices, freezer]` selects these controllers where
+present. Include all controllers that enforce the workload's resource and
+device policy. The node must handle placement for any omitted hierarchy.
+
+The list requires `soft` or `none`. On v1, select at least one hierarchy.
+Select all members of a shared mount or omit them all. The agent verifies
+each saved membership before publication. On v2 the list has no effect.
+On hybrid nodes, leave the list empty to retain the unified hierarchy.
+Grouped TCP connections still require a v2 freezer and BPF cgroup links.
+
+| Mode | Restore behavior |
+|------|------------------|
+| `soft` (default) | Keep existing settings. Create missing groups and restore their saved properties. |
+| `none` | Keep existing settings. Fail if a required group is missing. |
+| `ignore` | Skip destination cgroup lookup and remapping. The caller is responsible for process placement. |
+| `full` | On v2 only, apply saved properties even to existing groups. This can overwrite destination limits. |
+| `strict` | On v2 only, create groups and restore saved properties. Fail if a required group already exists. |

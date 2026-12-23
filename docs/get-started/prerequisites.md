@@ -17,8 +17,8 @@ Every Snapshot installation needs these.
 | --- | --- | --- |
 | Kubernetes | 1.32 or newer | |
 | Linux kernel | 5.13 or newer | |
+| cgroups | v1, v2, or hybrid | For remapping, the destination needs every saved controller with the same mount grouping. See [Cgroup Modes](../reference/helm-values.md#cgroup-modes). |
 | CPU architecture | x86_64 or arm64 | |
-| cgroup | v2 on restore destination nodes | When the agent detects a v1-only destination, it rejects restore before restoring CPU or GPU state. |
 | Container runtime | containerd or CRI-O | The chart defaults to containerd. For CRI-O and OpenShift, see [Installation](installation.md) |
 | NVIDIA GPU Operator | 26.3 or newer | MIG disabled |
 | NVIDIA kernel-mode driver | 580 or newer | A restore on a node with an older driver is refused with the `driver-minimum` check |

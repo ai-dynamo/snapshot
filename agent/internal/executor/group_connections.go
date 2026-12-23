@@ -176,7 +176,7 @@ func keepConnections(ctx context.Context, log logr.Logger, g *group.Member, mani
 	}
 	log.Info("Agreed with the pod group's other members on the connections to keep", "attempt", k.attempt,
 		"crossMember", len(plan.Connections), "localEndpoints", plan.LocalCount)
-	if err := k.install(manifest, snap.CgroupRoot); err != nil {
+	if err := k.install(manifest, snap.UnifiedCgroupRoot()); err != nil {
 		k.close()
 		return nil, err
 	}
