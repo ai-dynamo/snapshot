@@ -36,7 +36,8 @@ values they use.
 ## Before You Start
 
 1. **Install Snapshot.** Follow [Prerequisites](../get-started/prerequisites.md)
-   and [Installation](../get-started/installation.md).
+   and [Installation](../get-started/installation.md). To use a virtual
+   cluster, follow [Try Snapshot in a vCluster](../get-started/vcluster.md).
 2. **Download the example files.** This section uses ready-made Kubernetes
    manifests and small entrypoint programs. They all live in the `docs/using-snapshot`
    folder of the Snapshot repository. Clone it and open that folder: every
