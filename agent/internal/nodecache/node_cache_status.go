@@ -179,7 +179,6 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 			return true, false
 		}
 		live := c.object.DeepCopy()
-		var err error
 		if live.UID != change.cacheUID || !live.DeletionTimestamp.IsZero() {
 			return true, false
 		}
@@ -209,42 +208,18 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 			continue
 		}
 		if !confirmed {
-			if !cacheRowsEqual(actual, change.before) {
-				c.object = live
+			allowed, err := c.changeAllowed(live, uid, actual, change)
+			if err != nil {
+				return false, false
+			}
+			if !allowed {
 				return true, false
 			}
-			if start := change.start; start != nil {
-				if !c.attemptEligible(start.snapshot, c.clock.Now()) {
-					return true, false
-				}
-				free, err := cacheFreeBytes(live, c.maxSize)
-				if err != nil {
-					return false, false
-				}
-				if free == 0 {
-					return true, false
-				}
-				start.freeBytes = free
-			}
-			if change.selectedContentName != "" {
-				selected := cacheSelection(live, uid)
-				if selected == nil || selected.ContentName != change.selectedContentName {
-					c.object = live
-					return true, false
-				}
-			}
 			before := live.DeepCopy()
-			live.Status.Snapshots = slices.DeleteFunc(live.Status.Snapshots, func(row snapshotv1alpha1.NodeCacheSnapshotStatus) bool { return row.ContentUID == uid })
-			if change.after != nil {
-				if len(live.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
-					return false, false
-				}
-				live.Status.Snapshots = append(live.Status.Snapshots, *change.after.DeepCopy())
+			full, err := c.applyStatusChange(live, uid, change)
+			if full {
+				return false, false
 			}
-			if live.Status.MaxSize != nil && live.Status.MaxSize.Cmp(c.maxSize) != 0 {
-				cacheClearSizeLimits(live)
-			}
-			err = cacheNormalize(live, c.maxSize)
 			c.logFailure(ctx, "normalize", err)
 			if err != nil {
 				return false, false
@@ -262,6 +237,58 @@ func (c *Controller) persistChange(ctx context.Context, uid string, change *cach
 		return true, true
 	}
 	return false, false
+}
+
+// A newly admitted fill uses the capacity available with this status update.
+func (c *Controller) changeAllowed(
+	live *snapshotv1alpha1.SnapshotNodeCache, uid string,
+	actual *snapshotv1alpha1.NodeCacheSnapshotStatus, change *cacheStatusChange,
+) (bool, error) {
+
+	if !cacheRowsEqual(actual, change.before) {
+		c.object = live
+		return false, nil
+	}
+	if start := change.start; start != nil {
+		if !c.attemptEligible(start.snapshot, c.clock.Now()) {
+			return false, nil
+		}
+		free, err := cacheFreeBytes(live, c.maxSize)
+		if err != nil {
+			return false, err
+		}
+		if free == 0 {
+			return false, nil
+		}
+		start.freeBytes = free
+	}
+	if change.selectedContentName != "" {
+		selected := cacheSelection(live, uid)
+		if selected == nil || selected.ContentName != change.selectedContentName {
+			c.object = live
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// Replace the old row before checking the limit so a full table can still change.
+func (c *Controller) applyStatusChange(
+	live *snapshotv1alpha1.SnapshotNodeCache, uid string, change *cacheStatusChange,
+) (full bool, err error) {
+	live.Status.Snapshots = slices.DeleteFunc(live.Status.Snapshots, func(row snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
+		return row.ContentUID == uid
+	})
+	if change.after != nil {
+		if len(live.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
+			return true, nil
+		}
+		live.Status.Snapshots = append(live.Status.Snapshots, *change.after.DeepCopy())
+	}
+	if live.Status.MaxSize != nil && live.Status.MaxSize.Cmp(c.maxSize) != 0 {
+		cacheClearSizeLimits(live)
+	}
+	return false, cacheNormalize(live, c.maxSize)
 }
 
 func (c *Controller) liveObject(ctx context.Context) (*snapshotv1alpha1.SnapshotNodeCache, error) {
