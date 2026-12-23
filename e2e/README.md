@@ -63,8 +63,12 @@ kubectl get namespaces -l snapshot-e2e=true --sort-by=.metadata.creationTimestam
 ```
 
 A suite frees its slot when its cleanup deletes its host namespace, even when
-the suite fails or is cancelled. A run that loses its runner keeps its slot
-until a later suite deletes host namespaces older than 12 hours.
+the suite fails or is cancelled. A run that loses its runner does not run its
+cleanup. A suite that waits for a slot asks GitHub about the jobs that own the
+host namespaces ahead of it. It deletes a namespace when its job is completed,
+which takes a few minutes after GitHub marks the job as failed. If GitHub
+cannot be asked, the namespace keeps its slot until a later suite deletes host
+namespaces older than 12 hours.
 
 Each suite's vCluster control plane requests 500m CPU and 1 GiB of memory. The
 scheduler puts it on a node with no other suite's control plane when it can.

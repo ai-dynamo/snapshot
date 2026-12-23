@@ -14,6 +14,16 @@ its namespace is among the oldest of those namespaces, up to the limit. The
 suite's vCluster cleanup deletes the namespace, which frees the slot, so there
 is nothing to release. A namespace that is being deleted holds no slot.
 
+A suite that loses its runner never runs its cleanup, so its namespace would
+keep its place in line. While a suite waits, it asks GitHub about the jobs that
+own the namespaces ahead of it, and deletes a namespace whose job is completed.
+A namespace carries its run, its attempt and its runner name, which together
+name one job. A namespace without a runner name is deleted once its whole run
+attempt is completed. Before a suite asks about a run attempt, it stamps the
+oldest namespace of that attempt, and the other suites do not ask again for
+LIVENESS_SECONDS, so the number of requests does not grow with the line. If
+GitHub cannot be asked, the namespace stays until the stale cleanup deletes it.
+
 The limit is recomputed while a suite waits: how many suite budgets fit into
 what the tightest GPU node has left after every Pod outside the slot-holding
 namespaces, capped by the free GPUs on the nodes the suite's workloads can use,
@@ -27,11 +37,19 @@ waits SETTLE_SECONDS for every namespace that could sort ahead to exist.
 from __future__ import annotations
 
 import argparse
+import http.client
+import json
 import os
+import random
+import shutil
+import subprocess
 import time
+import urllib.error
+import urllib.request
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from kubernetes import client
@@ -40,7 +58,14 @@ from kubernetes.utils import parse_quantity
 from urllib3.exceptions import HTTPError
 
 from snapshot_e2e.infra import preflight
-from snapshot_e2e.infra.setup import create_host_namespace, log, node_sync_selector
+from snapshot_e2e.infra.setup import (
+    RUN_ATTEMPT_LABEL,
+    RUN_ID_LABEL,
+    RUNNER_NAME_ANNOTATION,
+    create_host_namespace,
+    log,
+    node_sync_selector,
+)
 from snapshot_e2e.workloads import workload_scheduling
 
 
@@ -61,6 +86,20 @@ SUITE_CPU = Decimal("10.5")
 SUITE_MEMORY = Decimal(34 * 2**30)
 SUITE_GPUS = Decimal(2)
 API_ERRORS = (ApiException, HTTPError)
+LIVENESS_CHECKED_ANNOTATION = "snapshot.github/liveness-checked-at"
+LIVENESS_SECONDS = 180
+# Suites that start together would otherwise all ask GitHub in the same second,
+# before any of them has stamped a namespace.
+LIVENESS_JITTER_SECONDS = 30
+GITHUB_TIMEOUT_SECONDS = 20
+GITHUB_MAX_PAGES = 10
+# The token is missing a permission, or the rate limit is used up. Asking again
+# during this wait would not help.
+GITHUB_GIVE_UP = (401, 403, 429)
+GITHUB_ERRORS = (OSError, ValueError, http.client.HTTPException)
+# GitHub's clock and the cluster's clock can differ.
+OWNER_SLACK = timedelta(minutes=2)
+DELETE_TIMEOUT_SECONDS = 180
 
 
 class CapacityError(RuntimeError):
@@ -214,13 +253,224 @@ def reload_config() -> None:
         log(f"Could not reload the host kubeconfig: {exc}")
 
 
-def queue() -> list[str]:
+def queue() -> list[client.V1Namespace]:
     items = client.CoreV1Api().list_namespace(
         label_selector=E2E_NAMESPACE_SELECTOR, _request_timeout=REQUEST_TIMEOUT_SECONDS
     ).items
     live = [item for item in items if item.metadata.deletion_timestamp is None]
     live.sort(key=lambda item: (item.metadata.creation_timestamp, item.metadata.name))
-    return [item.metadata.name for item in live]
+    return live
+
+
+@dataclass
+class GitHub:
+    api: str
+    repository: str
+    token: str
+    usable: bool = True
+
+    @classmethod
+    def from_env(cls) -> GitHub | None:
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        repository = os.environ.get("GITHUB_REPOSITORY")
+        if not token or not repository:
+            log(
+                "No GitHub token or repository: only the namespaces of this run's "
+                "earlier attempts are checked for a finished job"
+            )
+            return None
+        api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+        return cls(api, repository, token)
+
+    def get(self, path: str) -> dict:
+        request = urllib.request.Request(
+            f"{self.api}/repos/{self.repository}/actions/{path}",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self.token}",
+                "User-Agent": "snapshot-e2e-suite-slot",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=GITHUB_TIMEOUT_SECONDS) as response:
+            return json.load(response)
+
+    def attempt_completed(self, run_id: int, attempt: int) -> bool:
+        return self.get(f"runs/{run_id}/attempts/{attempt}").get("status") == "completed"
+
+    def attempt_jobs(self, run_id: int, attempt: int) -> list[dict]:
+        jobs: list[dict] = []
+        for page in range(1, GITHUB_MAX_PAGES + 1):
+            body = self.get(f"runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page={page}")
+            jobs.extend(body.get("jobs") or [])
+            if not body.get("jobs") or len(jobs) >= body.get("total_count", 0):
+                return jobs
+        # A job that still runs could be on a page that was not read.
+        raise ValueError(f"run {run_id} attempt {attempt} has more than {len(jobs)} jobs")
+
+
+def parse_time(value: str | None) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else None
+
+
+def run_attempt(item: client.V1Namespace) -> tuple[int, int] | None:
+    labels = item.metadata.labels or {}
+    try:
+        return int(labels[RUN_ID_LABEL]), int(labels[RUN_ATTEMPT_LABEL])
+    except (KeyError, ValueError):
+        return None
+
+
+def runner_name(item: client.V1Namespace) -> str | None:
+    return (item.metadata.annotations or {}).get(RUNNER_NAME_ANNOTATION)
+
+
+def recently_checked(item: client.V1Namespace, now: datetime) -> bool:
+    stamp = parse_time((item.metadata.annotations or {}).get(LIVENESS_CHECKED_ANNOTATION))
+    return stamp is not None and abs((now - stamp).total_seconds()) < LIVENESS_SECONDS
+
+
+def stamp_checked(name: str) -> None:
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    body = {"metadata": {"annotations": {LIVENESS_CHECKED_ANNOTATION: stamp}}}
+    try:
+        client.CoreV1Api().patch_namespace(name, body, _request_timeout=REQUEST_TIMEOUT_SECONDS)
+    except API_ERRORS:
+        # Without the stamp the other suites ask GitHub too. Nothing else changes.
+        pass
+
+
+def job_is_over(jobs: Sequence[dict], runner: str, created: datetime) -> bool:
+    """Report whether the job that ran on `runner` and created the namespace is completed."""
+    mine = [job for job in jobs if job.get("runner_name") == runner]
+    if any(job.get("status") != "completed" for job in mine):
+        return False
+    # A runner name can serve more than one job of a run. The owner is the job
+    # that ran when the namespace was created.
+    for job in mine:
+        started = parse_time(job.get("started_at"))
+        completed = parse_time(job.get("completed_at"))
+        if started and completed and started - OWNER_SLACK <= created <= completed + OWNER_SLACK:
+            return True
+    return False
+
+
+def ask_github(
+    github: GitHub, run_id: int, attempt: int, items: Sequence[client.V1Namespace]
+) -> dict[str, str]:
+    """Return the namespaces of one run attempt whose job is over, each with the reason."""
+    # Namespaces from a branch without the runner name cannot be matched to a job.
+    if not all(runner_name(item) for item in items) and github.attempt_completed(run_id, attempt):
+        return {
+            item.metadata.name: f"run {run_id} attempt {attempt} is completed" for item in items
+        }
+    named = [item for item in items if runner_name(item)]
+    if not named:
+        return {}
+    jobs = github.attempt_jobs(run_id, attempt)
+    return {
+        item.metadata.name: f"its job on runner {runner_name(item)} in run {run_id} "
+        f"attempt {attempt} is completed"
+        for item in named
+        if job_is_over(jobs, runner_name(item), item.metadata.creation_timestamp)
+    }
+
+
+def find_dead(
+    line: Sequence[client.V1Namespace], identity: str, github: GitHub | None
+) -> dict[str, str]:
+    """Return the namespaces ahead of `identity` whose job is over, each with the reason."""
+    names = [item.metadata.name for item in line]
+    if identity not in names:
+        return {}
+    position = names.index(identity)
+    own = run_attempt(line[position])
+    dead: dict[str, str] = {}
+    attempts: defaultdict[tuple[int, int], list[client.V1Namespace]] = defaultdict(list)
+    for item in line[:position]:
+        key = run_attempt(item)
+        if key is None:
+            continue
+        if own and key[0] == own[0] and key[1] < own[1]:
+            # GitHub starts an attempt only after the earlier one has ended.
+            dead[item.metadata.name] = f"attempt {key[1]} of this run ended before this attempt"
+        else:
+            attempts[key].append(item)
+    if github is None or not github.usable:
+        return dead
+
+    now = datetime.now(timezone.utc)
+    checked = {run_attempt(item) for item in line if recently_checked(item, now)}
+    pending = [key for key in attempts if key not in checked]
+    # Suites that check at the same time then start with different run attempts.
+    random.shuffle(pending)
+    for run_id, attempt in pending:
+        # Stamp first, so a suite that checks a moment later does not ask again.
+        stamp_checked(attempts[run_id, attempt][0].metadata.name)
+        try:
+            dead.update(ask_github(github, run_id, attempt, attempts[run_id, attempt]))
+        except urllib.error.HTTPError as exc:
+            if exc.code in GITHUB_GIVE_UP:
+                github.usable = False
+                log(
+                    f"GitHub answered {exc.code} {exc.reason} for run {run_id}: "
+                    "this suite stops asking GitHub about the namespaces ahead of it"
+                )
+            elif exc.code == 404:
+                # The run was deleted. The other runs can still be asked about.
+                log(f"GitHub does not know run {run_id} attempt {attempt}")
+                continue
+            else:
+                log(f"Could not ask GitHub about run {run_id}: {exc.code} {exc.reason}")
+            break
+        except GITHUB_ERRORS as exc:
+            log(f"Could not ask GitHub about run {run_id}: {exc}")
+            break
+    return dead
+
+
+def delete_suite(name: str) -> bool:
+    """Delete a suite's vCluster and host namespace, as the stale namespace cleanup does."""
+    for command in (
+        ["helm", "uninstall", "vcluster-hpm", "-n", name],
+        ["vcluster", "delete", name, "--namespace", name],
+    ):
+        if shutil.which(command[0]) is None:
+            continue
+        try:
+            subprocess.run(
+                command,
+                check=False,
+                timeout=DELETE_TIMEOUT_SECONDS,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log(f"{' '.join(command)} did not finish: {exc}")
+    try:
+        client.CoreV1Api().delete_namespace(name, _request_timeout=REQUEST_TIMEOUT_SECONDS)
+    except API_ERRORS as exc:
+        if isinstance(exc, ApiException) and exc.status == 404:
+            return True
+        log(f"Could not delete namespace {name}: {describe(exc)}")
+        return False
+    return True
+
+
+def reap(line: Sequence[client.V1Namespace], identity: str, github: GitHub | None) -> bool:
+    """Delete the namespaces ahead of `identity` whose job is over; report if any was deleted."""
+    deleted = False
+    try:
+        for name, reason in find_dead(line, identity, github).items():
+            log(f"Deleting suite namespace {name}: {reason}")
+            deleted = delete_suite(name) or deleted
+    except Exception as exc:  # noqa: BLE001 - this check only shortens the wait, it must not end it
+        log(f"Could not check the namespaces ahead of {identity}: {exc}")
+    return deleted
 
 
 def wait(identity: str, timeout_minutes: int) -> int:
@@ -235,9 +485,11 @@ def wait(identity: str, timeout_minutes: int) -> int:
     limit: Limit | None = None
     refreshed_at = reported_at = float("-inf")
     held_by: list[str] = []
+    github = GitHub.from_env()
+    reap_at = time.monotonic() + random.uniform(0, LIVENESS_JITTER_SECONDS)
     while True:
         try:
-            names = queue()
+            line = queue()
         except API_ERRORS as exc:
             if isinstance(exc, ApiException) and exc.status == 403:
                 return run_without_slot(exc)
@@ -245,12 +497,18 @@ def wait(identity: str, timeout_minutes: int) -> int:
             log(f"Could not list the suite slots, retrying: {describe(exc)}")
             reload_config()
         else:
+            names = [item.metadata.name for item in line]
             if limit is None or time.monotonic() - refreshed_at >= LIMIT_REFRESH_SECONDS:
                 limit, refreshed_at = refresh_limit(limit, set(names)), time.monotonic()
             held_by = names[: limit.value]
             if identity in held_by:
                 log(f"Took suite slot {held_by.index(identity) + 1} of {limit.value} as {identity}")
                 return 0
+            if time.monotonic() >= reap_at:
+                reap_at = time.monotonic() + LIVENESS_SECONDS
+                if reap(line, identity, github):
+                    # The line is shorter now. Look at it again before the next sleep.
+                    continue
             if time.monotonic() - reported_at >= REPORT_SECONDS:
                 log(f"Waiting for one of {limit.value} suite slots, held by: {', '.join(held_by)}")
                 reported_at = time.monotonic()
