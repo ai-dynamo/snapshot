@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	// cacheHeartbeat bounds the interval between safety reads and grant heartbeats.
+	// cacheHeartbeat sets the interval for grant heartbeats and API reads during a fill.
 	cacheHeartbeat = time.Minute
 	// cacheContactWindow bounds a fill's time without API contact.
 	cacheContactWindow = 5 * time.Minute

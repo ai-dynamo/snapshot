@@ -316,121 +316,152 @@ func cacheSafeFailure(err error) error {
 func (c *Controller) acceptWork(ctx context.Context, r cacheWorkResult) {
 	switch r.kind {
 	case cacheWorkClean:
-		var safe error
-		if r.err != nil {
-			safe = fmt.Errorf("%s (%T)", cacheSafeFailure(r.err), r.err)
-		}
-		c.logFailure(ctx, "clean", safe)
-		c.cleaning = false
-		c.cleaned = r.err == nil
-		if r.err != nil {
-			// Back off to limit API reads when startup cleanup keeps failing.
-			c.cleanDelay = min(max(2*c.cleanDelay, cacheProbeRetryInterval), cacheCleanRetryMax)
-			c.cleanRetry = c.clock.Now().Add(c.cleanDelay)
-		}
+		c.acceptClean(ctx, r)
 	case cacheWorkProbe:
-
-		if c.probe != r.probe {
-			return
-		}
-		c.probe.cancel()
-		c.probe = nil
-		if c.object == nil || c.identity != r.probe.cacheUID {
-			return
-		}
-		var inspectionErr error
-		if cacheProbeInconclusive(r.inspection) {
-			inspectionErr = r.inspection.err
-		}
-		c.logFailure(ctx, "probe/"+r.probe.snapshot.ContentUID, inspectionErr, "contentUID", r.probe.snapshot.ContentUID)
-		if recovery := r.probe.recovery; recovery != nil {
-			if cacheProbeInconclusive(r.inspection) {
-				recovery.inspection = r.inspection
-				recovery.inspection.retryAt = c.clock.Now().Add(cacheProbeRetryInterval)
-				return
-			}
-			c.unresolved = nil
-			if recovery.fill.cacheUID != c.identity {
-				return
-			}
-			if r.inspection.err == nil && !r.inspection.absent {
-				c.queueReady(recovery.fill.snapshot, recovery.fill.started, r.inspection.artifactUID, r.inspection.size, recovery.fill.transactionID != "" && !errors.Is(recovery.err, errCacheConflict))
-			} else if errors.Is(recovery.cause, errCacheWithdrawn) || errors.Is(recovery.cause, errCacheShutdown) {
-				c.queueChange(recovery.fill.snapshot.ContentUID, &cacheStatusChange{cacheUID: c.identity, before: recovery.fill.started, after: cachePending(recovery.fill.snapshot, recovery.fill.started)})
-			} else {
-				c.queueFailure(recovery.fill.snapshot, recovery.fill.started, recovery.err, false)
-			}
-			return
-		}
-		selected := cacheSelection(c.object, r.probe.snapshot.ContentUID)
-		if selected == nil || selected.ContentName != r.probe.snapshot.ContentName {
-			return
-		}
-		if !cacheRowsEqual(cacheRow(c.object, selected.ContentUID), r.probe.before) {
-			return
-		}
-		if cacheProbeInconclusive(r.inspection) {
-			r.inspection.retryAt = c.clock.Now().Add(cacheProbeRetryInterval)
-			if r.probe.attempt && !r.inspection.permissionDenied {
-				r.inspection.attemptRetryAt = r.inspection.retryAt
-			}
-		}
-		c.probes[selected.ContentUID] = r.inspection
-		if r.inspection.err == nil && !r.inspection.absent {
-			c.queueReady(*selected, r.probe.before, r.inspection.artifactUID, r.inspection.size, false)
-		}
-		if r.probe.attempt && c.changes[selected.ContentUID] == nil && c.attemptEligible(*selected, c.clock.Now()) && (r.inspection.err == nil && r.inspection.absent || errors.Is(r.inspection.err, errCacheInvalidCopy) || r.inspection.permissionDenied) {
-			free, err := cacheFreeBytes(c.object, c.maxSize)
-			if err != nil {
-				return
-			}
-			if free == 0 {
-				c.queueFailure(*selected, r.probe.before, errCacheSizeLimit, true)
-				return
-			}
-			started := cachePending(*selected, r.probe.before)
-			started.State = snapshotv1alpha1.NodeCacheCopyFilling
-			started.ArtifactUID = r.inspection.artifactUID
-			fill := &cacheFill{cacheUID: c.identity, snapshot: *selected.DeepCopy(), transactionID: uuid.NewString(), freeBytes: free, invalid: r.inspection.err != nil, artifactUID: r.inspection.artifactUID}
-			c.queueChange(selected.ContentUID, &cacheStatusChange{cacheUID: c.identity, before: r.probe.before.DeepCopy(), after: started, start: fill})
-		}
+		c.acceptProbe(ctx, r)
 	case cacheWorkFill:
-		if c.fill != r.fill {
-			return
-		}
-		c.fill = nil
-		reason := "published"
-		if r.err != nil {
-			reason = r.err.Error()
-		}
-		fields := []any{"contentUID", r.fill.snapshot.ContentUID, "reason", reason, "size", r.size, "errorType", r.errorType}
-		stopped := errors.Is(r.cause, errCacheWithdrawn) || errors.Is(r.err, errCacheWithdrawn) || errors.Is(r.cause, errCacheShutdown) || errors.Is(r.err, errCacheShutdown)
-		if r.err != nil && !stopped {
-			log.FromContext(ctx).Error(r.err, "Node cache fill ended", fields...)
-		} else {
-			log.FromContext(ctx).Info("Node cache fill ended", fields...)
-		}
-
-		if r.uncertain {
-			// Preserve the durable start and recover only this UID. No new stage can
-			// begin until a conclusive inspection resolves its outcome.
-			delete(c.probes, r.fill.snapshot.ContentUID)
-			r.inspection.retryAt = c.clock.Now().Add(cacheProbeRetryInterval)
-			c.unresolved = &r
-			return
-		}
-		if c.object == nil || c.identity != r.fill.cacheUID {
-			return
-		}
-		before := r.fill.started
-		if r.published {
-			c.queueReady(r.fill.snapshot, before, r.fill.artifactUID, r.size, !errors.Is(r.err, errCacheConflict))
-			return
-		}
-		if errors.Is(r.cause, errCacheShutdown) || errors.Is(r.cause, errCacheWithdrawn) || errors.Is(r.err, errCacheWithdrawn) {
-			c.queueChange(r.fill.snapshot.ContentUID, &cacheStatusChange{cacheUID: c.identity, before: before, after: cachePending(r.fill.snapshot, before)})
-			return
-		}
-		c.queueFailure(r.fill.snapshot, before, r.err, errors.Is(r.err, errCacheSizeLimit))
+		c.acceptFill(ctx, r)
 	}
+}
+
+func (c *Controller) acceptClean(ctx context.Context, r cacheWorkResult) {
+	var safe error
+	if r.err != nil {
+		safe = fmt.Errorf("%s (%T)", cacheSafeFailure(r.err), r.err)
+	}
+	c.logFailure(ctx, "clean", safe)
+	c.cleaning = false
+	c.cleaned = r.err == nil
+	if r.err != nil {
+		// Back off to limit API reads when startup cleanup keeps failing.
+		c.cleanDelay = min(max(2*c.cleanDelay, cacheProbeRetryInterval), cacheCleanRetryMax)
+		c.cleanRetry = c.clock.Now().Add(c.cleanDelay)
+	}
+}
+
+func (c *Controller) acceptProbe(ctx context.Context, r cacheWorkResult) {
+	if c.probe != r.probe {
+		return
+	}
+	c.probe.cancel()
+	c.probe = nil
+	if c.object == nil || c.identity != r.probe.cacheUID {
+		return
+	}
+	var inspectionErr error
+	if cacheProbeInconclusive(r.inspection) {
+		inspectionErr = r.inspection.err
+	}
+	c.logFailure(ctx, "probe/"+r.probe.snapshot.ContentUID, inspectionErr, "contentUID", r.probe.snapshot.ContentUID)
+	if recovery := r.probe.recovery; recovery != nil {
+		c.acceptRecovery(recovery, r.inspection)
+		return
+	}
+	selected := cacheSelection(c.object, r.probe.snapshot.ContentUID)
+	if selected == nil || selected.ContentName != r.probe.snapshot.ContentName {
+		return
+	}
+	if !cacheRowsEqual(cacheRow(c.object, selected.ContentUID), r.probe.before) {
+		return
+	}
+	if cacheProbeInconclusive(r.inspection) {
+		r.inspection.retryAt = c.clock.Now().Add(cacheProbeRetryInterval)
+		if r.probe.attempt && !r.inspection.permissionDenied {
+			r.inspection.attemptRetryAt = r.inspection.retryAt
+		}
+	}
+	c.probes[selected.ContentUID] = r.inspection
+	if r.inspection.err == nil && !r.inspection.absent {
+		c.queueReady(*selected, r.probe.before, r.inspection.artifactUID, r.inspection.size, false)
+	}
+	if r.probe.attempt {
+		c.admitAttempt(selected, r.probe.before, r.inspection)
+	}
+}
+
+func (c *Controller) acceptRecovery(recovery *cacheWorkResult, inspection cacheProbeResult) {
+	if cacheProbeInconclusive(inspection) {
+		recovery.inspection = inspection
+		recovery.inspection.retryAt = c.clock.Now().Add(cacheProbeRetryInterval)
+		return
+	}
+	c.unresolved = nil
+	if recovery.fill.cacheUID != c.identity {
+		return
+	}
+	if inspection.err == nil && !inspection.absent {
+		c.queueReady(recovery.fill.snapshot, recovery.fill.started, inspection.artifactUID, inspection.size, recovery.fill.transactionID != "" && !errors.Is(recovery.err, errCacheConflict))
+	} else if errors.Is(recovery.cause, errCacheWithdrawn) || errors.Is(recovery.cause, errCacheShutdown) {
+		c.queueChange(recovery.fill.snapshot.ContentUID, &cacheStatusChange{cacheUID: c.identity, before: recovery.fill.started, after: cachePending(recovery.fill.snapshot, recovery.fill.started)})
+	} else {
+		c.queueFailure(recovery.fill.snapshot, recovery.fill.started, recovery.err, false)
+	}
+}
+
+// Record the start of a fill only if inspection found no usable copy
+// and the grant still permits the attempt.
+func (c *Controller) admitAttempt(selected *snapshotv1alpha1.NodeCacheSnapshot, before *snapshotv1alpha1.NodeCacheSnapshotStatus, inspection cacheProbeResult) {
+	needsFill := inspection.err == nil && inspection.absent ||
+		errors.Is(inspection.err, errCacheInvalidCopy) || inspection.permissionDenied
+	if !needsFill || c.changes[selected.ContentUID] != nil || !c.attemptEligible(*selected, c.clock.Now()) {
+		return
+	}
+	free, err := cacheFreeBytes(c.object, c.maxSize)
+	if err != nil {
+		return
+	}
+	if free == 0 {
+		c.queueFailure(*selected, before, errCacheSizeLimit, true)
+		return
+	}
+	started := cachePending(*selected, before)
+	started.State = snapshotv1alpha1.NodeCacheCopyFilling
+	started.ArtifactUID = inspection.artifactUID
+	fill := &cacheFill{
+		cacheUID: c.identity, snapshot: *selected.DeepCopy(), transactionID: uuid.NewString(),
+		freeBytes: free, invalid: inspection.err != nil, artifactUID: inspection.artifactUID,
+	}
+	c.queueChange(selected.ContentUID, &cacheStatusChange{
+		cacheUID: c.identity, before: before.DeepCopy(), after: started, start: fill,
+	})
+}
+
+func (c *Controller) acceptFill(ctx context.Context, r cacheWorkResult) {
+	if c.fill != r.fill {
+		return
+	}
+	c.fill = nil
+	reason := "published"
+	if r.err != nil {
+		reason = r.err.Error()
+	}
+	fields := []any{"contentUID", r.fill.snapshot.ContentUID, "reason", reason, "size", r.size, "errorType", r.errorType}
+	stopped := errors.Is(r.cause, errCacheWithdrawn) || errors.Is(r.err, errCacheWithdrawn) || errors.Is(r.cause, errCacheShutdown) || errors.Is(r.err, errCacheShutdown)
+	if r.err != nil && !stopped {
+		log.FromContext(ctx).Error(r.err, "Node cache fill ended", fields...)
+	} else {
+		log.FromContext(ctx).Info("Node cache fill ended", fields...)
+	}
+
+	if r.uncertain {
+		// Preserve the durable start and recover only this UID. No new stage can
+		// begin until a conclusive inspection resolves its outcome.
+		delete(c.probes, r.fill.snapshot.ContentUID)
+		r.inspection.retryAt = c.clock.Now().Add(cacheProbeRetryInterval)
+		c.unresolved = &r
+		return
+	}
+	if c.object == nil || c.identity != r.fill.cacheUID {
+		return
+	}
+	before := r.fill.started
+	if r.published {
+		c.queueReady(r.fill.snapshot, before, r.fill.artifactUID, r.size, !errors.Is(r.err, errCacheConflict))
+		return
+	}
+	if errors.Is(r.cause, errCacheShutdown) || errors.Is(r.cause, errCacheWithdrawn) || errors.Is(r.err, errCacheWithdrawn) {
+		c.queueChange(r.fill.snapshot.ContentUID, &cacheStatusChange{cacheUID: c.identity, before: before, after: cachePending(r.fill.snapshot, before)})
+		return
+	}
+	c.queueFailure(r.fill.snapshot, before, r.err, errors.Is(r.err, errCacheSizeLimit))
 }
