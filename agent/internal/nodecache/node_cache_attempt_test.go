@@ -35,14 +35,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-func cacheOperations(b *fakeCacheBroker) []string {
-	var result []string
-	for _, call := range b.recorded() {
-		result = append(result, call.operation)
-	}
-	return result
-}
-
 func TestCacheInspectionFailureDoesNotStarveGrantedUID(t *testing.T) {
 	for _, kind := range []string{"dangling root", "transient metadata"} {
 		t.Run(kind, func(t *testing.T) {
@@ -408,22 +400,6 @@ func TestCacheSafeCausesAndEventFailure(t *testing.T) {
 			assert.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
 		})
 	}
-}
-
-func restartCacheHarness(t *testing.T, old *cacheHarness) *cacheHarness {
-	t.Helper()
-	old.stop()
-	obj := &snapshotv1alpha1.SnapshotNodeCache{}
-	require.NoError(t, old.client.Get(old.queryContext, client.ObjectKey{Name: "node-a"}, obj))
-	h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
-	h.client = old.client
-	h.controller.client = old.client
-	h.controller.basePath = old.controller.basePath
-	h.queryContext = old.queryContext
-	h.progress = old.progress
-	h.patches = old.patches
-	h.clock.SetTime(old.clock.Now())
-	return h
 }
 
 func TestCacheRetriesUseFailureTimesAtBothBoundaries(t *testing.T) {
