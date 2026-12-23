@@ -210,6 +210,7 @@ def _manual(value):
     if value.backend == "pvc":
         helper = Run.new("cache-manual")
         value.helpers.append((f"{helper.suffix}-copy", helper.labels))
+        value.temporary_paths.add(f"/local/.incoming-{physical}-{snap.CONTAINER}")
         snap.place_node_cache_copy(value.config, helper, node, physical)
     else:
         # Obtain valid S3 snapshot bytes through an ordinary managed fill, then

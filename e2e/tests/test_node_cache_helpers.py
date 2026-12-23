@@ -152,3 +152,25 @@ def test_a_watch_gap_is_fatal_even_during_shutdown(monkeypatch):
     value.run()
     with pytest.raises(AssertionError, match="watch gap 410"):
         value.evidence()
+
+
+
+def test_failed_manual_placement_cleans_its_owned_incoming_tree(monkeypatch):
+    import test_node_cache_policy as policy
+    value = _managed()
+    value.nodes, value.changed = ["node-a"], True
+    monkeypatch.setattr(policy, "_save", lambda value: SimpleNamespace(uid="known-uid"))
+    monkeypatch.setattr(policy, "Run", SimpleNamespace(new=lambda name: SimpleNamespace(suffix="owned", labels={"run": "ours"})))
+    incoming = f"/local/.incoming-known-uid-{cache.snap.CONTAINER}"
+    def partial(*args, **kwargs):
+        assert incoming in value.temporary_paths, "register cleanup before copying"
+        raise OSError("partial copy failed")
+    monkeypatch.setattr(cache.snap, "place_node_cache_copy", partial)
+    with pytest.raises(OSError, match="partial copy failed"):
+        policy._manual(value)
+    commands = []
+    monkeypatch.setattr(value, "wait_untracked", lambda *args: None)
+    monkeypatch.setattr(value, "script", lambda node, command: commands.append(command))
+    monkeypatch.setattr(value, "delete_owned_pod", lambda *args: None)
+    value.close()
+    assert f"rm -rf -- {incoming}" in commands
