@@ -84,6 +84,25 @@ spec:
             seccompProfile:
               type: RuntimeDefault
             {{- end }}
+          ports:
+            # HealthProbeBindAddress in operator/cmd/manager/main.go.
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            {{- with .Values.operator.readinessProbe }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            {{- with .Values.operator.livenessProbe }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- with .Values.operator.resources }}
           resources:
             {{- toYaml . | nindent 12 }}

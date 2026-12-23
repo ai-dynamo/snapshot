@@ -1,0 +1,7 @@
+kind: Added
+body: |-
+  Readiness and liveness probes on the operator, on the manager's `/readyz`
+  and `/healthz` endpoints. Set their timing with `operator.readinessProbe`
+  and `operator.livenessProbe`; see
+  [Helm Chart Values](docs/reference/helm-values.md#operator).
+time: 2026-12-23T11:11:23Z
