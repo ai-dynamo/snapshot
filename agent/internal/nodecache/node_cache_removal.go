@@ -228,6 +228,7 @@ func (c *Controller) reconcileRemovals(ctx context.Context) {
 			// The shared recovery worker must resolve publication first.
 			continue
 		case snapshotv1alpha1.NodeCacheCopyReady:
+			// Confirm Removing before deletion. The row still counts toward used space.
 			after := row.DeepCopy()
 			after.State = snapshotv1alpha1.NodeCacheCopyRemoving
 			after.ArtifactUID = cacheRowArtifactUID(row)
@@ -281,6 +282,7 @@ func (c *Controller) reconcileRemovals(ctx context.Context) {
 	}()
 }
 
+// Once Removing is confirmed, reselection waits for cleanup to finish.
 func removalCurrent(live *snapshotv1alpha1.SnapshotNodeCache, removal *cacheRemoval) bool {
 	return live.UID == removal.cacheUID &&
 		live.DeletionTimestamp.IsZero() &&
@@ -308,6 +310,7 @@ func (c *Controller) runRemoval(ctx context.Context, removal *cacheRemoval,
 	if !shared {
 		return c.broker.Delete(deleteCtx, uuid.NewString(), physicalUID)
 	}
+	// Keep the shared directory. Wait for any detached copy to disappear.
 	absent, err := c.detachedCopyAbsent(physicalUID)
 	if err == nil && !absent {
 		return errCacheUnavailable
@@ -345,13 +348,18 @@ func (c *Controller) acceptRemoval(ctx context.Context, result cacheWorkResult) 
 		return
 	}
 	if result.err != nil {
+		// Delay each retry by one more second, up to 30 seconds.
 		removal.retries++
 		removal.next = c.clock.Now().Add(time.Duration(min(removal.retries, 30)) * cacheRetryInterval)
 		return
 	}
 	delete(c.removals, removal.uid)
 	log.FromContext(ctx).Info("Node cache removal ended", "contentUID", removal.uid)
-	c.queueChange(removal.uid, &cacheStatusChange{cacheUID: c.identity, before: removal.before.DeepCopy(), event: eventCopyRemoved, releaseCapacity: true})
+	// Release capacity with the status update that removes the row.
+	c.queueChange(removal.uid, &cacheStatusChange{
+		cacheUID: c.identity, before: removal.before.DeepCopy(),
+		event: eventCopyRemoved, releaseCapacity: true,
+	})
 }
 
 func (c *Controller) reconcileMisses(ctx context.Context) {
