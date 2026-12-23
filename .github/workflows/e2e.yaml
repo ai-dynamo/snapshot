@@ -224,6 +224,7 @@ jobs:
       # A second claim, listed in the chart, for the snapshot store tests.
       SNAPSHOT_E2E_MULTI_STORE: "true"
       SNAPSHOT_E2E_STORAGE: s3
+      SNAPSHOT_E2E_DISPOSABLE_RELEASE: "true"
       SNAPSHOT_E2E_MODE: vcluster
       SNAPSHOT_E2E_AVOID_MIG: "true"
       SNAPSHOT_E2E_VCLUSTER_K8S_VERSION: v1.32.13
@@ -359,9 +360,16 @@ jobs:
           set -euo pipefail
           # The cases this job exists to prove: a skip would leave it green
           # while it tested no store.
-          SNAPSHOT_E2E_REQUIRED_TESTS="test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore,test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows" \
+          SNAPSHOT_E2E_REQUIRED_TESTS="test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore,test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows,test_node_cache_policy_s3_lifecycle,test_node_cache_policy_s3_capacity,test_node_cache_policy_s3_missing,test_node_cache_policy_s3_withdrawal_restart,test_node_cache_policy_s3_fill_and_store_restore,test_node_cache_policy_s3_manual_data" \
             uv run --locked --project e2e pytest e2e/tests/test_snapshot_stores_s3.py \
-            e2e/tests/test_shared_snapshot_import_s3.py -vv -s \
+            e2e/tests/test_shared_snapshot_import_s3.py \
+            e2e/tests/test_node_cache_policy.py::test_node_cache_policy_s3_lifecycle \
+            e2e/tests/test_node_cache_policy.py::test_node_cache_policy_s3_capacity \
+            e2e/tests/test_node_cache_policy.py::test_node_cache_policy_s3_missing \
+            e2e/tests/test_node_cache_policy.py::test_node_cache_policy_s3_withdrawal_restart \
+            e2e/tests/test_node_cache_policy.py::test_node_cache_policy_s3_fill_and_store_restore \
+            e2e/tests/test_node_cache_policy.py::test_node_cache_policy_s3_manual_data \
+            -vv -s \
             --junitxml="${RUNNER_TEMP}/s3-stores-e2e-junit.xml"
 
       - name: Collect S3 store diagnostics

@@ -202,6 +202,10 @@ def test_pod_group_job_uses_the_same_cpu_install_and_requires_group_tests(jobs):
         "test_pod_group_restores_on_swapped_nodes",
         "test_pod_group_coordinator_tokens",
         "test_pod_group_tcp",
+        "test_node_cache_policy_two_nodes_selection",
+        "test_node_cache_policy_global_limit",
+        "test_node_cache_policy_active_reader",
+        "test_node_cache_policy_reselection",
     }
     assert suite["env"]["SNAPSHOT_E2E_PAUSE_CRIU"] == "true"
     assert "-m pod_group" in suite["run"]
@@ -264,3 +268,26 @@ def test_native_parallel_and_serial_phases_preserve_failures(tmp_path, failed_ph
             "e2e/tests/test_snapshotjob.py",
             "e2e/tests/test_snapshot_stores.py",
         }
+
+
+def test_policy_jobs_use_disposable_releases_and_separate_backends():
+    cpu = yaml.safe_load((ROOT / ".github/workflows/e2e-cpu.yaml").read_text())
+    assert cpu["env"]["SNAPSHOT_E2E_DISPOSABLE_RELEASE"] == "true"
+    job = cpu["jobs"]["cpu-e2e"]
+    install = step(job, "Install Snapshot")["run"]
+    assert 'if [ "${SNAPSHOT_E2E_POD_GROUPS}" = "true" ]; then' in install
+    assert "storage.nodeCache.enabled=false" in install
+    serial = step(job, "Run CPU checkpoint/restore tests")["run"]
+    required = next(line for line in serial.splitlines() if line.strip().startswith('serial_required_tests="'))
+    for name in ("lifecycle", "capacity", "missing", "withdrawal_restart", "manual_data"):
+        assert f"test_node_cache_policy_pvc_{name}" in required
+    assert '-m "cpu and serial"' in serial
+    workflow = yaml.safe_load((ROOT / ".github/workflows/e2e.yaml").read_text())
+    s3 = workflow["jobs"]["e2e-s3-stores"]
+    assert s3["env"]["SNAPSHOT_E2E_STORAGE"] == "s3"
+    assert s3["env"]["SNAPSHOT_E2E_DISPOSABLE_RELEASE"] == "true"
+    script = step(s3, "Run snapshot store tests over S3")["run"]
+    for name in ("lifecycle", "capacity", "missing", "withdrawal_restart", "fill_and_store_restore", "manual_data"):
+        assert f"e2e/tests/test_node_cache_policy.py::test_node_cache_policy_s3_{name}" in script
+    assert "test_node_cache_policy_pvc_" not in script
+    assert "s3-stores-e2e-junit.xml" in script
