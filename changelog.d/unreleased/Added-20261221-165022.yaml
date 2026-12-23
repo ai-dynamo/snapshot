@@ -1,6 +1,0 @@
-kind: Added
-body: |-
-  Warmed-serving benchmarks compare io_uring restrictions and restored serving
-  across three model sizes. See [Serving Performance With io_uring Restrictions
-  and Restore](benchmarks/io-uring/REPORT.md).
-time: 2026-12-21T16:50:22Z

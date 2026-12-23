@@ -1,8 +1,0 @@
-kind: Changed
-body: |-
-  `podcontract.ClassifyRestoreOutcome` returns `Pending` for the reasons
-  `SnapshotPending`, `ContentPending` and `GroupPending`. Code that read them as
-  `Unknown` must read them as `Pending`. An unknown reason still returns
-  `Unknown`. See
-  [Restore Pod Contract](docs/reference/restore-pod-contract.md).
-time: 2026-12-23T09:00:02Z

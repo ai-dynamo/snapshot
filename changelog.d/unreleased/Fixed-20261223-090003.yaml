@@ -1,7 +1,0 @@
-kind: Fixed
-body: |-
-  A standalone checkpoint leaves the source Pod running when CuInterpose
-  preparation fails before it removes the process tree's shared GPU mappings.
-  After they are removed, nothing puts them back, and the source can only be
-  terminated.
-time: 2026-12-23T09:00:03Z

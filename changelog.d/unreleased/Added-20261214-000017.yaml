@@ -1,6 +1,0 @@
-kind: Added
-body: |-
-  [Deploy Model Revisions With Argo CD](docs/operate/argocd.md): checkpoint each
-  revision once and restore replicas from its snapshot using the existing
-  recipe manifests.
-time: 2026-12-14T00:00:17Z

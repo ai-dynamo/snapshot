@@ -1,6 +1,0 @@
-kind: Deprecated
-body: |-
-  Waiting on `restore-complete` (`podcontract.RestoreCompleteFile`): use a
-  `lifecycle.postRestore` action to learn that the restore ended. The file
-  stays at `/tmp/snapshot-status/restore-complete`.
-time: 2026-12-14T00:00:59Z

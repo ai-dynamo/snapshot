@@ -1,7 +1,0 @@
-kind: Added
-body: |-
-  The node agent emits a `LivenessProbeDuringCheckpoint` Warning event when
-  the checkpointed container has a liveness probe. A probe that fails during
-  the dump restarts the container and fails the checkpoint. See
-  [Pod Requirements](docs/reference/workload-contract.md#pod-requirements).
-time: 2026-12-14T00:00:02Z
