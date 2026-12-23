@@ -130,9 +130,20 @@ It runs as UID/GID `0` when `storage.type` is `pvc` or
 `storage.pvc.claimNames` lists one or more claims.
 It needs root in those cases to remove root-owned CRIU files.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:92db43e3e464939fc7179c81f35eb5c9b8c8a506df384c9a11d3f0bc050e81c8 -->
+
 The chart creates these SCC permissions only while `rbac.create` is `true`, the
 default. If you set it to `false`, grant the agent and the operator permission
 to use their SCCs yourself.
+
+On OpenShift or any cluster with `OwnerReferencesPermissionEnforcement`
+enabled, the operator needs `update` on `snapshotjobs/finalizers` to create a
+source Job. With `rbac.create: false`, add this rule to the operator's
+[ClusterRole](../../charts/snapshot/templates/operator-rbac.yaml).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Create the snapshot volume through a `ReadWriteMany` storage class, such as an
 EFS storage class:

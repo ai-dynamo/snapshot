@@ -31,15 +31,22 @@ Every Snapshot installation needs these.
 Some features need more than the baseline. A feature that is not listed needs
 only the baseline.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:2ba0ae137eddafb96cf0e5496b580d137b06c4c8cd2fba7ab0cd461fa809200f -->
+
 | Feature | Requirement | Details |
 | --- | --- | --- |
 | Argo CD guide | Argo CD 3.0 or newer | [Argo CD Guide](#argo-cd-guide) |
 | GPU CustomStorage | CUDA driver API 13.4 or newer (user-mode driver `libcuda.so` 615 or newer) | [GPU CustomStorage](#gpu-customstorage) |
 | Multi-GPU workloads | Same as GPU CustomStorage | [Multi-GPU Workloads](#multi-gpu-workloads) |
+| Restore workloads that share GPU memory or multicast objects through CUDA FABRIC handles | CUDA user-mode driver (`libcuda.so`) 620.58 or newer | [Check the CUDA User-Mode Driver](../operate/cuda-driver.md); see the [FABRIC test requirements](../../agent/cmd/cuinterpose/rust/gpu-tests/README.md#fabric-tests) |
 | Multicast placement check for grouped FABRIC restore | Node `nvidia-smi` 615 or newer | [Grouped FABRIC Restore](../overview/limitations.md#grouped-fabric-restore) |
 | Grouped TCP checkpointing | Distinct IPv4 Pod addresses, cgroup v2 with the freezer and BPF cgroup links, and agent access to socket file descriptors through `pidfd_getfd` (ptrace permission) | [Troubleshoot Checkpoints](../troubleshooting/checkpoints.md#holding-the-source-containers-traffic) |
 | Restore proxy | containerd 2.2 or newer, with NRI v0.10 or newer enabled | [Restore Proxy](#restore-proxy) |
 | Pod groups | HTTPS ServiceAccount issuer and agent access to `coordinator.port` | [Pod Groups](#pod-groups) |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Argo CD Guide
 
