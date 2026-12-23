@@ -351,6 +351,7 @@ def helm_set_values_command(
     chart: str | None = None,
     chart_version: str | None = None,
     reset_then_reuse_values: bool = False,
+    string_assignments: list[str] | None = None,
 ) -> list[str]:
     """The upgrade command: the given chart, else the chart that setup installed."""
     if chart is None:
@@ -375,6 +376,8 @@ def helm_set_values_command(
         command += ["--version", chart_version]
     for assignment in assignments:
         command += ["--set", assignment]
+    for assignment in string_assignments or []:
+        command += ["--set-string", assignment]
     return command
 
 
@@ -385,11 +388,12 @@ def helm_set_values(
     chart: str | None = None,
     chart_version: str | None = None,
     reset_then_reuse_values: bool = False,
+    string_assignments: list[str] | None = None,
 ) -> None:
     """Changes chart values of the installed release and keeps all others."""
     command = helm_set_values_command(
         config, assignments, chart=chart, chart_version=chart_version,
-        reset_then_reuse_values=reset_then_reuse_values,
+        reset_then_reuse_values=reset_then_reuse_values, string_assignments=string_assignments,
     )
     env = os.environ.copy()
     if config.kubeconfig:

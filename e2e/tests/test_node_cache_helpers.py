@@ -122,3 +122,33 @@ def test_policy_cleanup_preconditions_the_observed_uid(monkeypatch):
     monkeypatch.setattr(cache.client, "CustomObjectsApi", lambda: api)
     value.withdraw("policy")
     assert deleted == ["observed"]
+
+
+
+@pytest.mark.parametrize("stopping", [False, True])
+def test_watch_transport_failure_is_ignored_only_after_requested_stop(monkeypatch, stopping):
+    value = _watch(monkeypatch)
+    def stream(*args, **kwargs):
+        if stopping:
+            value.stopped.set()
+        raise cache.ProtocolError("HTTP chunk ended")
+        yield
+    monkeypatch.setattr(value.watch, "stream", stream)
+    value.run()
+    if stopping:
+        assert not value.errors
+    else:
+        with pytest.raises(cache.ProtocolError, match="HTTP chunk ended"):
+            value.evidence()
+
+
+def test_a_watch_gap_is_fatal_even_during_shutdown(monkeypatch):
+    value = _watch(monkeypatch)
+    def stream(*args, **kwargs):
+        value.stopped.set()
+        raise AssertionError("watch gap 410")
+        yield
+    monkeypatch.setattr(value.watch, "stream", stream)
+    value.run()
+    with pytest.raises(AssertionError, match="watch gap 410"):
+        value.evidence()

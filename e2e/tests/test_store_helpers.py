@@ -449,3 +449,14 @@ def test_a_null_value_can_reset_defaults_without_losing_the_installed_chart(char
     assert ("--reset-then-reuse-values" in command) == reset
     assert ("--reuse-values" in command) != reset
     assert command[-2:] == ["--set", "storage.nodeCache.maxSize=null"]
+
+
+
+def test_a_byte_quantity_reaches_helm_as_a_string(chart_env, monkeypatch):
+    calls = []
+    monkeypatch.setattr(setup, "run", lambda command, **kwargs: calls.append(command))
+    stores.helm_set_values(CONFIG, ["storage.nodeCache.enabled=true"],
+                          string_assignments=["storage.nodeCache.maxSize=1119337"])
+    command, = calls
+    assert command[-4:] == ["--set", "storage.nodeCache.enabled=true",
+                            "--set-string", "storage.nodeCache.maxSize=1119337"]

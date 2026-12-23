@@ -20,10 +20,12 @@ import uuid
 from kubernetes import client, watch
 from kubernetes.client import ApiException
 from kubernetes.utils.quantity import parse_quantity
+from urllib3.exceptions import ProtocolError, ReadTimeoutError
 import yaml
 
 from snapshot_e2e import k8s, lifecycle as snap, stores
 from snapshot_e2e.workloads import TestRun
+from snapshot_e2e.infra.setup import SetupError
 
 POLICIES = "snapshotcachepolicies"
 CACHES = "snapshotnodecaches"
@@ -155,13 +157,24 @@ class ManagedCache:
         self.changed = True
         # --reuse-values coalesces against the previous effective defaults and
         # can restore a non-null size after Helm removes the explicit null.
-        stores.helm_set_values(self.config, [
+        assignments = [
             "storage.nodeCache.enabled=true",
             f"storage.nodeCache.path={self.root}",
             "storage.nodeCache.createIfMissing=true",
-            f"storage.nodeCache.maxSize={size if size is not None else 'null'}",
             f"storage.nodeCache.maxStoreFills={self.max_fills}",
-        ], reset_then_reuse_values=size is None)
+        ]
+        quantity = f"storage.nodeCache.maxSize={size if size is not None else 'null'}"
+        if size is None:
+            assignments.append(quantity)
+        try:
+            stores.helm_set_values(
+                self.config, assignments, reset_then_reuse_values=size is None,
+                string_assignments=[quantity] if size is not None else None,
+            )
+        except SetupError as exc:
+            # Keep the safe command failure while excluding subprocess frames
+            # whose environment can contain this installation's credentials.
+            raise AssertionError(str(exc)) from None
         self.max_size = size
         self.wait_rollouts(old)
         self.verify_settings(enabled=True, size=size, path=self.root)
@@ -466,6 +479,11 @@ class GrantWatch:
                         self.accept(event["type"], obj)
                     if self.stopped.is_set():
                         break
+        except (ProtocolError, ReadTimeoutError) as exc:
+            # Closing a requested watch can interrupt its next HTTP chunk. An
+            # active-stream transport error remains a failed observation.
+            if not self.stopped.is_set():
+                self.errors.append(exc)
         except Exception as exc:
             self.errors.append(exc)
 
