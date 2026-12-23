@@ -602,7 +602,9 @@ func restoreLogName(req RestoreRequest, result *RestoreInNamespaceResult) string
 	if req.RestoreLog == nil {
 		return criu.RestoreLogFilename
 	}
-	if !restorelogs.ValidName(result.RestoreLog) {
+	// nsrestore reports the usual name when it could not give the attempt a
+	// log of its own. CRIU then writes restore.log, as with preserveLogs off.
+	if result.RestoreLog != criu.RestoreLogFilename && !restorelogs.ValidName(result.RestoreLog) {
 		return ""
 	}
 	return result.RestoreLog

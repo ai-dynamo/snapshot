@@ -152,7 +152,7 @@ func TestDiagnosticsReadOnlyTheAttemptsOwnLog(t *testing.T) {
 		{name: "logs not kept but a name reported", reported: criu.RestoreLogFilename, want: "usual log failed"},
 		{name: "logs kept", kept: true, reported: "restore-1.log", want: "own log failed"},
 		{name: "no name", kept: true, want: unavailable},
-		{name: "the usual name", kept: true, reported: criu.RestoreLogFilename, want: unavailable},
+		{name: "the usual name when the log was not sent", kept: true, reported: criu.RestoreLogFilename, want: "usual log failed"},
 		{name: "a path", kept: true, reported: "../criu-work/restore-1.log", want: unavailable},
 		{name: "a path after a valid name", kept: true, reported: "restore-1.log/../restore.log", want: unavailable},
 	} {
