@@ -481,7 +481,11 @@ func (c *Controller) inspectSelectedCopy(ctx context.Context, now time.Time) {
 			c.startProbe(ctx, *snapshot, cacheRow(c.object, snapshot.ContentUID), false)
 			return
 		}
-		if cacheProbeInconclusive(result) && !now.Before(result.retryAt) && (retry == nil || result.retryAt.Before(retryAt) || result.retryAt.Equal(retryAt) && snapshot.ContentUID < retry.ContentUID) {
+		if !cacheProbeInconclusive(result) || now.Before(result.retryAt) {
+			continue
+		}
+		if retry == nil || result.retryAt.Before(retryAt) ||
+			result.retryAt.Equal(retryAt) && snapshot.ContentUID < retry.ContentUID {
 			retry = snapshot
 			retryAt = result.retryAt
 		}
@@ -624,7 +628,10 @@ func (c *Controller) attemptEligible(s snapshotv1alpha1.NodeCacheSnapshot, now t
 		}
 	}
 	row := cacheRow(c.object, s.ContentUID)
-	return row == nil && len(c.object.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots || row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending && !now.Before(cacheRetryAt(row))
+	if row == nil {
+		return len(c.object.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots
+	}
+	return row.State == snapshotv1alpha1.NodeCacheCopyPending && !now.Before(cacheRetryAt(row))
 }
 
 // Only the owner calls logFailure. Repeated failures are logged on transitions.

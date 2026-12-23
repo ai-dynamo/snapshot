@@ -142,7 +142,6 @@ func (c *Controller) copyIdentity(ctx context.Context, s snapshotv1alpha1.NodeCa
 		return "", nil, errCacheInvalidCopy
 	}
 	uid, containers, err := cacheContentIdentity(content)
-
 	if err != nil {
 		return "", nil, errCacheInvalidCopy
 	}
@@ -249,7 +248,11 @@ func (c *Controller) startProbe(ctx context.Context, s snapshotv1alpha1.NodeCach
 	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *s.DeepCopy(), before: row.DeepCopy(), attempt: attempt})
 }
 func (c *Controller) startRecoveryProbe(ctx context.Context, recovery *cacheWorkResult) {
-	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *recovery.fill.snapshot.DeepCopy(), recovery: recovery, expected: append([]string(nil), recovery.fill.expectedContainers...), artifactUID: recovery.fill.artifactUID})
+	c.launchProbe(ctx, &cacheProbe{
+		cacheUID: c.identity, snapshot: *recovery.fill.snapshot.DeepCopy(),
+		recovery: recovery, expected: append([]string(nil), recovery.fill.expectedContainers...),
+		artifactUID: recovery.fill.artifactUID,
+	})
 }
 func (c *Controller) launchProbe(ctx context.Context, p *cacheProbe) {
 	probeCtx, cancel := context.WithCancel(ctx)
@@ -272,7 +275,10 @@ func (c *Controller) launchProbe(ctx context.Context, p *cacheProbe) {
 		}
 	}()
 }
-func (c *Controller) queueReady(s snapshotv1alpha1.NodeCacheSnapshot, before *snapshotv1alpha1.NodeCacheSnapshotStatus, artifactUID string, size uint64, filled bool) {
+func (c *Controller) queueReady(
+	s snapshotv1alpha1.NodeCacheSnapshot, before *snapshotv1alpha1.NodeCacheSnapshotStatus,
+	artifactUID string, size uint64, filled bool,
+) {
 	row := cachePending(s, nil)
 	row.State = snapshotv1alpha1.NodeCacheCopyReady
 	row.ArtifactUID = artifactUID

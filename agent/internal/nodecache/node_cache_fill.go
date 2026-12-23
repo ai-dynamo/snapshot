@@ -319,7 +319,10 @@ func cacheContentIdentity(content *snapshotv1alpha1.PodSnapshotContent) (string,
 }
 
 func cacheSafeFailure(err error) error {
-	for _, safe := range []error{errCacheSizeLimit, errCacheConflict, errCacheWithdrawn, errCacheLegacy, errCacheInvalidCopy, errCacheDiskFull, errCacheStorageRead, errCacheInterrupted, errCacheAccounting, context.DeadlineExceeded} {
+	for _, safe := range []error{
+		errCacheSizeLimit, errCacheConflict, errCacheWithdrawn, errCacheLegacy, errCacheInvalidCopy, errCacheDiskFull,
+		errCacheStorageRead, errCacheInterrupted, errCacheAccounting, context.DeadlineExceeded,
+	} {
 		if errors.Is(err, safe) {
 			return safe
 		}
@@ -404,9 +407,13 @@ func (c *Controller) acceptRecovery(recovery *cacheWorkResult, inspection cacheP
 		return
 	}
 	if inspection.err == nil && !inspection.absent {
-		c.queueReady(recovery.fill.snapshot, recovery.fill.started, inspection.artifactUID, inspection.size, recovery.fill.transactionID != "" && !errors.Is(recovery.err, errCacheConflict))
+		filled := recovery.fill.transactionID != "" && !errors.Is(recovery.err, errCacheConflict)
+		c.queueReady(recovery.fill.snapshot, recovery.fill.started, inspection.artifactUID, inspection.size, filled)
 	} else if errors.Is(recovery.cause, errCacheWithdrawn) || errors.Is(recovery.cause, errCacheShutdown) {
-		c.queueChange(recovery.fill.snapshot.ContentUID, &cacheStatusChange{cacheUID: c.identity, before: recovery.fill.started, after: cachePending(recovery.fill.snapshot, recovery.fill.started)})
+		c.queueChange(recovery.fill.snapshot.ContentUID, &cacheStatusChange{
+			cacheUID: c.identity, before: recovery.fill.started,
+			after: cachePending(recovery.fill.snapshot, recovery.fill.started),
+		})
 	} else {
 		c.queueFailure(recovery.fill.snapshot, recovery.fill.started, recovery.err, false)
 	}
@@ -450,8 +457,9 @@ func (c *Controller) acceptFill(ctx context.Context, r cacheWorkResult) {
 		reason = r.err.Error()
 	}
 	fields := []any{"contentUID", r.fill.snapshot.ContentUID, "reason", reason, "size", r.size, "errorType", r.errorType}
-	stopped := errors.Is(r.cause, errCacheWithdrawn) || errors.Is(r.err, errCacheWithdrawn) || errors.Is(r.cause, errCacheShutdown) || errors.Is(r.err, errCacheShutdown)
-	if r.err != nil && !stopped {
+	stopped := errors.Is(r.cause, errCacheShutdown) ||
+		errors.Is(r.cause, errCacheWithdrawn) || errors.Is(r.err, errCacheWithdrawn)
+	if r.err != nil && !stopped && !errors.Is(r.err, errCacheShutdown) {
 		log.FromContext(ctx).Error(r.err, "Node cache fill ended", fields...)
 	} else {
 		log.FromContext(ctx).Info("Node cache fill ended", fields...)
@@ -473,7 +481,7 @@ func (c *Controller) acceptFill(ctx context.Context, r cacheWorkResult) {
 		c.queueReady(r.fill.snapshot, before, r.fill.artifactUID, r.size, !errors.Is(r.err, errCacheConflict))
 		return
 	}
-	if errors.Is(r.cause, errCacheShutdown) || errors.Is(r.cause, errCacheWithdrawn) || errors.Is(r.err, errCacheWithdrawn) {
+	if stopped {
 		c.queueChange(r.fill.snapshot.ContentUID, &cacheStatusChange{cacheUID: c.identity, before: before, after: cachePending(r.fill.snapshot, before)})
 		return
 	}

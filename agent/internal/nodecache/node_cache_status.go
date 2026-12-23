@@ -373,7 +373,8 @@ func (c *Controller) emitCacheEvent(ctx context.Context, obj *snapshotv1alpha1.S
 		eventType = corev1.EventTypeWarning
 		message = fmt.Sprintf("Snapshot %s/%s, content %s: attempt %d failed: %s", row.Namespace, row.Name, row.ContentUID, row.Attempts, row.Message)
 		if row.Reason == snapshotv1alpha1.NodeCacheCopySizeLimit {
-			message = fmt.Sprintf("Snapshot %s/%s, content %s: size refused after %d failed attempts; no attempt consumed", row.Namespace, row.Name, row.ContentUID, row.Attempts)
+			message = fmt.Sprintf("Snapshot %s/%s, content %s: size refused after %d failed attempts; no attempt consumed",
+				row.Namespace, row.Name, row.ContentUID, row.Attempts)
 		}
 	}
 	event := corev1.Event{ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault},
