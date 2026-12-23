@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/go-logr/logr/testr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -201,4 +202,20 @@ func TestRunWaitsForTheLogOfAnInterruptedRestore(t *testing.T) {
 	<-stopped
 	_, outcome := keptRestoreLog(t, w.restoreLogs, dir)
 	assert.Equal(t, "failed", outcome)
+}
+
+// The log drain stops at the deadline it shares with the pod groups' drain,
+// which runs first at shutdown and can use up the budget.
+func TestRestoreLogDrainStopsAtTheSharedDeadline(t *testing.T) {
+	store := restorelogs.New(t.TempDir(), 1024, 10)
+	attempt := store.Begin(logr.Discard(), restorelogs.Source{})
+	defer attempt.End(false)
+	var logged strings.Builder
+	w := &NodeController{restoreLogs: store, log: funcr.New(func(_, args string) { logged.WriteString(args) }, funcr.Options{})}
+
+	start := time.Now()
+	w.drainRestoreLogs(t.Context(), start)
+
+	assert.Less(t, time.Since(start), time.Second)
+	assert.Contains(t, logged.String(), "Stopping before every restore log was kept")
 }

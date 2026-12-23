@@ -50,6 +50,8 @@ type Store struct {
 	// lock keeps the agents of other installations on the node out of dir
 	// until this agent exits.
 	lock *os.File
+	// locking is set while Run waits for another agent to release dir.
+	locking atomic.Bool
 	// attempts counts those that have not ended or whose log is still to copy.
 	attempts atomic.Int32
 }
@@ -74,10 +76,11 @@ func (s *Store) Run(log logr.Logger) {
 }
 
 // Drain waits until every attempt has ended and its log is copied, or until
-// ctx ends.
+// ctx ends. It does not wait while another agent holds the directory, as no
+// log is copied until then.
 func (s *Store) Drain(ctx context.Context) error {
 	return wait.PollUntilContextCancel(ctx, 50*time.Millisecond, true, func(context.Context) (bool, error) {
-		return s.attempts.Load() == 0, nil
+		return s.attempts.Load() == 0 || s.locking.Load(), nil
 	})
 }
 
@@ -94,7 +97,9 @@ func (s *Store) takeLock(log logr.Logger) error {
 	if errors.Is(err, unix.EWOULDBLOCK) {
 		log.Error(err, "No restore log is kept while another agent uses the directory; "+
 			"each installation on a node needs its own config.restore.preserveLogs.path", "path", s.dir)
+		s.locking.Store(true)
 		err = unix.Flock(int(dir.Fd()), unix.LOCK_EX)
+		s.locking.Store(false)
 	}
 	if err != nil {
 		_ = dir.Close()
@@ -176,7 +181,7 @@ type savedLog struct {
 }
 
 // makeRoom removes a partial copy, then the oldest logs until the rest stay
-// within both limits with files more logs of bytes in total.
+// within both limits with `files` more logs of `bytes` bytes in total.
 func (s *Store) makeRoom(root *os.Root, files int, bytes int64) error {
 	if err := root.Remove(partialName); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err

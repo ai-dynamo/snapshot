@@ -212,8 +212,41 @@ func TestStoreWaitsForAnotherAgentToLeaveTheDirectory(t *testing.T) {
 
 	require.NoError(t, os.Remove(partial))
 	require.NoError(t, other.Close())
+	waitForKeptLogs(t, dir, "pod", 1)
 	drain(t, store)
 	assert.Len(t, files(t, dir), 1)
+}
+
+// A shutdown does not wait for logs that cannot be copied before it.
+func TestDrainDoesNotWaitWhileAnotherAgentHoldsTheDirectory(t *testing.T) {
+	dir := t.TempDir()
+	other, err := os.Open(dir)
+	require.NoError(t, err)
+	defer other.Close()
+	require.NoError(t, unix.Flock(int(other.Fd()), unix.LOCK_EX))
+	store := New(dir, 1024, 10)
+	go store.Run(logr.Discard())
+	end(t, store, logr.Discard(), "pod", "log\n", true)
+	require.Eventually(t, store.locking.Load, 10*time.Second, 10*time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	require.NoError(t, store.Drain(ctx))
+	assert.Empty(t, files(t, dir))
+
+	// The agent copies the log once the directory is free.
+	require.NoError(t, other.Close())
+	waitForKeptLogs(t, dir, "pod", 1)
+}
+
+// waitForKeptLogs waits until n logs of pod are in the store under dir. A log
+// appears there only once its copy is complete.
+func waitForKeptLogs(t *testing.T, dir, pod string, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		entries, _ := os.ReadDir(filepath.Join(dir, "content", "ns", pod))
+		return len(entries) == n
+	}, 10*time.Second, 20*time.Millisecond)
 }
 
 func TestStoreKeepsNoLogWithoutItsLock(t *testing.T) {

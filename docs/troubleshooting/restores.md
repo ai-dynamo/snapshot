@@ -277,7 +277,8 @@ of these messages are at the `info` level:
 - 32 logs already wait for their copy, for example because a file system does
   not respond.
 - The agent stops before the restore or the copy ends. It waits for them, but
-  not longer than 10 seconds after its other work ends.
+  not longer than 10 seconds after it is asked to stop, and not at all while
+  another agent uses the directory.
 - The snapshot was taken with an empty `config.criu.workDir`. CRIU then writes
   the log next to the checkpoint images, where the agent does not read it. Set a
   work directory before you take the snapshot.

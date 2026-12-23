@@ -456,10 +456,18 @@ func (w *NodeController) Run(ctx context.Context) error {
 		"restore_from_annotation", podcontract.RestoreFromAnnotation,
 	)
 
+	// The drains at shutdown share one deadline, set when ctx ends.
+	var deadline time.Time
+	drainDeadline := func() time.Time {
+		if deadline.IsZero() {
+			deadline = time.Now().Add(restoreShutdownDrainBudget)
+		}
+		return deadline
+	}
 	if w.restoreLogs != nil {
 		go w.restoreLogs.Run(w.log)
 		// Runs after the pod groups' drain, whose restores can still add logs.
-		defer w.drainRestoreLogs(ctx)
+		defer func() { w.drainRestoreLogs(ctx, drainDeadline()) }()
 	}
 
 	w.log.Info("Watching pods cluster-wide (all namespaces)")
@@ -551,7 +559,7 @@ func (w *NodeController) Run(ctx context.Context) error {
 			return fmt.Errorf("index PodGroupRestores by UID: %w", err)
 		}
 		drain := newRestoreDrain(ctx)
-		defer drain.close()
+		defer func() { drain.close(drainDeadline()) }()
 		w.groupRestore = w.newGroupRestorer(informer.GetIndexer(), informer.HasSynced, drain)
 		enqueue := w.groupRestore.enqueueGroupTargets
 		if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -586,6 +594,7 @@ func (w *NodeController) Run(ctx context.Context) error {
 	go w.runRetryStatusQueue(ctx)
 	w.log.Info("PodSnapshot node controller started and caches synced")
 	<-ctx.Done()
+	drainDeadline()
 	w.restoreQueue.ShutDown()
 	w.captureQueue.ShutDown()
 	w.retryStatusQueue.ShutDown()
@@ -594,9 +603,10 @@ func (w *NodeController) Run(ctx context.Context) error {
 
 // drainRestoreLogs gives the restores that still run at shutdown time to end,
 // and their logs time to be copied. The container a log comes from can be gone
-// before the next agent starts.
-func (w *NodeController) drainRestoreLogs(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreShutdownDrainBudget)
+// before the next agent starts. The pod groups' drain, which runs before it,
+// has the same deadline.
+func (w *NodeController) drainRestoreLogs(ctx context.Context, deadline time.Time) {
+	ctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 	defer cancel()
 	if err := w.restoreLogs.Drain(ctx); err != nil {
 		w.log.Error(err, "Stopping before every restore log was kept")
