@@ -6,8 +6,8 @@ templates:
   - templates/configmap.yaml
   - templates/daemonset.yaml
   - templates/operator-deployment.yaml
-  - templates/role.yaml
   - templates/operator-rbac.yaml
+  - templates/role.yaml
 release:
   name: snapshot
   namespace: storage-ns
@@ -166,6 +166,224 @@ tests:
       - failedTemplate:
           errorPattern: "storage.nodeCache.path must be an absolute path"
 
+  - it: leaves the coordinator off by default
+    template: templates/operator-deployment.yaml
+    asserts: &noFillFlag
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: "^--node-cache-max-store-fills(=|$)"
+
+  - it: grants no coordinator permissions by default
+    template: templates/operator-rbac.yaml
+    documentSelector: &operatorRole
+      path: kind
+      value: ClusterRole
+    asserts: &noCachePermissions
+      - notMatchRegex:
+          path: rules[*].resources[*]
+          pattern: "^(snapshotcachepolicies|snapshotnodecaches|nodes)(/.*)?$"
+
+  - it: leaves the coordinator off with a missing cache map
+    template: templates/operator-deployment.yaml
+    set: &missingCache
+      storage.nodeCache: null
+    asserts: *noFillFlag
+
+  - it: grants no coordinator permissions with a missing cache map
+    template: templates/operator-rbac.yaml
+    documentSelector: *operatorRole
+    set: *missingCache
+    asserts: *noCachePermissions
+
+  - it: leaves the coordinator off with a size but a disabled cache
+    template: templates/operator-deployment.yaml
+    set: &disabledCache
+      storage.nodeCache.enabled: false
+      storage.nodeCache.maxSize: 10Gi
+    asserts: *noFillFlag
+
+  - it: grants no coordinator permissions with a size but a disabled cache
+    template: templates/operator-rbac.yaml
+    documentSelector: *operatorRole
+    set: *disabledCache
+    asserts: *noCachePermissions
+
+  - it: leaves the coordinator off in manual mode with a custom limit
+    template: templates/operator-deployment.yaml
+    set: &manualCache
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: null
+      storage.nodeCache.maxStoreFills: 3
+    asserts: *noFillFlag
+
+  - it: grants no coordinator permissions in manual mode with a custom limit
+    template: templates/operator-rbac.yaml
+    documentSelector: *operatorRole
+    set: *manualCache
+    asserts: *noCachePermissions
+
+  - it: limits managed fills to two across all stores by default
+    template: templates/operator-deployment.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 10Gi
+    asserts: &defaultFillLimit
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --node-cache-max-store-fills=2
+          count: 1
+
+  - it: passes the custom fill limit for S3 with listed PVC claims
+    template: templates/operator-deployment.yaml
+    set:
+      storage.type: s3
+      operator.bindNewContents: true
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: us-east-1
+      storage.s3.bucket: snapshots
+      storage.pvc.claimNames: [extra]
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 1.5Gi
+      storage.nodeCache.maxStoreFills: 3
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --node-cache-max-store-fills=3
+          count: 1
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --node-cache-max-store-fills=2
+
+  - it: grants the managed operator the coordinator resource verbs only
+    template: templates/operator-rbac.yaml
+    documentSelector: *operatorRole
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 1Gi
+    asserts:
+      - contains:
+          path: rules
+          content: {apiGroups: [nvidia.com], resources: [snapshotcachepolicies], verbs: [get, list, watch]}
+      - contains:
+          path: rules
+          content: {apiGroups: [nvidia.com], resources: [snapshotnodecaches], verbs: [get, list, watch, create, update, delete]}
+      - contains:
+          path: rules
+          content: {apiGroups: [""], resources: [nodes], verbs: [get, list, watch]}
+      - notMatchRegex:
+          path: rules[*].resources[*]
+          pattern: "^snapshotnodecaches/status$"
+
+  - it: omits operator RBAC when rbac.create is false
+    template: templates/operator-rbac.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 1Gi
+      rbac.create: false
+    asserts:
+      - hasDocuments: {count: 0}
+
+  # Disable RBAC so the deployment is the first template to check these values.
+  - it: refuses maxSize 0
+    template: templates/operator-deployment.yaml
+    set:
+      rbac.create: false
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: '0'
+    asserts:
+      - failedTemplate:
+          errorPattern: storage.nodeCache.maxSize
+
+  - it: refuses maxSize 1.1Ki
+    template: templates/operator-deployment.yaml
+    set:
+      rbac.create: false
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 1.1Ki
+    asserts:
+      - failedTemplate:
+          errorPattern: storage.nodeCache.maxSize
+
+  - it: refuses maxSize 9223372036854775808
+    template: templates/operator-deployment.yaml
+    set:
+      rbac.create: false
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: '9223372036854775808'
+    asserts:
+      - failedTemplate:
+          errorPattern: storage.nodeCache.maxSize
+
+  - it: refuses maxStoreFills 0
+    template: templates/operator-deployment.yaml
+    set:
+      rbac.create: false
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 1Gi
+      storage.nodeCache.maxStoreFills: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: storage.nodeCache.maxStoreFills
+
+  - it: refuses maxStoreFills -1
+    template: templates/operator-deployment.yaml
+    set:
+      rbac.create: false
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 1Gi
+      storage.nodeCache.maxStoreFills: -1
+    asserts:
+      - failedTemplate:
+          errorPattern: storage.nodeCache.maxStoreFills
+
+  - it: rejects maxSize 8Ei
+    template: templates/operator-deployment.yaml
+    set:
+      rbac.create: false
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "8Ei"
+    asserts:
+      - failedTemplate:
+          errorPattern: "maxSize"
+
+  - it: rejects overflow with a zero-padded decimal exponent
+    template: templates/operator-deployment.yaml
+    set:
+      rbac.create: false
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1e019"
+    asserts:
+      - failedTemplate:
+          errorPattern: "maxSize"
+
+  - it: accepts maxSize 1Gi
+    template: templates/operator-deployment.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1Gi"
+    asserts: *defaultFillLimit
+
+  - it: accepts maxSize 1.5Ki
+    template: templates/operator-deployment.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1.5Ki"
+    asserts: *defaultFillLimit
+
+  - it: accepts maxSize 1e3
+    template: templates/operator-deployment.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1e3"
+    asserts: *defaultFillLimit
+
+  - it: accepts maxSize 9223372036854775807
+    template: templates/operator-deployment.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "9223372036854775807"
+    asserts: *defaultFillLimit
+
   - it: enables managed fills and lets only PageBroker write the cache
     set:
       storage.nodeCache.enabled: true
@@ -183,10 +401,6 @@ tests:
           path: spec.template.spec.containers[1].volumeMounts
           content: {name: node-cache, mountPath: /node-cache, readOnly: false}
         template: templates/daemonset.yaml
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: --node-cache-max-store-fills=2
-        template: templates/operator-deployment.yaml
 
   - it: preserves manual mode with a null size
     set:
@@ -197,10 +411,6 @@ tests:
           path: data["config.yaml"]
           pattern: nodeCacheMaxSize
         template: templates/configmap.yaml
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --node-cache-max-store-fills=2
-        template: templates/operator-deployment.yaml
 
   - it: passes managed overrides in an S3 installation with listed PVC claims
     set:
@@ -212,17 +422,12 @@ tests:
       storage.pvc.claimNames: [extra]
       storage.nodeCache.enabled: true
       storage.nodeCache.maxSize: 1.5Gi
-      storage.nodeCache.maxStoreFills: 3
       storage.nodeCache.fillTimeout: 30m
     asserts:
       - matchRegex:
           path: data["config.yaml"]
           pattern: 'nodeCacheMaxSize: "1.5Gi"\s+nodeCacheFillTimeout: "30m"'
         template: templates/configmap.yaml
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: --node-cache-max-store-fills=3
-        template: templates/operator-deployment.yaml
 
   - it: grants the managed agent only cache reads and status patches
     template: templates/role.yaml
@@ -248,29 +453,6 @@ tests:
           content: {resources: [nodes]}
           any: true
 
-  - it: grants the managed operator the coordinator resource verbs only
-    template: templates/operator-rbac.yaml
-    documentSelector:
-      path: kind
-      value: ClusterRole
-    set:
-      storage.nodeCache.enabled: true
-      storage.nodeCache.maxSize: 1Gi
-    asserts:
-      - contains:
-          path: rules
-          content: {apiGroups: [nvidia.com], resources: [snapshotcachepolicies], verbs: [get, list, watch]}
-      - contains:
-          path: rules
-          content: {apiGroups: [nvidia.com], resources: [snapshotnodecaches], verbs: [get, list, watch, create, update, delete]}
-      - contains:
-          path: rules
-          content: {apiGroups: [""], resources: [nodes], verbs: [get, list, watch]}
-      - notContains:
-          path: rules
-          content: {resources: [snapshotnodecaches/status]}
-          any: true
-
   - it: respects rbac.create in managed mode
     template: templates/role.yaml
     set:
@@ -279,48 +461,7 @@ tests:
       rbac.create: false
     asserts:
       - hasDocuments: {count: 0}
-  - it: refuses maxSize 0
-    template: templates/role.yaml
-    set:
-      storage.nodeCache.enabled: true
-      storage.nodeCache.maxSize: '0'
-    asserts:
-    - failedTemplate:
-        errorPattern: storage.nodeCache.maxSize
-  - it: refuses maxSize 1.1Ki
-    template: templates/role.yaml
-    set:
-      storage.nodeCache.enabled: true
-      storage.nodeCache.maxSize: 1.1Ki
-    asserts:
-    - failedTemplate:
-        errorPattern: storage.nodeCache.maxSize
-  - it: refuses maxSize 9223372036854775808
-    template: templates/role.yaml
-    set:
-      storage.nodeCache.enabled: true
-      storage.nodeCache.maxSize: '9223372036854775808'
-    asserts:
-    - failedTemplate:
-        errorPattern: storage.nodeCache.maxSize
-  - it: refuses maxStoreFills 0
-    template: templates/role.yaml
-    set:
-      storage.nodeCache.enabled: true
-      storage.nodeCache.maxSize: 1Gi
-      storage.nodeCache.maxStoreFills: 0
-    asserts:
-    - failedTemplate:
-        errorPattern: storage.nodeCache.maxStoreFills
-  - it: refuses maxStoreFills -1
-    template: templates/role.yaml
-    set:
-      storage.nodeCache.enabled: true
-      storage.nodeCache.maxSize: 1Gi
-      storage.nodeCache.maxStoreFills: -1
-    asserts:
-    - failedTemplate:
-        errorPattern: storage.nodeCache.maxStoreFills
+
   - it: refuses fillTimeout 0s
     template: templates/role.yaml
     set:
@@ -472,15 +613,6 @@ tests:
           path: data["config.yaml"]
           pattern: 'nodeCacheMaxSize: "9223372036854775807"'
 
-  - it: rejects maxSize 8Ei
-    template: templates/role.yaml
-    set:
-      storage.nodeCache.enabled: true
-      storage.nodeCache.maxSize: "8Ei"
-    asserts:
-      - failedTemplate:
-          errorPattern: "maxSize"
-
   - it: accepts fillTimeout 1ns
     template: templates/configmap.yaml
     set:
@@ -534,12 +666,3 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "fillTimeout"
-
-  - it: rejects overflow with a zero-padded decimal exponent
-    template: templates/role.yaml
-    set:
-      storage.nodeCache.enabled: true
-      storage.nodeCache.maxSize: "1e019"
-    asserts:
-      - failedTemplate:
-          errorPattern: "maxSize"

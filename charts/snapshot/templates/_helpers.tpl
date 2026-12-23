@@ -244,8 +244,8 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
      misattribute their errors to the including template. Includes the
      rendered stagingSizeLimit, not just pageBroker.staging.sizeLimit: the
      default stagingBytes is derived from it together with both containers'
-     memory limits, so a change to either limit must also roll both. The default
-     store name is left out because only the operator reads it. */}}
+     memory limits, so a change to either limit must also roll both. Only the
+     operator reads the default store name and the global fill limit. */}}
 {{- define "snapshot.operatorConfigChecksum" -}}
 {{- $storage := omit .Values.storage "defaultStoreName" "nodeCache" -}}
 {{- $_ := set $storage "nodeCache" (omit (.Values.storage.nodeCache | default dict) "maxStoreFills") -}}
@@ -253,13 +253,8 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
 {{- end -}}
 {{- define "snapshot.modelStreamerConfigPath" -}}{{ include "snapshot.modelStreamerMountDir" . }}/model-streamer.json{{- end -}}
 
-{{/* Rolls the agent when the values behind its config.yaml change. The agent
-     reads that file once at startup, so without this a helm upgrade that only
-     changes one of them updates the ConfigMap and leaves every running agent
-     on the old setting. Hashes the raw values for the reason given above, and
-     stays apart from operatorConfigChecksum so that an agent-only setting does
-     not restart the operator. storage.nodeCache.enabled, the one other value
-     config.yaml renders, already changes the pod template. */}}
+{{/* The agent reads config.yaml at startup. Include the size and timeout
+     only when managed mode adds them to that file. */}}
 {{- define "snapshot.agentConfigChecksum" -}}
 {{- $cache := dict -}}
 {{- if include "snapshot.nodeCacheManaged" . -}}
@@ -604,8 +599,7 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- end -}}
 
 {{/* Scale a decimal as digits. Intermediate digit products fit int64. This
-     avoids float rounding at the byte and duration limits. exact refuses
-     fractional bytes; durations truncate fractional nanoseconds as Go does. */}}
+     avoids float rounding. Set exact to reject fractional results. */}}
 {{- define "snapshot.nodeCacheScaledNumber" -}}
 {{- $parts := splitList "." .number -}}
 {{- $digits := first $parts -}}
@@ -642,7 +636,7 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- end -}}
 
 {{/* Managed mode requires an explicit positive size. Go startup validation
-     remains authoritative; reject invalid chart inputs before deployment. */}}
+     also checks these values when the process starts. */}}
 {{- define "snapshot.nodeCacheManaged" -}}
 {{- $cache := .Values.storage.nodeCache | default dict -}}
 {{- if and $cache.enabled (hasKey $cache "maxSize") (ne $cache.maxSize nil) -}}
