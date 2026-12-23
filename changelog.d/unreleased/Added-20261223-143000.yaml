@@ -1,0 +1,9 @@
+kind: Added
+body: |-
+  Node cache: the cache can come from an existing PVC, set with
+  `storage.nodeCache.sources`. The chart mounts the claim read-only, and the
+  storage controller decides what backs it — a local-provisioner NVMe or a
+  shared filesystem, for example. The legacy `storage.nodeCache.path` and
+  `createIfMissing` values keep working. This release supports one source;
+  multiple sources with ordered fallback land in a follow-up.
+time: 2026-12-23T14:30:00Z
