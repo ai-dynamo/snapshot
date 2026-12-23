@@ -331,17 +331,13 @@ func TestNodeCacheFillDurableStartAndPublication(t *testing.T) {
 	assert.Empty(t, event.InvolvedObject.Namespace)
 }
 
-func TestNodeCacheWatchScopeAndHeartbeatWithoutGrant(t *testing.T) {
+func TestNodeCacheWatchScopeAndNoHeartbeatWithoutGrant(t *testing.T) {
 	obj, content := cacheFixture(false)
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 	h.start()
 	first := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return o.Status.UpdatedAt != nil })
 	h.call("clean")
-	h.tick(time.Minute)
-	later := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
-		return o.Status.UpdatedAt.After(first.Status.UpdatedAt.Time)
-	})
-	assert.Empty(t, later.Status.Snapshots)
+	assert.Empty(t, first.Status.Snapshots)
 	for _, action := range h.dynamic.Actions() {
 		if action.GetVerb() == "list" {
 			assert.Equal(t, "metadata.name=node-a", action.(clienttesting.ListAction).GetListRestrictions().Fields.String())
@@ -964,7 +960,7 @@ func TestNodeCacheIdleWaitDoesNotPollTheAPI(t *testing.T) {
 		select {
 		case first = <-h.patches:
 		case <-time.After(10 * time.Second):
-			t.Fatal("first heartbeat missing")
+			t.Fatal("initial accounting update missing")
 		}
 		h.call("clean")
 		// Settle startup and each timer tick before moving the fake clock again.
@@ -975,16 +971,39 @@ func TestNodeCacheIdleWaitDoesNotPollTheAPI(t *testing.T) {
 			synctest.Wait()
 		}
 		between := gets.Load() - before
-		heartbeatBefore := gets.Load()
+		beforeRead := gets.Load()
 		h.clock.Step(time.Second)
 		synctest.Wait()
-		select {
-		case next := <-h.patches:
-			require.True(t, next.Status.UpdatedAt.After(first.Status.UpdatedAt.Time))
-		default:
-			t.Fatal("next heartbeat missing")
+		require.Equal(t, beforeRead+1, gets.Load())
+		for range 5 {
+			h.clock.Step(time.Minute)
+			synctest.Wait()
 		}
-		assert.Equal(t, heartbeatBefore+1, gets.Load(), "heartbeat refresh must reuse the object already read")
+		require.Equal(t, beforeRead+6, gets.Load())
+		require.Empty(t, h.patches, "a waiting node only needs safety reads")
+		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+
+		// Only the live client sees this grant. The next safety read must find it.
+		granted, _ := cacheFixture(true)
+		first.Spec.Source = granted.Spec.Source
+		require.NoError(t, h.client.Update(h.queryContext, first))
+		h.clock.Step(time.Minute)
+		synctest.Wait()
+		require.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
+		synctest.Wait()
+		live := &snapshotv1alpha1.SnapshotNodeCache{}
+		require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))
+		require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyReady)(live))
+		require.True(t, live.Status.UpdatedAt.Time.Equal(h.clock.Now()))
+		h.edit(withdrawCacheGrant)
+		synctest.Wait()
+		require.NotEmpty(t, h.patches)
+		for len(h.patches) > 0 {
+			<-h.patches
+		}
+		h.clock.Step(time.Minute)
+		synctest.Wait()
+		require.Empty(t, h.patches)
 		t.Logf("idle GETs: %d", between)
 		require.LessOrEqual(t, between, int64(3))
 	})
@@ -1024,7 +1043,7 @@ func TestNodeCacheActiveFill(t *testing.T) {
 
 				if mode == "quiet" {
 					previous := live.Status.UpdatedAt
-					for heartbeat := 1; heartbeat <= 5; heartbeat++ {
+					for heartbeat := 1; heartbeat <= 15; heartbeat++ {
 						for range 59 {
 							h.clock.Step(time.Second)
 							synctest.Wait()

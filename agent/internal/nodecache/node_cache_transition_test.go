@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -24,48 +25,55 @@ import (
 func TestCachePlainPendingNeverChargesAnInterruption(t *testing.T) {
 	for _, oldTimestamp := range []bool{false, true} {
 		t.Run(fmt.Sprint(oldTimestamp), func(t *testing.T) {
-			obj, content := cacheFixture(false)
-			row := cachePending(obj.Spec.Snapshots[0], nil)
-			if oldTimestamp {
-				stamp := metav1.NewTime(time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC))
-				row.LastTransitionTime = &stamp
-			}
-			obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
-			witness := make(chan struct{}, 1)
-			h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
-				if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && key.Name == "publication-witness" {
-					select {
-					case witness <- struct{}{}:
-					default:
-					}
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheFixture(false)
+				row := cachePending(obj.Spec.Snapshots[0], nil)
+				if oldTimestamp {
+					stamp := metav1.NewTime(time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC))
+					row.LastTransitionTime = &stamp
 				}
-				return cl.Get(ctx, key, result, opts...)
-			}})
-			h.start()
-			h.call("clean")
-			addPublicationWitness(t, h)
-			select {
-			case <-witness:
-			case <-time.After(10 * time.Second):
-				t.Fatal("inspection did not settle")
-			}
-			h.tick(2 * time.Minute)
-			stored := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
-				return o.Status.UpdatedAt != nil && !o.Status.UpdatedAt.Before(&metav1.Time{Time: h.clock.Now()})
+				obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
+				witness := make(chan struct{}, 1)
+				h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+					if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && key.Name == "publication-witness" {
+						select {
+						case witness <- struct{}{}:
+						default:
+						}
+					}
+					return cl.Get(ctx, key, result, opts...)
+				}})
+				h.start()
+				h.call("clean")
+				addPublicationWitness(t, h)
+				select {
+				case <-witness:
+				case <-time.After(10 * time.Second):
+					t.Fatal("inspection did not settle")
+				}
+				synctest.Wait()
+				for len(h.patches) > 0 {
+					<-h.patches
+				}
+				h.clock.Step(2 * time.Minute)
+				synctest.Wait()
+				require.Empty(t, h.patches)
+				stored := &snapshotv1alpha1.SnapshotNodeCache{}
+				require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, stored))
+				current := cacheRow(stored, "content-uid")
+				require.NotNil(t, current)
+				assert.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, current.State)
+				assert.Zero(t, current.Attempts)
+				assert.Nil(t, current.LastFailureTime)
+				if oldTimestamp {
+					require.NotNil(t, current.LastTransitionTime)
+					assert.True(t, row.LastTransitionTime.Equal(current.LastTransitionTime))
+				} else {
+					assert.Nil(t, current.LastTransitionTime)
+				}
+				assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+				assert.Empty(t, h.events)
 			})
-			current := cacheRow(stored, "content-uid")
-			require.NotNil(t, current)
-			assert.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, current.State)
-			assert.Zero(t, current.Attempts)
-			assert.Nil(t, current.LastFailureTime)
-			if oldTimestamp {
-				require.NotNil(t, current.LastTransitionTime)
-				assert.True(t, row.LastTransitionTime.Equal(current.LastTransitionTime))
-			} else {
-				assert.Nil(t, current.LastTransitionTime)
-			}
-			assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
-			assert.Empty(t, h.events)
 		})
 	}
 }
