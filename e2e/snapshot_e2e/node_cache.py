@@ -153,6 +153,8 @@ class ManagedCache:
             self.config.namespace, self.config.release, "snapshot-agent"
         )}
         self.changed = True
+        # --reuse-values coalesces against the previous effective defaults and
+        # can restore a non-null size after Helm removes the explicit null.
         stores.helm_set_values(self.config, [
             "storage.nodeCache.enabled=true",
             f"storage.nodeCache.path={self.root}",
@@ -160,9 +162,6 @@ class ManagedCache:
             f"storage.nodeCache.maxSize={size if size is not None else 'null'}",
             f"storage.nodeCache.maxStoreFills={self.max_fills}",
         ], reset_then_reuse_values=size is None)
-        # --reuse-values coalesces against the previous effective defaults and
-        # can restore a non-null size after Helm removes the explicit null.
-
         self.max_size = size
         self.wait_rollouts(old)
         self.verify_settings(enabled=True, size=size, path=self.root)
@@ -173,7 +172,6 @@ class ManagedCache:
             if not pod.metadata.deletion_timestamp:
                 args = [arg for container in pod.spec.containers for arg in (container.args or [])]
                 assert (flag in args) == bool(size), "operator managed-fill setting differs"
-
 
     def wait_rollouts(self, old: set[str]) -> None:
         stores.wait_for_operator_rollout(self.config, timeout=300)

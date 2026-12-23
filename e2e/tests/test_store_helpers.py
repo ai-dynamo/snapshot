@@ -174,6 +174,12 @@ def test_the_s3_job_requires_tests_that_exist() -> None:
     assert required == {
         "test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore",
         "test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows",
+        "test_node_cache_policy_s3_lifecycle",
+        "test_node_cache_policy_s3_capacity",
+        "test_node_cache_policy_s3_missing",
+        "test_node_cache_policy_s3_withdrawal_restart",
+        "test_node_cache_policy_s3_fill_and_store_restore",
+        "test_node_cache_policy_s3_manual_data",
     }
     assert required <= defined_tests()
 
