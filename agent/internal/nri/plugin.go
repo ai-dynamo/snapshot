@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -44,9 +45,16 @@ const (
 	ProxyBinaryPath = nsmount.SnapshotBinSrc + "/" + podcontract.RestoreProxyBinaryName
 
 	// argsNRIVersion is the first NRI version whose runtimes apply a
-	// container's args adjustment, containerd 2.2 and later. Older runtimes
-	// accept it and drop it silently.
+	// container's args adjustment, containerd 2.2 and CRI-O 1.34. Older
+	// runtimes accept it and drop it silently.
 	argsNRIVersion = "v0.10.0"
+
+	// argsContainerdVersion and argsCRIOVersion are the first runtime versions
+	// that ship NRI v0.10.0. Used when the NRI stub cannot infer the NRI
+	// version from the runtime's version string (for example, when the leading
+	// "v" is missing).
+	argsContainerdVersion = "v2.2.0"
+	argsCRIOVersion       = "v1.34.0"
 
 	// registerTimeout bounds Start. After registering, the stub waits for
 	// the runtime's Configure call without a deadline, and a runtime that
@@ -195,18 +203,76 @@ func (p *Plugin) Configure(_ context.Context, _, runtime, version string) (api.E
 	if p.runtimeNRIVersion != nil {
 		nriVersion = p.runtimeNRIVersion()
 	}
-	if dropsArgs(nriVersion) {
-		return 0, fmt.Errorf("container runtime %s/%s has NRI %s, which ignores the restore proxy command; "+
-			"the restore proxy needs NRI %s or newer (containerd 2.2 or newer)", runtime, version, nriVersion, argsNRIVersion)
+	drops, unknown := dropsArgs(nriVersion, runtime, version)
+	if drops {
+		if unknown {
+			return 0, fmt.Errorf("container runtime %s/%s has unknown NRI version %q; "+
+				"falling back without the restore proxy (requires NRI %s or newer: containerd 2.2 or CRI-O 1.34 or newer)",
+				runtime, version, nriVersion, argsNRIVersion)
+		}
+		if semver.IsValid(nriVersion) {
+			return 0, fmt.Errorf("container runtime %s/%s has NRI %s, which ignores the restore proxy command; "+
+				"the restore proxy needs NRI %s or newer (containerd 2.2 or CRI-O 1.34 or newer)", runtime, version, nriVersion, argsNRIVersion)
+		}
+		return 0, fmt.Errorf("container runtime %s/%s ignores the restore proxy command; "+
+			"the restore proxy needs NRI %s or newer (containerd 2.2 or CRI-O 1.34 or newer)", runtime, version, argsNRIVersion)
 	}
 	p.log.Info("Registered with the container runtime", "runtime", runtime+"/"+version, "nri_version", nriVersion)
 	return 0, nil
 }
 
-// dropsArgs reports whether a runtime with this NRI version drops a
-// container's args adjustment. An unknown version is not reported.
-func dropsArgs(nriVersion string) bool {
-	return semver.IsValid(nriVersion) && semver.Compare(nriVersion, argsNRIVersion) < 0
+// dropsArgs reports whether a runtime drops a container's args adjustment.
+// When the NRI stub cannot infer the runtime's NRI version (for example,
+// containerd/nri v0.12.5 fails on version strings without a leading "v"), it
+// falls back to comparing the runtime's own version string for containerd and
+// CRI-O. If neither yields a recognized version, unknown and drops are both
+// true so registration fails and restores fall back to the no-proxy path.
+func dropsArgs(nriVersion, runtime, version string) (drops, unknown bool) {
+	if semver.IsValid(nriVersion) {
+		return semver.Compare(nriVersion, argsNRIVersion) < 0, false
+	}
+	minVersion, ok := minRuntimeVersionForArgs(runtime)
+	if !ok {
+		return true, true
+	}
+	v := normalizeRuntimeVersion(version)
+	if v == "" {
+		return true, true
+	}
+	return semver.Compare(v, minVersion) < 0, false
+}
+
+// minRuntimeVersionForArgs returns the minimum runtime version that ships NRI
+// v0.10.0 and applies container args adjustments.
+func minRuntimeVersionForArgs(runtime string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(runtime)) {
+	case "containerd":
+		return argsContainerdVersion, true
+	case "cri-o":
+		return argsCRIOVersion, true
+	default:
+		return "", false
+	}
+}
+
+// normalizeRuntimeVersion converts a runtime version string (which may omit
+// the leading "v" or carry distro suffixes like "+bottlerocket", "-k3s1", or
+// "~ubuntu1") into a core semver string suitable for semver.Compare.
+func normalizeRuntimeVersion(version string) string {
+	v := strings.TrimSpace(version)
+	if v == "" {
+		return ""
+	}
+	if !strings.HasPrefix(v, "v") {
+		v = "v" + v
+	}
+	if i := strings.IndexAny(v, "-+~"); i >= 0 {
+		v = v[:i]
+	}
+	if !semver.IsValid(v) {
+		return ""
+	}
+	return v
 }
 
 // CreateContainer shapes restore destination containers and leaves every
