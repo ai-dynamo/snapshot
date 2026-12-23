@@ -388,6 +388,31 @@ kubectl delete pod --namespace <snapshot-namespace> \
   --field-selector spec.nodeName=<node>
 ```
 
+### Use a PVC as the Cache
+
+The cache can also live on an existing PVC. Set it with `sources`, which
+replaces `path` and `createIfMissing`:
+
+```yaml
+storage:
+  nodeCache:
+    enabled: true
+    sources:
+      - type: pvc
+        claimName: snapshot-node-cache
+```
+
+The chart mounts the claim read-only at the same `/node-cache` path. Create
+the claim in the release namespace and bind it before the upgrade, as for
+[listed store claims](#add-claims-for-pvc-stores). One claim serves every
+node that runs the agent; the storage controller decides what backs it — a
+parallel filesystem on NVMe, or a local-provisioner volume, for example.
+Snapshot never writes the cache: place and remove copies as before.
+
+A `sources` entry can also be a `hostPath`, with the same `path` and
+`createIfMissing` values as above. This release supports one source;
+multiple sources with ordered fallback land in a follow-up.
+
 ### Place a Copy
 
 A copy lives at `<path>/artifacts/<uid>/containers/<container>/`. `<uid>`
@@ -542,6 +567,10 @@ rm -rf /mnt/nvme/snapshot-cache/.removing-<uid>
 ```
 
 A restore that selected the copy just before the rename can still fail.
+
+With a shared PVC cache, the rename is visible on every agent node at once,
+and the wait covers restores on every node — not only the node you run the
+commands on.
 
 Snapshot does not limit the size of the directory, so remove copies that are
 no longer needed.

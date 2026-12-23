@@ -199,6 +199,21 @@ storage:
     # Create the directory on a node that does not have it. With false, the
     # agent Pod does not start on such a node.
     createIfMissing: true
+    # Explicit sources for the cache, tried in order. When set, path and
+    # createIfMissing are ignored. This release supports at most one source;
+    # multiple sources with ordered fallback land in a follow-up. Two
+    # one-source examples — set one, not both:
+    # a directory on the node:
+    # sources:
+    #   - type: hostPath
+    #     path: /mnt/nvme/snapshot-cache
+    #     createIfMissing: true
+    # or an existing, bound claim in the release namespace, mounted read-only
+    # (the storage controller decides what backs it; Snapshot never writes
+    # the cache):
+    # sources:
+    #   - type: pvc
+    #     claimName: snapshot-node-cache
 
 # PageBroker sidecar: stages CRIU images in memory and publishes them to
 # the snapshot volume it shares with the agent. See docs/operate/configure-storage.md.
