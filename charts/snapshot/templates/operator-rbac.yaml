@@ -24,6 +24,17 @@ metadata:
     {{- include "snapshot.labels" . | nindent 4 }}
     app.kubernetes.io/component: operator
 rules:
+  {{- if include "snapshot.nodeCacheManaged" . }}
+  - apiGroups: ["nvidia.com"]
+    resources: ["snapshotcachepolicies"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["nvidia.com"]
+    resources: ["snapshotnodecaches"]
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+  {{- end }}
   - apiGroups: ["nvidia.com"]
     resources: ["podsnapshots"]
     verbs: ["create", "get", "list", "watch", "update", "patch"]
