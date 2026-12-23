@@ -1,0 +1,8 @@
+kind: Fixed
+body: |-
+  A `SnapshotJob` fails with `InvalidSpec` when the operator refuses its
+  `spec.podSnapshotTemplate` before it creates the `PodSnapshot`. It used to
+  retry without end. Correct the template and create a new `SnapshotJob`. A
+  `SnapshotJob` also does not adopt a `PodSnapshot` whose group membership
+  differs from the one its template asks for.
+time: 2026-12-23T09:00:04Z
