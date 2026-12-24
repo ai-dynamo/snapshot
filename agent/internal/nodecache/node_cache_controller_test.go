@@ -90,7 +90,7 @@ func TestNodeCacheWatchScopeAndNoHeartbeatWithoutGrant(t *testing.T) {
 func TestNodeCacheRefusesManualCopy(t *testing.T) {
 	obj, content := cacheFixture(true)
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	path := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	path := testutil.WriteNodeCacheCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 	h.start()
 	h.call("clean")
 	status := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
@@ -115,7 +115,7 @@ func TestNodeCacheRecoveryOverLimitAndUnsafeTrees(t *testing.T) {
 			if kind == "wrong UID" {
 				uid = "different"
 			}
-			path := writeManagedCopy(t, h.controller.basePath, "content-uid", uid, "main")
+			path := writeManagedCopy(t, h.broker.basePath, "content-uid", uid, "main")
 			require.NoError(t, os.WriteFile(filepath.Join(path, "payload"), []byte("payload"), 0o600))
 			if kind == "symlink" {
 				require.NoError(t, os.Symlink(t.TempDir(), filepath.Join(path, "unsafe")))
@@ -316,7 +316,7 @@ func TestNodeCacheRestartInterruptedAttempt(t *testing.T) {
 			obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
 			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 			if complete {
-				writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+				writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 			}
 			h.start()
 			h.call("clean")
@@ -377,7 +377,7 @@ func TestNodeCacheLostCommitReplyVerifiesPublishedTree(t *testing.T) {
 	obj, content := cacheFixture(true)
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 	h.broker.commit = func(context.Context, string) error {
-		path, err := nsmount.ResolveArtifactPath(h.controller.basePath, "content-uid", "main")
+		path, err := nsmount.ResolveArtifactPath(h.broker.basePath, "content-uid", "main")
 		if err != nil {
 			return err
 		}
@@ -613,7 +613,7 @@ func TestNodeCacheConflictRecoversPublicationAndEmitsReady(t *testing.T) {
 	obj, content := cacheFixture(true)
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 	h.broker.stage = func(context.Context, FillRequest) (uint64, error) {
-		path, err := nsmount.ResolveArtifactPath(h.controller.basePath, "content-uid", "main")
+		path, err := nsmount.ResolveArtifactPath(h.broker.basePath, "content-uid", "main")
 		if err != nil {
 			return 0, err
 		}
@@ -956,7 +956,7 @@ func TestNodeCacheIdleRetriesDoNotPollTheAPI(t *testing.T) {
 					require.Equal(t, []string{"clean", "delete", "delete", "delete"}, cacheOperations(h.broker))
 					delay = 3 * time.Second
 				} else {
-					denyCacheInspection(t, h, "ancestor")
+					h.broker.probe = func(context.Context, string, string) (bool, error) { return false, errInspectionDenied }
 					access := h.controller.RestoreAccess()
 					access.ReportMissing(access.Lookup("content-uid"), "main")
 					synctest.Wait()
@@ -1012,9 +1012,6 @@ func TestNodeCacheStoppedFillLogsAtInfo(t *testing.T) {
 }
 
 func TestNodeCacheInspectionLogsPermissionError(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("requires an unprivileged user to deny filesystem reads")
-	}
 	obj, content := cacheFixture(false)
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 	entries := make(chan string, 1)
@@ -1104,7 +1101,7 @@ func TestNodeCacheReselectionRetriesAndLogsFailedProbe(t *testing.T) {
 				failures.Add(1)
 			}
 		}, funcr.Options{}))
-		writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+		writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 		h.start()
 		h.call("clean")
 		synctest.Wait()

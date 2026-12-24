@@ -246,7 +246,8 @@ func exchange(ctx context.Context, connection *net.UnixConn, request *Request, f
 	return response, err
 }
 
-// exchangeResponse returns a broker pidfd only when the request sets RequestBrokerPidfd.
+// Only storage preparation and managed inspection may return a descriptor.
+// The caller owns the returned file.
 func exchangeResponse(ctx context.Context, connection *net.UnixConn, request *Request, files ...*os.File) (*Response, *os.File, error) {
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = connection.CloseWrite()
@@ -293,6 +294,17 @@ func exchangeResponse(ctx context.Context, connection *net.UnixConn, request *Re
 			message = "message omitted: exceeds the storage failure bound"
 		}
 		return nil, nil, &FailureError{code: failureCode(failure.GetCode()), message: message}
+	}
+	if request.GetInspectNodeCacheCopy() != nil {
+		managed := response.GetInspectNodeCacheCopyComplete().GetState() == InspectNodeCacheCopyComplete_MANAGED
+		if request.GetRequestBrokerPidfd() || len(receivedFiles) > 1 || (len(receivedFiles) == 1) != managed {
+			return nil, nil, fmt.Errorf("unexpected PageBroker inspection descriptors")
+		}
+		if !managed {
+			return response, nil, nil
+		}
+		retained = true
+		return response, os.NewFile(uintptr(receivedFiles[0]), "node cache manifests"), nil
 	}
 	if len(receivedFiles) > 1 || (len(receivedFiles) == 1 && !request.GetRequestBrokerPidfd()) {
 		return nil, nil, fmt.Errorf("unexpected PageBroker response descriptors")

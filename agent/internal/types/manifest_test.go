@@ -481,3 +481,17 @@ func TestArtifactManifestMatches(t *testing.T) {
 		})
 	}
 }
+
+func TestParseManifestMatchesDiskValidation(t *testing.T) {
+	for _, yaml := range []string{"artifact: {contentUID: uid, containerName: main}", "artifact: {contentUID: uid}", "artifact: ["} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "manifest.yaml"), []byte(yaml), 0600); err != nil {
+			t.Fatal(err)
+		}
+		fromDisk, readErr := ReadManifest(dir)
+		fromBroker, parseErr := ParseManifest([]byte(yaml))
+		if (readErr == nil) != (parseErr == nil) || !reflect.DeepEqual(fromDisk, fromBroker) {
+			t.Fatalf("inconsistent manifest validation: disk %v, broker %v", readErr, parseErr)
+		}
+	}
+}

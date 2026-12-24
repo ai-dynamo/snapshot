@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -65,6 +66,10 @@ class NodeCache {
   // Renames the staged fill to its copy directory. Caller holds transaction.mutex().
   void PublishFill(Transaction& transaction, const NodeCacheFillDescriptor& fill);
 
+  // A full inspection returns the sealed manifests only for a managed copy.
+  v1::InspectNodeCacheCopyComplete InspectCopy(const v1::InspectNodeCacheCopyRequest& request,
+      FileDescriptor& manifests, const std::function<void()>& check_cancelled);
+
   // Removes a copy. Refuses while a restore or fill reads it.
   void DeleteCopy(const std::string& content_uid);
 
@@ -83,6 +88,9 @@ class NodeCache {
   bool CleanupDeletedCopies(std::stop_token stop, bool retrying);
   void RemoveDetached(const std::string& uid);
 
+  inline static constexpr char kManagedCopyMarker[] = ".snapshot-managed";
+  // A stuck filesystem call can hold one handler. Retries never wait behind it.
+  std::mutex inspection_slot_;
   Path root_;
   std::shared_ptr<NodeCacheAccessState> access_state_;
 
