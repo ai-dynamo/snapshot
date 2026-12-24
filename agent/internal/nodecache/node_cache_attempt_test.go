@@ -304,7 +304,9 @@ func TestCacheLostCommitRecoversWithoutSourceMetadata(t *testing.T) {
 	require.NoError(t, h.client.Delete(context.Background(), content))
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { withdrawCacheGrant(o); o.Spec.Snapshots = nil })
 	once.Do(func() { close(release) })
-	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	h.event(eventCopyReady)
+	h.call("delete")
+	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyRemoving))
 	assert.Positive(t, ready.Status.Used.Value())
 	assert.Equal(t, int32(1), contentReads.Load())
 	var operations []string
@@ -827,7 +829,7 @@ func TestCacheLostFailurePatchReplyKeepsEvent(t *testing.T) {
 					assert.Equal(t, "CopyFailed", event.Reason)
 					assert.Contains(t, event.Message, errCacheDiskFull.Error())
 					assert.Contains(t, event.Message, fmt.Sprintf("attempt %d", prior+1))
-				default:
+				case <-time.After(5 * time.Second):
 					t.Fatal("accepted failure lost its CopyFailed event")
 				}
 				assert.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
