@@ -56,3 +56,15 @@ func TestValidateDirectory(t *testing.T) {
 		t.Fatal("ValidateDirectory(file) unexpectedly succeeded")
 	}
 }
+
+func TestParseHandle(t *testing.T) {
+	uid, container, err := ParseHandle("artifacts/original/containers/main")
+	if err != nil || uid != "original" || container != "main" {
+		t.Fatalf("got %q, %q, %v", uid, container, err)
+	}
+	for _, handle := range []string{"", "other/uid/containers/main", "artifacts/uid/c/main", "artifacts/../containers/main", "artifacts/uid/containers/..", "artifacts/uid/containers/main/extra"} {
+		if _, _, err := ParseHandle(handle); err == nil {
+			t.Errorf("accepted %q", handle)
+		}
+	}
+}
