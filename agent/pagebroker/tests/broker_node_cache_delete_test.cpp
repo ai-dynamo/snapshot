@@ -5,6 +5,9 @@
 
 #include <atomic>
 #include <future>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <sstream>
 #include <stdexcept>
 #include <stop_token>
@@ -32,6 +35,13 @@ class BrokerNodeCacheDeleteTest : public BrokerTransferTest {
   {
     auto request = RequestFor("delete");
     request.mutable_delete_node_cache_copy()->set_content_uid(uid);
+    return request;
+  }
+
+  Request Inspect(const std::string& uid = "content-uid")
+  {
+    auto request = RequestFor("inspect");
+    request.mutable_inspect_node_cache_copy()->set_content_uid(uid);
     return request;
   }
 
@@ -886,4 +896,124 @@ TEST_F(BrokerNodeCacheDeleteTest, FillRecoveryErrorsDoNotStarveDetachedCopies)
   EXPECT_TRUE(managed.HandleRequest(Clean()).has_clean_node_cache_fills_complete());
   EXPECT_TRUE(managed.HandleRequest(fill).has_fill_node_cache_complete());
 }
+}  // namespace snapshot::pagebroker
+
+namespace snapshot::pagebroker {
+namespace {
+using Inspection = v1::InspectNodeCacheCopyComplete;
+
+TEST_F(BrokerNodeCacheDeleteTest, InspectionReadsOnlyCommittedCopiesAndMatchesStageSize)
+{
+  FileDescriptor file(-1);
+  auto inspect = Inspect("fill-uid");
+  const auto staged = broker_.HandleRequest(Fill("fill"));
+  ASSERT_TRUE(staged.has_fill_node_cache_complete()) << staged.DebugString();
+  EXPECT_EQ(broker_.HandleRequest(inspect, &file).inspect_node_cache_copy_complete().state(), Inspection::ABSENT);
+  auto commit = RequestFor("fill");
+  commit.mutable_commit();
+  ASSERT_TRUE(broker_.HandleRequest(commit).has_commit_complete());
+  const auto result = broker_.HandleRequest(inspect, &file).inspect_node_cache_copy_complete();
+  ASSERT_EQ(result.state(), Inspection::MANAGED);
+  EXPECT_EQ(result.size_bytes(), staged.fill_node_cache_complete().size_bytes());
+  ASSERT_EQ(result.manifests_size(), 1);
+  EXPECT_EQ(result.manifests(0).container_name(), "main");
+  EXPECT_EQ(result.manifests(0).length(), 8u);
+  char bytes[8];
+  ASSERT_EQ(pread(file.get(), bytes, sizeof(bytes), 0), 8);
+  EXPECT_EQ(std::string(bytes, sizeof(bytes)), "manifest");
+  EXPECT_EQ(write(file.get(), bytes, 1), -1);
+}
+
+TEST_F(BrokerNodeCacheDeleteTest, InspectionRejectsManualAndUnsafeLayoutsWithoutChangingFiles)
+{
+  CreateCopy();
+  const auto marker = copy_ / ".snapshot-managed";
+  auto unmanaged = [&] {
+    FileDescriptor file(-1);
+    EXPECT_EQ(broker_.HandleRequest(Inspect(), &file).inspect_node_cache_copy_complete().state(), Inspection::UNMANAGED);
+    EXPECT_EQ(file.get(), -1);
+    EXPECT_TRUE(fs::exists(container_ / "image"));
+  };
+  unmanaged();
+  std::ofstream(marker) << "x";
+  unmanaged();
+  fs::resize_file(marker, 0);
+  std::ofstream(copy_ / "extra") << "x";
+  unmanaged();
+  fs::remove(copy_ / "extra");
+  fs::create_symlink("image", container_ / "link");
+  unmanaged();
+  fs::remove(container_ / "link");
+  fs::remove(container_ / "manifest.yaml");
+  unmanaged();
+  ASSERT_EQ(mkfifo((container_ / "manifest.yaml").c_str(), 0600), 0);
+  unmanaged();
+  fs::remove_all(container_);
+  EXPECT_EQ(broker_.HandleRequest(Inspect()).inspect_node_cache_copy_complete().state(), Inspection::UNMANAGED);
+  EXPECT_EQ(broker_.HandleRequest(Inspect("../uid")).failure().code(), Failure::INVALID_REQUEST);
+}
+
+TEST_F(BrokerNodeCacheDeleteTest, PresenceChecksDoNotAdoptOrReadManifests)
+{
+  CreateCopy();
+  fs::remove(container_ / "manifest.yaml");
+  auto probe = Inspect();
+  probe.mutable_inspect_node_cache_copy()->set_presence_only(true);
+  probe.mutable_inspect_node_cache_copy()->set_container_name("main");
+  auto state = [&] { return broker_.HandleRequest(probe).inspect_node_cache_copy_complete().state(); };
+  EXPECT_EQ(state(), Inspection::PRESENT);
+  fs::remove_all(container_);
+  EXPECT_EQ(state(), Inspection::ABSENT);
+  fs::create_directory_symlink("absent", container_);
+  EXPECT_EQ(broker_.HandleRequest(probe).failure().code(), Failure::STORAGE_ERROR);
+  fs::create_directories(cache_ / ".delete/content-uid");
+  EXPECT_EQ(state(), Inspection::REMOVING);
+  fs::remove_all(copy_);
+  EXPECT_EQ(state(), Inspection::REMOVING);
+}
+
+TEST_F(BrokerNodeCacheDeleteTest, StalledInspectionProtectsOnlyItsCopyAndRefusesRetries)
+{
+  using namespace std::chrono_literals;
+  CreateCopy();
+  std::ofstream(copy_ / ".snapshot-managed").close();
+  auto inspect = Inspect();
+  std::promise<void> held, release;
+  auto resume = release.get_future();
+  auto started = held.get_future();
+  auto task = std::async(std::launch::async, [&] {
+    test::ScopedCacheIoHook hook([&](test::CacheIo op, const Path& path) {
+      if (op == test::CacheIo::Status && path == cache_ / ".delete") {
+        held.set_value();
+        resume.wait_for(10s);
+      }
+    });
+    FileDescriptor file(-1);
+    return broker_.HandleRequest(inspect, &file);
+  });
+  const bool reached = started.wait_for(5s) == std::future_status::ready;
+  if (reached) {
+    EXPECT_EQ(broker_.HandleRequest(Delete()).failure().code(), Failure::NODE_CACHE_COPY_IN_USE);
+    for (int i = 0; i < 3; ++i)
+      EXPECT_EQ(broker_.HandleRequest(Inspect("other")).failure().code(), Failure::UNAVAILABLE);
+    EXPECT_TRUE(broker_.HandleRequest(Delete("other")).has_delete_node_cache_copy_complete());
+    EXPECT_TRUE(broker_.HandleRequest(OpenCopy("reader")).has_direct_restore_ready());
+  }
+  release.set_value();
+  ASSERT_TRUE(reached);
+  EXPECT_EQ(task.get().inspect_node_cache_copy_complete().state(), Inspection::MANAGED);
+  auto abort = RequestFor("reader");
+  abort.mutable_abort();
+  EXPECT_TRUE(broker_.HandleRequest(abort).has_abort_complete());
+  FileDescriptor file(-1);
+  int checks = 0;
+  const auto cancelled = broker_.HandleRequest(Inspect(), &file, [&] {
+    if (++checks == 5)
+      throw TransferError(Failure::UNAVAILABLE, "cancelled");
+  });
+  EXPECT_EQ(cancelled.failure().code(), Failure::UNAVAILABLE);
+  EXPECT_LT(file.get(), 0);
+  EXPECT_TRUE(broker_.HandleRequest(Delete()).has_delete_node_cache_copy_complete());
+}
+}  // namespace
 }  // namespace snapshot::pagebroker

@@ -35,7 +35,8 @@ class Broker {
   ~Broker();
   Response HandleGpuRequest(const Request& request, CancellationPtr cancellation,
                             std::vector<FileDescriptor> target_descriptors);
-  Response HandleRequest(const Request& request);
+  Response HandleRequest(const Request& request, FileDescriptor* manifests = nullptr,
+      const std::function<void()>& check_cancelled = [] {});
   void ReapExpiredTransactions(std::chrono::steady_clock::time_point now);
   using Clock = std::function<std::chrono::steady_clock::time_point()>;
   void SetClock(Clock clock);
