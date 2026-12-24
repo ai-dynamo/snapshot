@@ -106,6 +106,13 @@ type NodeCacheSnapshot struct {
 	// +kubebuilder:validation:MaxLength=253
 	ContentName string `json:"contentName"`
 
+	// ArtifactUID identifies the directory of the copy. Imports use the UID
+	// in their artifact handle. Native copies use the content UID.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=36
+	// +required
+	ArtifactUID string `json:"artifactUID"`
+
 	// Policies names the policies that select this copy for the node, in
 	// name order. When more policies select it, these are the first.
 	// +kubebuilder:validation:MinItems=1
@@ -176,8 +183,9 @@ type NodeCacheSnapshotStatus struct {
 	// +kubebuilder:validation:MaxLength=36
 	ContentUID string `json:"contentUID"`
 
-	// ArtifactUID is the UID that names the directory of the copy. It equals
-	// contentUID, except for an imported content. Set for Ready and Removing copies.
+	// ArtifactUID optionally names the physical directory of the copy. Native
+	// copies use contentUID; imports use the artifact handle UID. Recorded when
+	// resolved for Filling, retained for Ready, Removing, and Failed/Missing.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=36
 	// +optional

@@ -18,6 +18,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -52,6 +53,7 @@ func nodeCacheSnapshot(i int) snapshotv1.NodeCacheSnapshot {
 		Name:        fmt.Sprintf("llm-%d", i),
 		ContentUID:  fmt.Sprintf("uid-%d", i),
 		ContentName: fmt.Sprintf("snapcontent-%d", i),
+		ArtifactUID: fmt.Sprintf("uid-%d", i),
 		Policies:    []string{"gpu-pool-a"},
 	}
 }
@@ -102,6 +104,19 @@ func TestSnapshotCachePolicyAdmission(t *testing.T) {
 
 func TestSnapshotNodeCacheSpecAdmission(t *testing.T) {
 	cl := startNodeCacheEnvironment(t)
+	t.Run("missing-artifact-uid", func(t *testing.T) {
+		entry, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&nodeCacheSnapshots(1)[0])
+		require.NoError(t, err)
+		delete(entry, "artifactUID")
+		cache := &unstructured.Unstructured{Object: map[string]any{
+			"spec": map[string]any{"snapshots": []any{entry}},
+		}}
+		cache.SetGroupVersionKind(snapshotv1.GroupVersion.WithKind("SnapshotNodeCache"))
+		cache.SetName("node-missing-artifact-uid")
+		err = cl.Create(t.Context(), cache)
+		require.True(t, apierrors.IsInvalid(err), "got %v", err)
+		require.ErrorContains(t, err, "artifactUID")
+	})
 	store := &snapshotv1.NodeCacheSource{ContentUID: "uid-0", From: snapshotv1.NodeCacheSourceFromStore}
 
 	for _, tc := range []struct {
@@ -139,6 +154,9 @@ func TestSnapshotNodeCacheSpecAdmission(t *testing.T) {
 		{"too-many-policies", func(s *snapshotv1.SnapshotNodeCacheSpec) {
 			s.Snapshots[0].Policies = []string{"a", "b", "c", "d", "e"}
 		}, false},
+		{"imported", func(s *snapshotv1.SnapshotNodeCacheSpec) { s.Snapshots[0].ArtifactUID = "uid-from-another-cluster" }, true},
+		{"empty-artifact-uid", func(s *snapshotv1.SnapshotNodeCacheSpec) { s.Snapshots[0].ArtifactUID = "" }, false},
+		{"long-artifact-uid", func(s *snapshotv1.SnapshotNodeCacheSpec) { s.Snapshots[0].ArtifactUID = strings.Repeat("x", 37) }, false},
 		{"no-content-name", func(s *snapshotv1.SnapshotNodeCacheSpec) { s.Snapshots[0].ContentName = "" }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -289,6 +307,7 @@ func TestSnapshotNodeCacheFullObjectWithinWriterBudgetIsStored(t *testing.T) {
 					Name:                padded("snapshot", i, nameLength),
 					ContentUID:          padded("uid", i, uidLength),
 					ContentName:         padded("content", i, nameLength),
+					ArtifactUID:         padded("artifact", i, uidLength),
 					UnlistedPolicyCount: 1000000,
 				}
 				for policy := range snapshotv1.NodeCacheMaxPolicies {
@@ -310,7 +329,7 @@ func TestSnapshotNodeCacheFullObjectWithinWriterBudgetIsStored(t *testing.T) {
 					Namespace:          entry.Namespace,
 					Name:               entry.Name,
 					ContentUID:         entry.ContentUID,
-					ArtifactUID:        entry.ContentUID,
+					ArtifactUID:        entry.ArtifactUID,
 					State:              snapshotv1.NodeCacheCopyFailed,
 					LastTransitionTime: &now,
 					Reason:             snapshotv1.NodeCacheCopyRetriesExhausted,
