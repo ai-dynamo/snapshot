@@ -493,7 +493,21 @@ func TestCacheSelectionDuringStageWaitsForPublication(t *testing.T) {
 func TestCacheMergedMissOnlyConfirmsAnAbsentRoot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		obj, content := cacheReadyFixture()
-		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		// Hold the owner in a read until both reports are queued.
+		hold := make(chan struct{}, 1)
+		release := make(chan struct{}, 1)
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, o client.Object, opts ...client.GetOption) error {
+			select {
+			case <-hold:
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			default:
+			}
+			return cl.Get(ctx, key, o, opts...)
+		}})
 		var count atomic.Int32
 		probes := make(chan string, 4)
 		h.broker.probe = func(_ context.Context, uid, name string) (bool, error) {
@@ -506,8 +520,11 @@ func TestCacheMergedMissOnlyConfirmsAnAbsentRoot(t *testing.T) {
 		access := h.controller.RestoreAccess()
 		for i := 0; i < 2; i++ {
 			observed := access.Lookup("content-uid")
+			hold <- struct{}{}
 			access.ReportMissing(observed, "main")
+			synctest.Wait()
 			access.ReportMissing(observed, "other")
+			release <- struct{}{}
 			synctest.Wait()
 			require.Len(t, probes, 1)
 			require.Empty(t, <-probes)
@@ -518,5 +535,35 @@ func TestCacheMergedMissOnlyConfirmsAnAbsentRoot(t *testing.T) {
 				require.Equal(t, snapshotv1alpha1.NodeCacheCopyMissing, row.Reason)
 			}
 		}
+	})
+}
+
+func TestCacheReplacementIgnoresMissingReportFromPreviousObject(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheReadyFixture()
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		var probes atomic.Int32
+		h.broker.probe = func(context.Context, string, string) (bool, error) {
+			probes.Add(1)
+			return false, nil
+		}
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		access := h.controller.RestoreAccess()
+		old := access.Lookup("content-uid")
+		require.True(t, old.Ready)
+		replacement := readNodeCache(t, h)
+		require.NoError(t, h.client.Delete(h.queryContext, replacement))
+		replacement.UID = "replacement"
+		replacement.ResourceVersion = ""
+		require.NoError(t, h.client.Create(h.queryContext, replacement))
+		h.controller.notify()
+		synctest.Wait()
+		require.EqualValues(t, "replacement", access.Lookup("content-uid").CacheUID)
+		access.ReportMissing(old, "main")
+		synctest.Wait()
+		require.Zero(t, probes.Load())
+		require.True(t, access.Lookup("content-uid").Ready)
 	})
 }

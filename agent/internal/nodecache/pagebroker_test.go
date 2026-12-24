@@ -595,3 +595,14 @@ func TestPageBrokerInspectionClassifiesAccessDenial(t *testing.T) {
 		require.NotContains(t, err.Error(), "private")
 	}
 }
+
+func TestPageBrokerDetachedCopyRemainsUnresolved(t *testing.T) {
+	socket := cacheBrokerSocket(t, func(req *pb.Request) (*pb.Response, error) {
+		return &pb.Response{Result: &pb.Response_InspectNodeCacheCopyComplete{InspectNodeCacheCopyComplete: &pb.InspectNodeCacheCopyComplete{State: pb.InspectNodeCacheCopyComplete_REMOVING}}}, nil
+	})
+	adapter := PageBroker{Client: socket}
+	_, err := adapter.Inspect(t.Context(), "uid")
+	require.ErrorIs(t, err, errCacheUnavailable)
+	_, err = adapter.Probe(t.Context(), "uid", "")
+	require.ErrorIs(t, err, errCacheUnavailable)
+}
