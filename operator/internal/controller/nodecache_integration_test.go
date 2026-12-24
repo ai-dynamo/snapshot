@@ -177,7 +177,7 @@ func TestSnapshotNodeCacheControllerAgainstAnAPIServer(t *testing.T) {
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "node-a"}, nodeCache))
 		assert.Equal(t, selectedUID, nodeCache.UID)
 		assert.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{{
-			Namespace: "team-a", Name: "llm-warm", ContentUID: string(content.UID), ContentName: "snapcontent-warm",
+			Namespace: "team-a", Name: "llm-warm", ContentUID: string(content.UID), ArtifactUID: string(content.UID), ContentName: "snapcontent-warm",
 			Policies: []string{"gpu-pool-a", "probe"},
 		}}, nodeCache.Spec.Snapshots)
 	})

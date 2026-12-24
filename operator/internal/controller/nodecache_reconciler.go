@@ -186,6 +186,11 @@ func (r *SnapshotNodeCacheReconciler) reconcileNode(
 		return err
 	}
 	desired := selectNodeSnapshots(node, policies)
+	identityErr := retainKnownDirectories(desired, cache)
+	return errors.Join(identityErr, r.writeSelection(ctx, name, node, cache, desired))
+}
+
+func (r *SnapshotNodeCacheReconciler) writeSelection(ctx context.Context, name string, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache, desired *snapshotv1alpha1.SnapshotNodeCacheSpec) error {
 	if cache == nil {
 		if desired == nil {
 			return nil

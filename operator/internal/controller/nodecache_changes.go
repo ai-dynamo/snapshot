@@ -158,7 +158,8 @@ func (r *SnapshotNodeCacheReconciler) onSnapshotChange(ctx context.Context, befo
 	content, _ := after.(*api.PodSnapshotContent)
 	if oldContent != nil && content != nil && oldContent.UID == content.UID &&
 		api.IsPodSnapshotContentSucceeded(oldContent) == api.IsPodSnapshotContentSucceeded(content) &&
-		oldContent.DeletionTimestamp.IsZero() == content.DeletionTimestamp.IsZero() {
+		oldContent.DeletionTimestamp.IsZero() == content.DeletionTimestamp.IsZero() &&
+		nodeCacheArtifactUID(oldContent) == nodeCacheArtifactUID(content) {
 		return nil
 	}
 
