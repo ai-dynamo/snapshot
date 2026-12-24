@@ -11,11 +11,13 @@ from snapshot_e2e import node_cache as cache
 
 
 def _object(name, uid, *, grant=False, state="Pending"):
-    spec = {"snapshots": [{"contentUID": "content"}]}
+    spec = {"snapshots": [{"contentUID": "content", "artifactUID": "content"}]}
     if grant:
         spec["source"] = {"contentUID": "content", "from": "Store"}
-    return {"metadata": {"name": name, "uid": uid}, "spec": spec,
-            "status": {"snapshots": [{"contentUID": "content", "state": state}]}}
+    row = {"contentUID": "content", "state": state}
+    if state in {"Filling", "Ready", "Removing"}:
+        row["artifactUID"] = "content"
+    return {"metadata": {"name": name, "uid": uid}, "spec": spec, "status": {"snapshots": [row]}}
 
 
 def _watch(monkeypatch):
@@ -50,6 +52,26 @@ def test_grant_watch_requires_waiter_grants_and_completions(monkeypatch):
 def _managed():
     return cache.ManagedCache(SimpleNamespace(namespace="test", release="snapshot", kubeconfig=None),
                               SimpleNamespace(suffix="test"), [], "pvc")
+
+
+@pytest.mark.parametrize("physical", ["content", "imported-directory"])
+def test_directory_matches_content_even_when_spec_and_status_agree(monkeypatch, physical):
+    value = _managed()
+    value.copies["content"] = physical
+    obj = _object("node", "cache", state="Ready")
+    entry = obj["spec"]["snapshots"][0]
+    row = obj["status"]["snapshots"][0]
+    entry["artifactUID"] = row["artifactUID"] = physical
+    monkeypatch.setattr(cache, "cache_object", lambda node: obj)
+    monkeypatch.setattr(cache.snap, "wait_for", lambda description, check, *args, **kw: check())
+    assert value.wait_row("node", "content", "Ready") == (obj, row)
+    del entry["artifactUID"]
+    with pytest.raises(AssertionError):
+        value.wait_row("node", "content", "Ready")
+    entry["artifactUID"] = row["artifactUID"] = "unrelated"
+    with pytest.raises(AssertionError):
+        value.wait_row("node", "content", "Ready")
+    assert value.copies["content"] == physical
 
 
 def test_cleanup_rolls_back_even_when_listing_agents_fails(monkeypatch):

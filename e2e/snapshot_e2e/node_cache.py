@@ -301,9 +301,14 @@ class ManagedCache:
             obj = cache_object(node)
             row = row_for(obj, uid)
             if row and row.get("state") == state and (reason is None or row.get("reason") == reason):
-                if row.get("artifactUID"):
-                    self.artifacts.add(row["artifactUID"])
-                    self.copies[uid] = row["artifactUID"]
+                # policy() derives the expected directory from the content before selection.
+                expected = self.copies[uid]
+                entry = next((s for s in obj.get("spec", {}).get("snapshots", [])
+                              if s["contentUID"] == uid), None)
+                if entry is not None:
+                    assert entry.get("artifactUID") == expected, (entry, expected)
+                if state in {"Filling", "Ready", "Removing"} or row.get("reason") == "Missing":
+                    assert row.get("artifactUID") == expected, (row, expected)
                 return obj, row
             return None
         return snap.wait_for(f"{node} copy {uid} {state}/{reason or ''}", check, timeout,
