@@ -185,6 +185,18 @@
       "type": "Response",
       "text": "request_id: \"request-1\" transaction_id: \"tx-1\" clean_node_cache_fills_complete {}",
       "wire_hex": "0a09726571756573742d31120474782d31ba0100"
+    },
+    {
+      "name": "inspect-node-cache-copy",
+      "type": "Request",
+      "text": "request_id: \"request-1\" transaction_id: \"tx-1\" inspect_node_cache_copy { content_uid: \"uid\" }",
+      "wire_hex": "0a09726571756573742d31120474782d31c201050a03756964"
+    },
+    {
+      "name": "inspect-node-cache-copy-complete",
+      "type": "Response",
+      "text": "request_id: \"request-1\" transaction_id: \"tx-1\" inspect_node_cache_copy_complete { state: MANAGED size_bytes: 7 manifests { container_name: \"main\" length: 3 } }",
+      "wire_hex": "0a09726571756573742d31120474782d31c2010e080510071a080a046d61696e1003"
     }
   ]
 }
