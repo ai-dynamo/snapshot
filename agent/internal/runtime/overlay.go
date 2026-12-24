@@ -60,6 +60,23 @@ func GetOverlayUpperDir(pid int) (string, error) {
 	return "", fmt.Errorf("overlay upperdir not found for pid %d", pid)
 }
 
+// CheckUpperDirReadable reports an error unless the agent can list upperDir.
+// Capture reads the upperdir only after CRIU has dumped the source, so checking
+// it while the source is still running turns the most common cause of a failed
+// rootfs diff, a container storage directory the agent does not mount
+// (runtime.storageDir), into a failure that leaves the workload untouched.
+func CheckUpperDirReadable(upperDir string) error {
+	dir, err := os.Open(upperDir)
+	if err != nil {
+		return fmt.Errorf("overlay upperdir is not readable by the agent (check runtime.storageDir): %w", err)
+	}
+	defer dir.Close()
+	if _, err := dir.Readdirnames(1); err != nil && err != io.EOF {
+		return fmt.Errorf("overlay upperdir %s is not listable by the agent (check runtime.storageDir): %w", upperDir, err)
+	}
+	return nil
+}
+
 // RootfsDiffOptions selects what CaptureRootfsDiff archives from the upperdir.
 type RootfsDiffOptions struct {
 	// Exclusions are tar patterns left out of the archive.

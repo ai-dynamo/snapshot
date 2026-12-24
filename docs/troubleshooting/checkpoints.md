@@ -248,6 +248,8 @@ discovers its CUDA processes and GPUs.
 - The container exited before the agent reached it
 - The container exited or was replaced after the agent inspected it
 - The runtime uses a snapshotter without an overlay upper directory
+- The agent cannot read the overlay upper directory, usually because
+  `runtime.storageDir` does not match the node's container storage path
 - CUDA processes sit in nested PID namespaces
 - GPU discovery failed inside the container
 
@@ -483,17 +485,21 @@ from a fresh replica after you correct the problem.
 
 After the dump, the agent records the container's upper directory as a rootfs
 diff, keeping every file the dump references even when an exclusion pattern
-matches it. Other diff problems are logged and the checkpoint goes on without
-them; the dump has already stopped the source, so a failure here means
-re-taking the checkpoint from a fresh replica.
+matches it. It also writes the list of files the container deleted, which stays
+empty until whiteout detection lands (#676). If the agent cannot write either
+file, the checkpoint fails rather than publishing a snapshot without the
+container's file changes. The dump has
+already stopped the source, so a failure here means re-taking the checkpoint
+from a fresh replica.
 
 **Likely causes:**
 
 - The dump's image files cannot be read back from the staging directory
 - A file the dump references is missing from the upper directory, for example one deleted or replaced between the dump and the diff
+- The staging directory is out of space or not writable
 
 ```bash
-kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'rootfs diff'
+kubectl logs $agent -n <snapshot-ns> -c agent | grep -Ei 'rootfs diff|capture deleted files'
 ```
 
 ### committing PageBroker checkpoint
