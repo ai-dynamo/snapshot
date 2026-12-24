@@ -62,7 +62,11 @@ func TestParseHandle(t *testing.T) {
 	if err != nil || uid != "original" || container != "main" {
 		t.Fatalf("got %q, %q, %v", uid, container, err)
 	}
-	for _, handle := range []string{"", "other/uid/containers/main", "artifacts/uid/c/main", "artifacts/../containers/main", "artifacts/uid/containers/..", "artifacts/uid/containers/main/extra"} {
+	for _, handle := range []string{
+		"", "other/uid/containers/main", "artifacts/uid/c/main",
+		"artifacts/../containers/main", "artifacts/uid/containers/..",
+		"artifacts/uid/containers/main/extra",
+	} {
 		if _, _, err := ParseHandle(handle); err == nil {
 			t.Errorf("accepted %q", handle)
 		}
