@@ -380,8 +380,10 @@ A restore never sees a partial copy, because the copy appears under
 directory.
 
 After a restart or a lost commit reply, the controller can recover a managed
-copy without a download. It checks the marker, each container's manifest,
-and the file types. The marker records ownership. It does not verify file
+copy without a download. PageBroker checks the ownership marker and file
+types. It reports the size and returns each container's manifest. The
+controller checks the directory UID and container names in the manifests
+before it reports the copy as `Ready`. Recovery does not verify payload
 contents. If a manual copy occupies the path, the fill fails and leaves
 the files in place.
 
