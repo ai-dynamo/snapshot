@@ -288,6 +288,13 @@ func TestCacheLostCommitRecoversWithoutSourceMetadata(t *testing.T) {
 		}
 		return errors.New("commit response lost")
 	}
+	var allowDelete atomic.Bool
+	h.broker.delete = func(context.Context, string, string) error {
+		if !allowDelete.Load() {
+			return errCacheCopyInUse
+		}
+		return nil
+	}
 	h.start()
 	select {
 	case <-entered:
@@ -297,10 +304,23 @@ func TestCacheLostCommitRecoversWithoutSourceMetadata(t *testing.T) {
 	require.NoError(t, h.client.Delete(context.Background(), content))
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { withdrawCacheGrant(o); o.Spec.Snapshots = nil })
 	once.Do(func() { close(release) })
-	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	h.event(eventCopyReady)
+	h.call("delete")
+	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyRemoving))
 	assert.Positive(t, ready.Status.Used.Value())
-	assert.Equal(t, int32(1), contentReads.Load(), "only the admitted fill reads the content")
-	assert.Equal(t, []string{"clean", "stage", "commit", "abort"}, cacheOperations(h.broker))
+	assert.Equal(t, int32(1), contentReads.Load())
+	var operations []string
+	for _, call := range h.broker.recorded() {
+		if call.operation != "delete" {
+			operations = append(operations, call.operation)
+		}
+	}
+	assert.Equal(t, []string{"clean", "stage", "commit", "abort"}, operations)
+	h.restoreMiss("the copy on this node is being removed")
+	allowDelete.Store(true)
+	h.retryCall("delete")
+	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
+	h.event("CopyRemoved")
 }
 
 func TestCacheInvalidByteAccountingDoesNotRefuseCapacity(t *testing.T) {
@@ -723,10 +743,16 @@ func TestCacheUnreadablePublicationRetainsOwnership(t *testing.T) {
 				restore()
 				h.tick(5 * time.Second)
 				h.event(eventCopyReady)
-				ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+				ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyRemoving))
 				assert.Positive(t, ready.Status.Used.Value())
 				assert.Zero(t, cacheRow(ready, "content-uid").Attempts)
-				assert.Equal(t, []string{"clean", "stage", "commit", "abort"}, cacheOperations(h.broker))
+				var fillOperations []string
+				for _, call := range h.broker.recorded() {
+					if call.operation != "delete" {
+						fillOperations = append(fillOperations, call.operation)
+					}
+				}
+				assert.Equal(t, []string{"clean", "stage", "commit", "abort"}, fillOperations)
 			})
 		}
 	}

@@ -7,7 +7,6 @@ import (
 	"context"
 	"maps"
 	"slices"
-	"sync/atomic"
 	"time"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -43,6 +42,9 @@ const (
 	cacheProbeRetryInterval = 5 * time.Second
 	// cacheCleanRetryMax caps the delay between failed startup cleanups.
 	cacheCleanRetryMax = time.Minute
+	// cacheRemovalRetryMaxSteps caps the delay between failed removals, in
+	// steps of cacheRetryInterval.
+	cacheRemovalRetryMaxSteps = 30
 	// cacheFirstRetryDelay and cacheLaterRetryDelay are the waits after the
 	// first and the second failed fill.
 	cacheFirstRetryDelay = time.Minute
@@ -64,12 +66,12 @@ type Controller struct {
 	eventQueue     chan corev1.Event
 	broker         Broker
 
-	// wake reports a change of the object.
+	// wake reports a change of the object or a missing copy.
 	wake chan struct{}
 	// done carries the results of the running operations.
 	done chan outcome
-	// current holds the last acknowledged sizes for the fill worker.
-	current atomic.Pointer[snapshotv1alpha1.SnapshotNodeCache]
+	// view is what restores read.
+	view *restoreView
 
 	// cacheUID is the node cache object that the fields below belong to.
 	cacheUID ktypes.UID
@@ -86,9 +88,13 @@ type Controller struct {
 	// absent holds the selected copies that the disk does not hold, so that a
 	// pass does not inspect them again. A fill always inspects its copy first.
 	absent map[string]bool
+	// missing holds the container that a restore did not find, by content UID.
+	missing map[string]string
 	// failures and notBefore delay local work on a copy after it failed.
 	failures  map[string]int
 	notBefore map[string]time.Time
+	// lastRemoved makes removals take turns.
+	lastRemoved string
 	// reported holds the last logged failure of each kind of work.
 	reported map[string]string
 }
@@ -115,10 +121,12 @@ func New(cfg Config, clk clock.WithTicker, live client.Client, dynamicClient dyn
 		wake:           make(chan struct{}, 1),
 		done:           make(chan outcome, 2),
 		absent:         make(map[string]bool),
+		missing:        make(map[string]string),
 		failures:       make(map[string]int),
 		notBefore:      make(map[string]time.Time),
 		reported:       make(map[string]string),
 	}
+	c.view = &restoreView{missing: make(chan missingReport, 16), notify: c.notify}
 	return c
 }
 
@@ -255,10 +263,10 @@ func (c *Controller) pass(ctx context.Context, obj *snapshotv1alpha1.SnapshotNod
 	c.confirmStart(ctx, obj)
 
 	next := obj.DeepCopy()
-	// Keep published copies until the removal worker can release them.
-	next.Status.Snapshots = slices.DeleteFunc(next.Status.Snapshots, func(row snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
-		return cacheSelection(next, row.ContentUID) == nil && !cacheRowHoldsDirectory(&row)
-	})
+	if c.cleaned {
+		// No removal starts before the cleanup of an earlier run ends.
+		c.withdraw(next)
+	}
 	for i := range c.finished {
 		c.applyResult(next, &c.finished[i], now)
 	}
@@ -276,6 +284,9 @@ func (c *Controller) pass(ctx context.Context, obj *snapshotv1alpha1.SnapshotNod
 		c.observe(ctx, next)
 	}
 	if local != nil {
+		if local.kind == opRemove {
+			local.row = *cacheRow(next, local.row.ContentUID).DeepCopy()
+		}
 		c.start(ctx, local)
 	}
 	if fill != nil {
@@ -292,7 +303,7 @@ func (c *Controller) planWork(next *snapshotv1alpha1.SnapshotNodeCache, now time
 	if c.local == nil {
 		local = c.planLocal(next, now)
 	}
-	if c.local == nil && local == nil {
+	if (c.local == nil || c.local.kind == opRemove) && (local == nil || local.kind == opRemove) {
 		fill = c.admitFill(next, now)
 	}
 	return local, fill
@@ -313,10 +324,11 @@ func (c *Controller) read(ctx context.Context) (*snapshotv1alpha1.SnapshotNodeCa
 	return obj, nil
 }
 
-// observe records the latest sizes and discards obsolete retry state.
+// observe shows obj to restores, reports the changes since the object that
+// the controller saw last, and drops what belongs to copies that are gone.
 func (c *Controller) observe(ctx context.Context, obj *snapshotv1alpha1.SnapshotNodeCache) {
-	previous := c.current.Load()
-	c.current.Store(obj)
+	previous := c.view.object.Load()
+	c.view.publish(obj)
 	var uid ktypes.UID
 	if obj != nil {
 		uid = obj.UID
@@ -329,6 +341,7 @@ func (c *Controller) observe(ctx context.Context, obj *snapshotv1alpha1.Snapshot
 		c.cacheUID, c.finished, c.unconfirmed = uid, nil, nil
 		clear(c.reported)
 		clear(c.absent)
+		clear(c.missing)
 		for key := range c.notBefore {
 			if key != cacheCleanKey {
 				delete(c.notBefore, key)
@@ -341,6 +354,7 @@ func (c *Controller) observe(ctx context.Context, obj *snapshotv1alpha1.Snapshot
 	if obj == nil {
 		return
 	}
+	c.collectMisses(obj)
 	c.forgetOldChecks(previous, obj)
 }
 
@@ -352,6 +366,7 @@ func (c *Controller) forgetOldChecks(previous, obj *snapshotv1alpha1.SnapshotNod
 		gone := key != cacheCleanKey && cacheRow(obj, key) == nil && (cacheSelection(obj, key) == nil || selectionChanged(previous, obj, key))
 		if gone {
 			delete(c.failures, key)
+			delete(c.reported, "delete/"+key)
 			delete(c.reported, "probe/"+key)
 		}
 		return gone
@@ -378,7 +393,10 @@ func (c *Controller) planLocal(next *snapshotv1alpha1.SnapshotNodeCache, now tim
 	if targets := c.inspections(next, now); len(targets) > 0 {
 		return &operation{kind: opInspect, targets: targets}
 	}
-
+	if row := c.nextRemoval(next, now); row != nil {
+		c.lastRemoved = row.ContentUID
+		return &operation{kind: opRemove, row: *row.DeepCopy()}
+	}
 	return nil
 }
 

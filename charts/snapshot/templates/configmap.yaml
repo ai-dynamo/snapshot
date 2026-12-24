@@ -102,6 +102,10 @@ data:
       basePath: "/checkpoints"
       {{- if (.Values.storage.nodeCache | default dict).enabled }}
       nodeCacheEnabled: true
+      {{- if include "snapshot.nodeCacheManaged" . }}
+      nodeCacheMaxSize: {{ .Values.storage.nodeCache.maxSize | quote }}
+      nodeCacheFillTimeout: {{ get .Values.storage.nodeCache "fillTimeout" | default "2h" | quote }}
+      {{- end }}
       {{- end }}
       {{- if eq .Values.storage.type "pvc" }}
       # Claim mounted at the base path.

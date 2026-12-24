@@ -39,6 +39,8 @@ type Broker interface {
 	// Commit publishes a staged copy in one step.
 	Commit(context.Context, string) error
 	Abort(context.Context, string) error
+	// Delete removes a published copy. It fails while a restore reads it.
+	Delete(context.Context, string, string) error
 }
 
 type opKind int
@@ -47,6 +49,7 @@ const (
 	opClean opKind = iota
 	opInspect
 	opFill
+	opRemove
 )
 
 // operation is the one piece of disk or PageBroker work that runs now.
@@ -64,6 +67,9 @@ type operation struct {
 	artifactUID   string
 	transactionID string
 	free          uint64
+
+	// Removal: the confirmed Removing row.
+	row snapshotv1alpha1.NodeCacheSnapshotStatus
 }
 
 // inspection names one copy to look at.
@@ -73,6 +79,9 @@ type inspection struct {
 	// directory and the containers.
 	snapshot    *snapshotv1alpha1.NodeCacheSnapshot
 	artifactUID string
+	// container is set to check only the container that a restore did not find.
+	container    string
+	checkMissing bool
 	// from is the state of the row when the inspection was planned. The
 	// finding is recorded only while the row still shows it.
 	from snapshotv1alpha1.NodeCacheCopyState
@@ -83,7 +92,7 @@ type inspection struct {
 // outcome is what an operation reports to Run.
 type outcome struct {
 	op *operation
-	// err is the failure of a cleanup or a fill.
+	// err is the failure of a cleanup, a removal or a fill.
 	err error
 	// findings holds the result of an inspection, by content UID.
 	findings map[string]finding
@@ -136,8 +145,10 @@ func (c *Controller) run(ctx context.Context, op *operation) outcome {
 			findings[target.uid] = found
 		}
 		return outcome{findings: findings}
-	default:
+	case opFill:
 		return c.runFill(ctx, op)
+	default:
+		return c.deleteCopy(ctx, op)
 	}
 }
 
@@ -165,7 +176,10 @@ func (c *Controller) receive(ctx context.Context, result outcome) {
 		// The work belongs to a node cache object that is gone.
 		return
 	}
-	if op.kind == opInspect {
+	switch op.kind {
+	case opRemove:
+		c.settle(ctx, opRemove, "delete/"+op.row.ContentUID, op.row.ContentUID, result.err, result.at)
+	case opInspect:
 		for _, target := range op.targets {
 			found, inspected := result.findings[target.uid]
 			if !inspected {
@@ -177,7 +191,12 @@ func (c *Controller) receive(ctx context.Context, result outcome) {
 				continue
 			}
 			c.settle(ctx, opInspect, "probe/"+target.uid, target.uid, nil, result.at)
-			if target.from != snapshotv1alpha1.NodeCacheCopyFilling && !target.forFill && found.state != copyPresent {
+			switch {
+			case target.checkMissing:
+				if found.state == copyPresent && c.missing[target.uid] == target.container {
+					delete(c.missing, target.uid)
+				}
+			case target.from != snapshotv1alpha1.NodeCacheCopyFilling && !target.forFill && found.state != copyPresent:
 				c.absent[target.uid] = true
 			}
 		}
@@ -190,6 +209,11 @@ func (c *Controller) applyResult(next *snapshotv1alpha1.SnapshotNodeCache, resul
 	switch result.op.kind {
 	case opFill:
 		c.applyFillResult(next, result, now)
+	case opRemove:
+		row := cacheRow(next, result.op.row.ContentUID)
+		if result.err == nil && cacheRowsEqual(row, &result.op.row) {
+			dropRow(next, row.ContentUID)
+		}
 	case opInspect:
 		for _, target := range result.op.targets {
 			if found, inspected := result.findings[target.uid]; inspected {
@@ -216,16 +240,39 @@ func applyFinding(next *snapshotv1alpha1.SnapshotNodeCache, target inspection, f
 	if row != nil && target.artifactUID != "" && target.artifactUID != cacheRowArtifactUID(row) {
 		return
 	}
-	if state == snapshotv1alpha1.NodeCacheCopyFilling {
+	present := found.state == copyPresent
+	switch state {
+	case snapshotv1alpha1.NodeCacheCopyReady:
+		// A restore did not find a container of this copy.
+		if found.state == copyAbsent {
+			missing := *row
+			missing.State = snapshotv1alpha1.NodeCacheCopyFailed
+			missing.Reason = snapshotv1alpha1.NodeCacheCopyMissing
+			missing.ArtifactUID = cacheRowArtifactUID(row)
+			missing.Size = nil
+			missing.Message = "a restore found no local copy"
+			setRow(next, missing)
+		}
+	case snapshotv1alpha1.NodeCacheCopyFilling:
 		recoverFill(next, row, selected, found, now)
-		return
-	}
-	// A selected copy that is on disk already needs no fill.
-	if row == nil && len(next.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
-		return
-	}
-	if found.state == copyPresent && selected != nil && selected.ArtifactUID == found.artifactUID {
-		setRow(next, readyRow(snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: target.uid}, found.artifactUID, found.size))
+	case snapshotv1alpha1.NodeCacheCopyFailed:
+		// A missing copy that is no longer selected. PageBroker deletes what
+		// is left of it.
+		switch {
+		case selected != nil || found.state == copyUnreadable:
+		case present:
+			setRow(next, readyRow(*row, found.artifactUID, found.size))
+		default:
+			dropRow(next, target.uid)
+		}
+	default:
+		// A selected copy that is on disk already needs no fill.
+		if row == nil && len(next.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
+			return
+		}
+		if present && selected != nil && selected.ArtifactUID == found.artifactUID {
+			setRow(next, readyRow(snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: target.uid}, found.artifactUID, found.size))
+		}
 	}
 }
 
@@ -250,6 +297,10 @@ func recoverFill(next *snapshotv1alpha1.SnapshotNodeCache, row *snapshotv1alpha1
 // cacheRetryDelay returns the wait after local work failed.
 func cacheRetryDelay(kind opKind, failures int) time.Duration {
 	switch kind {
+	case opRemove:
+		// A restore can read a copy for a long time. The delay grows in
+		// steps of one second.
+		return time.Duration(min(failures, cacheRemovalRetryMaxSteps)) * cacheRetryInterval
 	case opClean:
 		// PageBroker is not ready. The delay doubles up to one minute.
 		return min(cacheProbeRetryInterval<<min(failures-1, 4), cacheCleanRetryMax)

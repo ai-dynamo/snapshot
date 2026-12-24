@@ -170,7 +170,7 @@ func TestValidateRestoreTargetOfImportedContent(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, &restoreTarget{
-		SnapshotName: "snapshot-a", ContentUID: importedOriginUID, SourceContainerName: "main",
+		SnapshotName: "snapshot-a", LocalContentUID: string(content.UID), ContentUID: importedOriginUID, SourceContainerName: "main",
 	}, target)
 	assert.Equal(t, []podcontract.ContainerMapping{{Source: "main", Destination: "main"}}, mappings)
 }

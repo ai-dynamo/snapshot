@@ -37,6 +37,7 @@ type fakeCacheCall struct {
 	request            FillRequest
 }
 type fakeCacheBroker struct {
+	delete           func(context.Context, string, string) error
 	storeUnavailable bool
 	now              func() time.Time
 	mu               sync.Mutex
@@ -306,6 +307,37 @@ func writeManagedCopy(t *testing.T, basePath, uid, manifestUID, container string
 }
 
 func (b *fakeCacheBroker) StoreReady() bool { return !b.storeUnavailable }
+
+func (b *fakeCacheBroker) Delete(ctx context.Context, id, uid string) error {
+	b.record(fakeCacheCall{operation: "delete", id: id, uid: uid})
+	if b.delete != nil {
+		return b.delete(ctx, id, uid)
+	}
+	return errCacheCopyInUse
+}
+
+// retryCall explicitly advances retry eligibility. Plain call never moves time.
+func (h *cacheHarness) retryCall(operation string) fakeCacheCall {
+	h.t.Helper()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	h.tick(time.Second)
+	for {
+		select {
+		case call := <-h.broker.calls:
+			if call.operation == operation {
+				return call
+			}
+		case <-h.progress:
+			h.tick(time.Second)
+		case <-h.patches:
+			h.tick(time.Second)
+		case <-timer.C:
+			h.t.Fatalf("expected retried broker %s", operation)
+			return fakeCacheCall{}
+		}
+	}
+}
 
 func cacheOperations(b *fakeCacheBroker) []string {
 	var result []string
