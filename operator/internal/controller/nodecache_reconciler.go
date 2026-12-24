@@ -236,6 +236,7 @@ func (r *SnapshotNodeCacheReconciler) reconcileNode(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	identityErr := retainKnownDirectories(desired, cache)
 	held := cache != nil && cache.Spec.Source != nil
 	current, err := r.updateNodeCache(ctx, name, node != nil, cache, desired)
 	if err != nil {
@@ -245,7 +246,7 @@ func (r *SnapshotNodeCacheReconciler) reconcileNode(
 		queueUrgentDispatch(r.workQueue)
 	}
 	r.updateEligibility(name, node, current)
-	return nil
+	return identityErr
 }
 
 // updateNodeCache returns the selected cache, or nil when no cache is needed.

@@ -138,6 +138,7 @@ func TestCacheImportedPublicationRecoveryUsesDurablePhysicalUID(t *testing.T) {
 	obj, content := cacheFixture(true)
 	content.Spec.Source = nil
 	content.Status.Storage.Artifacts[0].ArtifactHandle = "artifacts/physical-uid/containers/main"
+	obj.Spec.Snapshots[0].ArtifactUID = "physical-uid"
 	blocked := make(chan struct{}, 1)
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, result client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 		row := cacheRow(result.(*snapshotv1alpha1.SnapshotNodeCache), "content-uid")
@@ -222,6 +223,7 @@ func TestCacheImportCannotStageBeforeIdentityWrite(t *testing.T) {
 	obj, content := cacheFixture(true)
 	content.Spec.Source = nil
 	content.Status.Storage.Artifacts[0].ArtifactHandle = "artifacts/physical-uid/containers/main"
+	obj.Spec.Snapshots[0].ArtifactUID = "physical-uid"
 	attempted := make(chan struct{}, 1)
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, result client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 		row := cacheRow(result.(*snapshotv1alpha1.SnapshotNodeCache), "content-uid")
@@ -303,6 +305,7 @@ func TestCacheImportsRejectInvalidIdentityAndPreserveFiles(t *testing.T) {
 			obj, content := cacheFixture(true)
 			content.Spec.Source = nil
 			content.Status.Storage.Artifacts[0].ArtifactHandle = "artifacts/physical-uid/containers/main"
+			obj.Spec.Snapshots[0].ArtifactUID = "physical-uid"
 			switch kind {
 			case "missing publication":
 				content.Status.Storage.Artifacts = nil

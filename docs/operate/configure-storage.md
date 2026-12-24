@@ -407,6 +407,12 @@ spec:
 Label the intended nodes with `snapshot-cache=true`. Without a policy, Snapshot
 fills no copies. Check `kubectl get snapshotnodecaches` and inspect the object
 with the node's name. Its status lists Ready copies, bytes used and failures.
+
+When upgrading, install the CRDs first and update the operator. Before you
+update the agents, check that every entry in `spec.snapshots` has an
+`artifactUID`. The operator fills in missing values. Keep existing copies.
+The agent defers deletion if a selection has no directory UID.
+
 Each Ready row records its directory UID in `status.snapshots[].artifactUID`.
 For native content, this equals `contentUID`. Imported content can use a
 different directory UID.

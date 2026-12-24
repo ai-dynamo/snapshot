@@ -55,6 +55,13 @@ spec:
                 items:
                   description: NodeCacheSnapshot is one copy that a node should hold.
                   properties:
+                    artifactUID:
+                      description: |-
+                        ArtifactUID identifies the directory of the copy. Imports use the UID
+                        in their artifact handle. Native copies use the content UID.
+                      maxLength: 36
+                      minLength: 1
+                      type: string
                     contentName:
                       description: ContentName is the name of the PodSnapshotContent.
                       maxLength: 253
@@ -96,6 +103,7 @@ spec:
                       minimum: 0
                       type: integer
                   required:
+                  - artifactUID
                   - contentName
                   - contentUID
                   - name

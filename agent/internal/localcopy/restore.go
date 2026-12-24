@@ -25,7 +25,6 @@ type Decision struct {
 	CacheUID                             ktypes.UID
 	ContentUID, ContentName, ArtifactUID string
 	Selected, Tracked, Ready, Removing   bool
-	Version                              uint64
 }
 
 // ArtifactAbsent confirms a missing container path without following links.

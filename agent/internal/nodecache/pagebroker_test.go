@@ -483,6 +483,7 @@ func TestPageBrokerImportedFillUsesPersistedPhysicalIdentity(t *testing.T) {
 	content.Spec.Source = nil
 	content.Spec.Storage.SnapshotStoreName = "source"
 	content.Status.Storage.Artifacts[0].ArtifactHandle = "artifacts/physical-uid/containers/main"
+	obj.Spec.Snapshots[0].ArtifactUID = "physical-uid"
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 	requests := make(chan *pb.Request, 8)
 	starts := make(chan *api.SnapshotNodeCache, 1)

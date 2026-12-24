@@ -159,7 +159,7 @@ func TestManagedLocalCopyReportsOnlyConfirmedReadyMiss(t *testing.T) {
 	for _, mode := range []string{"disabled", "unsynced", "removing", "ready missing", "unselected missing", "untracked missing", "pending missing", "manifest missing", "identity mismatch", "dangling link"} {
 		t.Run(mode, func(t *testing.T) {
 			base := t.TempDir()
-			access := &observedAccess{decision: localcopy.Decision{Synced: true, CacheUID: "cache", ContentUID: "uid", ArtifactUID: "uid", ContentName: "content", Selected: true, Tracked: true, Ready: true, Version: 7}}
+			access := &observedAccess{decision: localcopy.Decision{Synced: true, CacheUID: "cache", ContentUID: "uid", ArtifactUID: "uid", ContentName: "content", Selected: true, Tracked: true, Ready: true}}
 			switch mode {
 			case "disabled":
 				base = ""

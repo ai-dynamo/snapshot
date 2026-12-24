@@ -45,6 +45,7 @@ func boundSnapshot(namespace, name, content string, labels map[string]string) sn
 func readyContent(name string) snapshotv1alpha1.PodSnapshotContent {
 	return snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID("uid-" + name)},
+		Spec:       snapshotv1alpha1.PodSnapshotContentSpec{Source: &snapshotv1alpha1.PodSnapshotContentSource{}},
 		Status: snapshotv1alpha1.PodSnapshotContentStatus{Conditions: []metav1.Condition{
 			{Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue},
 		}},
@@ -53,7 +54,7 @@ func readyContent(name string) snapshotv1alpha1.PodSnapshotContent {
 
 func cacheEntry(namespace, name, content string, policies ...string) snapshotv1alpha1.NodeCacheSnapshot {
 	return snapshotv1alpha1.NodeCacheSnapshot{
-		Namespace: namespace, Name: name, ContentUID: "uid-" + content, ContentName: content, Policies: policies,
+		Namespace: namespace, Name: name, ContentUID: "uid-" + content, ArtifactUID: "uid-" + content, ContentName: content, Policies: policies,
 	}
 }
 
@@ -298,4 +299,65 @@ func TestSnapshotSelectionsAreIndependentAcrossNodes(t *testing.T) {
 	require.NotNil(t, b)
 	require.Nil(t, b.Source)
 	require.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "model", "c", "shared")}, b.Snapshots)
+}
+
+func TestNodeCacheImportedDirectory(t *testing.T) {
+	for _, tc := range []struct{ handle, want string }{
+		{"artifacts/original/containers/main", "original"},
+		{"artifacts/uid-c1/containers/main", "uid-c1"},
+		{"artifacts/uid/containers/other", ""},
+		{"artifacts/1234567890123456789012345678901234567/containers/main", ""},
+		{"invalid", ""},
+	} {
+		t.Run(tc.handle, func(t *testing.T) {
+			node := cacheNode("n1", nil)
+			policy := cachePolicy("p", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"})
+			snap := boundSnapshot("team-a", "import", "c1", nil)
+			content := readyContent("c1")
+			content.Spec.Source = nil
+			content.Status.Storage = &snapshotv1alpha1.CheckpointStorageStatus{Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: tc.handle}}}
+			cl := nodeCacheClient(t, &node, &policy, &snap, &content).Build()
+			r := reselectionReconciler(cl)
+			_, err := r.Reconcile(t.Context(), nodeCachePass)
+			if tc.want == "" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			obj, err := getNodeCache(t, cl, node.Name)
+			require.NoError(t, err)
+			if tc.want == "" {
+				require.Empty(t, obj.Spec.Snapshots)
+				entry := cacheEntry("team-a", "import", "c1", "p")
+				entry.ArtifactUID = "previous"
+				obj.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{entry}
+				require.NoError(t, cl.Update(t.Context(), obj))
+				_, err = r.Reconcile(t.Context(), nodeCachePass)
+				require.Error(t, err)
+				retained, err := getNodeCache(t, cl, node.Name)
+				require.NoError(t, err)
+				require.Equal(t, obj.Spec, retained.Spec)
+				return
+			}
+			require.Len(t, obj.Spec.Snapshots, 1)
+			require.Equal(t, tc.want, obj.Spec.Snapshots[0].ArtifactUID)
+			obj.Spec.Snapshots[0].ArtifactUID = ""
+			require.NoError(t, cl.Update(t.Context(), obj))
+			_, err = r.Reconcile(t.Context(), nodeCachePass)
+			require.NoError(t, err)
+			repaired, err := getNodeCache(t, cl, node.Name)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, repaired.Spec.Snapshots[0].ArtifactUID)
+		})
+	}
+}
+
+func TestNodeCacheRequeuesRepairedArtifactHandle(t *testing.T) {
+	r := selectionEventReconciler(t)
+	c := readyContent("c1")
+	c.Spec.Source = nil
+	after := c.DeepCopy()
+	after.Status.Storage = &snapshotv1alpha1.CheckpointStorageStatus{Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "artifacts/original/containers/main"}}}
+	require.True(t, queuesNodeCacheUpdate(t, r, &c, after))
+	require.False(t, queuesNodeCacheUpdate(t, r, after, after.DeepCopy()))
 }
