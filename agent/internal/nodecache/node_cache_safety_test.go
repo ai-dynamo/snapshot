@@ -29,7 +29,54 @@ func readNodeCache(t *testing.T, h *cacheHarness) *snapshotv1alpha1.SnapshotNode
 	return o
 }
 
-func TestCacheLegacyImportProtectsSharedDirectory(t *testing.T) {
+func TestCacheRestoreDirectoryIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name, selected, request string
+		ready, local            bool
+	}{
+		{"matching directory", "original", "original", true, true},
+		{"request matches stale row", "other", "original", false, false},
+		{"incomplete selection", "", "original", false, false},
+		{"different request", "original", "other", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheReadyFixture()
+				content.Spec.Source = nil
+				content.Status.Storage.Artifacts[0].ArtifactHandle = "artifacts/original/containers/main"
+				obj.Spec.Snapshots[0].ArtifactUID = tc.selected
+				obj.Status.Snapshots[0].ArtifactUID = "original"
+				h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+				// Either request could read a valid copy if the identity check were missing.
+				path := writeManagedCopy(t, h.controller.basePath, "original", "original", "main")
+				writeManagedCopy(t, h.controller.basePath, "other", "other", "main")
+				h.start()
+				h.call("clean")
+				synctest.Wait()
+				decision := waitCacheDecision(t, h, func(d localcopy.Decision) bool {
+					return d.Synced && d.Selected && d.Tracked
+				})
+				require.Equal(t, tc.ready, decision.Ready)
+				copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", tc.request, "main", h.controller.RestoreAccess())
+				if tc.local {
+					require.Empty(t, miss)
+					require.NotNil(t, copy)
+					require.Equal(t, path, copy.Path)
+				} else {
+					require.Nil(t, copy)
+					require.NotEmpty(t, miss)
+				}
+				synctest.Wait()
+				row := cacheRow(readNodeCache(t, h), "content-uid")
+				require.NotNil(t, row)
+				require.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, row.State)
+				require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+			})
+		})
+	}
+}
+
+func TestCacheIncompleteImportProtectsSharedDirectory(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		obj, content := cacheReadyFixture()
 		obj.Spec.Snapshots[0].ArtifactUID = ""

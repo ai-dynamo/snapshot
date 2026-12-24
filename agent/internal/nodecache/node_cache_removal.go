@@ -126,7 +126,8 @@ func (v *restoreView) Lookup(contentUID string) localcopy.Decision {
 	if row := cacheRow(obj, contentUID); row != nil {
 		decision.Tracked = true
 		decision.ArtifactUID = cacheRowArtifactUID(row)
-		decision.Ready = row.State == snapshotv1alpha1.NodeCacheCopyReady && selected != nil && selected.ArtifactUID != "" && decision.ArtifactUID == selected.ArtifactUID
+		decision.Ready = row.State == snapshotv1alpha1.NodeCacheCopyReady && selected != nil &&
+			decision.ArtifactUID == selected.ArtifactUID
 		decision.Removing = !decision.Selected || row.State == snapshotv1alpha1.NodeCacheCopyRemoving
 	}
 	return decision
@@ -164,8 +165,7 @@ func (c *Controller) deleteCopy(ctx context.Context, op *operation) outcome {
 		return outcome{err: errCacheWithdrawn}
 	}
 	for _, entry := range live.Spec.Snapshots {
-		owner := cacheRow(live, entry.ContentUID)
-		if entry.ArtifactUID == "" || owner != nil && cacheRowHoldsDirectory(owner) && cacheRowArtifactUID(owner) != entry.ArtifactUID {
+		if directoryOwnerUnclear(entry, cacheRow(live, entry.ContentUID)) {
 			return outcome{err: errCacheUnavailable}
 		}
 	}
@@ -185,6 +185,14 @@ func (c *Controller) deleteCopy(ctx context.Context, op *operation) outcome {
 		err = cacheSafeFailure(err)
 	}
 	return outcome{err: err}
+}
+
+// A missing or conflicting UID can hide another owner of the directory.
+func directoryOwnerUnclear(entry snapshotv1alpha1.NodeCacheSnapshot, row *snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
+	if entry.ArtifactUID == "" {
+		return true
+	}
+	return row != nil && cacheRowHoldsDirectory(row) && cacheRowArtifactUID(row) != entry.ArtifactUID
 }
 
 // directoryShared reports that another selected copy has the same directory.
