@@ -1,0 +1,99 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.19.0
+  name: snapshotcachepolicies.nvidia.com
+spec:
+  group: nvidia.com
+  names:
+    kind: SnapshotCachePolicy
+    listKind: SnapshotCachePolicyList
+    plural: snapshotcachepolicies
+    singular: snapshotcachepolicy
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          SnapshotCachePolicy names snapshots and the nodes that hold a local copy of
+          them. It has no status: the SnapshotNodeCache objects show what it selected.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              SnapshotCachePolicySpec selects snapshots and the nodes that hold a local
+              copy of each.
+            properties:
+              nodeSelector:
+                additionalProperties:
+                  type: string
+                description: |-
+                  NodeSelector lists Node labels. A node must have every label. Absent,
+                  the policy selects every node.
+                type: object
+              snapshots:
+                description: Snapshots selects the PodSnapshot objects.
+                items:
+                  description: |-
+                    CachePolicySnapshot selects the PodSnapshot objects of one namespace: one
+                    by name, some by label, or all of them.
+                  properties:
+                    name:
+                      description: Name is the name of one PodSnapshot.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    namespace:
+                      description: Namespace is the namespace of the PodSnapshot.
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                    selector:
+                      additionalProperties:
+                        type: string
+                      description: |-
+                        Selector lists PodSnapshot labels. The entry selects the snapshots in
+                        the namespace that have every label, including later ones.
+                      minProperties: 1
+                      type: object
+                  required:
+                  - namespace
+                  type: object
+                  x-kubernetes-validations:
+                  - message: name and selector cannot be set together
+                    rule: '!has(self.name) || !has(self.selector)'
+                minItems: 1
+                type: array
+                x-kubernetes-list-type: atomic
+            required:
+            - snapshots
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources: {}
