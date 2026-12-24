@@ -57,7 +57,7 @@ func TestRestoreReportsMissingThroughCacheController(t *testing.T) {
 			w, content := nodeCacheController(t)
 			w.config.PageBroker.RestoreMode = "staged"
 			size := resource.MustParse("10")
-			obj := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "cache-uid"}, Spec: snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: []snapshotv1alpha1.NodeCacheSnapshot{{Namespace: "work", Name: "snapshot", ContentName: "content", ContentUID: "content-uid", Policies: []string{"policy"}}}}, Status: snapshotv1alpha1.SnapshotNodeCacheStatus{Snapshots: []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "content-uid", State: snapshotv1alpha1.NodeCacheCopyReady, Size: &size}}}}
+			obj := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "cache-uid"}, Spec: snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: []snapshotv1alpha1.NodeCacheSnapshot{{Namespace: "work", Name: "snapshot", ContentName: "content", ContentUID: "content-uid", ArtifactUID: "content-uid", Policies: []string{"policy"}}}}, Status: snapshotv1alpha1.SnapshotNodeCacheStatus{Snapshots: []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "content-uid", State: snapshotv1alpha1.NodeCacheCopyReady, Size: &size}}}}
 			live := ctrlfake.NewClientBuilder().WithScheme(w.client.Scheme()).WithObjects(obj).WithStatusSubresource(obj).Build()
 			raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
 			require.NoError(t, err)

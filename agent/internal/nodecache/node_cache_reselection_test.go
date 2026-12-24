@@ -143,6 +143,7 @@ func TestCacheRemovalPreservesSelectedImportWithoutRow(t *testing.T) {
 	content.Name, content.UID = "imported", "import-uid"
 	content.Spec.Source = nil
 	content.Status.Storage.Artifacts[0].ArtifactHandle = "artifacts/physical-uid/containers/main"
+	obj.Spec.Snapshots[0].ArtifactUID = "physical-uid"
 	obj.Status.Snapshots[0].ArtifactUID = "physical-uid"
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 	path := writeManagedCopy(t, h.controller.basePath, "physical-uid", "physical-uid", "main")
@@ -158,6 +159,7 @@ func TestCacheImportedManagedRestoreAndMissingUseSeparateIdentities(t *testing.T
 	obj, content := cacheReadyFixture()
 	content.Spec.Source = nil
 	content.Status.Storage.Artifacts[0].ArtifactHandle = "artifacts/physical-uid/containers/main"
+	obj.Spec.Snapshots[0].ArtifactUID = "physical-uid"
 	obj.Status.Snapshots[0].ArtifactUID = "physical-uid"
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 	path := writeManagedCopy(t, h.controller.basePath, "physical-uid", "physical-uid", "main")

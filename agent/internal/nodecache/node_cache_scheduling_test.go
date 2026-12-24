@@ -229,7 +229,7 @@ func TestNodeCacheFullRowTableDoesNotReadForACopyItCannotInspect(t *testing.T) {
 		for i := range snapshotv1alpha1.NodeCacheMaxSnapshots - 1 {
 			uid := fmt.Sprintf("old-%03d", i)
 			obj.Spec.Snapshots = append(obj.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{
-				Namespace: "work", Name: uid, ContentUID: uid, ContentName: uid, Policies: []string{"policy"},
+				Namespace: "work", Name: uid, ContentUID: uid, ArtifactUID: uid, ContentName: uid, Policies: []string{"policy"},
 			})
 			obj.Status.Snapshots = append(obj.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{
 				Namespace: "work", Name: uid, ContentUID: uid, ArtifactUID: uid,
@@ -265,6 +265,7 @@ func TestNodeCacheFullRowTableDoesNotReadForACopyItCannotInspect(t *testing.T) {
 				return nil
 			}
 		}
+		writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 		h.start()
 		h.call("clean")
 		synctest.Wait()

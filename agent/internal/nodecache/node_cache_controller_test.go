@@ -190,37 +190,50 @@ func TestNodeCacheWithdrawalAbortsWithoutCharging(t *testing.T) {
 }
 
 func TestNodeCacheLostStartAndReadyResponses(t *testing.T) {
-	obj, content := cacheFixture(true)
-	var mu sync.Mutex
-	lost := make(map[snapshotv1alpha1.NodeCacheCopyState]bool)
-	var h *cacheHarness
-	h = newCacheHarness(t, obj, content, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-		err := cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
-		if err != nil {
-			return err
-		}
-		cache := obj.(*snapshotv1alpha1.SnapshotNodeCache)
-		if len(cache.Status.Snapshots) == 0 {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+
+		lost := make(map[snapshotv1alpha1.NodeCacheCopyState]bool)
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			err := cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
+			if err != nil {
+				return err
+			}
+			cache := obj.(*snapshotv1alpha1.SnapshotNodeCache)
+			if len(cache.Status.Snapshots) == 0 {
+				return nil
+			}
+			state := cache.Status.Snapshots[0].State
+
+			if !lost[state] {
+				lost[state] = true
+				return errors.New("reply lost")
+			}
 			return nil
-		}
-		state := cache.Status.Snapshots[0].State
-		mu.Lock()
-		defer mu.Unlock()
-		if !lost[state] {
-			lost[state] = true
-			h.clock.Step(time.Second)
-			return errors.New("reply lost")
-		}
-		return nil
-	}})
-	h.start()
-	h.call("stage")
-	h.call("commit")
-	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
-	row := cacheRow(ready, "content-uid")
-	require.NotNil(t, row.LastTransitionTime)
-	assert.True(t, row.LastTransitionTime.Time.Equal(h.clock.Now().Add(-time.Second)), "readback retained the proposed timestamp")
-	assert.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
+		}})
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		require.True(t, lost[snapshotv1alpha1.NodeCacheCopyFilling])
+		// Advance past the lost start reply and let the worker publish.
+		h.clock.Step(time.Second)
+		synctest.Wait()
+		require.True(t, lost[snapshotv1alpha1.NodeCacheCopyReady])
+		ready := readNodeCache(t, h)
+		require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyReady)(ready))
+		started := cacheRow(ready, "content-uid").LastTransitionTime.DeepCopy()
+		require.NotNil(t, started)
+		// Read back the accepted Ready patch on the retry deadline.
+		h.clock.Step(time.Second)
+		synctest.Wait()
+		h.event(eventCopyReady)
+		ready = readNodeCache(t, h)
+		require.Equal(t, started, cacheRow(ready, "content-uid").LastTransitionTime)
+		row := cacheRow(ready, "content-uid")
+		require.NotNil(t, row.LastTransitionTime)
+		assert.Empty(t, h.events)
+		assert.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
+	})
 }
 
 func TestNodeCacheSafeFailuresFitMessageBudget(t *testing.T) {
@@ -511,7 +524,9 @@ func TestNodeCacheContactLossCancelsHangingRead(t *testing.T) {
 			case readStarted <- struct{}{}:
 			default:
 			}
+			// Simulate a late successful response even after the read deadline.
 			<-release
+			return cl.Get(context.WithoutCancel(ctx), key, obj, opts...)
 		}
 		return cl.Get(ctx, key, obj, opts...)
 	}})
@@ -594,29 +609,9 @@ func TestNodeCacheFillHonorsEarlierCallerDeadlineWithoutRounding(t *testing.T) {
 	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 }
 
-func TestNodeCacheConflictAdoptsWithoutDownloadEvent(t *testing.T) {
+func TestNodeCacheConflictRecoversPublicationAndEmitsReady(t *testing.T) {
 	obj, content := cacheFixture(true)
-	var readyStored atomic.Bool
-	afterReady := make(chan struct{}, 1)
-	var h *cacheHarness
-	h = newCacheHarness(t, obj, content, interceptor.Funcs{
-		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
-			if readyStored.Load() && ctx != h.queryContext {
-				select {
-				case afterReady <- struct{}{}:
-				default:
-				}
-			}
-			return cl.Get(ctx, key, result, opts...)
-		},
-		SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-			err := cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
-			if err == nil && cacheHasState(snapshotv1alpha1.NodeCacheCopyReady)(obj.(*snapshotv1alpha1.SnapshotNodeCache)) {
-				readyStored.Store(true)
-			}
-			return err
-		},
-	})
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 	h.broker.stage = func(context.Context, FillRequest) (uint64, error) {
 		path, err := nsmount.ResolveArtifactPath(h.controller.basePath, "content-uid", "main")
 		if err != nil {
@@ -636,16 +631,9 @@ func TestNodeCacheConflictAdoptsWithoutDownloadEvent(t *testing.T) {
 	h.start()
 	h.call("abort")
 	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
-	select {
-	case <-afterReady:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Ready transition was not settled")
-	}
-	select {
-	case event := <-h.events:
-		t.Fatalf("adoption emitted %s", event.Reason)
-	default:
-	}
+	h.event(eventCopyReady)
+	h.stop()
+	assert.Empty(t, h.events)
 }
 
 func TestCacheEnqueueUsesNodeKey(t *testing.T) {
@@ -1098,5 +1086,55 @@ func TestNodeCacheUnsyncedStoreDoesNotPollWithoutASource(t *testing.T) {
 			synctest.Wait()
 		}
 		require.Zero(t, gets.Load()-before, "a node without a source must not read while the stores sync")
+	})
+}
+
+func TestNodeCacheReselectionRetriesAndLogsFailedProbe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(false)
+		var failures atomic.Int32
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, o client.Object, opts ...client.GetOption) error {
+			if key.Name == "content" {
+				return errors.New("probe unavailable")
+			}
+			return cl.Get(ctx, key, o, opts...)
+		}})
+		h.parent = log.IntoContext(context.Background(), funcr.New(func(_, args string) {
+			if strings.Contains(args, "probe unavailable") {
+				failures.Add(1)
+			}
+		}, funcr.Options{}))
+		writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		require.EqualValues(t, 1, failures.Load())
+		h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots = nil })
+		synctest.Wait()
+		h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots = obj.Spec.Snapshots })
+		synctest.Wait()
+		require.EqualValues(t, 2, failures.Load())
+	})
+}
+
+func TestCacheSlowEventDoesNotHoldHeartbeat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		h.broker.stage = func(context.Context, FillRequest) (uint64, error) { return 0, errCacheSizeLimit }
+		// A filled sink blocks the fake Event API until this test drains it.
+		for range cap(h.events) {
+			h.events <- &corev1.Event{}
+		}
+		h.start()
+		h.call("abort")
+		synctest.Wait()
+		before := readNodeCache(t, h).Status.UpdatedAt
+		h.clock.Step(time.Minute)
+		synctest.Wait()
+		after := readNodeCache(t, h).Status.UpdatedAt
+		<-h.events
+		synctest.Wait()
+		require.True(t, after.After(before.Time))
 	})
 }

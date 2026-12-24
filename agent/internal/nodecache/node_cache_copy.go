@@ -17,324 +17,107 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/resource"
-	ktypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// PageBroker creates this empty file before publishing a managed copy.
-// A manual copy has the same manifests, but Snapshot must never adopt it.
-const managedCopyMarker = ".snapshot-managed"
+const (
+	// PageBroker creates this empty file before it publishes a managed copy.
+	// A manual copy has the same manifests, and Snapshot never adopts it.
+	managedCopyMarker = ".snapshot-managed"
+	// PageBroker moves a copy here before it deletes the files.
+	cacheDeleteDirectory = ".delete"
+)
 
-type cacheProbeResult struct {
-	contentName      string
-	artifactUID      string
-	permissionDenied bool
-	size             uint64
-	absent           bool
-	err              error
-	// Earliest retry of an inconclusive inspection.
-	retryAt time.Time
-	// Optional inspections must not delay a newly eligible transfer attempt.
-	attemptRetryAt time.Time
-}
+type copyState int
 
-type cacheProbe struct {
+const (
+	// copyUnknown means that the disk gave no answer now.
+	copyUnknown copyState = iota
+	// copyAbsent means that nothing is at the destination.
+	copyAbsent
+	// copyPresent means that a complete managed copy is at the destination.
+	copyPresent
+	// copyBlocked means that the destination holds something else.
+	copyBlocked
+	// copyUnreadable means that the agent may not read the destination.
+	copyUnreadable
+)
+
+// finding is what the disk shows for one copy.
+type finding struct {
+	state       copyState
 	artifactUID string
-	// Only an inspection for a granted attempt can start a transfer.
-	attempt  bool
-	missing  *cacheMiss
-	recovery *cacheWorkResult
-	expected []string
-	cacheUID ktypes.UID
-	snapshot snapshotv1alpha1.NodeCacheSnapshot
-	before   *snapshotv1alpha1.NodeCacheSnapshotStatus
-	cancel   context.CancelFunc
+	size        uint64
+	err         error
 }
 
-func (c *Controller) inspectCopy(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot,
-	expected []string, artifactUID string,
-) (result cacheProbeResult) {
-	resolve := func() error {
-		uid, containers, err := c.copyIdentity(ctx, s)
-		if err != nil {
-			return err
-		}
-		if artifactUID != "" && artifactUID != uid {
-			return errCacheInvalidCopy
-		}
-		artifactUID, expected = uid, containers
-		return nil
-	}
-	// An unknown local UID may name an import. Resolve its physical directory
-	// before treating absence of any path as conclusive.
-	if artifactUID == "" {
-		if err := resolve(); err != nil {
-			result.err = err
-			return result
-		}
-	}
-	result.artifactUID = artifactUID
-	// PageBroker owns detached cleanup across object replacement and restart.
-	// Neither a publication nor its absence is conclusive while this path remains.
-	checkDetached := func() bool {
-		absent, err := c.detachedCopyAbsent(artifactUID)
-		if err != nil || !absent {
-			result.err = errCacheUnavailable
-			result.permissionDenied = false
-			result.absent = false
-			return false
-		}
-		return true
-	}
-	if !checkDetached() {
-		return result
-	}
-	defer checkDetached()
-	root, err := artifact.ResolveContentRoot(c.basePath, artifactUID)
+// Verify the managed layout and manifests before counting bytes.
+func inspectCopy(ctx context.Context, basePath, artifactUID string, expected []string) finding {
+	root, err := artifact.ResolveContentRoot(basePath, artifactUID)
 	if err != nil {
-		result.err = errCacheInvalidCopy
-		return result
+		return finding{state: copyBlocked}
 	}
-	result.absent, result.err = localcopy.DirectoryAbsent(root)
-	result.permissionDenied = errors.Is(result.err, os.ErrPermission)
-	if result.absent || result.err != nil {
-		return result
+	// A removal that PageBroker has not finished still owns this UID.
+	if finished, err := localcopy.DirectoryAbsent(filepath.Join(basePath, cacheDeleteDirectory, artifactUID)); err != nil || !finished {
+		return finding{state: copyUnknown, err: errCacheUnavailable}
 	}
-	// With no content to read, the names on disk are the only record of the
-	// containers. Only the recovery of a copy whose content is gone uses them.
-	fromDisk := expected == nil && s.ContentName == ""
-	if expected == nil && !fromDisk {
-		if err := resolve(); err != nil {
-			result.err = err
-			return result
-		}
+	absent, err := localcopy.DirectoryAbsent(root)
+	switch {
+	case err != nil:
+		return inspectionFailure(root, err)
+	case absent:
+		return finding{state: copyAbsent}
 	}
 	marker, err := os.Lstat(filepath.Join(root, managedCopyMarker))
 	if err != nil {
-		return cacheInspectionFailure(root, result, err)
+		return inspectionFailure(root, err)
 	}
 	if !marker.Mode().IsRegular() || marker.Size() != 0 {
-		result.err = errCacheInvalidCopy
-		return result
+		return finding{state: copyBlocked}
 	}
-	actual, err := cacheManagedContainers(root)
+	containers, err := cacheManagedContainers(root)
 	if err != nil {
-		return cacheInspectionFailure(root, result, err)
+		return inspectionFailure(root, err)
 	}
-	if fromDisk {
-		for name := range actual {
-			expected = append(expected, name)
-		}
-	}
-	if len(actual) != len(expected) {
-		result.err = errCacheInvalidCopy
-		return result
+	if expected != nil && len(expected) != len(containers) {
+		return finding{state: copyBlocked}
 	}
 	for _, name := range expected {
-		if !actual[name] {
-			result.err = errCacheInvalidCopy
-			return result
+		if !containers[name] {
+			return finding{state: copyBlocked}
 		}
 	}
-
-	if err := c.checkManifests(ctx, artifactUID, expected); err != nil {
-		return cacheInspectionFailure(root, result, err)
-	}
-	result.size, err = copySize(ctx, root)
-	if err != nil {
-		return cacheInspectionFailure(root, result, err)
-	}
-	return result
-}
-
-func (c *Controller) copyIdentity(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot) (string, []string, error) {
-	if s.ContentName == "" {
-		return "", nil, errCacheUnavailable
-	}
-	content := &snapshotv1alpha1.PodSnapshotContent{}
-	readCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
-	defer cancel()
-	if err := c.client.Get(readCtx, client.ObjectKey{Name: s.ContentName}, content); err != nil {
-		return "", nil, err
-	}
-	if string(content.UID) != s.ContentUID {
-		return "", nil, errCacheInvalidCopy
-	}
-	uid, containers, err := cacheContentIdentity(content)
-
-	if err != nil {
-		return "", nil, errCacheInvalidCopy
-	}
-	return uid, containers, nil
-}
-
-func (c *Controller) checkManifests(ctx context.Context, artifactUID string, expected []string) error {
-	seen := make(map[string]bool)
-	for _, container := range expected {
+	for name := range containers {
 		if err := ctx.Err(); err != nil {
-			return err
+			return finding{state: copyUnknown, err: err}
 		}
-		if seen[container] {
-			return errCacheInvalidCopy
-		}
-		seen[container] = true
-		if _, err := localcopy.Read(c.basePath, artifactUID, container); err != nil {
-			return err
+		if _, err := localcopy.Read(basePath, artifactUID, name); err != nil {
+			return inspectionFailure(root, err)
 		}
 	}
-
-	return nil
-}
-
-func copySize(ctx context.Context, root string) (uint64, error) {
-	var size uint64
-	directory, err := os.OpenRoot(root)
+	size, err := copySize(ctx, root)
 	if err != nil {
-		return 0, err
+		return inspectionFailure(root, err)
 	}
-	defer directory.Close()
-	err = fs.WalkDir(directory.FS(), ".", func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			return errCacheInvalidCopy
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() || info.Size() < 0 {
-			return errCacheInvalidCopy
-		}
-		if uint64(info.Size()) > math.MaxInt64-size {
-			return errCacheInvalidCopy
-		}
-		size += uint64(info.Size())
-		return nil
-	})
-	if err == nil {
-		err = ctx.Err()
-	}
-	return size, err
+	return finding{state: copyPresent, size: size}
 }
 
-// A failed read is not evidence of an invalid publication. Only a confirmed
-// missing child, malformed data or a forbidden layout is definitive. Recheck
-// this root when a child disappears so a vanished publication is not misread.
-func cacheInspectionFailure(root string, result cacheProbeResult, err error) cacheProbeResult {
-	if errors.Is(err, os.ErrNotExist) {
-		absent, rootErr := localcopy.DirectoryAbsent(root)
-		if rootErr == nil && absent {
-			result.absent = true
-			result.err = nil
-			return result
-		}
-		if rootErr != nil {
-			err = rootErr
-		} else {
-			err = errCacheInvalidCopy
+// copyGone reports that neither a copy nor an unfinished removal holds the UID.
+func copyGone(basePath, artifactUID string) bool {
+	root, err := artifact.ResolveContentRoot(basePath, artifactUID)
+	if err != nil {
+		return false
+	}
+	for _, path := range []string{filepath.Join(basePath, cacheDeleteDirectory, artifactUID), root} {
+		if absent, err := localcopy.DirectoryAbsent(path); err != nil || !absent {
+			return false
 		}
 	}
-	result.permissionDenied = errors.Is(err, os.ErrPermission)
-	switch {
-	case errors.Is(err, errCacheInvalidCopy), errors.Is(err, syscall.ELOOP), errors.Is(err, syscall.ENOTDIR):
-		result.err = errCacheInvalidCopy
-	case errors.Is(err, os.ErrPermission), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		result.err = err
-	default:
-		var pathError *os.PathError
-		var syscallError *os.SyscallError
-		var errno syscall.Errno
-		if errors.As(err, &pathError) || errors.As(err, &syscallError) || errors.As(err, &errno) {
-			result.err = err
-		} else {
-			result.err = errCacheInvalidCopy
-		}
-	}
-	return result
+	return true
 }
 
-func cacheProbeInconclusive(result cacheProbeResult) bool {
-	return result.err != nil && !errors.Is(result.err, errCacheInvalidCopy)
-}
-func (c *Controller) startProbe(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot, row *snapshotv1alpha1.NodeCacheSnapshotStatus, attempt bool) {
-	c.launchProbe(ctx, &cacheProbe{cacheUID: c.identity, snapshot: *s.DeepCopy(), before: row.DeepCopy(), attempt: attempt})
-}
-func (c *Controller) startRecoveryProbe(ctx context.Context, recovery *cacheWorkResult) {
-	snapshot := *recovery.fill.snapshot.DeepCopy()
-	if cacheSelection(c.object, snapshot.ContentUID) == nil {
-		snapshot.ContentName = ""
-	}
-	c.launchProbe(ctx, &cacheProbe{
-		cacheUID: c.identity, snapshot: snapshot,
-		recovery: recovery, expected: append([]string(nil), recovery.fill.expectedContainers...),
-		artifactUID: recovery.fill.artifactUID,
-	})
-}
-func (c *Controller) launchProbe(ctx context.Context, p *cacheProbe) {
-	probeCtx, cancel := context.WithCancel(ctx)
-	p.cancel = cancel
-	c.probe = p
-	go func() {
-		var result cacheProbeResult
-		canRecover := p.recovery != nil && p.artifactUID != ""
-		switch {
-		case p.missing != nil:
-			result = c.inspectMissing(probeCtx, p)
-		case canRecover && p.snapshot.ContentName == "":
-			result = c.inspectOwnedCopy(probeCtx, p.artifactUID)
-		default:
-			result = c.inspectCopy(probeCtx, p.snapshot, p.expected, p.artifactUID)
-			if canRecover && apierrors.IsNotFound(result.err) {
-				result = c.inspectOwnedCopy(probeCtx, p.artifactUID)
-			}
-		}
-		if probeCtx.Err() != nil {
-			result.err = probeCtx.Err()
-		}
-		select {
-		case c.results <- cacheWorkResult{kind: cacheWorkProbe, probe: p, inspection: result}:
-		case <-ctx.Done():
-		}
-	}()
-}
-func (c *Controller) queueReady(
-	s snapshotv1alpha1.NodeCacheSnapshot, before *snapshotv1alpha1.NodeCacheSnapshotStatus,
-	artifactUID string, size uint64, filled bool,
-) {
-	if c.removalExcluded(s.ContentUID) {
-		delete(c.probes, s.ContentUID)
-		return
-	}
-	row := cachePending(s, nil)
-	row.State = snapshotv1alpha1.NodeCacheCopyReady
-	row.ArtifactUID = artifactUID
-	row.Size = resource.NewQuantity(int64(size), resource.BinarySI)
-	event := ""
-	if filled {
-		event = eventCopyReady
-	}
-	change := &cacheStatusChange{cacheUID: c.identity, before: before.DeepCopy(), after: row, event: event}
-	if !filled && cacheSelection(c.object, s.ContentUID) != nil {
-		change.selectedContentName = s.ContentName
-	}
-	c.queueChange(s.ContentUID, change)
-}
-
-// inspectOwnedCopy recovers only a managed root whose manifests establish the
-// recorded physical identity. It grants no permission to alter the tree.
-func (c *Controller) inspectOwnedCopy(ctx context.Context, uid string) cacheProbeResult {
-	return c.inspectCopy(ctx, snapshotv1alpha1.NodeCacheSnapshot{}, nil, uid)
-}
-
+// cacheManagedContainers lists the containers of a managed copy. The root
+// holds the marker and the containers directory, and nothing else.
 func cacheManagedContainers(root string) (map[string]bool, error) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -358,4 +141,204 @@ func cacheManagedContainers(root string) (map[string]bool, error) {
 		containers[entry.Name()] = true
 	}
 	return containers, nil
+}
+
+// copySize adds the sizes of the files of a copy. A copy holds only
+// directories and regular files.
+func copySize(ctx context.Context, root string) (uint64, error) {
+	var size uint64
+	directory, err := os.OpenRoot(root)
+	if err != nil {
+		return 0, err
+	}
+	defer directory.Close()
+	err = fs.WalkDir(directory.FS(), ".", func(_ string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || uint64(info.Size()) > math.MaxInt64-size {
+			return errCacheInvalidCopy
+		}
+		size += uint64(info.Size())
+		return nil
+	})
+	return size, err
+}
+
+// A failed read leaves ownership unresolved. A missing child may mean the whole copy disappeared.
+func inspectionFailure(root string, err error) finding {
+	if errors.Is(err, os.ErrNotExist) {
+		absent, rootErr := localcopy.DirectoryAbsent(root)
+		switch {
+		case rootErr == nil && absent:
+			return finding{state: copyAbsent}
+		case rootErr != nil:
+			err = rootErr
+		default:
+			err = errCacheInvalidCopy
+		}
+	}
+	var pathError *os.PathError
+	var syscallError *os.SyscallError
+	var errno syscall.Errno
+	switch {
+	case errors.Is(err, errCacheInvalidCopy), errors.Is(err, syscall.ELOOP), errors.Is(err, syscall.ENOTDIR):
+		return finding{state: copyBlocked}
+	case errors.Is(err, os.ErrPermission):
+		return finding{state: copyUnreadable, err: err}
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded),
+		errors.As(err, &pathError), errors.As(err, &syscallError), errors.As(err, &errno):
+		return finding{state: copyUnknown, err: err}
+	}
+	// A manifest that does not parse is not a managed copy.
+	return finding{state: copyBlocked}
+}
+
+// inspect looks at one copy. It never changes the disk.
+func (c *Controller) inspect(ctx context.Context, target inspection) finding {
+	if target.checkMissing {
+		return c.inspectMissing(ctx, target)
+	}
+	// A row that holds a directory names it. Otherwise the selection does.
+	artifactUID := target.artifactUID
+	if artifactUID == "" && target.snapshot != nil {
+		artifactUID = target.snapshot.ArtifactUID
+	}
+	if artifactUID == "" || target.snapshot != nil && target.snapshot.ArtifactUID != artifactUID {
+		return finding{state: copyUnknown, err: errCacheInvalidCopy}
+	}
+	if copyGone(c.basePath, artifactUID) {
+		// An absent directory needs no content read.
+		return finding{state: copyAbsent, artifactUID: artifactUID}
+	}
+	var containers []string
+	if target.snapshot != nil {
+		// Something is at the destination. The content names the containers
+		// that a complete copy holds.
+		uid, names, err := c.copyIdentity(ctx, *target.snapshot)
+		switch {
+		case errors.Is(err, errCacheInvalidCopy), err == nil && uid != artifactUID:
+			return finding{state: copyBlocked, artifactUID: artifactUID}
+		case err == nil:
+			containers = names
+		case apierrors.IsNotFound(err) && target.artifactUID != "":
+			// The content is gone. The names on disk are the only record.
+		default:
+			return finding{state: copyUnknown, err: err}
+		}
+	}
+	found := inspectCopy(ctx, c.basePath, artifactUID, containers)
+	found.artifactUID = artifactUID
+	return found
+}
+
+// copyIdentity reads the content of a selected copy for the UID of its
+// directory and for its containers.
+func (c *Controller) copyIdentity(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot) (string, []string, error) {
+	content := &snapshotv1alpha1.PodSnapshotContent{}
+	readCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
+	defer cancel()
+	if err := c.client.Get(readCtx, client.ObjectKey{Name: s.ContentName}, content); err != nil {
+		return "", nil, err
+	}
+	if string(content.UID) != s.ContentUID {
+		return "", nil, errCacheInvalidCopy
+	}
+	return cacheContentIdentity(content)
+}
+
+// cacheContentIdentity returns the UID of the directory of a content, and its
+// containers. For an imported content the UID is the one in its artifact handle.
+func cacheContentIdentity(content *snapshotv1alpha1.PodSnapshotContent) (string, []string, error) {
+	uid, err := localcopy.ArtifactUID(content)
+	if err != nil || len(uid) > cacheArtifactUIDMaxLength {
+		return "", nil, errCacheInvalidCopy
+	}
+	if err := artifact.ValidatePathElement("artifact owner UID", uid); err != nil {
+		return "", nil, errCacheInvalidCopy
+	}
+	var containers []string
+	if content.IsImported() {
+		published, err := localcopy.ImportedArtifact(content)
+		if err != nil {
+			return "", nil, errCacheInvalidCopy
+		}
+		containers = []string{published.ContainerName}
+	} else {
+		containers = content.Spec.Source.PodRef.Containers
+	}
+	if len(containers) == 0 {
+		return "", nil, errCacheInvalidCopy
+	}
+	seen := make(map[string]bool, len(containers))
+	for _, name := range containers {
+		if artifact.ValidatePathElement("container", name) != nil || seen[name] {
+			return "", nil, errCacheInvalidCopy
+		}
+		seen[name] = true
+	}
+	return uid, containers, nil
+}
+
+// During a fill, only inspect copies that cannot increase usage.
+func (c *Controller) inspections(next *snapshotv1alpha1.SnapshotNodeCache, now time.Time) []inspection {
+	var targets []inspection
+	add := func(target inspection) {
+		if !c.due(target.uid, now) || target.snapshot != nil && target.snapshot.ArtifactUID == "" {
+			return
+		}
+		if row := cacheRow(next, target.uid); row != nil {
+			target.from = row.State
+			if cacheRowHoldsDirectory(row) {
+				target.artifactUID = cacheRowArtifactUID(row)
+			}
+		}
+		targets = append(targets, target)
+	}
+	idle := c.fill == nil && c.unconfirmed == nil
+	candidate := c.fillCandidate(next, now)
+	if candidate != nil {
+		// A fill always inspects its destination first.
+		if _, inspected := c.prefill(candidate); !inspected {
+			add(inspection{uid: candidate.ContentUID, snapshot: candidate.DeepCopy(), forFill: true})
+		}
+	}
+	for i := range next.Status.Snapshots {
+		row := &next.Status.Snapshots[i]
+		selected := cacheSelection(next, row.ContentUID)
+		switch {
+		case idle && (row.State == snapshotv1alpha1.NodeCacheCopyFilling ||
+			row.Reason == snapshotv1alpha1.NodeCacheCopyMissing && selected == nil):
+			// No fill runs, so the disk says how the fill ended. A missing copy
+			// can still hold other containers that PageBroker must delete.
+			add(inspection{uid: row.ContentUID, snapshot: selected.DeepCopy()})
+		case row.State == snapshotv1alpha1.NodeCacheCopyReady && selected != nil:
+			if container, reported := c.missing[row.ContentUID]; reported {
+				add(inspection{uid: row.ContentUID, snapshot: selected.DeepCopy(), container: container, checkMissing: true})
+			}
+		}
+	}
+	// Settle earlier attempts and missing reports before optional discovery.
+	if len(targets) > 0 && candidate == nil {
+		return targets
+	}
+	full := len(next.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots
+	for i := range next.Spec.Snapshots {
+		s := &next.Spec.Snapshots[i]
+		// A selected copy with no row can be on disk already.
+		if idle && !full && s != candidate && !c.absent[s.ContentUID] && cacheRow(next, s.ContentUID) == nil {
+			add(inspection{uid: s.ContentUID, snapshot: s.DeepCopy()})
+		}
+	}
+	return targets
 }
