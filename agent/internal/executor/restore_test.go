@@ -266,6 +266,14 @@ func (r *restoreFakeRuntime) ResolveContainerPodUID(ctx context.Context, id stri
 	return "", errors.New("not implemented")
 }
 
+func (r *restoreFakeRuntime) ResolvePodSandboxIPs(context.Context, string) (string, []string, error) {
+	return "", nil, errors.New("not implemented")
+}
+
+func (r *restoreFakeRuntime) ResolveContainerSandboxID(context.Context, string) (string, error) {
+	return "", errors.New("not implemented")
+}
+
 func (r *restoreFakeRuntime) ContainerRunning(context.Context, string) (bool, error) {
 	return false, errors.New("not implemented")
 }
