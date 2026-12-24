@@ -1345,3 +1345,29 @@ func TestNodeCacheGrantRetryResets(t *testing.T) {
 		})
 	}
 }
+
+func TestNodeCacheInvalidImportKeepsSelectionInterval(t *testing.T) {
+	ctx := t.Context()
+	a, b := cacheNode("a", nil), cacheNode("b", nil)
+	policy := cachePolicy("p", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"})
+	first, second := boundSnapshot("team-a", "model", "c1", nil), boundSnapshot("team-a", "import", "c2", nil)
+	valid, invalid := readyContent("c1"), readyContent("c2")
+	invalid.Spec.Source = nil
+	invalid.Status.Storage = &snapshotv1alpha1.CheckpointStorageStatus{Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "artifacts/1234567890123456789012345678901234567/containers/main"}}}
+	cl := nodeCacheClient(t, &a, &b, &policy, &first, &second, &valid, &invalid).Build()
+	r, q := nodeCacheWorker(t, cl, 1)
+	for range 2 {
+		result, err := r.Reconcile(ctx, nodeCachePass)
+		require.NoError(t, err)
+		require.Equal(t, nodeCacheSelectionInterval, result.RequeueAfter)
+		for _, name := range []string{a.Name, b.Name} {
+			request := nodeCacheRequest(nodeCacheNodeWork, name)
+			require.Zero(t, q.NumRequeues(request))
+			_, err = r.Reconcile(ctx, request)
+			require.NoError(t, err)
+			cache, err := getNodeCache(t, cl, name)
+			require.NoError(t, err)
+			require.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "model", "c1", "p")}, cache.Spec.Snapshots)
+		}
+	}
+}
