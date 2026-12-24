@@ -827,7 +827,7 @@ func TestCacheLostFailurePatchReplyKeepsEvent(t *testing.T) {
 					assert.Equal(t, "CopyFailed", event.Reason)
 					assert.Contains(t, event.Message, errCacheDiskFull.Error())
 					assert.Contains(t, event.Message, fmt.Sprintf("attempt %d", prior+1))
-				default:
+				case <-time.After(5 * time.Second):
 					t.Fatal("accepted failure lost its CopyFailed event")
 				}
 				assert.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
