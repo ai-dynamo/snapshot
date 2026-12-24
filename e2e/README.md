@@ -6,7 +6,7 @@ end-to-end checks against a Kubernetes cluster.
 ## Requirements
 
 - `uv`
-- `kubectl` and `helm`
+- `kubectl` and Helm with `--reset-then-reuse-values` (provided by the pinned toolchain)
 - For CI/vCluster mode: `vcluster`
 - A GPU Kubernetes cluster with `RuntimeClass/nvidia`, GPU Operator `26.3.0+`,
   MIG disabled on the target GPU nodes, kernel-mode driver `580+`, CUDA
@@ -29,6 +29,75 @@ the installer does not set itself, such as image repositories for images that
 were built locally rather than published. Assignments reach `helm --set`
 unchanged and follow its syntax, so a literal comma in a value has to be
 escaped as `\,`.
+
+## Policy-managed node cache tests
+
+`test_node_cache_policy.py` changes Helm values and must run serially on an
+explicitly disposable release. Set `SNAPSHOT_E2E_DISPOSABLE_RELEASE=true` only
+for such a release. The fixture refuses existing cache policies or managed
+rows, saves the release revision and values privately, and uses a unique
+absolute cache root and run-specific node labels. Each node has its own cache
+filesystem, including in the two-node job. Install the candidate chart and
+images together; the fixture reuses the chart recorded by the installer.
+
+For a prepared single-node PVC CPU target:
+
+```bash
+export SNAPSHOT_E2E_DISPOSABLE_RELEASE=true
+export SNAPSHOT_E2E_STORAGE=pvc
+uv run --locked --project e2e pytest e2e/tests/test_node_cache_policy.py -m "cpu and serial" -vv
+```
+
+For the disposable two-node k3d CPU target, set `SNAPSHOT_E2E_POD_GROUPS=true`,
+`SNAPSHOT_E2E_PAUSE_CRIU=true`, and `SNAPSHOT_E2E_K3D_CLUSTER` to its actual
+cluster name. Start this installation with `storage.nodeCache.enabled=false`.
+The existing `group_tcp` guard verifies the two k3d node names before wrapping
+CRIU. Run one case at a time:
+
+```bash
+uv run --locked --project e2e pytest e2e/tests/test_node_cache_policy.py -m pod_group -vv
+```
+
+For the disposable S3 installation, set `SNAPSHOT_E2E_STORAGE=s3` and the same
+disposable-release opt-in. The fixture explicitly enables managed caching and
+verifies the installed backend; it mounts only its cache for inspections and
+requires no second GPU node. The S3 workflow selects these node IDs explicitly:
+
+```bash
+uv run --locked --project e2e pytest \
+  e2e/tests/test_node_cache_policy.py::test_node_cache_policy_s3_lifecycle \
+  e2e/tests/test_node_cache_policy.py::test_node_cache_policy_s3_capacity \
+  e2e/tests/test_node_cache_policy.py::test_node_cache_policy_s3_missing \
+  e2e/tests/test_node_cache_policy.py::test_node_cache_policy_s3_withdrawal_restart \
+  e2e/tests/test_node_cache_policy.py::test_node_cache_policy_s3_fill_and_store_restore \
+  e2e/tests/test_node_cache_policy.py::test_node_cache_policy_s3_manual_data -vv
+```
+
+The tests record the actual backend. PVC and S3 cover fills, cache restores,
+last-policy cleanup, disable/recovery, measured capacity, missing copies,
+manual-data refusal, and withdrawal/restart. Two-node CPU adds selection,
+a collection-watch proof of the global grant limit, active readers, and
+reselection. Restore-source assertions use the actual restore Pod UID. Required
+names in each workflow make a skipped or deselected required case fail the job.
+
+Withdrawal records whether publication already completed. Observing `Filling`
+does not establish that withdrawal won the publication race. The S3 fill/store
+restore case checks both operations complete, but cannot force transfer overlap
+or constrained local capacity; it does not claim S3 contention coverage. The
+agent's controlled Stage/Commit, removal, lost-reply, and reselection tests
+provide deterministic component evidence, rather than e2e evidence for those
+unforced timings. No live target run is implied by collection or helper tests.
+
+Cleanup releases CRIU gates before draining restore workers, deletes owned
+restore Pods, re-enables the same root after a disable case, withdraws owned
+policies, waits for logical rows and managed publications/detached trees to
+disappear, removes only known test-owned residue, restores node labels, and
+rolls back the original Helm revision. Both rollouts and original settings are
+verified. Cleanup uses ownership labels and UID preconditions for policies and
+Pods. Missing objects are valid. Saved values can contain credentials and are
+never printed. If the runner is killed, delete the disposable cluster/release
+with its normal teardown; never point these tests at an existing installation
+or erase another cache to recover a test.
 
 ## Modes
 
@@ -139,9 +208,11 @@ the chart values this cluster needs (k3s keeps containerd outside the
 conventional paths, and a single node has to fit the workload pods) in the
 newline-separated form `SNAPSHOT_E2E_HELM_SET` accepts.
 
-Those values also turn on the node cache (`storage.nodeCache`), with a node
-directory the script bind-mounts into the cluster. The node cache tests place
-and remove their copies there, and skip on an install without the setting.
+The single-node job starts with the manual node cache enabled on the directory
+that k3d bind-mounts into the node. The existing manual-copy tests use that
+directory. The two-node workflow overrides caching to off at installation;
+policy tests then enable their own node-local directories. The shared checkpoint
+PV is separate from these cache directories.
 
 `make cpu-e2e` runs the whole sequence on a linux/amd64 Docker host — build,
 cluster, install, tests — and deletes the cluster afterwards:

@@ -174,6 +174,12 @@ def test_the_s3_job_requires_tests_that_exist() -> None:
     assert required == {
         "test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore",
         "test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows",
+        "test_node_cache_policy_s3_lifecycle",
+        "test_node_cache_policy_s3_capacity",
+        "test_node_cache_policy_s3_missing",
+        "test_node_cache_policy_s3_withdrawal_restart",
+        "test_node_cache_policy_s3_fill_and_store_restore",
+        "test_node_cache_policy_s3_manual_data",
     }
     assert required <= defined_tests()
 
@@ -429,3 +435,28 @@ def test_s3_objects_returns_the_keys_that_the_client_lists(monkeypatch) -> None:
     ]
     monkeypatch.setattr(stores, "s3_store_exec", lambda config, script, *args: "")
     assert stores.s3_objects(CONFIG, "bucket", "prefix") == []
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_a_null_value_can_reset_defaults_without_losing_the_installed_chart(chart_env, monkeypatch, reset):
+    setup.record_installed_chart("ns", "snapshot", "oci://r/snapshot", "1.2.3")
+    calls = []
+    monkeypatch.setattr(setup, "run", lambda command, **kwargs: calls.append(command))
+    stores.helm_set_values(CONFIG, ["storage.nodeCache.maxSize=null"], reset_then_reuse_values=reset)
+    command, = calls
+    assert command[:4] == ["helm", "upgrade", "snapshot", "oci://r/snapshot"]
+    assert command[command.index("--version") + 1] == "1.2.3"
+    assert ("--reset-then-reuse-values" in command) == reset
+    assert ("--reuse-values" in command) != reset
+    assert command[-2:] == ["--set", "storage.nodeCache.maxSize=null"]
+
+
+
+def test_a_byte_quantity_reaches_helm_as_a_string(chart_env, monkeypatch):
+    calls = []
+    monkeypatch.setattr(setup, "run", lambda command, **kwargs: calls.append(command))
+    stores.helm_set_values(CONFIG, ["storage.nodeCache.enabled=true"],
+                          string_assignments=["storage.nodeCache.maxSize=1119337"])
+    command, = calls
+    assert command[-4:] == ["--set", "storage.nodeCache.enabled=true",
+                            "--set-string", "storage.nodeCache.maxSize=1119337"]
