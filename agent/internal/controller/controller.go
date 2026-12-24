@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/events"
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -1033,7 +1034,7 @@ func validateRestoreTarget(pod *corev1.Pod, snapshot *snapshotv1alpha1.PodSnapsh
 	if err != nil {
 		return nil, nil, err
 	}
-	artifactUID, err := restoreArtifactUID(content)
+	artifactUID, err := localcopy.ArtifactUID(content)
 	if err != nil {
 		return nil, nil, err
 	}

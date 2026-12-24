@@ -326,6 +326,11 @@ func ReadManifest(checkpointDir string) (*CheckpointManifest, error) {
 		return nil, fmt.Errorf("failed to read checkpoint manifest: %w", err)
 	}
 
+	return ParseManifest(content)
+}
+
+// ParseManifest validates a manifest read locally or returned by PageBroker.
+func ParseManifest(content []byte) (*CheckpointManifest, error) {
 	var data CheckpointManifest
 	if err := yaml.Unmarshal(content, &data); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal checkpoint manifest: %w", err)
