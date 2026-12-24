@@ -491,9 +491,18 @@ func TestCacheSelectionDuringStageWaitsForPublication(t *testing.T) {
 }
 
 func TestCacheMergedMissOnlyConfirmsAnAbsentRoot(t *testing.T) {
+	testRootProbe(t, false)
+}
+
+func TestCacheMissOverflowOnlyConfirmsAnAbsentRoot(t *testing.T) {
+	testRootProbe(t, true)
+}
+
+func testRootProbe(t *testing.T, overflow bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		obj, content := cacheReadyFixture()
-		// Hold the owner in a read until both reports are queued.
+		// Hold the owner in a read until the reports are queued.
 		hold := make(chan struct{}, 1)
 		release := make(chan struct{}, 1)
 		h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, o client.Object, opts ...client.GetOption) error {
@@ -523,7 +532,14 @@ func TestCacheMergedMissOnlyConfirmsAnAbsentRoot(t *testing.T) {
 			hold <- struct{}{}
 			access.ReportMissing(observed, "main")
 			synctest.Wait()
-			access.ReportMissing(observed, "other")
+			if overflow {
+				// Overflow the 16-entry channel with reports for the same container.
+				for range 17 {
+					access.ReportMissing(observed, "main")
+				}
+			} else {
+				access.ReportMissing(observed, "other")
+			}
 			release <- struct{}{}
 			synctest.Wait()
 			require.Len(t, probes, 1)
