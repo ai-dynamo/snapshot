@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -190,6 +192,73 @@ func TestFillNodeCacheValidatesBeforeRequest(t *testing.T) {
 	}
 }
 
+func TestNodeCacheMaintenanceRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		want  isRequest_Command
+		reply isResponse_Result
+		call  func(Client, context.Context) error
+	}{
+		{
+			name:  "delete",
+			want:  &Request_DeleteNodeCacheCopy{DeleteNodeCacheCopy: &DeleteNodeCacheCopyRequest{ContentUid: "content-1"}},
+			reply: &Response_DeleteNodeCacheCopyComplete{DeleteNodeCacheCopyComplete: &DeleteNodeCacheCopyComplete{}},
+			call:  func(c Client, ctx context.Context) error { return c.DeleteNodeCacheCopy(ctx, "tx", "content-1") },
+		},
+		{
+			name:  "clean",
+			want:  &Request_CleanNodeCacheFills{CleanNodeCacheFills: &CleanNodeCacheFillsRequest{}},
+			reply: &Response_CleanNodeCacheFillsComplete{CleanNodeCacheFillsComplete: &CleanNodeCacheFillsComplete{}},
+			call:  func(c Client, ctx context.Context) error { return c.CleanNodeCacheFills(ctx, "tx") },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
+				want := &Request{RequestId: request.RequestId, TransactionId: proto.String("tx"), Command: tc.want}
+				if request.GetRequestId() == "" || !proto.Equal(request, want) {
+					return fmt.Errorf("unexpected cache maintenance request: %v", request)
+				}
+				return sendResponse(connection, replyFor(request, tc.reply))
+			})
+			if err := tc.call(client, t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestNodeCacheFailuresRemainTyped(t *testing.T) {
+	for _, tc := range []struct {
+		code Failure_Code
+		call func(Client, context.Context) error
+	}{
+		{Failure_NODE_CACHE_COPY_IN_USE, func(c Client, ctx context.Context) error {
+			return c.DeleteNodeCacheCopy(ctx, "tx", "content-1")
+		}},
+		{Failure_INSUFFICIENT_STORAGE, func(c Client, ctx context.Context) error {
+			_, err := c.FillNodeCache(ctx, "tx", "content-1", []*NodeCacheSource{{ContainerName: "main", Artifact: testPublication()}}, 0, 0)
+			return err
+		}},
+		{Failure_NODE_CACHE_SIZE_LIMIT, func(c Client, ctx context.Context) error {
+			sources := []*NodeCacheSource{{ContainerName: "main", Artifact: testPublication()}}
+			_, err := c.FillNodeCache(ctx, "tx", "content-1", sources, 0, 0)
+			return err
+		}},
+	} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
+				return sendResponse(connection, replyFor(request, &Response_Failure{
+					Failure: &Failure{Code: tc.code.Enum()},
+				}))
+			})
+			var failure *FailureError
+			if err := tc.call(client, t.Context()); !errors.As(err, &failure) || failure.Code() != tc.code {
+				t.Fatalf("node cache error = %v, want %v", err, tc.code)
+			}
+		})
+	}
+}
+
 func TestCheckpointCommitRetainsDescriptorAcrossLostReply(t *testing.T) {
 	artifact := testPublication()
 	var previousID string
@@ -273,7 +342,7 @@ func TestStorageFailuresRemainTypedAndAreNotRetried(t *testing.T) {
 func TestOversizedFailureMessageKeepsCode(t *testing.T) {
 	for _, code := range []Failure_Code{Failure_STORE_MISMATCH, Failure_ACCESS_DENIED, Failure_STORAGE_UNAVAILABLE,
 		Failure_ARTIFACT_NOT_FOUND, Failure_ARTIFACT_CORRUPT, Failure_UNSUPPORTED_ARTIFACT,
-		Failure_OUTCOME_UNKNOWN, Failure_TRANSACTION_EXPIRED, Failure_NODE_CACHE_SIZE_LIMIT} {
+		Failure_OUTCOME_UNKNOWN, Failure_TRANSACTION_EXPIRED, Failure_NODE_CACHE_SIZE_LIMIT, Failure_NODE_CACHE_COPY_IN_USE} {
 		message := strings.Repeat("x", maxFailureMessageSize+1)
 		calls := 0
 		client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
@@ -634,17 +703,108 @@ func TestGPUArtifactCheckpointIsDirectOnlyInAFilesystemStore(t *testing.T) {
 	}
 }
 
-func TestFillNodeCacheFailuresRemainTyped(t *testing.T) {
-	for _, code := range []Failure_Code{Failure_NODE_CACHE_SIZE_LIMIT, Failure_INSUFFICIENT_STORAGE} {
-		t.Run(code.String(), func(t *testing.T) {
-			broker := artifactTestServer(t, func(connection net.Conn, request *Request) error {
-				return sendResponse(connection, replyFor(request, &Response_Failure{Failure: &Failure{Code: code.Enum()}}))
+func TestNodeCacheInspectionManifestDescriptors(t *testing.T) {
+	t.Cleanup(func() {
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if path, _ := os.Readlink("/proc/self/fd/" + entry.Name()); strings.HasPrefix(path, "/memfd:inspect-fixture") {
+				t.Errorf("leaked inspection descriptor %s", entry.Name())
+			}
+		}
+	})
+	for _, mode := range []string{"valid", "unsealed", "no file", "extra file", "truncated", "extra bytes", "zero", "duplicate", "overflow", "wrong id", "unknown", "probe with file", "cancelled"} {
+		t.Run(mode, func(t *testing.T) {
+			fd, err := unix.MemfdCreate("inspect-fixture", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file := os.NewFile(uintptr(fd), "fixture")
+			defer file.Close()
+			if _, err := file.WriteString("abcdef"); err != nil {
+				t.Fatal(err)
+			}
+			if mode != "unsealed" {
+				if _, err := unix.FcntlInt(file.Fd(), unix.F_ADD_SEALS, unix.F_SEAL_SEAL|unix.F_SEAL_GROW|unix.F_SEAL_SHRINK|unix.F_SEAL_WRITE); err != nil {
+					t.Fatal(err)
+				}
+			}
+			client := artifactTestServer(t, func(conn net.Conn, req *Request) error {
+				q := req.GetInspectNodeCacheCopy()
+				if q.GetContentUid() != "uid" || q.GetPresenceOnly() != (mode == "probe with file") {
+					return errors.New("wrong inspection")
+				}
+				files := []*os.File{file}
+				r := &InspectNodeCacheCopyComplete{State: InspectNodeCacheCopyComplete_MANAGED, SizeBytes: 12, Manifests: []*InspectNodeCacheCopyComplete_Manifest{{ContainerName: "a", Length: 3}, {ContainerName: "b", Length: 3}}}
+				reply := replyFor(req, &Response_InspectNodeCacheCopyComplete{InspectNodeCacheCopyComplete: r})
+				switch mode {
+				case "no file":
+					files = nil
+				case "extra file":
+					files = append(files, file)
+				case "truncated":
+					r.Manifests[1].Length++
+				case "extra bytes":
+					r.Manifests[1].Length--
+				case "zero":
+					r.Manifests[0].Length = 0
+				case "duplicate":
+					r.Manifests[1].ContainerName = "a"
+				case "overflow":
+					r.Manifests[0].Length = ^uint64(0)
+				case "wrong id":
+					reply.RequestId = proto.String("wrong")
+				case "unknown":
+					files = nil
+					r.State = 999
+				case "probe with file":
+					r.State = InspectNodeCacheCopyComplete_PRESENT
+				}
+				msg, err := proto.Marshal(reply)
+				if err != nil {
+					return err
+				}
+				return writeRequest(conn.(*net.UnixConn), msg, files)
 			})
-			_, err := broker.FillNodeCache(t.Context(), "fill", "uid", []*NodeCacheSource{{ContainerName: "main"}}, 12, time.Minute)
-			var failure *FailureError
-			if !errors.As(err, &failure) || failure.Code() != code {
-				t.Fatalf("FillNodeCache lost failure code %v: %v", code, err)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var seen string
+			validate := func(name string, b []byte) error {
+				seen += name + ":" + string(b) + " "
+				if mode == "cancelled" {
+					cancel()
+				}
+				return nil
+			}
+			if mode == "probe with file" {
+				validate = nil
+			}
+			_, err = client.InspectNodeCacheCopy(ctx, "inspect", "uid", "", validate)
+			if mode == "valid" {
+				if err != nil || seen != "a:abc b:def " {
+					t.Fatalf("manifests %q, error %v", seen, err)
+				}
+			} else if err == nil || mode != "cancelled" && seen != "" {
+				t.Fatalf("unexpected result %q, %v", seen, err)
 			}
 		})
+	}
+}
+
+func TestNodeCacheInspectionReturnsOnlyConclusiveProbeStates(t *testing.T) {
+	for _, state := range []InspectNodeCacheCopyComplete_State{InspectNodeCacheCopyComplete_ABSENT, InspectNodeCacheCopyComplete_REMOVING, InspectNodeCacheCopyComplete_PRESENT, InspectNodeCacheCopyComplete_UNMANAGED, InspectNodeCacheCopyComplete_UNSPECIFIED} {
+		client := artifactTestServer(t, func(conn net.Conn, req *Request) error {
+			if req.GetInspectNodeCacheCopy().GetContainerName() != "main" {
+				return errors.New("missing container")
+			}
+			return sendResponse(conn, replyFor(req, &Response_InspectNodeCacheCopyComplete{InspectNodeCacheCopyComplete: &InspectNodeCacheCopyComplete{State: state}}))
+		})
+		result, err := client.InspectNodeCacheCopy(t.Context(), "probe", "uid", "main", nil)
+		allowed := state == InspectNodeCacheCopyComplete_ABSENT || state == InspectNodeCacheCopyComplete_REMOVING || state == InspectNodeCacheCopyComplete_PRESENT
+		if (err == nil) != allowed || allowed && result.State != state {
+			t.Fatalf("state %v: %v, %v", state, result, err)
+		}
 	}
 }

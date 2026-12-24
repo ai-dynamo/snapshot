@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -92,6 +93,13 @@ class Transaction {
       std::chrono::steady_clock::duration lifetime = kDefaultTransactionLifetime, std::string origin = {});
   // Records exclusive ownership after the capture directory has been created.
   void OwnDirectory(const Path& directory);
+  // Renames an owned directory and drops ownership of its former name.
+  void RenameStaging(const Path& directory, const Path& destination);
+
+  // Mark before staging so Clean can signal cancellation without taking the transaction lock.
+  void MarkNodeCacheFill() { node_cache_fill_.store(true); }
+  bool is_node_cache_fill() const { return node_cache_fill_.load(); }
+
   // The caller holds mutex() and starts with no owned directory. Record
   // ownership without allocating after exclusive creation succeeds.
   void CreateFillDirectory(Path directory);
@@ -127,5 +135,6 @@ class Transaction {
   std::optional<CheckpointPublication> publication_;
   Path transfer_directory_;
   bool transfer_expired_ = false;
+  std::atomic<bool> node_cache_fill_{false};
 };
 }  // namespace snapshot::pagebroker
