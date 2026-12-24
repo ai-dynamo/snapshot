@@ -256,7 +256,10 @@ that content. A policy selects that `PodSnapshot` like any other. To fill
 the copy before users create their own snapshots, an administrator creates
 one such `PodSnapshot` and names it in the policy.
 
-The manifest of such a copy names the content of the cluster that took the
+The coordinator records the directory UID of each copy in
+`spec.snapshots[].artifactUID`. For a native copy, this is the content UID.
+
+The manifest of an imported copy names the content of the cluster that took the
 snapshot. The artifact handle of an imported content names the same UID:
 `artifacts/<uid>/containers/<container>`. For an imported content, the cache
 controller and the restore use the UID in the handle where they use the UID
@@ -291,14 +294,18 @@ that the count is at or above the limit, it waits for capacity before
 granting another fill.
 
 The coordinator sets `spec.source.grantedAt` when it grants a source.
-While the node holds a source, the cache controller updates
-`status.updatedAt` at least once a minute, including between retries.
-Nodes without a source write only status changes.
+A matching Store source permits heartbeats. The cache controller sends one
+at least once a minute during a fill, while resolving its outcome, and
+between retries after startup cleanup and store synchronization complete.
+While either prerequisite is pending, an idle node sends no heartbeat-only
+update. Every status write updates `status.updatedAt`, including real status
+changes during startup. Nodes without a source write only status changes.
 
 The coordinator checks active grants once a minute and on relevant changes.
 It measures silence from the later of `grantedAt` and `updatedAt`. After
-more than five minutes of silence, it withdraws the source and waits five
-minutes before trying that node again. An older grant without `grantedAt`
+more than five minutes of silence, it releases a still-needed source and
+waits five minutes before trying that node again. A real status update
+extends this window. An older grant without `grantedAt`
 expires if `updatedAt` is missing or more than five minutes old. Keep node
 and coordinator clocks in sync to avoid early or late expiry.
 
@@ -571,11 +578,13 @@ spec:
       name: llm-base
       contentUID: 5f0c0f8e-3b0a-4c58-9d55-7f1d2a9e1c11
       contentName: snapcontent-5f0c0f8e
+      artifactUID: 5f0c0f8e-3b0a-4c58-9d55-7f1d2a9e1c11
       policies: [gpu-pool-a, team-a-warm]
     - namespace: team-a
       name: llm-large
       contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
       contentName: snapcontent-3c9e2b74
+      artifactUID: f4737221-8360-4524-aa7f-e85ebdb63c10
       policies: [gpu-pool-a]
   source:
     contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
@@ -596,6 +605,7 @@ status:
     - namespace: team-a
       name: llm-large
       contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
+      artifactUID: f4737221-8360-4524-aa7f-e85ebdb63c10
       state: Filling
       lastTransitionTime: "2026-11-29T13:59:00Z"
       attempts: 1
@@ -609,6 +619,7 @@ status:
 | `spec.snapshots[].namespace`, `.name` | string, required | The `PodSnapshot` that the copy is listed under. |
 | `spec.snapshots[].contentUID` | string, required | UID of the `PodSnapshotContent`. |
 | `spec.snapshots[].contentName` | string, required | Name of the `PodSnapshotContent`. The cache controller reads it to fill the copy. |
+| `spec.snapshots[].artifactUID` | string, required | UID of the directory. Native copies use `contentUID`. Imports use the UID in the artifact handle. |
 | `spec.snapshots[].policies` | list of string, 1 to 4 entries | Names of the policies that select this copy for the node, in name order. When more than 4 policies select it, the first 4. |
 | `spec.snapshots[].unlistedPolicyCount` | integer | Policies that select this copy beyond the 4 names. |
 | `spec.source` | object, optional | Set while the node may fill one selected copy. |
@@ -616,13 +627,13 @@ status:
 | `spec.source.from` | enum, required | Where the copy comes from. The only value is `Store`. |
 | `spec.source.grantedAt` | time, optional | When the coordinator granted the source. |
 | `spec.unlistedSnapshotCount` | integer | Selected snapshots beyond the first 500 by namespace and name. They are not filled. |
-| `status.updatedAt` | time | When the cache controller last wrote the status. |
+| `status.updatedAt` | time | Time of any status write, including a heartbeat permitted by [Fill Queue](#fill-queue). |
 | `status.used` | quantity | The size in use, as defined in [Fill](#fill). |
 | `status.maxSize` | quantity | The configured size limit. |
 | `status.snapshots` | list, at most 500 entries | One entry for each copy that the node holds or tried to fill, including a copy that is being removed, with `contentUID` as the key. |
 | `status.snapshots[].namespace`, `.name` | string | The `PodSnapshot` that the copy is listed under. |
 | `status.snapshots[].contentUID` | string | UID of the `PodSnapshotContent`. |
-| `status.snapshots[].artifactUID` | string | The UID that names the directory of the copy. Equal to `contentUID`, except for an imported content ([Selecting Copies](#selecting-copies)). |
+| `status.snapshots[].artifactUID` | string, optional | Physical directory UID. Native copies use `contentUID`; imports use the artifact handle UID. Recorded when resolved for `Filling`; retained for `Ready`, `Removing`, and `Failed` with reason `Missing`. Other failures can omit it. |
 | `status.snapshots[].state` | enum | `Pending` waits for a fill or retry. `Filling` marks an active attempt. `Ready` is available while selected. `Removing` marks removal in progress. `Failed` stops automatic attempts. |
 | `status.snapshots[].lastTransitionTime` | time, optional | When the agent first recorded the current state. Heartbeats and other updates to the same state leave it unchanged. |
 | `status.snapshots[].reason` | enum | Only with `Failed`: `SizeLimit`, `RetriesExhausted`, or `Missing`. |
@@ -705,8 +716,8 @@ Each selected node stores a full copy: a 189 GB snapshot on 50 nodes uses
 about 9.5 TB of local disk.
 
 Each selected node has one node cache object. Its cache controller watches
-only that object, and writes its status when a state changes and once a
-minute while the node holds a source. The coordinator is the only
+only that object, and writes its status when a state changes. It sends
+minute heartbeats only under the conditions in [Fill Queue](#fill-queue). The coordinator is the only
 component that watches the policies and all snapshots.
 
 ### Monitoring
@@ -743,7 +754,11 @@ the snapshot store: the copy is being removed.
 
 **Unit.** Operator tests compare incremental selection with a full rebuild
 after restart. They check periodic repair, grant expiry across restarts,
-and heartbeats only on nodes with a source. The coordinator counts grants and
+and heartbeats only on nodes with a matching Store source. Agent tests
+verify no heartbeat-only updates while idle startup cleanup or store
+synchronization is pending, and continued heartbeats during fills, outcome
+resolution, and eligible retry backoff. Real status writes extend grant
+liveness without changing the silence and legacy-grant rules. The coordinator counts grants and
 never grants a second fill on a node with a `Filling` copy. Two snapshots
 on one content give one copy until the last selection ends. A copy selected
 by two policies lists both names.
