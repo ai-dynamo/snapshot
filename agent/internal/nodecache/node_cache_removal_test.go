@@ -47,7 +47,7 @@ func (h *cacheHarness) restoreMiss(want string) {
 	deadline := time.NewTimer(10 * time.Second)
 	defer deadline.Stop()
 	for {
-		_, miss := localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
+		_, miss := localcopy.ForRestore(logr.Discard(), "pod-key", h.broker.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 		if miss == want {
 			return
 		}
@@ -66,7 +66,7 @@ func TestCacheRemovalBusyReaderExcludesRestoreAndKeepsBytes(t *testing.T) {
 	obj, content := cacheReadyFixture()
 	obj.Spec.Snapshots = nil
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 	var busy atomic.Bool
 	busy.Store(true)
 	h.broker.delete = func(context.Context, string, string) error {
@@ -213,7 +213,7 @@ func TestCacheRemovalMissingReadyCopyReportsOnce(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
-			_, _ = localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
+			_, _ = localcopy.ForRestore(logr.Discard(), "pod-key", h.broker.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 		})
 	}
 	wg.Wait()
@@ -237,14 +237,14 @@ func TestCacheRemovalManifestAndUnsafeLinkAreNotMissing(t *testing.T) {
 				obj.Status.Snapshots = nil
 			}
 			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-			path := writeManagedCopy(t, h.controller.basePath, "content-uid", "", "main")
+			path := writeManagedCopy(t, h.broker.basePath, "content-uid", "", "main")
 			if kind == "dangling symlink" {
 				require.NoError(t, os.Remove(path))
 				require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "absent"), path))
 			}
 			h.start()
 			h.call("clean")
-			_, _ = localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
+			_, _ = localcopy.ForRestore(logr.Discard(), "pod-key", h.broker.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 			h.tick(time.Minute)
 			current := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return o.Status.UpdatedAt != nil })
 			row := cacheRow(current, "content-uid")
@@ -259,7 +259,7 @@ func TestCacheRemovalDoesNotTouchManualDirectory(t *testing.T) {
 	obj, content := cacheFixture(false)
 	obj.Spec.Snapshots = nil
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	path := testutil.WriteNodeCacheCopy(t, h.controller.basePath, "manual", "manual", "main")
+	path := testutil.WriteNodeCacheCopy(t, h.broker.basePath, "manual", "manual", "main")
 	h.start()
 	h.call("clean")
 	require.DirExists(t, path)
@@ -274,7 +274,7 @@ func TestCacheRemovalRestartRetriesDeselectedCopy(t *testing.T) {
 	obj, content := cacheReadyFixture()
 	obj.Spec.Snapshots = nil
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
+	root, err := artifact.ResolveContentRoot(h.broker.basePath, "content-uid")
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(root, 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "partial"), nil, 0o600))
@@ -290,13 +290,13 @@ func TestCacheRemovalRestartRetriesDeselectedCopy(t *testing.T) {
 func TestCacheRemovalUnsyncedHookSelectsStoreAndNilHookKeepsManualHit(t *testing.T) {
 	obj, content := cacheReadyFixture()
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	testutil.WriteNodeCacheCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	testutil.WriteNodeCacheCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 	access := h.controller.RestoreAccess()
-	cached, miss := localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", access)
+	cached, miss := localcopy.ForRestore(logr.Discard(), "pod-key", h.broker.basePath, "content-uid", "content-uid", "main", access)
 	assert.Nil(t, cached)
 	assert.Equal(t, "node cache state is not available", miss)
 	access = nil
-	cached, miss = localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", access)
+	cached, miss = localcopy.ForRestore(logr.Discard(), "pod-key", h.broker.basePath, "content-uid", "content-uid", "main", access)
 	require.NotNil(t, cached)
 	assert.Empty(t, miss)
 }
@@ -347,11 +347,11 @@ func TestCacheRemovalKeepsSelectedReadyCopyAfterHistoryIsLost(t *testing.T) {
 	// They cannot prove an earlier removal after reselection and restart.
 	obj, content := cacheReadyFixture()
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 	h.start()
 	h.call("clean")
 	h.restoreMiss("")
-	hit, miss := localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
+	hit, miss := localcopy.ForRestore(logr.Discard(), "pod-key", h.broker.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 	require.NotNil(t, hit)
 	assert.Empty(t, miss)
 	for _, call := range h.broker.recorded() {
@@ -386,14 +386,14 @@ func TestCacheRemovalRechecksMissAfterCopyReappears(t *testing.T) {
 		h.call("clean")
 		synctest.Wait()
 		block.Store(true)
-		_, _ = localcopy.ForRestore(logr.Discard(), "pod-key", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
+		_, _ = localcopy.ForRestore(logr.Discard(), "pod-key", h.broker.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 		select {
 		case <-entered:
 		case <-time.After(10 * time.Second):
 			t.Fatal("miss did not wake owner")
 		}
-		writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
-		addMissingCheckBarrier(t, h, "barrier-reappeared")
+		writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
+		addNamedInspectionWitness(t, h, "barrier-reappeared")
 		block.Store(false)
 		once.Do(func() { close(release) })
 		waitMissingCheckBarrier(t, reads, "barrier-reappeared")
@@ -425,7 +425,7 @@ func TestCacheRemovalRetainsUnverifiableInterruptedTree(t *testing.T) {
 	other.Size = resource.NewQuantity(10, resource.BinarySI)
 	obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*pending, other}
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
+	root, err := artifact.ResolveContentRoot(h.broker.basePath, "content-uid")
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(root, 0o700))
 	sentinel := filepath.Join(root, "unverified")
@@ -669,8 +669,8 @@ func TestCacheRemovalDuringObjectReplacement(t *testing.T) {
 						}
 						return cl.Get(ctx, key, result, opts...)
 					}})
-					writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
-					root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
+					writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
+					root, err := artifact.ResolveContentRoot(h.broker.basePath, "content-uid")
 					require.NoError(t, err)
 					entered := make(chan struct{})
 					release := make(chan struct{})
@@ -707,7 +707,7 @@ func TestCacheRemovalDuringObjectReplacement(t *testing.T) {
 						h.controller.notify()
 						decision := waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.Synced && d.CacheUID == "" })
 						assert.False(t, decision.Ready)
-						copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
+						copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.broker.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 						assert.Nil(t, copy)
 						assert.Equal(t, "this node holds no copy", miss)
 					}
@@ -724,7 +724,7 @@ func TestCacheRemovalDuringObjectReplacement(t *testing.T) {
 					other.UID = "other"
 					other.ResourceVersion = ""
 					require.NoError(t, h.client.Create(context.Background(), other))
-					writeManagedCopy(t, h.controller.basePath, "other", "other", "main")
+					writeManagedCopy(t, h.broker.basePath, "other", "other", "main")
 					replacement.Spec.Snapshots = append(replacement.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: "other", ContentName: "other", ContentUID: "other", ArtifactUID: "other", Policies: []string{"policy"}})
 					require.NoError(t, h.client.Create(context.Background(), replacement))
 					h.controller.notify()
@@ -734,7 +734,7 @@ func TestCacheRemovalDuringObjectReplacement(t *testing.T) {
 						assert.False(t, decision.Removing)
 						assert.False(t, decision.Tracked)
 						assert.False(t, decision.Ready)
-						copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
+						copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.broker.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 						assert.Nil(t, copy)
 						assert.Equal(t, "this node holds no copy", miss)
 						stored := &snapshotv1alpha1.SnapshotNodeCache{}
@@ -750,7 +750,7 @@ func TestCacheRemovalDuringObjectReplacement(t *testing.T) {
 						r := cacheRow(o, "other")
 						return r != nil && r.State == snapshotv1alpha1.NodeCacheCopyReady
 					})
-					addMissingCheckBarrier(t, h, "barrier-delete-returned")
+					addNamedInspectionWitness(t, h, "barrier-delete-returned")
 					waitMissingCheckBarrier(t, reads, "barrier-delete-returned")
 					if outcome == "busy" {
 						h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
@@ -836,14 +836,14 @@ func TestCacheRemovalPublishesWithdrawalBeforeDelete(t *testing.T) {
 	otherContent := content.DeepCopy()
 	otherContent.Name, otherContent.UID, otherContent.ResourceVersion = "other", "other", ""
 	require.NoError(t, h.client.Create(context.Background(), otherContent))
-	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
-	root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
+	writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
+	root, err := artifact.ResolveContentRoot(h.broker.basePath, "content-uid")
 	require.NoError(t, err)
 	h.broker.clean = func(context.Context) error { armed.Store(true); return nil }
 	h.broker.delete = func(ctx context.Context, _, _ string) error {
 		access := h.controller.RestoreAccess()
 		decision := access.Lookup("content-uid")
-		copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "content-uid", "main", access)
+		copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.broker.basePath, "content-uid", "content-uid", "main", access)
 		deletion <- observation{decision: decision, copy: copy, miss: miss}
 		select {
 		case <-deleteRelease:
@@ -863,7 +863,7 @@ func TestCacheRemovalPublishesWithdrawalBeforeDelete(t *testing.T) {
 		t.Fatal("refresh heartbeat patch was not reached")
 	}
 	patchDecision := h.controller.RestoreAccess().Lookup("content-uid")
-	patchCopy, patchMiss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
+	patchCopy, patchMiss := localcopy.ForRestore(logr.Discard(), "pod", h.broker.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 	before := &snapshotv1alpha1.SnapshotNodeCache{}
 	beforeErr := h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, before)
 	initialHistory := cacheOperations(h.broker)
@@ -903,9 +903,6 @@ func TestCacheRemovalPublishesWithdrawalBeforeDelete(t *testing.T) {
 }
 
 func TestCacheDeferredMissDoesNotBlockDueMiss(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("requires an unprivileged user to deny filesystem reads")
-	}
 	for _, replace := range []bool{false, true} {
 		t.Run(fmt.Sprintf("replacement-%t", replace), func(t *testing.T) {
 			obj, content := cacheReadyFixture()
@@ -941,6 +938,13 @@ func TestCacheDeferredMissDoesNotBlockDueMiss(t *testing.T) {
 				}
 				return err
 			}})
+			var denied atomic.Bool
+			h.broker.probe = func(_ context.Context, uid, container string) (bool, error) {
+				if uid == "content-uid" && denied.Load() {
+					return false, errInspectionDenied
+				}
+				return false, nil
+			}
 			h.start()
 			h.call("clean")
 			waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.Synced && d.Ready })
@@ -952,17 +956,11 @@ func TestCacheDeferredMissDoesNotBlockDueMiss(t *testing.T) {
 				unblock()
 				t.Fatal("owner read did not block")
 			}
-			_, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
+			_, miss := localcopy.ForRestore(logr.Discard(), "pod", h.broker.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 			assert.Equal(t, "this node holds no copy", miss)
-			root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
-			require.NoError(t, err)
-			require.NoError(t, os.MkdirAll(root, 0o700))
-			require.NoError(t, os.Chmod(root, 0))
-			var restoreOnce sync.Once
-			restore := func() { restoreOnce.Do(func() { require.NoError(t, os.Chmod(root, 0o700)) }) }
-			t.Cleanup(restore)
+			denied.Store(true)
 			unblock()
-			addMissingCheckBarrier(t, h, "barrier-deferred")
+			addNamedInspectionWitness(t, h, "barrier-deferred")
 			waitMissingCheckBarrier(t, witnesses, "barrier-deferred")
 			if replace {
 				current := &snapshotv1alpha1.SnapshotNodeCache{}
@@ -974,7 +972,7 @@ func TestCacheDeferredMissDoesNotBlockDueMiss(t *testing.T) {
 				h.controller.notify()
 				waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.CacheUID == "replacement" })
 			}
-			_, miss = localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "second", "second", "main", h.controller.RestoreAccess())
+			_, miss = localcopy.ForRestore(logr.Discard(), "pod", h.broker.basePath, "second", "second", "main", h.controller.RestoreAccess())
 			assert.Equal(t, "this node holds no copy", miss)
 			changed := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
 				r := cacheRow(o, "second")
@@ -982,10 +980,10 @@ func TestCacheDeferredMissDoesNotBlockDueMiss(t *testing.T) {
 			})
 			assert.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, cacheRow(changed, "content-uid").State)
 			assert.Equal(t, int64(10), changed.Status.Used.Value())
-			restore()
+			denied.Store(false)
 			h.tick(5 * time.Second)
 			if replace {
-				addMissingCheckBarrier(t, h, "barrier-stale")
+				addNamedInspectionWitness(t, h, "barrier-stale")
 				waitMissingCheckBarrier(t, witnesses, "barrier-stale")
 				stored := &snapshotv1alpha1.SnapshotNodeCache{}
 				require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, stored))
@@ -1013,7 +1011,7 @@ func TestCacheUncertainDeleteBeforeRenameAllowsReplacementAdoption(t *testing.T)
 		}
 		return cl.Get(ctx, key, result, opts...)
 	}})
-	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 	var deletes atomic.Int32
 	h.broker.delete = func(context.Context, string, string) error {
 		if deletes.Add(1) == 1 {
@@ -1023,10 +1021,10 @@ func TestCacheUncertainDeleteBeforeRenameAllowsReplacementAdoption(t *testing.T)
 	}
 	h.start()
 	h.call("delete")
-	addMissingCheckBarrier(t, h, "barrier-unknown-result")
+	addNamedInspectionWitness(t, h, "barrier-unknown-result")
 	waitMissingCheckBarrier(t, witnesses, "barrier-unknown-result")
 	h.retryCall("delete")
-	addMissingCheckBarrier(t, h, "barrier-busy-result")
+	addNamedInspectionWitness(t, h, "barrier-busy-result")
 	waitMissingCheckBarrier(t, witnesses, "barrier-busy-result")
 	current := &snapshotv1alpha1.SnapshotNodeCache{}
 	require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, current))
@@ -1038,13 +1036,13 @@ func TestCacheUncertainDeleteBeforeRenameAllowsReplacementAdoption(t *testing.T)
 	require.NoError(t, h.client.Create(context.Background(), current))
 	h.controller.notify()
 	waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.CacheUID == "replacement" })
-	addMissingCheckBarrier(t, h, "barrier-sticky")
+	addNamedInspectionWitness(t, h, "barrier-sticky")
 	waitMissingCheckBarrier(t, witnesses, "barrier-sticky")
 	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
 		row := cacheRow(o, "content-uid")
 		return row != nil && row.State == snapshotv1alpha1.NodeCacheCopyReady
 	})
-	copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
+	copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.broker.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 	assert.NotNil(t, copy)
 	assert.Empty(t, miss)
 
@@ -1110,9 +1108,9 @@ func TestCacheRemovalPublishesWithdrawalSeenByStatusWrite(t *testing.T) {
 	otherContent.Name, otherContent.UID = "other", "other"
 	otherContent.ResourceVersion = ""
 	require.NoError(t, h.client.Create(context.Background(), otherContent))
-	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
-	writeManagedCopy(t, h.controller.basePath, "other", "other", "main")
-	root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
+	writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
+	writeManagedCopy(t, h.broker.basePath, "other", "other", "main")
+	root, err := artifact.ResolveContentRoot(h.broker.basePath, "content-uid")
 	require.NoError(t, err)
 	h.broker.clean = func(context.Context) error { armed.Store(true); return nil }
 	h.broker.delete = func(ctx context.Context, _, uid string) error {
@@ -1136,7 +1134,7 @@ func TestCacheRemovalPublishesWithdrawalSeenByStatusWrite(t *testing.T) {
 		t.Fatal("adoption status patch was not reached")
 	}
 	decision := h.controller.RestoreAccess().Lookup("content-uid")
-	copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
+	copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.broker.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 	require.True(t, decision.Removing, "persistChange must publish the withdrawal before its patch finishes")
 	assert.Nil(t, copy)
 	assert.Equal(t, "the copy on this node is being removed", miss)
@@ -1279,7 +1277,7 @@ func TestCacheRemovalRetryKeepsNewSharedOwner(t *testing.T) {
 			obj.Spec.Snapshots = nil
 			obj.Status.Snapshots[0].ArtifactUID = "directory-uid"
 			h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
-			writeManagedCopy(t, h.controller.basePath, "directory-uid", "directory-uid", "main")
+			writeManagedCopy(t, h.broker.basePath, "directory-uid", "directory-uid", "main")
 			h.broker.delete = func(context.Context, string, string) error { return failure }
 			h.start()
 			h.call("delete")
@@ -1311,7 +1309,7 @@ func TestCacheRemovalRetryKeepsNewSharedOwner(t *testing.T) {
 				}
 			}
 			assert.Equal(t, 1, deletes)
-			_, err := localcopy.Read(h.controller.basePath, "directory-uid", "main")
+			_, err := localcopy.Read(h.broker.basePath, "directory-uid", "main")
 			require.NoError(t, err)
 		})
 	}
@@ -1323,8 +1321,8 @@ func TestCacheRemovalSharedRetryWaitsForDetachedCleanup(t *testing.T) {
 		obj.Spec.Snapshots = nil
 		obj.Status.Snapshots[0].ArtifactUID = "directory-uid"
 		h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
-		writeManagedCopy(t, h.controller.basePath, "directory-uid", "directory-uid", "main")
-		detached := filepath.Join(h.controller.basePath, cacheDeleteDirectory, "directory-uid")
+		writeManagedCopy(t, h.broker.basePath, "directory-uid", "directory-uid", "main")
+		detached := filepath.Join(h.broker.basePath, ".delete", "directory-uid")
 		created := make(chan struct{})
 		var once sync.Once
 		h.broker.delete = func(context.Context, string, string) error {
@@ -1381,7 +1379,7 @@ func TestCacheRemovalSharedRetryWaitsForDetachedCleanup(t *testing.T) {
 			}
 		}
 		assert.Equal(t, 1, deletes)
-		_, err := localcopy.Read(h.controller.basePath, "directory-uid", "main")
+		_, err := localcopy.Read(h.broker.basePath, "directory-uid", "main")
 		require.NoError(t, err)
 	})
 }

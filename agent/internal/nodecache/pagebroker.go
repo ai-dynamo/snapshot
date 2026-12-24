@@ -43,6 +43,54 @@ func (b *PageBroker) Delete(ctx context.Context, id, artifactUID string) error {
 	return brokerFailure(b.Client.DeleteNodeCacheCopy(ctx, id, artifactUID))
 }
 
+// Inspect validates the manifest of each container against the physical UID.
+func (b *PageBroker) Inspect(ctx context.Context, uid string) (CopyStatus, error) {
+	result, err := b.Client.InspectNodeCacheCopy(ctx, uuid.NewString(), uid, "", func(name string, data []byte) error {
+		return validateCacheManifest(uid, name, data)
+	})
+	if err != nil {
+		var failure *pagebroker.FailureError
+		switch {
+		case errors.Is(err, errCacheInvalidCopy):
+			return CopyStatus{}, errCacheInvalidCopy
+		case errors.As(err, &failure) && failure.Code() == pagebroker.Failure_ACCESS_DENIED:
+			return CopyStatus{}, errInspectionDenied
+		default:
+			return CopyStatus{}, brokerFailure(err)
+		}
+	}
+	switch result.State {
+	case pagebroker.InspectNodeCacheCopyComplete_ABSENT:
+		return CopyStatus{}, nil
+	case pagebroker.InspectNodeCacheCopyComplete_MANAGED:
+		status := CopyStatus{Size: result.SizeBytes}
+		for _, manifest := range result.Manifests {
+			status.Containers = append(status.Containers, manifest.ContainerName)
+		}
+		return status, nil
+	case pagebroker.InspectNodeCacheCopyComplete_UNMANAGED:
+		return CopyStatus{}, errCacheInvalidCopy
+	default:
+		return CopyStatus{}, errCacheUnavailable
+	}
+}
+
+// Probe never confirms absence while PageBroker is still deleting a copy.
+func (b *PageBroker) Probe(ctx context.Context, uid, container string) (bool, error) {
+	r, err := b.Client.InspectNodeCacheCopy(ctx, uuid.NewString(), uid, container, nil)
+	if err != nil {
+		return false, brokerFailure(err)
+	}
+	switch r.State {
+	case pagebroker.InspectNodeCacheCopyComplete_ABSENT:
+		return false, nil
+	case pagebroker.InspectNodeCacheCopyComplete_PRESENT:
+		return true, nil
+	default:
+		return false, errCacheUnavailable
+	}
+}
+
 func (b *PageBroker) Stage(ctx context.Context, request FillRequest) (uint64, error) {
 	if request.Lifetime <= 0 {
 		return 0, context.DeadlineExceeded

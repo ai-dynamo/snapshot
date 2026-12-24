@@ -43,7 +43,6 @@ using Operation = NodeCacheCopyAccess::Operation;
 // Holds fills in progress and temporary entries awaiting cleanup.
 constexpr char kNodeCacheFillDirectory[] = ".fill";
 constexpr char kNodeCacheDeleteDirectory[] = ".delete";
-constexpr char kManagedCopyMarker[] = ".snapshot-managed";
 // Wait between failed cleanup attempts so a persistent error cannot
 // make the worker retry in a tight loop.
 constexpr auto kRecoveryRetryInterval = std::chrono::seconds(1);

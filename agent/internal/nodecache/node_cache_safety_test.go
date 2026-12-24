@@ -48,8 +48,8 @@ func TestCacheRestoreDirectoryIdentity(t *testing.T) {
 				obj.Status.Snapshots[0].ArtifactUID = "original"
 				h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 				// Either request could read a valid copy if the identity check were missing.
-				path := writeManagedCopy(t, h.controller.basePath, "original", "original", "main")
-				writeManagedCopy(t, h.controller.basePath, "other", "other", "main")
+				path := writeManagedCopy(t, h.broker.basePath, "original", "original", "main")
+				writeManagedCopy(t, h.broker.basePath, "other", "other", "main")
 				h.start()
 				h.call("clean")
 				synctest.Wait()
@@ -57,7 +57,7 @@ func TestCacheRestoreDirectoryIdentity(t *testing.T) {
 					return d.Synced && d.Selected && d.Tracked
 				})
 				require.Equal(t, tc.ready, decision.Ready)
-				copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", tc.request, "main", h.controller.RestoreAccess())
+				copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.broker.basePath, "content-uid", tc.request, "main", h.controller.RestoreAccess())
 				if tc.local {
 					require.Empty(t, miss)
 					require.NotNil(t, copy)
@@ -91,7 +91,7 @@ func TestCacheIncompleteImportProtectsSharedDirectory(t *testing.T) {
 		row.Name = "imported"
 		obj.Status.Snapshots = append(obj.Status.Snapshots, row)
 		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-		writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+		writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 		h.start()
 		h.call("clean")
 		synctest.Wait()
@@ -133,7 +133,7 @@ func TestCacheMissingPatchRetry(t *testing.T) {
 			synctest.Wait()
 			require.EqualValues(t, 1, tries.Load())
 			if reappears {
-				writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+				writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 			}
 			for range 3 {
 				h.tick(time.Minute)
@@ -188,7 +188,7 @@ func TestCacheFullTableDefersAdoptionUntilRemoval(t *testing.T) {
 		other.ResourceVersion = ""
 		require.NoError(t, h.client.Create(context.Background(), other))
 		for _, uid := range []string{"content-uid", "other"} {
-			writeManagedCopy(t, h.controller.basePath, uid, uid, "main")
+			writeManagedCopy(t, h.broker.basePath, uid, uid, "main")
 		}
 		h.broker.delete = func(context.Context, string, string) error { return nil }
 		h.start()
@@ -242,7 +242,7 @@ func TestCacheNewSelectionReducesAllowanceBeforeStage(t *testing.T) {
 			c.UID = ktypes.UID(uid)
 			c.ResourceVersion = ""
 			require.NoError(t, h.client.Create(context.Background(), c))
-			writeManagedCopy(t, h.controller.basePath, uid, uid, "main")
+			writeManagedCopy(t, h.broker.basePath, uid, uid, "main")
 		}
 		release := make(chan struct{})
 		h.broker.stage = func(ctx context.Context, r FillRequest) (uint64, error) {
@@ -313,7 +313,7 @@ func TestCacheNewOwnerAfterRemovingProtectsDirectory(t *testing.T) {
 				return nil
 			},
 		})
-		writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+		writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 		h.start()
 		h.call("clean")
 		synctest.Wait()
@@ -339,7 +339,7 @@ func TestCacheRestoreDuringFillAndRemoval(t *testing.T) {
 		obj.Status.Snapshots = append(obj.Status.Snapshots, r)
 	}
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	writeManagedCopy(t, h.controller.basePath, "b", "b", "main")
+	writeManagedCopy(t, h.broker.basePath, "b", "b", "main")
 	release := make(chan struct{})
 	var once sync.Once
 	unblock := func() { once.Do(func() { close(release) }) }
@@ -378,9 +378,9 @@ func TestCacheRestoreDuringFillAndRemoval(t *testing.T) {
 		t.Fatal("delete did not start during fill")
 	}
 	access := h.controller.RestoreAccess()
-	copy, reason := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "b", "b", "main", access)
+	copy, reason := localcopy.ForRestore(logr.Discard(), "pod", h.broker.basePath, "b", "b", "main", access)
 	require.NotNil(t, copy, reason)
-	partial, reason := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "content-uid", "main", access)
+	partial, reason := localcopy.ForRestore(logr.Discard(), "pod", h.broker.basePath, "content-uid", "content-uid", "main", access)
 	require.Nil(t, partial)
 	require.NotEmpty(t, reason)
 	unblock()
@@ -411,7 +411,7 @@ func TestCacheMissBurstRechecksEveryReadyCopy(t *testing.T) {
 		second := content.DeepCopy()
 		second.Name, second.UID, second.ResourceVersion = "other", "other", ""
 		require.NoError(t, h.client.Create(context.Background(), second))
-		writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+		writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 		h.start()
 		h.call("clean")
 		synctest.Wait()
@@ -461,7 +461,7 @@ func TestCacheSelectionDuringStageWaitsForPublication(t *testing.T) {
 		other := content.DeepCopy()
 		other.Name, other.UID, other.ResourceVersion = "late", "late", ""
 		require.NoError(t, h.client.Create(context.Background(), other))
-		writeManagedCopy(t, h.controller.basePath, "late", "late", "main")
+		writeManagedCopy(t, h.broker.basePath, "late", "late", "main")
 		release := make(chan struct{})
 		h.broker.stage = func(ctx context.Context, r FillRequest) (uint64, error) {
 			select {
@@ -487,5 +487,36 @@ func TestCacheSelectionDuringStageWaitsForPublication(t *testing.T) {
 		require.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, cacheRow(after, "late").State)
 		require.Positive(t, after.Status.Used.Cmp(*after.Status.MaxSize))
 		require.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
+	})
+}
+
+func TestCacheMergedMissOnlyConfirmsAnAbsentRoot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheReadyFixture()
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		var count atomic.Int32
+		probes := make(chan string, 4)
+		h.broker.probe = func(_ context.Context, uid, name string) (bool, error) {
+			probes <- name
+			return count.Add(1) == 1, nil
+		}
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		access := h.controller.RestoreAccess()
+		for i := 0; i < 2; i++ {
+			observed := access.Lookup("content-uid")
+			access.ReportMissing(observed, "main")
+			access.ReportMissing(observed, "other")
+			synctest.Wait()
+			require.Len(t, probes, 1)
+			require.Empty(t, <-probes)
+			row := cacheRow(readNodeCache(t, h), "content-uid")
+			if i == 0 {
+				require.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, row.State)
+			} else {
+				require.Equal(t, snapshotv1alpha1.NodeCacheCopyMissing, row.Reason)
+			}
+		}
 	})
 }

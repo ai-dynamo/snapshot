@@ -5,6 +5,8 @@ package nodecache
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy/testutil"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/stretchr/testify/require"
@@ -37,7 +40,10 @@ type fakeCacheCall struct {
 	request            FillRequest
 }
 type fakeCacheBroker struct {
+	probe            func(context.Context, string, string) (bool, error)
 	delete           func(context.Context, string, string) error
+	basePath         string
+	inspect          func(context.Context, string) (CopyStatus, error)
 	storeUnavailable bool
 	now              func() time.Time
 	mu               sync.Mutex
@@ -198,7 +204,8 @@ func newCacheHarness(t *testing.T, obj *snapshotv1alpha1.SnapshotNodeCache, cont
 	basePath, err := os.MkdirTemp("", "snapshot-node-cache-")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, os.RemoveAll(basePath)) })
-	h.controller = New(Config{NodeName: "node-a", BasePath: basePath, MaxSize: resource.MustParse("1Mi"), AttemptTimeout: 2 * time.Hour}, h.clock, h.client, h.dynamic, eventClient, h.broker)
+	h.broker.basePath = basePath
+	h.controller = New(Config{NodeName: "node-a", MaxSize: resource.MustParse("1Mi"), AttemptTimeout: 2 * time.Hour}, h.clock, h.client, h.dynamic, eventClient, h.broker)
 	return h
 }
 func (h *cacheHarness) start() {
@@ -355,7 +362,8 @@ func restartCacheHarness(t *testing.T, old *cacheHarness) *cacheHarness {
 	h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
 	h.client = old.client
 	h.controller.client = old.client
-	h.controller.basePath = old.controller.basePath
+	h.broker.basePath = old.broker.basePath
+	h.broker.inspect = old.broker.inspect
 	h.queryContext = old.queryContext
 	h.progress = old.progress
 	h.patches = old.patches
@@ -378,4 +386,70 @@ func (h *cacheHarness) event(reason string) {
 			return
 		}
 	}
+}
+
+func (b *fakeCacheBroker) Inspect(ctx context.Context, uid string) (CopyStatus, error) {
+	if b.inspect != nil {
+		return b.inspect(ctx, uid)
+	}
+	return b.fixture(uid)
+}
+
+// Translate existing test fixtures to broker replies. PageBroker tests own layout safety.
+func (b *fakeCacheBroker) fixture(uid string) (CopyStatus, error) {
+	root := filepath.Join(b.basePath, "artifacts", uid)
+	if gone, err := localcopy.DirectoryAbsent(filepath.Join(b.basePath, ".delete", uid)); err != nil || !gone {
+		return CopyStatus{}, errCacheUnavailable
+	}
+	if _, err := os.Lstat(root); errors.Is(err, fs.ErrNotExist) {
+		return CopyStatus{}, nil
+	}
+	if marker, err := os.Lstat(filepath.Join(root, ".snapshot-managed")); err != nil || !marker.Mode().IsRegular() || marker.Size() != 0 {
+		return CopyStatus{}, errCacheInvalidCopy
+	}
+	if children, err := os.ReadDir(root); err != nil || len(children) != 2 {
+		return CopyStatus{}, errCacheInvalidCopy
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "containers"))
+	if err != nil || len(entries) == 0 {
+		return CopyStatus{}, errCacheInvalidCopy
+	}
+	var result CopyStatus
+	for _, entry := range entries {
+		name := entry.Name()
+		data, err := os.ReadFile(filepath.Join(root, "containers", name, "manifest.yaml"))
+		if err != nil || validateCacheManifest(uid, name, data) != nil {
+			return CopyStatus{}, errCacheInvalidCopy
+		}
+		result.Containers = append(result.Containers, name)
+	}
+	err = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		if !d.Type().IsRegular() {
+			return errCacheInvalidCopy
+		}
+		info, err := d.Info()
+		if err == nil {
+			result.Size += uint64(info.Size())
+		}
+		return err
+	})
+	return result, err
+}
+
+func (b *fakeCacheBroker) Probe(ctx context.Context, uid, container string) (bool, error) {
+	if b.probe != nil {
+		return b.probe(ctx, uid, container)
+	}
+	if gone, err := localcopy.DirectoryAbsent(filepath.Join(b.basePath, ".delete", uid)); err != nil || !gone {
+		return false, errCacheUnavailable
+	}
+	path := filepath.Join(b.basePath, "artifacts", uid)
+	if container != "" {
+		path = filepath.Join(path, "containers", container)
+	}
+	absent, err := localcopy.DirectoryAbsent(path)
+	return !absent, err
 }

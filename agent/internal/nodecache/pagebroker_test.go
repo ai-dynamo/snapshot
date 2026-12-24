@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -27,13 +28,14 @@ import (
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // The adapter uses the real socket framing and concrete client on every path.
-func cacheBrokerSocket(t *testing.T, handle func(*pb.Request) (*pb.Response, error)) pb.Client {
+func cacheBrokerSocket(t *testing.T, handle func(*pb.Request) (*pb.Response, error), descriptors ...int) pb.Client {
 	t.Helper()
 	listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "pb.sock"))
 	require.NoError(t, err)
@@ -79,7 +81,12 @@ func cacheBrokerSocket(t *testing.T, handle func(*pb.Request) (*pb.Response, err
 				if err != nil {
 					return err
 				}
-				if err := binary.Write(conn, binary.BigEndian, uint32(len(data))); err != nil {
+				if len(descriptors) > 0 {
+					header := binary.BigEndian.AppendUint32(nil, uint32(len(data)))
+					if _, _, err := conn.(*net.UnixConn).WriteMsgUnix(header, unix.UnixRights(descriptors...), nil); err != nil {
+						return err
+					}
+				} else if err := binary.Write(conn, binary.BigEndian, uint32(len(data))); err != nil {
 					return err
 				}
 				_, err = conn.Write(data)
@@ -494,6 +501,8 @@ func TestPageBrokerImportedFillUsesPersistedPhysicalIdentity(t *testing.T) {
 			return nil, errors.New("unexpected repeated broker request")
 		}
 		switch {
+		case request.GetInspectNodeCacheCopy() != nil:
+			return &pb.Response{Result: &pb.Response_InspectNodeCacheCopyComplete{InspectNodeCacheCopyComplete: &pb.InspectNodeCacheCopyComplete{State: pb.InspectNodeCacheCopyComplete_ABSENT}}}, nil
 		case request.GetCleanNodeCacheFills() != nil:
 			return &pb.Response{Result: &pb.Response_CleanNodeCacheFillsComplete{CleanNodeCacheFillsComplete: &pb.CleanNodeCacheFillsComplete{}}}, nil
 		case request.GetFillNodeCache() != nil:
@@ -516,6 +525,7 @@ func TestPageBrokerImportedFillUsesPersistedPhysicalIdentity(t *testing.T) {
 	h.start()
 	ready := h.status(cacheHasState(api.NodeCacheCopyReady))
 	require.NotNil(t, cacheBrokerRequest(t, requests, "clean").GetCleanNodeCacheFills())
+	require.Equal(t, "physical-uid", cacheBrokerRequest(t, requests, "inspect").GetInspectNodeCacheCopy().GetContentUid())
 	request := cacheBrokerRequest(t, requests, "fill")
 	require.NotNil(t, request.GetFillNodeCache())
 	require.NotNil(t, cacheBrokerRequest(t, requests, "commit").GetCommit())
@@ -532,4 +542,56 @@ func TestPageBrokerImportedFillUsesPersistedPhysicalIdentity(t *testing.T) {
 	}
 	assert.Equal(t, "physical-uid", cacheRow(ready, "content-uid").ArtifactUID)
 	assert.Equal(t, int64(27), ready.Status.Used.Value())
+}
+
+func TestPageBrokerInspectionValidatesPhysicalIdentity(t *testing.T) {
+	for _, owner := range []string{"physical-uid", "content-uid"} {
+		t.Run(owner, func(t *testing.T) {
+			fd, err := unix.MemfdCreate("inspection", unix.MFD_ALLOW_SEALING|unix.MFD_CLOEXEC)
+			require.NoError(t, err)
+			file := os.NewFile(uintptr(fd), "fixture")
+			t.Cleanup(func() { file.Close() })
+			length, err := file.WriteString("artifact: {contentUID: " + owner + ", containerName: main}")
+			require.NoError(t, err)
+			_, err = unix.FcntlInt(file.Fd(), unix.F_ADD_SEALS, unix.F_SEAL_SEAL|unix.F_SEAL_GROW|unix.F_SEAL_SHRINK|unix.F_SEAL_WRITE)
+			require.NoError(t, err)
+			socket := cacheBrokerSocket(t, func(req *pb.Request) (*pb.Response, error) {
+				q := req.GetInspectNodeCacheCopy()
+				if q.GetContentUid() != "physical-uid" || q.GetPresenceOnly() {
+					return nil, errors.New("wrong identity or mode")
+				}
+				r := &pb.InspectNodeCacheCopyComplete{State: pb.InspectNodeCacheCopyComplete_MANAGED, SizeBytes: 100, Manifests: []*pb.InspectNodeCacheCopyComplete_Manifest{{ContainerName: "main", Length: uint64(length)}}}
+				return &pb.Response{Result: &pb.Response_InspectNodeCacheCopyComplete{InspectNodeCacheCopyComplete: r}}, nil
+			}, fd)
+			adapter := PageBroker{Client: socket}
+			status, err := adapter.Inspect(t.Context(), "physical-uid")
+			if owner == "physical-uid" {
+				require.NoError(t, err)
+				require.Equal(t, CopyStatus{Size: 100, Containers: []string{"main"}}, status)
+			} else {
+				require.ErrorIs(t, err, errCacheInvalidCopy)
+			}
+		})
+	}
+}
+
+func TestPageBrokerInspectionClassifiesAccessDenial(t *testing.T) {
+	for _, tc := range []struct {
+		code     pb.Failure_Code
+		expected error
+	}{
+		{pb.Failure_ACCESS_DENIED, errInspectionDenied},
+		{pb.Failure_UNAVAILABLE, errCacheUnavailable},
+		{pb.Failure_STORAGE_ERROR, errCacheStorageRead},
+	} {
+		socket := cacheBrokerSocket(t, func(req *pb.Request) (*pb.Response, error) {
+			return &pb.Response{Result: &pb.Response_Failure{Failure: &pb.Failure{Code: tc.code.Enum(), Message: proto.String("private")}}}, nil
+		})
+		adapter := PageBroker{Client: socket}
+		_, err := adapter.Inspect(t.Context(), "uid")
+		require.ErrorIs(t, err, tc.expected)
+		_, err = adapter.Probe(t.Context(), "uid", "main")
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "private")
+	}
 }

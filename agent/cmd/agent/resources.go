@@ -75,7 +75,7 @@ func newNodeControllers(cfg *types.AgentConfig, rt snapshotruntime.Runtime, clie
 	var access localcopy.Access
 	if cfg.Storage.NodeCacheEnabled && cfg.Storage.NodeCacheSize != nil {
 		broker := &nodecache.PageBroker{Client: pagebroker.Client{ControlSocketPath: cfg.PageBroker.ControlSocketPath}, Resolver: resolver, Namespace: os.Getenv("POD_NAMESPACE")}
-		cacheController = nodecache.New(nodecache.Config{NodeName: cfg.NodeName, BasePath: types.NodeCacheBasePath, MaxSize: *cfg.Storage.NodeCacheSize, AttemptTimeout: cfg.Storage.NodeCacheTimeout}, clock.RealClock{}, clients.API, clients.Dynamic, clients.Kubernetes, broker)
+		cacheController = nodecache.New(nodecache.Config{NodeName: cfg.NodeName, MaxSize: *cfg.Storage.NodeCacheSize, AttemptTimeout: cfg.Storage.NodeCacheTimeout}, clock.RealClock{}, clients.API, clients.Dynamic, clients.Kubernetes, broker)
 		access = cacheController.RestoreAccess()
 	}
 	return controller.NewNodeController(cfg, rt, clients, resolver, access, logger.WithName("controller")), cacheController

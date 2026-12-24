@@ -6,6 +6,7 @@ package nodecache
 import (
 	"cmp"
 	"context"
+	"errors"
 	"sync/atomic"
 	"time"
 
@@ -34,11 +35,15 @@ type Broker interface {
 	StoreReady() bool
 	// Clean cancels and removes the fills of an earlier run.
 	Clean(context.Context, string) error
+	// Inspect returns an empty status only for confirmed absence.
+	Inspect(context.Context, string) (CopyStatus, error)
 	// Stage downloads a copy to a private directory and returns its size.
 	Stage(context.Context, FillRequest) (uint64, error)
 	// Commit publishes a staged copy in one step.
 	Commit(context.Context, string) error
 	Abort(context.Context, string) error
+	// Probe reports whether the directory or a named container exists.
+	Probe(context.Context, string, string) (bool, error)
 	// Delete removes a published copy. It fails while a restore reads it.
 	Delete(context.Context, string, string) error
 }
@@ -141,8 +146,11 @@ func (c *Controller) run(ctx context.Context, op *operation) outcome {
 				break
 			}
 			found := c.inspect(ctx, target)
-
 			findings[target.uid] = found
+			// Release the local worker after one timeout, even for a full table.
+			if errors.Is(found.err, errInspectionTimeout) {
+				break
+			}
 		}
 		return outcome{findings: findings}
 	case opFill:

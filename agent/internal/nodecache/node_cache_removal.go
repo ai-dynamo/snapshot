@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"path/filepath"
 	"slices"
 	"sort"
 	"sync/atomic"
@@ -175,10 +174,8 @@ func (c *Controller) deleteCopy(ctx context.Context, op *operation) outcome {
 	if directoryShared(live, op.row.ContentUID, directory) {
 		// The directory stays. The row stays too while PageBroker still
 		// deletes an earlier copy of this directory.
-		if finished, err := localcopy.DirectoryAbsent(filepath.Join(c.basePath, cacheDeleteDirectory, directory)); err != nil || !finished {
-			return outcome{err: errCacheUnavailable}
-		}
-		return outcome{}
+		_, err := c.broker.Probe(removeCtx, directory, "")
+		return outcome{err: err}
 	}
 	err = c.broker.Delete(removeCtx, uuid.NewString(), directory)
 	if err != nil && !errors.Is(err, errCacheCopyInUse) {
@@ -206,27 +203,19 @@ func directoryShared(obj *snapshotv1alpha1.SnapshotNodeCache, contentUID, direct
 	return false
 }
 
-// Check all expected containers when reports were merged or the channel filled.
+// An empty name means reports were merged or lost. Only confirm a missing root then.
 func (c *Controller) inspectMissing(ctx context.Context, target inspection) finding {
-	names := []string{target.container}
-	if target.container == "" {
-		uid, expected, err := c.copyIdentity(ctx, *target.snapshot)
-		if err != nil {
-			return finding{state: copyUnknown, err: err}
-		}
-		if uid != target.artifactUID {
-			return finding{state: copyUnknown, err: errCacheInvalidCopy}
-		}
-		names = expected
+	probeCtx, cancel := context.WithTimeout(ctx, cacheBrokerCallTimeout)
+	defer cancel()
+	present, err := c.broker.Probe(probeCtx, target.artifactUID, target.container)
+	switch {
+	case probeCtx.Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded):
+		return finding{state: copyUnknown, err: errInspectionTimeout}
+	case err != nil:
+		return finding{state: copyUnknown, err: err}
+	case present:
+		return finding{state: copyPresent}
+	default:
+		return finding{state: copyAbsent}
 	}
-	for _, name := range names {
-		absent, err := localcopy.ArtifactAbsent(c.basePath, target.artifactUID, name)
-		if err != nil {
-			return finding{state: copyUnknown, err: err}
-		}
-		if absent {
-			return finding{state: copyAbsent}
-		}
-	}
-	return finding{state: copyPresent}
 }

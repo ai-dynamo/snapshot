@@ -521,7 +521,8 @@ Broker::Engine(const IOEngine& engine) const
 }
 
 Response
-Broker::HandleRequest(const Request& request)
+Broker::HandleRequest(const Request& request, FileDescriptor* manifests,
+    const std::function<void()>& check_cancelled)
 {
   if (request.has_capabilities() && !request.request_id().empty()) {
     auto response = Reply(request);
@@ -551,6 +552,19 @@ Broker::HandleRequest(const Request& request)
       case Request::kFillNodeCache:
         response = FillNodeCache(request);
         break;
+      case Request::kInspectNodeCacheCopy: {
+        if (request.request_broker_pidfd())
+          throw std::invalid_argument("inspection does not return a broker pidfd");
+        FileDescriptor file(-1);
+        response = Reply(request);
+        *response.mutable_inspect_node_cache_copy_complete() =
+            node_cache_.InspectCopy(request.inspect_node_cache_copy(), file, check_cancelled);
+        if (file.get() >= 0 && !manifests)
+          throw std::invalid_argument("inspection requires a manifest receiver");
+        if (manifests)
+          *manifests = std::move(file);
+        return response;
+      }
       case Request::kDeleteNodeCacheCopy:
         response = DeleteNodeCacheCopy(request);
         break;

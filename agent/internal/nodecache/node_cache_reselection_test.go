@@ -41,7 +41,7 @@ func TestCacheRemovalReselectionBeforeConfirmationKeepsReady(t *testing.T) {
 		}
 		return cl.SubResource(sub).Patch(ctx, o, p, opts...)
 	}})
-	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 	h.start()
 	select {
 	case <-entered:
@@ -76,7 +76,7 @@ func TestCacheRemovalConfirmationSurvivesLostReplyRestartAndReselection(t *testi
 		}
 		return err
 	}})
-	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 	observed := make(chan *snapshotv1alpha1.SnapshotNodeCache, 1)
 	h.broker.delete = func(ctx context.Context, _, _ string) error {
 		live := &snapshotv1alpha1.SnapshotNodeCache{}
@@ -146,7 +146,7 @@ func TestCacheRemovalPreservesSelectedImportWithoutRow(t *testing.T) {
 	obj.Spec.Snapshots[0].ArtifactUID = "physical-uid"
 	obj.Status.Snapshots[0].ArtifactUID = "physical-uid"
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	path := writeManagedCopy(t, h.controller.basePath, "physical-uid", "physical-uid", "main")
+	path := writeManagedCopy(t, h.broker.basePath, "physical-uid", "physical-uid", "main")
 	h.start()
 	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
 	h.event(eventCopyRemoved)
@@ -162,21 +162,21 @@ func TestCacheImportedManagedRestoreAndMissingUseSeparateIdentities(t *testing.T
 	obj.Spec.Snapshots[0].ArtifactUID = "physical-uid"
 	obj.Status.Snapshots[0].ArtifactUID = "physical-uid"
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	path := writeManagedCopy(t, h.controller.basePath, "physical-uid", "physical-uid", "main")
+	path := writeManagedCopy(t, h.broker.basePath, "physical-uid", "physical-uid", "main")
 	h.start()
 	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 	waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.Ready })
-	copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "physical-uid", "main", h.controller.RestoreAccess())
+	copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.broker.basePath, "content-uid", "physical-uid", "main", h.controller.RestoreAccess())
 	require.NotNil(t, copy)
 	assert.Empty(t, miss)
 	assert.Equal(t, path, copy.Path)
-	wrong, reason := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "other-uid", "main", h.controller.RestoreAccess())
+	wrong, reason := localcopy.ForRestore(logr.Discard(), "pod", h.broker.basePath, "content-uid", "other-uid", "main", h.controller.RestoreAccess())
 	assert.Nil(t, wrong)
 	assert.NotEmpty(t, reason)
-	root, err := artifact.ResolveContentRoot(h.controller.basePath, "physical-uid")
+	root, err := artifact.ResolveContentRoot(h.broker.basePath, "physical-uid")
 	require.NoError(t, err)
 	require.NoError(t, os.RemoveAll(root))
-	copy, miss = localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "physical-uid", "main", h.controller.RestoreAccess())
+	copy, miss = localcopy.ForRestore(logr.Discard(), "pod", h.broker.basePath, "content-uid", "physical-uid", "main", h.controller.RestoreAccess())
 	assert.Nil(t, copy)
 	assert.NotEmpty(t, miss)
 	failed := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
