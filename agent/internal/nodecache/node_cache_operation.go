@@ -254,18 +254,7 @@ func applyFinding(next *snapshotv1alpha1.SnapshotNodeCache, target inspection, f
 			setRow(next, missing)
 		}
 	case snapshotv1alpha1.NodeCacheCopyFilling:
-		// The fill of this row ended without a result.
-		switch {
-		case present:
-			setRow(next, readyRow(*row, found.artifactUID, found.size))
-		case found.state == copyUnreadable:
-		case selected == nil:
-			dropRow(next, target.uid)
-		case found.state == copyBlocked:
-			setRow(next, *failedRow(*selected, row, errCacheInvalidCopy, now))
-		default:
-			setRow(next, *failedRow(*selected, row, errCacheInterrupted, now))
-		}
+		recoverFill(next, row, selected, found, now)
 	case snapshotv1alpha1.NodeCacheCopyFailed:
 		// A missing copy that is no longer selected. PageBroker deletes what
 		// is left of it.
@@ -284,6 +273,24 @@ func applyFinding(next *snapshotv1alpha1.SnapshotNodeCache, target inspection, f
 		if present && selected != nil && selected.ArtifactUID == found.artifactUID {
 			setRow(next, readyRow(snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: target.uid}, found.artifactUID, found.size))
 		}
+	}
+}
+
+// A fill can publish before the agent loses its reply or sees a withdrawal.
+func recoverFill(next *snapshotv1alpha1.SnapshotNodeCache, row *snapshotv1alpha1.NodeCacheSnapshotStatus,
+	selected *snapshotv1alpha1.NodeCacheSnapshot, found finding, now time.Time,
+) {
+	switch {
+	case found.state == copyPresent:
+		setRow(next, readyRow(*row, found.artifactUID, found.size))
+	case found.state == copyUnreadable:
+		return
+	case selected == nil:
+		dropRow(next, row.ContentUID)
+	case found.state == copyBlocked:
+		setRow(next, *failedRow(*selected, row, errCacheInvalidCopy, now))
+	default:
+		setRow(next, *failedRow(*selected, row, errCacheInterrupted, now))
 	}
 }
 

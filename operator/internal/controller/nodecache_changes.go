@@ -78,6 +78,9 @@ func (r *SnapshotNodeCacheReconciler) nodeCacheEvents() handler.EventHandler {
 	return handler.Funcs{
 		CreateFunc: func(ctx context.Context, e event.CreateEvent, q nodeCacheQueue) {
 			if e.IsInInitialList {
+				if content, ok := e.Object.(*api.PodSnapshotContent); ok {
+					logUnresolvedImport(ctx, content)
+				}
 				q.Add(nodeCachePass)
 				return
 			}
@@ -211,6 +214,16 @@ func (r *SnapshotNodeCacheReconciler) onPolicyChange(ctx context.Context, before
 	return r.enqueueMatchingNodes(ctx, selectors, q)
 }
 
+// Log a bad directory once when the content changes, even if many nodes select it.
+func logUnresolvedImport(ctx context.Context, content *api.PodSnapshotContent) {
+	if content == nil || !content.IsImported() || !content.DeletionTimestamp.IsZero() || !api.IsPodSnapshotContentSucceeded(content) {
+		return
+	}
+	if nodeCacheArtifactUID(content) == "" {
+		log.FromContext(ctx).Info("Cannot resolve the node cache directory for imported content", "content", content.Name, "uid", content.UID)
+	}
+}
+
 // onSnapshotChange queues the nodes of every policy that selects the changed snapshot. A
 // content change counts for every snapshot bound to it.
 func (r *SnapshotNodeCacheReconciler) onSnapshotChange(ctx context.Context, before, after client.Object, q nodeCacheQueue) error {
@@ -229,6 +242,7 @@ func (r *SnapshotNodeCacheReconciler) onSnapshotChange(ctx context.Context, befo
 		nodeCacheArtifactUID(oldContent) == nodeCacheArtifactUID(content) {
 		return nil
 	}
+	logUnresolvedImport(ctx, content)
 
 	var policies api.SnapshotCachePolicyList
 	if err := r.List(ctx, &policies); err != nil || len(policies.Items) == 0 {

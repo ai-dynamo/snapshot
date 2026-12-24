@@ -5,8 +5,6 @@ package controller
 
 import (
 	"cmp"
-	"fmt"
-
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
@@ -168,15 +166,13 @@ func selectPolicySnapshots(
 
 // Keep the last known directory while a selected import has an invalid handle.
 // Unknown new copies wait for a valid handle. Other selections can still change.
-func retainKnownDirectories(desired *snapshotv1alpha1.SnapshotNodeCacheSpec, current *snapshotv1alpha1.SnapshotNodeCache) error {
+func retainKnownDirectories(desired *snapshotv1alpha1.SnapshotNodeCacheSpec, current *snapshotv1alpha1.SnapshotNodeCache) {
 	if desired == nil {
-		return nil
+		return
 	}
-	var invalid error
 	entries := desired.Snapshots[:0]
 	for _, entry := range desired.Snapshots {
 		if entry.ArtifactUID == "" {
-			invalid = fmt.Errorf("cannot resolve directory for PodSnapshotContent %s", entry.ContentName)
 			if current != nil {
 				for _, old := range current.Spec.Snapshots {
 					if old.ContentUID == entry.ContentUID && old.ContentName == entry.ContentName {
@@ -192,7 +188,6 @@ func retainKnownDirectories(desired *snapshotv1alpha1.SnapshotNodeCacheSpec, cur
 		entries = append(entries, entry)
 	}
 	desired.Snapshots = entries
-	return invalid
 }
 
 // policySelectsSnapshot reports whether an entry of the policy matches the namespace, name
