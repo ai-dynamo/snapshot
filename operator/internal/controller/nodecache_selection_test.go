@@ -319,11 +319,7 @@ func TestNodeCacheImportedDirectory(t *testing.T) {
 			cl := nodeCacheClient(t, &node, &policy, &snap, &content).Build()
 			r := reselectionReconciler(cl)
 			_, err := r.Reconcile(t.Context(), nodeCachePass)
-			if tc.want == "" {
-				require.Error(t, err)
-			} else {
-				require.NoError(t, err)
-			}
+			require.NoError(t, err)
 			obj, err := getNodeCache(t, cl, node.Name)
 			require.NoError(t, err)
 			if tc.want == "" {
@@ -333,7 +329,7 @@ func TestNodeCacheImportedDirectory(t *testing.T) {
 				obj.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{entry}
 				require.NoError(t, cl.Update(t.Context(), obj))
 				_, err = r.Reconcile(t.Context(), nodeCachePass)
-				require.Error(t, err)
+				require.NoError(t, err)
 				retained, err := getNodeCache(t, cl, node.Name)
 				require.NoError(t, err)
 				require.Equal(t, obj.Spec, retained.Spec)
@@ -360,4 +356,29 @@ func TestNodeCacheRequeuesRepairedArtifactHandle(t *testing.T) {
 	after.Status.Storage = &snapshotv1alpha1.CheckpointStorageStatus{Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "artifacts/original/containers/main"}}}
 	require.True(t, queuesNodeCacheUpdate(t, r, &c, after))
 	require.False(t, queuesNodeCacheUpdate(t, r, after, after.DeepCopy()))
+}
+
+func TestNodeCacheInvalidImportDoesNotBorrowAnotherDirectory(t *testing.T) {
+	for _, byName := range []bool{false, true} {
+		t.Run(fmt.Sprintf("nameChanged=%t", byName), func(t *testing.T) {
+			node := cacheNode("n1", nil)
+			policy := cachePolicy("p", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"})
+			snap := boundSnapshot("team-a", "import", "c1", nil)
+			content := readyContent("c1")
+			content.Spec.Source = nil
+			entry := cacheEntry("team-a", "import", "c1", "p")
+			if byName {
+				entry.ContentName = "other"
+			} else {
+				entry.ContentUID = "other"
+			}
+			cache := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: node.Name}, Spec: snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: []snapshotv1alpha1.NodeCacheSnapshot{entry}}}
+			cl := nodeCacheClient(t, &node, &policy, &snap, &content, cache).Build()
+			_, err := reselectionReconciler(cl).Reconcile(t.Context(), nodeCachePass)
+			require.NoError(t, err)
+			result, err := getNodeCache(t, cl, node.Name)
+			require.NoError(t, err)
+			require.Empty(t, result.Spec.Snapshots)
+		})
+	}
 }
