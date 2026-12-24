@@ -846,7 +846,11 @@ func TestApplyDeletedFiles(t *testing.T) {
 
 	t.Run("deletes listed files when the target root is /", func(t *testing.T) {
 		checkpointDir := t.TempDir()
-		dir := t.TempDir()
+		// Replay does not follow symlinks, but TMPDIR itself may use one.
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
 
 		// The fixture must be reachable from / without crossing a mount.
 		fd, err := unix.Openat2(unix.AT_FDCWD, dir, &unix.OpenHow{
