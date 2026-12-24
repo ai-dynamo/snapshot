@@ -5,12 +5,15 @@ package controller
 
 import (
 	"cmp"
+	"fmt"
+
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
@@ -18,6 +21,7 @@ import (
 type selectedSnapshot struct {
 	snapshot    types.NamespacedName
 	contentName string
+	artifactUID string
 }
 
 // preparedPolicy is a policy with its selector compiled and its snapshots resolved.
@@ -42,16 +46,39 @@ func policiesForNodes(policies []snapshotv1alpha1.SnapshotCachePolicy, nodes []c
 	return matching
 }
 
+// Imported content stores its original directory UID in its only artifact handle.
+// Leave the UID unresolved on malformed metadata so selection can protect an existing copy.
+func nodeCacheArtifactUID(content *snapshotv1alpha1.PodSnapshotContent) string {
+	if !content.IsImported() {
+		return string(content.UID)
+	}
+	storage := content.Status.Storage
+	if storage == nil || len(storage.Artifacts) != 1 {
+		return ""
+	}
+	published := storage.Artifacts[0]
+	uid, container, err := artifact.ParseHandle(published.ArtifactHandle)
+	if err != nil || container != published.ContainerName || len(uid) > 36 {
+		return ""
+	}
+	return uid
+}
+
+type cacheContent struct {
+	uid         types.UID
+	artifactUID string
+}
+
 // Match snapshots once per policy and reuse the result across nodes.
 func preparePolicies(
 	policies []snapshotv1alpha1.SnapshotCachePolicy,
 	snapshots []snapshotv1alpha1.PodSnapshot, contents []snapshotv1alpha1.PodSnapshotContent,
 ) []preparedPolicy {
-	usable := make(map[string]types.UID, len(contents))
+	usable := make(map[string]cacheContent, len(contents))
 	for i := range contents {
 		content := &contents[i]
 		if content.DeletionTimestamp.IsZero() && snapshotv1alpha1.IsPodSnapshotContentSucceeded(content) {
-			usable[content.Name] = content.UID
+			usable[content.Name] = cacheContent{uid: content.UID, artifactUID: nodeCacheArtifactUID(content)}
 		}
 	}
 
@@ -92,7 +119,7 @@ func selectNodeSnapshots(node *corev1.Node, policies []preparedPolicy) *snapshot
 			if !exists {
 				index = len(spec.Snapshots)
 				indices[uid] = index
-				spec.Snapshots = append(spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{ContentUID: string(uid)})
+				spec.Snapshots = append(spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{ContentUID: string(uid), ArtifactUID: found.artifactUID})
 			}
 			entry := &spec.Snapshots[index]
 			if !exists || compareNamespacedName(found.snapshot, types.NamespacedName{Namespace: entry.Namespace, Name: entry.Name}) < 0 {
@@ -116,7 +143,7 @@ func selectNodeSnapshots(node *corev1.Node, policies []preparedPolicy) *snapshot
 func selectPolicySnapshots(
 	policy *snapshotv1alpha1.SnapshotCachePolicy,
 	snapshots []snapshotv1alpha1.PodSnapshot,
-	usable map[string]types.UID,
+	usable map[string]cacheContent,
 ) map[types.UID]selectedSnapshot {
 	selected := map[types.UID]selectedSnapshot{}
 	for i := range snapshots {
@@ -125,17 +152,47 @@ func selectPolicySnapshots(
 			continue
 		}
 		contentName := *snapshot.Status.BoundPodSnapshotContentName
-		uid, ok := usable[contentName]
+		content, ok := usable[contentName]
 		if !ok || !policySelectsSnapshot(policy, snapshot) {
 			continue
 		}
+		uid := content.uid
 		key := types.NamespacedName{Namespace: snapshot.Namespace, Name: snapshot.Name}
 		if found, ok := selected[uid]; ok && compareNamespacedName(found.snapshot, key) <= 0 {
 			continue
 		}
-		selected[uid] = selectedSnapshot{snapshot: key, contentName: contentName}
+		selected[uid] = selectedSnapshot{snapshot: key, contentName: contentName, artifactUID: content.artifactUID}
 	}
 	return selected
+}
+
+// Keep the last known directory while a selected import has an invalid handle.
+// Unknown new copies wait for a valid handle. Other selections can still change.
+func retainKnownDirectories(desired *snapshotv1alpha1.SnapshotNodeCacheSpec, current *snapshotv1alpha1.SnapshotNodeCache) error {
+	if desired == nil {
+		return nil
+	}
+	var invalid error
+	entries := desired.Snapshots[:0]
+	for _, entry := range desired.Snapshots {
+		if entry.ArtifactUID == "" {
+			invalid = fmt.Errorf("cannot resolve directory for PodSnapshotContent %s", entry.ContentName)
+			if current != nil {
+				for _, old := range current.Spec.Snapshots {
+					if old.ContentUID == entry.ContentUID && old.ContentName == entry.ContentName {
+						entry.ArtifactUID = old.ArtifactUID
+						break
+					}
+				}
+			}
+			if entry.ArtifactUID == "" {
+				continue
+			}
+		}
+		entries = append(entries, entry)
+	}
+	desired.Snapshots = entries
+	return invalid
 }
 
 // policySelectsSnapshot reports whether an entry of the policy matches the namespace, name

@@ -104,3 +104,18 @@ func ValidateDirectory(path string) error {
 	}
 	return nil
 }
+
+// ParseHandle returns the directory UID and container of a published artifact.
+func ParseHandle(handle string) (uid, container string, err error) {
+	parts := strings.Split(handle, "/")
+	if len(parts) != 4 || parts[0] != DirectoryName || parts[2] != ContainersDirectoryName {
+		return "", "", fmt.Errorf("invalid artifact handle")
+	}
+	if err := ValidatePathElement("artifact owner UID", parts[1]); err != nil {
+		return "", "", err
+	}
+	if err := ValidatePathElement("container", parts[3]); err != nil {
+		return "", "", err
+	}
+	return parts[1], parts[3], nil
+}
