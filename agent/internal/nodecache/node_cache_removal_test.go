@@ -120,33 +120,42 @@ func TestCacheRemovalReselectionFinishesBeforeRefill(t *testing.T) {
 }
 
 func TestCacheRemovalLostReplyAndPatchAreRetried(t *testing.T) {
-	obj, content := cacheReadyFixture()
-	obj.Spec.Snapshots = nil
-	var lostPatch atomic.Bool
-	h := newCacheHarness(t, obj, content, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-		err := cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
-		if err != nil {
-			return err
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheReadyFixture()
+		obj.Spec.Snapshots = nil
+		var lostPatch atomic.Bool
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			err := cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
+			if err != nil {
+				return err
+			}
+			if len(obj.(*snapshotv1alpha1.SnapshotNodeCache).Status.Snapshots) == 0 && !lostPatch.Swap(true) {
+				return errors.New("status reply lost")
+			}
+			return nil
+		}})
+		var calls atomic.Int32
+		h.broker.delete = func(context.Context, string, string) error {
+			if calls.Add(1) == 1 {
+				return errors.New("delete response lost after removal")
+			}
+			return nil
 		}
-		if len(obj.(*snapshotv1alpha1.SnapshotNodeCache).Status.Snapshots) == 0 && !lostPatch.Swap(true) {
-			return errors.New("status reply lost")
-		}
-		return nil
-	}})
-	var calls atomic.Int32
-	h.broker.delete = func(context.Context, string, string) error {
-		if calls.Add(1) == 1 {
-			return errors.New("delete response lost after removal")
-		}
-		return nil
-	}
-	h.start()
-	h.call("delete")
-	h.retryCall("delete")
-	status := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return len(o.Status.Snapshots) == 0 })
-	assert.Zero(t, status.Status.Used.Value())
-	h.event("CopyRemoved")
-	assert.Equal(t, int32(2), calls.Load())
+		h.start()
+		h.call("delete")
+		synctest.Wait()
+		h.clock.Step(time.Second)
+		synctest.Wait()
+		require.True(t, lostPatch.Load())
+		h.clock.Step(time.Second)
+		synctest.Wait()
+		status := readNodeCache(t, h)
+		require.Empty(t, status.Status.Snapshots)
+		assert.Zero(t, status.Status.Used.Value())
+		h.event("CopyRemoved")
+		assert.Empty(t, h.events)
+		assert.Equal(t, int32(2), calls.Load())
+	})
 }
 
 func TestCacheRemovalRefusesIncompleteLiveState(t *testing.T) {
