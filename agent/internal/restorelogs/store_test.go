@@ -385,7 +385,8 @@ func TestSaveAddsNoLogWhenAnOldOneCannotBeRemoved(t *testing.T) {
 }
 
 func TestPatternMatchesOnlyTheLogsSendCreates(t *testing.T) {
-	workDir := t.TempDir()
+	parent := t.TempDir()
+	workDir := filepath.Join(parent, "criu[1]")
 	attempt := New(t.TempDir(), 1024, 10).Begin(logr.Discard(), Source{})
 	defer attempt.End(false)
 	name, err := Send(attempt.Socket(), workDir)
@@ -396,6 +397,7 @@ func TestPatternMatchesOnlyTheLogsSendCreates(t *testing.T) {
 		filepath.Join(workDir, "restore-audit.log"):      false,
 		filepath.Join(workDir, "restore-2026-debug.log"): false,
 		filepath.Join(workDir, "restore-1.log"):          false,
+		filepath.Join(parent, "criu1", name):             false,
 	} {
 		matched, err := filepath.Match(Pattern(workDir), path)
 		require.NoError(t, err)

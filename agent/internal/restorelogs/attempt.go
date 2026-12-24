@@ -139,10 +139,13 @@ func ValidName(name string) bool {
 }
 
 // Pattern matches the logs that Send creates in workDir. It is a tar exclusion,
-// where * also matches /, so it uses none.
+// where * also matches /, so it uses none. Wildcards in workDir are escaped, so
+// that they match only themselves.
 func Pattern(workDir string) string {
-	return filepath.Join(workDir, "restore-"+strings.Repeat("[0-9]", 10)+".log")
+	return filepath.Join(globEscaper.Replace(workDir), "restore-"+strings.Repeat("[0-9]", 10)+".log")
 }
+
+var globEscaper = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`, `]`, `\]`)
 
 // Send creates a file in workDir for CRIU to write its log to, sends it to the
 // agent over socket, and returns its name. The file is new for each attempt,
