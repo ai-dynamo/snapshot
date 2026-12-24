@@ -247,6 +247,7 @@ func TestNodeCacheFullRowTableDoesNotReadForACopyItCannotInspect(t *testing.T) {
 			}
 			return cl.Get(ctx, key, o, opts...)
 		}})
+		writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
 		h.start()
 		h.call("clean")
 		synctest.Wait()

@@ -121,7 +121,7 @@ func withdrawCacheGrant(obj *snapshotv1alpha1.SnapshotNodeCache) {
 }
 
 func cacheFixture(grant bool) (*snapshotv1alpha1.SnapshotNodeCache, *snapshotv1alpha1.PodSnapshotContent) {
-	s := snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: "snapshot", ContentUID: "content-uid", ContentName: "content", Policies: []string{"policy"}}
+	s := snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: "snapshot", ContentUID: "content-uid", ArtifactUID: "content-uid", ContentName: "content", Policies: []string{"policy"}}
 	obj := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "cache-uid"}, Spec: snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: []snapshotv1alpha1.NodeCacheSnapshot{s}}}
 	if grant {
 		grantCacheCopy(obj, 0)
@@ -193,7 +193,11 @@ func newCacheHarness(t *testing.T, obj *snapshotv1alpha1.SnapshotNodeCache, cont
 		h.events <- event.DeepCopy()
 		return false, nil, nil
 	})
-	h.controller = New(Config{NodeName: "node-a", BasePath: t.TempDir(), MaxSize: resource.MustParse("1Mi"), AttemptTimeout: 2 * time.Hour}, h.clock, h.client, h.dynamic, eventClient, h.broker)
+	// Subtest names can contain characters forbidden in an artifact base path.
+	basePath, err := os.MkdirTemp("", "snapshot-node-cache-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(basePath)) })
+	h.controller = New(Config{NodeName: "node-a", BasePath: basePath, MaxSize: resource.MustParse("1Mi"), AttemptTimeout: 2 * time.Hour}, h.clock, h.client, h.dynamic, eventClient, h.broker)
 	return h
 }
 func (h *cacheHarness) start() {
@@ -325,4 +329,21 @@ func restartCacheHarness(t *testing.T, old *cacheHarness) *cacheHarness {
 	h.patches = old.patches
 	h.clock.SetTime(old.clock.Now())
 	return h
+}
+
+func (h *cacheHarness) event(reason string) {
+	h.t.Helper()
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case event := <-h.events:
+			if event.Reason == reason {
+				return
+			}
+		case <-deadline.C:
+			h.t.Fatalf("event %s did not arrive", reason)
+			return
+		}
+	}
 }
