@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <algorithm>
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
@@ -111,6 +112,27 @@ class CudaTransfer : public testing::Test {
   GpuAllocation gpu_;
   std::vector<unsigned char> source_;
 };
+
+TEST_F(CudaTransfer, LeavesZeroChunksAsHolesAndClearsThemOnRestore)
+{
+  // Zero the second chunk and the partial final chunk.
+  std::fill(source_.begin() + chunk_bytes, source_.begin() + 2 * chunk_bytes, 0);
+  std::fill(source_.begin() + 17 * chunk_bytes, source_.end(), 0);
+  const std::array contexts{gpu_.context};
+  auto pool = MakePool(contexts, {4, chunk_bytes});
+  auto file = CreateFile();
+  Cancellation cancellation;
+  ASSERT_EQ(cuMemcpyHtoD(gpu_.memory, source_.data(), data_bytes), CUDA_SUCCESS);
+  ASSERT_NO_THROW(pool->Checkpoint(file.get(), gpu_.context, gpu_.memory, data_bytes, gpu_.stream, cancellation));
+  EXPECT_EQ(lseek(file.get(), 0, SEEK_HOLE), static_cast<off_t>(chunk_bytes));
+  EXPECT_EQ(lseek(file.get(), chunk_bytes, SEEK_DATA), static_cast<off_t>(2 * chunk_bytes));
+  // Restore over nonzero memory: the holes must come back as zeros.
+  ASSERT_EQ(cuMemsetD8(gpu_.memory, 0xff, data_bytes), CUDA_SUCCESS);
+  ASSERT_NO_THROW(pool->Restore(file.get(), gpu_.context, gpu_.memory, data_bytes, gpu_.stream, cancellation));
+  std::vector<unsigned char> restored(data_bytes);
+  ASSERT_EQ(cuMemcpyDtoH(restored.data(), gpu_.memory, data_bytes), CUDA_SUCCESS);
+  EXPECT_EQ(restored, source_);
+}
 
 TEST_F(CudaTransfer, ReusesSlotsAcrossFilesAndPartialFinalChunks)
 {
