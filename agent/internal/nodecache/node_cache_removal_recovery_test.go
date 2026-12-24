@@ -41,7 +41,7 @@ func addMissingCheckBarrier(t *testing.T, h *cacheHarness, name string) {
 	require.NoError(t, h.client.Create(context.Background(), content))
 	writeManagedCopy(t, h.controller.basePath, name, "", "main")
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
-		o.Spec.Snapshots = append(o.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: name, ContentUID: name, ContentName: name, Policies: []string{"policy"}})
+		o.Spec.Snapshots = append(o.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: name, ContentUID: name, ArtifactUID: name, ContentName: name, Policies: []string{"policy"}})
 	})
 }
 func waitMissingCheckBarrier(t *testing.T, reads <-chan string, name string) {
@@ -136,6 +136,8 @@ func TestCacheMissingAppliedPatchLostReplyEmitsOnce(t *testing.T) {
 	h.call("clean")
 	h.restoreMiss("this node holds no copy")
 	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyFailed))
+	// The controller reports the change on the read that follows the lost reply.
+	h.tick(time.Second)
 	h.event("CopyMissing")
 	h.stop()
 	events, err := h.controller.events.CoreV1().Events("default").List(context.Background(), metav1.ListOptions{})
@@ -330,6 +332,7 @@ func TestCacheUncertainCommitDoesNotBlockOtherRemoval(t *testing.T) {
 	obj, content := cacheFixture(true)
 	selected := *obj.Spec.Snapshots[0].DeepCopy()
 	selected.ContentUID = "old"
+	selected.ArtifactUID = "old"
 	selected.ContentName = "old"
 	obj.Spec.Snapshots = append(obj.Spec.Snapshots, selected)
 	obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "old", State: snapshotv1alpha1.NodeCacheCopyReady, Size: resource.NewQuantity(1, resource.BinarySI)}}

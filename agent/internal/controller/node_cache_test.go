@@ -253,7 +253,7 @@ func TestResolveRestoreArtifactUsesManagedCacheDecision(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			w, content := nodeCacheController(t)
 			w.config.PageBroker.RestoreMode = "staged"
-			access := &nodeCacheTestAccess{decision: localcopy.Decision{Synced: true, Selected: true, Tracked: true, Ready: true, CacheUID: "cache", ArtifactUID: "content-uid", ContentUID: "content-uid", ContentName: "content", Version: 3}}
+			access := &nodeCacheTestAccess{decision: localcopy.Decision{Synced: true, Selected: true, Tracked: true, Ready: true, CacheUID: "cache", ArtifactUID: "content-uid", ContentUID: "content-uid", ContentName: "content"}}
 			w.artifacts.nodeCacheAccess = access
 			wantMiss := ""
 			if mode != "missing" {

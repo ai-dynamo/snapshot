@@ -95,14 +95,10 @@ func ArtifactUID(content *snapshotv1alpha1.PodSnapshotContent) (string, error) {
 		return "", err
 	}
 	// The handle can be long, so the error does not repeat it.
-	segments := strings.Split(published.ArtifactHandle, "/")
-	if len(segments) != 4 || segments[0] != artifact.DirectoryName ||
-		segments[2] != artifact.ContainersDirectoryName || segments[3] != published.ContainerName {
+	uid, container, err := artifact.ParseHandle(published.ArtifactHandle)
+	if err != nil || container != published.ContainerName {
 		return "", fmt.Errorf("the artifact handle of imported PodSnapshotContent %s does not have the form %s/<uid>/%s/%s",
 			content.Name, artifact.DirectoryName, artifact.ContainersDirectoryName, published.ContainerName)
 	}
-	if err := artifact.ValidatePathElement("artifact owner UID", segments[1]); err != nil {
-		return "", fmt.Errorf("the artifact handle of imported PodSnapshotContent %s: %w", content.Name, err)
-	}
-	return segments[1], nil
+	return uid, nil
 }

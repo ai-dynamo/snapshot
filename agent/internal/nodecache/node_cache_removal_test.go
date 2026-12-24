@@ -37,6 +37,7 @@ func cacheReadyFixture() (*snapshotv1alpha1.SnapshotNodeCache, *snapshotv1alpha1
 	obj, content := cacheFixture(false)
 	row := cachePending(obj.Spec.Snapshots[0], nil)
 	row.State = snapshotv1alpha1.NodeCacheCopyReady
+	row.ArtifactUID = "content-uid"
 	row.Size = resource.NewQuantity(10, resource.BinarySI)
 	obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
 	return obj, content
@@ -56,22 +57,6 @@ func (h *cacheHarness) restoreMiss(want string) {
 		case <-h.patches:
 		case <-deadline.C:
 			h.t.Fatalf("restore miss = %q, want %q", miss, want)
-			return
-		}
-	}
-}
-func (h *cacheHarness) event(reason string) {
-	h.t.Helper()
-	deadline := time.NewTimer(10 * time.Second)
-	defer deadline.Stop()
-	for {
-		select {
-		case event := <-h.events:
-			if event.Reason == reason {
-				return
-			}
-		case <-deadline.C:
-			h.t.Fatalf("event %s did not arrive", reason)
 			return
 		}
 	}
@@ -311,7 +296,7 @@ func TestCacheRemovalFreesCapacityWithoutRetryingMissingCopy(t *testing.T) {
 	obj, content := cacheReadyFixture()
 	limit := resource.MustParse("1Mi")
 	obj.Status.MaxSize = &limit
-	obj.Spec.Snapshots = append(obj.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: "other", ContentName: "other", ContentUID: "other", Policies: []string{"policy"}})
+	obj.Spec.Snapshots = append(obj.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: "other", ContentName: "other", ContentUID: "other", ArtifactUID: "other", Policies: []string{"policy"}})
 	obj.Status.Snapshots = append(obj.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: "other", State: snapshotv1alpha1.NodeCacheCopyFailed, Reason: snapshotv1alpha1.NodeCacheCopySizeLimit})
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 	h.start()
@@ -459,7 +444,7 @@ func TestCacheRemovalRechecksPermissionsAfterSizeLimit(t *testing.T) {
 	for _, mode := range []string{"retained grant", "new grant"} {
 		t.Run(mode, func(t *testing.T) {
 			obj, content := cacheFixture(true)
-			old := snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: "old", ContentName: "old", ContentUID: "old", Policies: []string{"policy"}}
+			old := snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: "old", ContentName: "old", ContentUID: "old", ArtifactUID: "old", Policies: []string{"policy"}}
 			obj.Spec.Snapshots = append(obj.Spec.Snapshots, old)
 			limit := resource.MustParse("1Mi")
 			obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{
@@ -683,10 +668,14 @@ func TestCacheRemovalDuringObjectReplacement(t *testing.T) {
 					var once sync.Once
 					unblock := func() { once.Do(func() { close(release) }) }
 					defer unblock()
-					h.broker.delete = func(_ context.Context, _, _ string) error {
+					h.broker.delete = func(ctx context.Context, _, _ string) error {
 						close(entered)
 						// Keep the RPC outstanding until the test selects its outcome.
-						<-release
+						select {
+						case <-release:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
 						if outcome == "busy" {
 							return errCacheCopyInUse
 						}
@@ -708,10 +697,10 @@ func TestCacheRemovalDuringObjectReplacement(t *testing.T) {
 					if gap {
 						h.controller.notify()
 						decision := waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.Synced && d.CacheUID == "" })
-						assert.True(t, decision.Removing, "the absent-object gap must retain physical exclusion")
+						assert.False(t, decision.Ready)
 						copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 						assert.Nil(t, copy)
-						assert.Equal(t, "the copy on this node is being removed", miss)
+						assert.Equal(t, "this node holds no copy", miss)
 					}
 					replacement := obj.DeepCopy()
 					replacement.ResourceVersion = ""
@@ -727,27 +716,18 @@ func TestCacheRemovalDuringObjectReplacement(t *testing.T) {
 					other.ResourceVersion = ""
 					require.NoError(t, h.client.Create(context.Background(), other))
 					writeManagedCopy(t, h.controller.basePath, "other", "other", "main")
-					replacement.Spec.Snapshots = append(replacement.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: "other", ContentName: "other", ContentUID: "other", Policies: []string{"policy"}})
+					replacement.Spec.Snapshots = append(replacement.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: "other", ContentName: "other", ContentUID: "other", ArtifactUID: "other", Policies: []string{"policy"}})
 					require.NoError(t, h.client.Create(context.Background(), replacement))
 					h.controller.notify()
 					waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.CacheUID == "replacement" })
-					h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
-						r := cacheRow(o, "other")
-						return r != nil && r.State == snapshotv1alpha1.NodeCacheCopyReady
-					})
-					for round := 0; round < 2; round++ {
-						if round > 0 {
-							h.tick(time.Second)
-							addMissingCheckBarrier(t, h, "barrier-replacement")
-							waitMissingCheckBarrier(t, reads, "barrier-replacement")
-						}
+					{
 						decision := h.controller.RestoreAccess().Lookup("content-uid")
-						assert.True(t, decision.Removing)
+						assert.False(t, decision.Removing)
 						assert.False(t, decision.Tracked)
 						assert.False(t, decision.Ready)
 						copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.controller.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 						assert.Nil(t, copy)
-						assert.Equal(t, "the copy on this node is being removed", miss)
+						assert.Equal(t, "this node holds no copy", miss)
 						stored := &snapshotv1alpha1.SnapshotNodeCache{}
 						require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, stored))
 						assert.Nil(t, cacheRow(stored, "content-uid"))
@@ -757,6 +737,10 @@ func TestCacheRemovalDuringObjectReplacement(t *testing.T) {
 						}
 					}
 					unblock()
+					h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+						r := cacheRow(o, "other")
+						return r != nil && r.State == snapshotv1alpha1.NodeCacheCopyReady
+					})
 					addMissingCheckBarrier(t, h, "barrier-delete-returned")
 					waitMissingCheckBarrier(t, reads, "barrier-delete-returned")
 					if outcome == "busy" {
@@ -815,7 +799,7 @@ func TestCacheRemovalPublishesWithdrawalBeforeDelete(t *testing.T) {
 			}
 			if reads.Add(1) == 1 {
 				// The owner accepts the withdrawal before refreshing status.
-				live.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{{Namespace: "work", Name: "other", ContentUID: "other", ContentName: "other", Policies: []string{"policy"}}}
+				live.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{{Namespace: "work", Name: "other", ContentUID: "other", ArtifactUID: "other", ContentName: "other", Policies: []string{"policy"}}}
 				if err := cl.Update(ctx, live); err != nil {
 					return err
 				}
@@ -918,10 +902,12 @@ func TestCacheDeferredMissDoesNotBlockDueMiss(t *testing.T) {
 			obj, content := cacheReadyFixture()
 			other := *obj.Spec.Snapshots[0].DeepCopy()
 			other.ContentUID = "second"
+			other.ArtifactUID = "second"
 			other.ContentName = "second"
 			obj.Spec.Snapshots = append(obj.Spec.Snapshots, other)
 			row := *obj.Status.Snapshots[0].DeepCopy()
 			row.ContentUID = "second"
+			row.ArtifactUID = "second"
 			obj.Status.Snapshots = append(obj.Status.Snapshots, row)
 			witnesses := make(chan string, 8)
 			entered := make(chan struct{})
@@ -1067,7 +1053,7 @@ func TestCacheUncertainDeleteBeforeRenameAllowsReplacementAdoption(t *testing.T)
 func TestCacheRemovalPublishesWithdrawalSeenByStatusWrite(t *testing.T) {
 	obj, content := cacheReadyFixture()
 	other := *obj.Spec.Snapshots[0].DeepCopy()
-	other.ContentUID, other.ContentName, other.Name = "other", "other", "other"
+	other.ContentUID, other.ContentName, other.Name, other.ArtifactUID = "other", "other", "other", "other"
 	obj.Spec.Snapshots = append(obj.Spec.Snapshots, other)
 	var armed atomic.Bool
 	var reads atomic.Int32
@@ -1088,9 +1074,9 @@ func TestCacheRemovalPublishesWithdrawalSeenByStatusWrite(t *testing.T) {
 				return err
 			}
 			number := reads.Add(1)
-			// After Clean, the owner reads once to launch the probe and once to
-			// settle it. Read 3 is persistChange's read before adopting other.
-			if number == 3 {
+			// After Clean, the controller reads once to start the inspection of
+			// other and once to record it. Read 2 carries the withdrawal.
+			if number == 2 {
 				live.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{other}
 				if err := cl.Update(ctx, live); err != nil {
 					return err
@@ -1100,7 +1086,7 @@ func TestCacheRemovalPublishesWithdrawalSeenByStatusWrite(t *testing.T) {
 			return nil
 		},
 		SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, object client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-			if armed.Load() && reads.Load() >= 3 && held.CompareAndSwap(false, true) {
+			if armed.Load() && reads.Load() >= 2 && held.CompareAndSwap(false, true) {
 				close(patchEntered)
 				select {
 				case <-patchRelease:
@@ -1200,7 +1186,7 @@ func TestCacheRemovalKeepsASelectedSharedDirectory(t *testing.T) {
 		t.Run(fmt.Sprint(restart), func(t *testing.T) {
 			obj, _ := cacheReadyFixture()
 			obj.Status.Snapshots[0].ArtifactUID = "directory-uid"
-			other := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: "other-uid", ContentName: "other", Namespace: "work", Name: "other", Policies: []string{"policy"}}
+			other := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: "other-uid", ArtifactUID: "directory-uid", ContentName: "other", Namespace: "work", Name: "other", Policies: []string{"policy"}}
 			obj.Spec.Snapshots = append(obj.Spec.Snapshots, other)
 			obj.Status.Snapshots = append(obj.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: other.ContentUID, ArtifactUID: "directory-uid", State: snapshotv1alpha1.NodeCacheCopyReady, Size: resource.NewQuantity(10, resource.BinarySI)})
 			if restart {
@@ -1232,7 +1218,7 @@ func TestCacheRemovalKeepsASelectedSharedDirectory(t *testing.T) {
 	}
 }
 
-func TestCacheRemovalUsesSelectedContentUIDFallback(t *testing.T) {
+func TestCacheRemovalChecksSelectedDirectoryWithoutReadyRow(t *testing.T) {
 	for _, restart := range []bool{false, true} {
 		for _, missingRow := range []bool{false, true} {
 			for _, shared := range []bool{false, true} {
@@ -1240,7 +1226,7 @@ func TestCacheRemovalUsesSelectedContentUIDFallback(t *testing.T) {
 					obj, otherContent := cacheReadyFixture()
 					otherContent.Name = "other"
 					otherContent.UID = "other-uid"
-					other := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: "other-uid", ContentName: "other", Namespace: "work", Name: "other", Policies: []string{"policy"}}
+					other := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: "other-uid", ArtifactUID: "other-uid", ContentName: "other", Namespace: "work", Name: "other", Policies: []string{"policy"}}
 					obj.Spec.Snapshots = append(obj.Spec.Snapshots, other)
 					directoryUID := "directory-uid"
 					if shared {
@@ -1288,7 +1274,7 @@ func TestCacheRemovalRetryKeepsNewSharedOwner(t *testing.T) {
 			h.broker.delete = func(context.Context, string, string) error { return failure }
 			h.start()
 			h.call("delete")
-			other := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: "other-uid", ContentName: "other", Namespace: "work", Name: "other", Policies: []string{"policy"}}
+			other := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: "other-uid", ArtifactUID: "directory-uid", ContentName: "other", Namespace: "work", Name: "other", Policies: []string{"policy"}}
 			h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
 				o.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{other}
 			})
@@ -1349,7 +1335,7 @@ func TestCacheRemovalSharedRetryWaitsForDetachedCleanup(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("detached tree was not created")
 		}
-		other := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: "other-uid", ContentName: "other", Namespace: "work", Name: "other", Policies: []string{"policy"}}
+		other := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: "other-uid", ArtifactUID: "directory-uid", ContentName: "other", Namespace: "work", Name: "other", Policies: []string{"policy"}}
 		h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
 			o.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{other}
 		})
@@ -1399,7 +1385,7 @@ func TestCacheRemovalHeartbeatRequiresAnotherGrant(t *testing.T) {
 				obj.Status.Snapshots[0].State = snapshotv1alpha1.NodeCacheCopyRemoving
 				if granted {
 					other := &obj.Spec.Snapshots[0]
-					other.ContentUID, other.ContentName, other.Name = "other", "other", "other"
+					other.ContentUID, other.ContentName, other.Name, other.ArtifactUID = "other", "other", "other", "other"
 					grantCacheCopy(obj, 0)
 				} else {
 					obj.Spec.Snapshots = nil

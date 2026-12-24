@@ -256,7 +256,10 @@ that content. A policy selects that `PodSnapshot` like any other. To fill
 the copy before users create their own snapshots, an administrator creates
 one such `PodSnapshot` and names it in the policy.
 
-The manifest of such a copy names the content of the cluster that took the
+The coordinator records the directory UID of each copy in
+`spec.snapshots[].artifactUID`. For a native copy, this is the content UID.
+
+The manifest of an imported copy names the content of the cluster that took the
 snapshot. The artifact handle of an imported content names the same UID:
 `artifacts/<uid>/containers/<container>`. For an imported content, the cache
 controller and the restore use the UID in the handle where they use the UID
@@ -575,11 +578,13 @@ spec:
       name: llm-base
       contentUID: 5f0c0f8e-3b0a-4c58-9d55-7f1d2a9e1c11
       contentName: snapcontent-5f0c0f8e
+      artifactUID: 5f0c0f8e-3b0a-4c58-9d55-7f1d2a9e1c11
       policies: [gpu-pool-a, team-a-warm]
     - namespace: team-a
       name: llm-large
       contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
       contentName: snapcontent-3c9e2b74
+      artifactUID: f4737221-8360-4524-aa7f-e85ebdb63c10
       policies: [gpu-pool-a]
   source:
     contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
@@ -600,6 +605,7 @@ status:
     - namespace: team-a
       name: llm-large
       contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
+      artifactUID: f4737221-8360-4524-aa7f-e85ebdb63c10
       state: Filling
       lastTransitionTime: "2026-11-29T13:59:00Z"
       attempts: 1
@@ -613,6 +619,7 @@ status:
 | `spec.snapshots[].namespace`, `.name` | string, required | The `PodSnapshot` that the copy is listed under. |
 | `spec.snapshots[].contentUID` | string, required | UID of the `PodSnapshotContent`. |
 | `spec.snapshots[].contentName` | string, required | Name of the `PodSnapshotContent`. The cache controller reads it to fill the copy. |
+| `spec.snapshots[].artifactUID` | string, required | UID of the directory. Native copies use `contentUID`. Imports use the UID in the artifact handle. |
 | `spec.snapshots[].policies` | list of string, 1 to 4 entries | Names of the policies that select this copy for the node, in name order. When more than 4 policies select it, the first 4. |
 | `spec.snapshots[].unlistedPolicyCount` | integer | Policies that select this copy beyond the 4 names. |
 | `spec.source` | object, optional | Set while the node may fill one selected copy. |
