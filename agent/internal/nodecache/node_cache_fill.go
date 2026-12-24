@@ -127,7 +127,7 @@ func (c *Controller) applyFillResult(next *snapshotv1alpha1.SnapshotNodeCache, r
 
 	switch {
 	case result.published:
-		// Keep the published bytes accounted even after withdrawal.
+		// A copy that is no longer selected is removed on the next pass.
 		setRow(next, readyRow(*row, op.artifactUID, result.size))
 	case cacheSelection(next, op.snapshot.ContentUID) == nil:
 		dropRow(next, row.ContentUID)
@@ -271,7 +271,7 @@ func (c *Controller) abort(ctx context.Context, op *operation, containers []stri
 
 // Use the last acknowledged sizes. Commit never reads the grant from the API.
 func (c *Controller) checkCapacity(op *operation, size uint64) error {
-	obj := c.current.Load()
+	obj := c.view.object.Load()
 	if obj == nil || obj.UID != op.cacheUID || !cacheGrantMatches(obj, op.snapshot) {
 		op.cancel(errCacheWithdrawn)
 		return errCacheWithdrawn

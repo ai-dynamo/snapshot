@@ -7,6 +7,7 @@ templates:
   - templates/daemonset.yaml
   - templates/operator-deployment.yaml
   - templates/operator-rbac.yaml
+  - templates/role.yaml
 release:
   name: snapshot
   namespace: storage-ns
@@ -382,3 +383,286 @@ tests:
       storage.nodeCache.enabled: true
       storage.nodeCache.maxSize: "9223372036854775807"
     asserts: *defaultFillLimit
+
+  - it: enables managed fills and lets only PageBroker write the cache
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 10Gi
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheMaxSize: "10Gi"\s+nodeCacheFillTimeout: "2h"'
+        template: templates/configmap.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: node-cache, mountPath: /node-cache, readOnly: true}
+        template: templates/daemonset.yaml
+      - contains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content: {name: node-cache, mountPath: /node-cache, readOnly: false}
+        template: templates/daemonset.yaml
+
+  - it: preserves manual mode with a null size
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: null
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: nodeCacheMaxSize
+        template: templates/configmap.yaml
+
+  - it: passes managed overrides in an S3 installation with listed PVC claims
+    set:
+      storage.type: s3
+      operator.bindNewContents: true
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: us-east-1
+      storage.s3.bucket: snapshots
+      storage.pvc.claimNames: [extra]
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 1.5Gi
+      storage.nodeCache.fillTimeout: 30m
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheMaxSize: "1.5Gi"\s+nodeCacheFillTimeout: "30m"'
+        template: templates/configmap.yaml
+
+  - it: grants the managed agent only cache reads and status patches
+    template: templates/role.yaml
+    documentSelector:
+      path: metadata.name
+      value: snapshot-agent
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 1Gi
+    asserts:
+      - contains:
+          path: rules
+          content: {apiGroups: [nvidia.com], resources: [snapshotnodecaches], verbs: [get, list, watch]}
+      - contains:
+          path: rules
+          content: {apiGroups: [nvidia.com], resources: [snapshotnodecaches/status], verbs: [patch]}
+      - notContains:
+          path: rules
+          content: {resources: [snapshotcachepolicies]}
+          any: true
+      - notContains:
+          path: rules
+          content: {resources: [nodes]}
+          any: true
+
+  - it: respects rbac.create in managed mode
+    template: templates/role.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 1Gi
+      rbac.create: false
+    asserts:
+      - hasDocuments: {count: 0}
+
+  - it: refuses fillTimeout 0s
+    template: templates/role.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 1Gi
+      storage.nodeCache.fillTimeout: 0s
+    asserts:
+    - failedTemplate:
+        errorPattern: storage.nodeCache.fillTimeout
+  - it: refuses fillTimeout 4294967296s
+    template: templates/role.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 1Gi
+      storage.nodeCache.fillTimeout: 4294967296s
+    asserts:
+    - failedTemplate:
+        errorPattern: storage.nodeCache.fillTimeout
+  - it: refuses fillTimeout nonsense
+    template: templates/role.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 1Gi
+      storage.nodeCache.fillTimeout: nonsense
+    asserts:
+    - failedTemplate:
+        errorPattern: storage.nodeCache.fillTimeout
+
+  - it: disables managed recovery on PVC when the cache is disabled
+    template: templates/daemonset.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[1].args
+          content: --manage-node-cache
+
+  - it: disables managed recovery on PVC for manual copies
+    template: templates/daemonset.yaml
+    set:
+      storage.nodeCache.enabled: true
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[1].args
+          content: --manage-node-cache
+
+  - it: enables managed recovery on PVC
+    template: templates/daemonset.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 10Gi
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].args
+          content: --manage-node-cache
+      - contains:
+          path: spec.template.spec.containers[1].args
+          content: 'on'
+
+  - it: disables managed recovery on S3 when the cache is disabled
+    template: templates/daemonset.yaml
+    set:
+      storage.type: s3
+      operator.bindNewContents: true
+      storage.s3.bucket: snapshots
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: us-east-1
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[1].args
+          content: --manage-node-cache
+
+  - it: disables managed recovery on S3 for manual copies
+    template: templates/daemonset.yaml
+    set:
+      storage.type: s3
+      operator.bindNewContents: true
+      storage.s3.bucket: snapshots
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: us-east-1
+      storage.nodeCache.enabled: true
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[1].args
+          content: --manage-node-cache
+      - contains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content: {name: node-cache, mountPath: /node-cache, readOnly: true}
+
+  - it: enables managed recovery on S3 and only PageBroker writes
+    template: templates/daemonset.yaml
+    set:
+      storage.type: s3
+      operator.bindNewContents: true
+      storage.s3.bucket: snapshots
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: us-east-1
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 10Gi
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].args
+          content: --manage-node-cache
+      - contains:
+          path: spec.template.spec.containers[1].args
+          content: 'on'
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: node-cache, mountPath: /node-cache, readOnly: true}
+      - contains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content: {name: node-cache, mountPath: /node-cache, readOnly: false}
+
+  - it: accepts maxSize 1Gi
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1Gi"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheMaxSize: "1Gi"'
+
+  - it: accepts maxSize 1.5Ki
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1.5Ki"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheMaxSize: "1.5Ki"'
+
+  - it: accepts maxSize 1e3
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1e3"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheMaxSize: "1e3"'
+
+  - it: accepts maxSize 9223372036854775807
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "9223372036854775807"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheMaxSize: "9223372036854775807"'
+
+  - it: accepts fillTimeout 1ns
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1Gi"
+      storage.nodeCache.fillTimeout: "1ns"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheFillTimeout: "1ns"'
+
+  - it: accepts fillTimeout 30m
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1Gi"
+      storage.nodeCache.fillTimeout: "30m"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheFillTimeout: "30m"'
+
+  - it: accepts fillTimeout 1h30m
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1Gi"
+      storage.nodeCache.fillTimeout: "1h30m"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheFillTimeout: "1h30m"'
+
+  - it: accepts fillTimeout 4294967295s
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1Gi"
+      storage.nodeCache.fillTimeout: "4294967295s"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheFillTimeout: "4294967295s"'
+
+  - it: rejects fillTimeout 0.1ns
+    template: templates/role.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: "1Gi"
+      storage.nodeCache.fillTimeout: "0.1ns"
+    asserts:
+      - failedTemplate:
+          errorPattern: "fillTimeout"

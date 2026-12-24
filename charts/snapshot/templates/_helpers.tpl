@@ -253,15 +253,14 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
 {{- end -}}
 {{- define "snapshot.modelStreamerConfigPath" -}}{{ include "snapshot.modelStreamerMountDir" . }}/model-streamer.json{{- end -}}
 
-{{/* Rolls the agent when the values behind its config.yaml change. The agent
-     reads that file once at startup, so without this a helm upgrade that only
-     changes one of them updates the ConfigMap and leaves every running agent
-     on the old setting. Hashes the raw values for the reason given above, and
-     stays apart from operatorConfigChecksum so that an agent-only setting does
-     not restart the operator. storage.nodeCache.enabled, the one other value
-     config.yaml renders, already changes the pod template. */}}
+{{/* The agent reads config.yaml at startup. Include the size and timeout
+     only when managed mode adds them to that file. */}}
 {{- define "snapshot.agentConfigChecksum" -}}
-{{- toYaml (dict "config" .Values.config "restoreMode" .Values.pageBroker.restoreMode) | sha256sum -}}
+{{- $cache := dict -}}
+{{- if include "snapshot.nodeCacheManaged" . -}}
+{{- $cache = dict "maxSize" .Values.storage.nodeCache.maxSize "fillTimeout" (get .Values.storage.nodeCache "fillTimeout" | default "2h") -}}
+{{- end -}}
+{{- toYaml (dict "config" .Values.config "restoreMode" .Values.pageBroker.restoreMode "nodeCache" $cache) | sha256sum -}}
 {{- end -}}
 
 {{/* PageBroker's S3 limits object: the configured limits, with the staging
@@ -668,6 +667,21 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- end -}}
 {{- $bytes := include "snapshot.nodeCacheScaledNumber" $args -}}
 {{- if or (eq $bytes "0") (and (hasKey $args "factor") (eq $bytes "9223372036854775807")) -}}{{- fail $sizeError -}}{{- end -}}
+{{- $timeout := "2h" -}}
+{{- if hasKey $cache "fillTimeout" -}}{{- $timeout = $cache.fillTimeout -}}{{- end -}}
+{{- $timeError := "storage.nodeCache.fillTimeout must be a positive duration within uint32 seconds" -}}
+{{- if not (regexMatch "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$" $timeout) -}}{{- fail $timeError -}}{{- end -}}
+{{- $total := int64 0 -}}
+{{- $maximum := int64 4294967295000000000 -}}
+{{- $units := dict "ns" 1 "us" 1000 "µs" 1000 "ms" 1000000 "s" 1000000000 "m" 60000000000 "h" 3600000000000 -}}
+{{- range regexFindAll "[0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h)" $timeout -1 -}}
+{{- $unit := regexFind "[a-zµ]+$" . -}}
+{{- $number := trimSuffix $unit . -}}
+{{- $value := include "snapshot.nodeCacheScaledNumber" (dict "number" $number "factor" (get $units $unit) "limit" (toString $maximum) "error" $timeError) | int64 -}}
+{{- if gt $value (sub $maximum $total) -}}{{- fail $timeError -}}{{- end -}}
+{{- $total = add $total $value -}}
+{{- end -}}
+{{- if eq $total (int64 0) -}}{{- fail $timeError -}}{{- end -}}
 {{- if and (hasKey $cache "maxStoreFills") (le (int64 $cache.maxStoreFills) 0) -}}
 {{- fail "storage.nodeCache.maxStoreFills must be a positive integer" -}}
 {{- end -}}

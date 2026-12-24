@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/events"
-	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -46,6 +45,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	"github.com/ai-dynamo/snapshot/agent/internal/retrystatus"
@@ -203,6 +203,8 @@ type restoreArtifact struct {
 
 type restoreTarget struct {
 	SnapshotName string
+	// LocalContentUID keys selection and status in the managed node cache.
+	LocalContentUID string
 	// ContentUID is the UID of the content that took the checkpoint. It names
 	// the artifact in the snapshot store, in the node cache and in the
 	// checkpoint manifest. Imported content did not take the checkpoint, so
@@ -320,8 +322,9 @@ type Clients struct {
 }
 
 // NewNodeController constructs the capture and restore controller with shared agent resources.
-func NewNodeController(cfg *types.AgentConfig, rt snapshotruntime.Runtime, clients Clients, resolver *snapshotstore.Resolver, log logr.Logger) *NodeController {
+func NewNodeController(cfg *types.AgentConfig, rt snapshotruntime.Runtime, clients Clients, resolver *snapshotstore.Resolver, access localcopy.Access, log logr.Logger) *NodeController {
 	w := newDefaultController(cfg, clients.Kubernetes, clients.API, clients.Dynamic, rt, nsmount.New(log), log)
+	w.artifacts.nodeCacheAccess = access
 	if resolver != nil {
 		w.storage.resolveStorage = resolver.ResolveStorage
 	}
@@ -1049,7 +1052,7 @@ func validateRestoreTarget(pod *corev1.Pod, snapshot *snapshotv1alpha1.PodSnapsh
 	}); err != nil {
 		return nil, nil, err
 	}
-	return &restoreTarget{SnapshotName: snapshot.Name, ContentUID: artifactUID, SourceContainerName: containerName}, mappings, nil
+	return &restoreTarget{SnapshotName: snapshot.Name, LocalContentUID: string(content.UID), ContentUID: artifactUID, SourceContainerName: containerName}, mappings, nil
 }
 
 // restoreSourceMessage names the source a restore reads, for the Pod event.

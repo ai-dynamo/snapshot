@@ -181,8 +181,7 @@ spec:
               mountPath: {{ include "snapshot.pvcClaimMountPath" (dict "root" $ "claimName" .) | quote }}
             {{- end }}
             {{- if (.Values.storage.nodeCache | default dict).enabled }}
-            # Checkpoint copies an administrator placed on this node. Read only:
-            # Snapshot never writes to or removes from the node cache.
+            # Only PageBroker writes or removes node cache copies.
             - name: node-cache
               mountPath: {{ include "snapshot.nodeCacheMountPath" . }}
               readOnly: true
@@ -290,6 +289,10 @@ spec:
             {{- if (.Values.storage.nodeCache | default dict).enabled }}
             - --node-cache-root
             - {{ include "snapshot.nodeCacheMountPath" . }}
+            {{- if include "snapshot.nodeCacheManaged" . }}
+            - --manage-node-cache
+            - "on"
+            {{- end }}
             {{- end }}
             {{- if and (eq .Values.storage.type "s3") .Values.storage.pvc.claimNames }}
             # The directory of the listed claims, for a store on one of them.
@@ -315,7 +318,7 @@ spec:
             {{- if (.Values.storage.nodeCache | default dict).enabled }}
             - name: node-cache
               mountPath: {{ include "snapshot.nodeCacheMountPath" . }}
-              readOnly: true
+              readOnly: {{ not (include "snapshot.nodeCacheManaged" .) }}
             {{- end }}
             {{- if eq .Values.storage.type "s3" }}
             - name: pagebroker-s3-config

@@ -10,15 +10,21 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/controller"
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
+	"github.com/ai-dynamo/snapshot/agent/internal/nodecache"
+	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -60,4 +66,17 @@ func newStoreResolver(cfg *types.AgentConfig, clients controller.Clients, source
 	return &snapshotstore.Resolver{Source: source,
 		Claims: snapshotstore.Claims{BasePath: cfg.Storage.BasePath, ListedDirectory: types.ListedClaimsDirectory, DefaultClaim: cfg.Storage.ClaimName, Listed: cfg.Storage.ClaimNames, MountPoints: func() (map[string]bool, error) { return snapshotstore.ReadMountPoints("/proc/self/mountinfo") }},
 		S3:     snapshotstore.S3Reader{Clientset: clients.Kubernetes, Namespace: os.Getenv("POD_NAMESPACE")}}
+}
+
+// newNodeControllers installs the managed view before capture, restore or group
+// workers can copy the artifact resolver. A real nil Access keeps manual mode.
+func newNodeControllers(cfg *types.AgentConfig, rt snapshotruntime.Runtime, clients controller.Clients, resolver *snapshotstore.Resolver, logger logr.Logger) (*controller.NodeController, *nodecache.Controller) {
+	var cacheController *nodecache.Controller
+	var access localcopy.Access
+	if cfg.Storage.NodeCacheEnabled && cfg.Storage.NodeCacheSize != nil {
+		broker := &nodecache.PageBroker{Client: pagebroker.Client{ControlSocketPath: cfg.PageBroker.ControlSocketPath}, Resolver: resolver, Namespace: os.Getenv("POD_NAMESPACE")}
+		cacheController = nodecache.New(nodecache.Config{NodeName: cfg.NodeName, MaxSize: *cfg.Storage.NodeCacheSize, AttemptTimeout: cfg.Storage.NodeCacheTimeout}, clock.RealClock{}, clients.API, clients.Dynamic, clients.Kubernetes, broker)
+		access = cacheController.RestoreAccess()
+	}
+	return controller.NewNodeController(cfg, rt, clients, resolver, access, logger.WithName("controller")), cacheController
 }

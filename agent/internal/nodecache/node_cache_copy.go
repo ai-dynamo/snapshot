@@ -100,6 +100,9 @@ func sameContainers(expected, actual []string) bool {
 
 // inspect looks at one copy. It never changes the disk.
 func (c *Controller) inspect(ctx context.Context, target inspection) finding {
+	if target.checkMissing {
+		return c.inspectMissing(ctx, target)
+	}
 	// A row that holds a directory names it. Otherwise the selection does.
 	artifactUID := target.artifactUID
 	if artifactUID == "" && target.snapshot != nil {
@@ -180,7 +183,7 @@ func cacheContentIdentity(content *snapshotv1alpha1.PodSnapshotContent) (string,
 	return uid, containers, nil
 }
 
-// Finish an unresolved fill before inspecting optional copies.
+// During a fill, only inspect copies that cannot increase usage.
 func (c *Controller) inspections(next *snapshotv1alpha1.SnapshotNodeCache, now time.Time) []inspection {
 	var targets []inspection
 	add := func(target inspection) {
@@ -206,11 +209,19 @@ func (c *Controller) inspections(next *snapshotv1alpha1.SnapshotNodeCache, now t
 	for i := range next.Status.Snapshots {
 		row := &next.Status.Snapshots[i]
 		selected := cacheSelection(next, row.ContentUID)
-		if idle && row.State == snapshotv1alpha1.NodeCacheCopyFilling {
+		switch {
+		case idle && (row.State == snapshotv1alpha1.NodeCacheCopyFilling ||
+			row.Reason == snapshotv1alpha1.NodeCacheCopyMissing && selected == nil):
+			// No fill runs, so the disk says how the fill ended. A missing copy
+			// can still hold other containers that PageBroker must delete.
 			add(inspection{uid: row.ContentUID, snapshot: selected.DeepCopy()})
+		case row.State == snapshotv1alpha1.NodeCacheCopyReady && selected != nil:
+			if container, reported := c.missing[row.ContentUID]; reported {
+				add(inspection{uid: row.ContentUID, snapshot: selected.DeepCopy(), container: container, checkMissing: true})
+			}
 		}
 	}
-	// Settle earlier attempts before optional discovery.
+	// Settle earlier attempts and missing reports before optional discovery.
 	if len(targets) > 0 && candidate == nil {
 		return targets
 	}

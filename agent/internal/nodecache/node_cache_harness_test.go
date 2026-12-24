@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy/testutil"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/stretchr/testify/require"
@@ -39,6 +40,8 @@ type fakeCacheCall struct {
 	request            FillRequest
 }
 type fakeCacheBroker struct {
+	probe            func(context.Context, string, string) (bool, error)
+	delete           func(context.Context, string, string) error
 	basePath         string
 	inspect          func(context.Context, string) (CopyStatus, error)
 	storeUnavailable bool
@@ -312,6 +315,37 @@ func writeManagedCopy(t *testing.T, basePath, uid, manifestUID, container string
 
 func (b *fakeCacheBroker) StoreReady() bool { return !b.storeUnavailable }
 
+func (b *fakeCacheBroker) Delete(ctx context.Context, id, uid string) error {
+	b.record(fakeCacheCall{operation: "delete", id: id, uid: uid})
+	if b.delete != nil {
+		return b.delete(ctx, id, uid)
+	}
+	return errCacheCopyInUse
+}
+
+// retryCall explicitly advances retry eligibility. Plain call never moves time.
+func (h *cacheHarness) retryCall(operation string) fakeCacheCall {
+	h.t.Helper()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	h.tick(time.Second)
+	for {
+		select {
+		case call := <-h.broker.calls:
+			if call.operation == operation {
+				return call
+			}
+		case <-h.progress:
+			h.tick(time.Second)
+		case <-h.patches:
+			h.tick(time.Second)
+		case <-timer.C:
+			h.t.Fatalf("expected retried broker %s", operation)
+			return fakeCacheCall{}
+		}
+	}
+}
+
 func cacheOperations(b *fakeCacheBroker) []string {
 	var result []string
 	for _, call := range b.recorded() {
@@ -364,13 +398,16 @@ func (b *fakeCacheBroker) Inspect(ctx context.Context, uid string) (CopyStatus, 
 // Translate existing test fixtures to broker replies. PageBroker tests own layout safety.
 func (b *fakeCacheBroker) fixture(uid string) (CopyStatus, error) {
 	root := filepath.Join(b.basePath, "artifacts", uid)
-	if _, err := os.Lstat(filepath.Join(b.basePath, ".delete", uid)); err == nil {
+	if gone, err := localcopy.DirectoryAbsent(filepath.Join(b.basePath, ".delete", uid)); err != nil || !gone {
 		return CopyStatus{}, errCacheUnavailable
 	}
 	if _, err := os.Lstat(root); errors.Is(err, fs.ErrNotExist) {
 		return CopyStatus{}, nil
 	}
 	if marker, err := os.Lstat(filepath.Join(root, ".snapshot-managed")); err != nil || !marker.Mode().IsRegular() || marker.Size() != 0 {
+		return CopyStatus{}, errCacheInvalidCopy
+	}
+	if children, err := os.ReadDir(root); err != nil || len(children) != 2 {
 		return CopyStatus{}, errCacheInvalidCopy
 	}
 	entries, err := os.ReadDir(filepath.Join(root, "containers"))
@@ -400,4 +437,19 @@ func (b *fakeCacheBroker) fixture(uid string) (CopyStatus, error) {
 		return err
 	})
 	return result, err
+}
+
+func (b *fakeCacheBroker) Probe(ctx context.Context, uid, container string) (bool, error) {
+	if b.probe != nil {
+		return b.probe(ctx, uid, container)
+	}
+	if gone, err := localcopy.DirectoryAbsent(filepath.Join(b.basePath, ".delete", uid)); err != nil || !gone {
+		return false, errCacheUnavailable
+	}
+	path := filepath.Join(b.basePath, "artifacts", uid)
+	if container != "" {
+		path = filepath.Join(path, "containers", container)
+	}
+	absent, err := localcopy.DirectoryAbsent(path)
+	return !absent, err
 }

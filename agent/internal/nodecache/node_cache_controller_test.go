@@ -459,13 +459,30 @@ func TestNodeCachePublicationAfterWithdrawalRetainsOwnership(t *testing.T) {
 	var once sync.Once
 	defer once.Do(func() { close(release) })
 	h.broker.commit = func(context.Context, string) error { <-release; return nil }
+	removed := make(chan struct{})
+	var finish sync.Once
+	defer finish.Do(func() { close(removed) })
+	h.broker.delete = func(ctx context.Context, _, _ string) error {
+		select {
+		case <-removed:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	h.start()
 	h.call("commit")
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { withdrawCacheGrant(o); o.Spec.Snapshots = nil })
 	once.Do(func() { close(release) })
-	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	assert.Equal(t, "content-uid", h.call("delete").uid)
+	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyRemoving))
 	assert.Empty(t, ready.Spec.Snapshots)
 	assert.Equal(t, int64(10), ready.Status.Used.Value())
+	finish.Do(func() { close(removed) })
+	cleaned := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+		return len(o.Status.Snapshots) == 0
+	})
+	assert.True(t, cleaned.Status.Used.IsZero())
 }
 
 func TestNodeCacheAliasChangeDoesNotCancelFill(t *testing.T) {
@@ -870,6 +887,95 @@ func TestNodeCacheFailedFillLogsSafeReason(t *testing.T) {
 	assert.Contains(t, text, errCacheUnavailable.Error())
 	assert.NotContains(t, text, "secret.invalid")
 	assert.NotContains(t, text, "do-not-publish")
+}
+
+func TestNodeCacheDeleteLogsSafeReason(t *testing.T) {
+	obj, content := cacheReadyFixture()
+	obj.Spec.Snapshots = nil
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	var mu sync.Mutex
+	var output strings.Builder
+	failed := make(chan struct{}, 1)
+	logger := funcr.New(func(prefix, args string) {
+		mu.Lock()
+		output.WriteString(prefix + args)
+		mu.Unlock()
+		if strings.Contains(args, "delete/content-uid") {
+			select {
+			case failed <- struct{}{}:
+			default:
+			}
+		}
+	}, funcr.Options{})
+	h.parent = log.IntoContext(context.Background(), logger)
+	h.broker.delete = func(context.Context, string, string) error {
+		return errors.New("https://secret.invalid?credential=do-not-publish")
+	}
+	h.start()
+	select {
+	case <-failed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("delete failure was not logged")
+	}
+	h.stop()
+	mu.Lock()
+	text := output.String()
+	mu.Unlock()
+	assert.Contains(t, text, "Node cache operation failed")
+	assert.Contains(t, text, errCacheUnavailable.Error())
+	assert.NotContains(t, text, "secret.invalid")
+	assert.NotContains(t, text, "do-not-publish")
+}
+
+func TestNodeCacheIdleRetriesDoNotPollTheAPI(t *testing.T) {
+	for _, kind := range []string{"removal", "missing copy"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheReadyFixture()
+				if kind == "removal" {
+					obj.Spec.Snapshots = nil
+				}
+				var gets atomic.Int64
+				h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok {
+						gets.Add(1)
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				}})
+				h.broker.delete = func(context.Context, string, string) error { return errCacheCopyInUse }
+				h.start()
+				h.call("clean")
+				synctest.Wait()
+				delay := 5 * time.Second
+				if kind == "removal" {
+					h.call("delete")
+					for _, step := range []time.Duration{time.Second, 2 * time.Second} {
+						h.clock.Step(step)
+						synctest.Wait()
+					}
+					require.Equal(t, []string{"clean", "delete", "delete", "delete"}, cacheOperations(h.broker))
+					delay = 3 * time.Second
+				} else {
+					h.broker.probe = func(context.Context, string, string) (bool, error) { return false, errInspectionDenied }
+					access := h.controller.RestoreAccess()
+					access.ReportMissing(access.Lookup("content-uid"), "main")
+					synctest.Wait()
+				}
+				before := gets.Load()
+				for elapsed := time.Second; elapsed < delay; elapsed += time.Second {
+					h.clock.Step(time.Second)
+					synctest.Wait()
+				}
+				assert.Equal(t, before, gets.Load(), "deferred work must not trigger API polling")
+				h.clock.Step(time.Second)
+				synctest.Wait()
+				assert.Greater(t, gets.Load(), before, "work must retry at its deadline")
+				if kind == "removal" {
+					assert.Equal(t, []string{"clean", "delete", "delete", "delete", "delete"}, cacheOperations(h.broker))
+				}
+			})
+		})
+	}
 }
 
 func TestNodeCacheStoppedFillLogsAtInfo(t *testing.T) {

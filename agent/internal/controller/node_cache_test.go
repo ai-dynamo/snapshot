@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
+
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy/testutil"
 
 	"github.com/go-logr/logr"
@@ -30,7 +32,7 @@ import (
 const nodeCacheTestContainer = "main"
 
 func nodeCacheTarget() *restoreTarget {
-	return &restoreTarget{SnapshotName: "snap", ContentUID: "content-uid", SourceContainerName: nodeCacheTestContainer}
+	return &restoreTarget{SnapshotName: "snap", LocalContentUID: "content-uid", ContentUID: "content-uid", SourceContainerName: nodeCacheTestContainer}
 }
 
 // nodeCacheController returns a controller with the node cache on, and content
@@ -230,4 +232,93 @@ func TestNodeCacheSettingReachesTheController(t *testing.T) {
 
 		assert.Equal(t, want, w.artifacts.nodeCacheBasePath, document)
 	}
+}
+
+type nodeCacheTestAccess struct {
+	decision localcopy.Decision
+	missing  []localcopy.Decision
+	lookups  []string
+}
+
+func (a *nodeCacheTestAccess) Lookup(uid string) localcopy.Decision {
+	a.lookups = append(a.lookups, uid)
+	return a.decision
+}
+func (a *nodeCacheTestAccess) ReportMissing(d localcopy.Decision, _ string) {
+	a.missing = append(a.missing, d)
+}
+
+func TestResolveRestoreArtifactUsesManagedCacheDecision(t *testing.T) {
+	for _, mode := range []string{"unsynced", "removing", "untracked", "pending", "missing", "hit", "manual"} {
+		t.Run(mode, func(t *testing.T) {
+			w, content := nodeCacheController(t)
+			w.config.PageBroker.RestoreMode = "staged"
+			access := &nodeCacheTestAccess{decision: localcopy.Decision{Synced: true, Selected: true, Tracked: true, Ready: true, CacheUID: "cache", ArtifactUID: "content-uid", ContentUID: "content-uid", ContentName: "content"}}
+			w.artifacts.nodeCacheAccess = access
+			wantMiss := ""
+			if mode != "missing" {
+				testutil.WriteNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, "content-uid", "content-uid", "main")
+			}
+			switch mode {
+			case "unsynced":
+				access.decision.Synced = false
+				wantMiss = "node cache state is not available"
+			case "removing":
+				access.decision.Removing = true
+				wantMiss = "the copy on this node is being removed"
+			case "untracked":
+				access.decision.Selected = false
+				access.decision.Tracked = false
+				access.decision.Ready = false
+				wantMiss = "this node holds no copy"
+			case "pending":
+				access.decision.Ready = false
+				wantMiss = "this node holds no copy"
+			case "missing":
+				wantMiss = "this node holds no copy"
+			case "manual":
+				w.artifacts.nodeCacheAccess = nil
+			}
+			artifact, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
+			require.NoError(t, err)
+			if wantMiss == "" {
+				assert.True(t, artifact.NodeCache)
+				assert.Equal(t, "direct", artifact.RestoreMode)
+				require.NotNil(t, artifact.Manifest)
+			} else {
+				assert.False(t, artifact.NodeCache)
+				assert.Equal(t, wantMiss, artifact.NodeCacheMiss)
+				assert.Equal(t, "staged", artifact.RestoreMode)
+				require.NotNil(t, artifact.PublishedArtifact)
+			}
+			if mode == "missing" {
+				assert.Equal(t, []localcopy.Decision{access.decision}, access.missing)
+			} else {
+				assert.Empty(t, access.missing)
+			}
+		})
+	}
+}
+
+func TestResolveImportedManagedNodeCacheUsesLocalLookupAndPhysicalPath(t *testing.T) {
+	w, _ := nodeCacheController(t)
+	content := importedContent("imported")
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	target, _, err := validateRestoreTarget(pod, sharedSnapshotUser(content.Name), content)
+	require.NoError(t, err)
+	access := &nodeCacheTestAccess{decision: localcopy.Decision{Synced: true, Selected: true, Tracked: true, Ready: true, ContentUID: "imported-uid", ArtifactUID: "origin-uid", ContentName: "imported"}}
+	w.artifacts.nodeCacheAccess = access
+	path := testutil.WriteNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, "origin-uid", "origin-uid", "main")
+	cached, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod", target, content)
+	require.NoError(t, err)
+	require.True(t, cached.NodeCache)
+	assert.Equal(t, path, cached.Path)
+	assert.Equal(t, "origin-uid", cached.ContentUID)
+	assert.Equal(t, []string{"imported-uid"}, access.lookups)
+	require.NoError(t, os.RemoveAll(path))
+	missing, reason := w.artifacts.resolveNodeCacheArtifact("pod", target)
+	assert.Nil(t, missing)
+	assert.Equal(t, "this node holds no copy", reason)
+	assert.Equal(t, []localcopy.Decision{access.decision}, access.missing)
+	assert.Equal(t, []string{"imported-uid", "imported-uid"}, access.lookups)
 }

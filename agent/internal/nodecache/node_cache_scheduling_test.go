@@ -227,17 +227,26 @@ func TestNodeCacheFullRowTableDoesNotReadForACopyItCannotInspect(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		obj, content := cacheFixture(false)
 		for i := range snapshotv1alpha1.NodeCacheMaxSnapshots - 1 {
+			uid := fmt.Sprintf("old-%03d", i)
+			obj.Spec.Snapshots = append(obj.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{
+				Namespace: "work", Name: uid, ContentUID: uid, ArtifactUID: uid, ContentName: uid, Policies: []string{"policy"},
+			})
 			obj.Status.Snapshots = append(obj.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{
-				ContentUID: fmt.Sprintf("old-%03d", i), State: snapshotv1alpha1.NodeCacheCopyReady,
-				Size: resource.NewQuantity(1, resource.BinarySI),
+				Namespace: "work", Name: uid, ContentUID: uid, ArtifactUID: uid,
+				State: snapshotv1alpha1.NodeCacheCopyReady, Size: resource.NewQuantity(1, resource.BinarySI),
 			})
 		}
-		var reads, inspections, stopAt atomic.Int64
+		var reads, inspections, stopAt, deletes atomic.Int64
+		var allowContent atomic.Bool
+		release := make(chan struct{}, 1)
+		defer close(release)
 		var h *cacheHarness
 		h = newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, o client.Object, opts ...client.GetOption) error {
 			if _, ok := o.(*snapshotv1alpha1.PodSnapshotContent); ok {
 				inspections.Add(1)
-				return apierrors.NewServiceUnavailable("content read unavailable")
+				if !allowContent.Load() {
+					return apierrors.NewServiceUnavailable("content read unavailable")
+				}
 			}
 			if _, ok := o.(*snapshotv1alpha1.SnapshotNodeCache); ok && ctx != h.queryContext {
 				// Stop a read loop so that the assertion below reports it.
@@ -247,6 +256,15 @@ func TestNodeCacheFullRowTableDoesNotReadForACopyItCannotInspect(t *testing.T) {
 			}
 			return cl.Get(ctx, key, o, opts...)
 		}})
+		h.broker.delete = func(ctx context.Context, _, _ string) error {
+			deletes.Add(1)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-release:
+				return nil
+			}
+		}
 		writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 		h.start()
 		h.call("clean")
@@ -261,13 +279,14 @@ func TestNodeCacheFullRowTableDoesNotReadForACopyItCannotInspect(t *testing.T) {
 			h.controller.notify()
 			synctest.Wait()
 		}
+		allowContent.Store(true)
 		setRows(func(live *snapshotv1alpha1.SnapshotNodeCache) {
 			live.Status.Snapshots = append(live.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{
-				ContentUID: "old-499", State: snapshotv1alpha1.NodeCacheCopyReady,
-				Size: resource.NewQuantity(1, resource.BinarySI),
+				ContentUID: "old-499", Name: "old-499", Namespace: "work", ArtifactUID: "old-499",
+				State: snapshotv1alpha1.NodeCacheCopyRemoving, Size: resource.NewQuantity(1, resource.BinarySI),
 			})
 		})
-
+		require.EqualValues(t, 1, deletes.Load())
 		readsBefore, inspectionsBefore := reads.Load(), inspections.Load()
 		stopAt.Store(readsBefore + 8)
 		for range 12 {
@@ -278,11 +297,12 @@ func TestNodeCacheFullRowTableDoesNotReadForACopyItCannotInspect(t *testing.T) {
 		require.Equal(t, readsBefore, reads.Load(), "a full row table must not cause API reads")
 		require.Equal(t, inspectionsBefore, inspections.Load())
 
-		setRows(func(live *snapshotv1alpha1.SnapshotNodeCache) {
-			live.Status.Snapshots = live.Status.Snapshots[:len(live.Status.Snapshots)-1]
-		})
+		release <- struct{}{}
+		synctest.Wait()
+		h.clock.Step(cacheProbeRetryInterval)
+		synctest.Wait()
 		t.Logf("after freeing a row: %d content reads", inspections.Load()-inspectionsBefore)
-		require.Equal(t, inspectionsBefore+1, inspections.Load(), "the inspection retries when a row is free")
+		require.Equal(t, inspectionsBefore+1, inspections.Load(), "retry once when a row is free")
 	})
 }
 
