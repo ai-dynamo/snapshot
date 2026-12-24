@@ -25,36 +25,75 @@ import (
 
 const snapshotNodeCacheControllerName = "snapshotnodecache"
 
+// Repair missed selection changes even when no grants are active.
+const nodeCacheSelectionInterval = 30 * time.Minute
+
+// A request carries the work kind in Namespace and the node name in Name.
 const (
-	nodeCacheSelectionWork = "selection"
-	nodeCacheNodeWork      = "node-selection"
+	nodeCacheSelectionWork  = "selection"
+	nodeCacheNodeWork       = "node-selection"
+	nodeCacheSchedulingWork = "node-scheduling"
+	nodeCacheDispatchWork   = "dispatch"
+	nodeCacheHolderWork     = "check-holders"
 )
 
-var nodeCachePass = nodeCacheRequest(nodeCacheSelectionWork, "")
+var (
+	nodeCacheHolderCheck = nodeCacheRequest(nodeCacheHolderWork, "")
+	nodeCachePass        = reconcile.Request{NamespacedName: types.NamespacedName{Namespace: nodeCacheSelectionWork}}
+	nodeCacheDispatch    = reconcile.Request{NamespacedName: types.NamespacedName{Namespace: nodeCacheDispatchWork}}
+)
 
 func nodeCacheRequest(kind, name string) reconcile.Request {
 	return reconcile.Request{NamespacedName: types.NamespacedName{Namespace: kind, Name: name}}
 }
 
-// SnapshotNodeCacheReconciler selects the snapshots each node should cache.
+// SnapshotNodeCacheReconciler selects snapshots and grants fill slots.
 type SnapshotNodeCacheReconciler struct {
 	client.Client
+	// NonCacheReadClient reads grants directly from Kubernetes.
+	NonCacheReadClient client.Reader
+	// MaxStoreFills is the best-effort limit on concurrent fills across all stores.
+	MaxStoreFills int
+	// Now supplies the time for heartbeat checks.
+	Now func() time.Time
+
+	waitingNodes []string
+	lastServed   string
+	grantRetries map[string]grantRetry
+
+	workQueue nodeCacheQueue
 }
 
 // +kubebuilder:rbac:groups=nvidia.com,resources=snapshotcachepolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=nvidia.com,resources=snapshotnodecaches,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 
-// Reconcile checks one node, except at startup or when an event could not be mapped.
-func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	if req == nodeCachePass {
-		return ctrl.Result{}, r.reconcileAllNodes(ctx)
+// Reconcile keeps selection separate from granting fill slots.
+func (r *SnapshotNodeCacheReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return ctrl.Result{}, err
 	}
-	err := r.reconcileNamedNode(ctx, req.Name)
-	if apierrors.IsAlreadyExists(err) {
-		// The informer may still be missing a cache we just created.
-		return ctrl.Result{RequeueAfter: time.Second}, nil
+	var err error
+	switch request.Namespace {
+	case nodeCacheSelectionWork:
+		err = r.reconcileAllNodes(ctx)
+		if err == nil {
+			return ctrl.Result{RequeueAfter: nodeCacheSelectionInterval}, nil
+		}
+	case nodeCacheNodeWork:
+		err = r.reconcileNamedNode(ctx, request.Name)
+		if apierrors.IsAlreadyExists(err) {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+	case nodeCacheSchedulingWork:
+		err = r.refreshNodeScheduling(ctx, request.Name)
+	case nodeCacheDispatchWork, nodeCacheHolderWork:
+		err = r.dispatchFills(ctx)
+	default:
+		r.enqueueNodeCache(nodeCachePass)
+		return ctrl.Result{}, fmt.Errorf("unknown node cache work kind %q", request.Namespace)
 	}
+
 	return ctrl.Result{}, err
 }
 
@@ -91,7 +130,7 @@ func (r *SnapshotNodeCacheReconciler) reconcileNamedNode(ctx context.Context, na
 		}
 		cache = nil
 	}
-	return r.reconcileNode(ctx, name, node, cache, policies)
+	return r.reconcileNode(ctx, name, node, cache, selectNodeSnapshots(node, policies))
 }
 
 // loadMatchingPolicies returns the policies that select at least one of the nodes, with
@@ -112,7 +151,7 @@ func (r *SnapshotNodeCacheReconciler) loadMatchingPolicies(ctx context.Context, 
 	return preparePolicies(matching, snapshots.Items, contents.Items), nil
 }
 
-// loadNodeCaches lists the SnapshotNodeCaches from the informer, by name.
+// Include orphaned caches in the full selection pass.
 func (r *SnapshotNodeCacheReconciler) loadNodeCaches(ctx context.Context) (map[string]*snapshotv1alpha1.SnapshotNodeCache, error) {
 	var list snapshotv1alpha1.SnapshotNodeCacheList
 	if err := r.List(ctx, &list); err != nil {
@@ -132,29 +171,31 @@ func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context) err
 	if err := r.List(ctx, &all); err != nil {
 		return err
 	}
-	var caches map[string]*snapshotv1alpha1.SnapshotNodeCache
-	var err error
-	if len(all.Items) == 0 {
-		// Without policies only existing caches can need cleanup.
-		caches, err = r.loadNodeCaches(ctx)
-		if err != nil || len(caches) == 0 {
+	caches, err := r.loadNodeCaches(ctx)
+	if err != nil {
+		return err
+	}
+	// Without policies only existing caches need cleanup.
+	var list corev1.NodeList
+	if len(all.Items) > 0 || len(caches) > 0 {
+		if err := r.List(ctx, &list); err != nil {
 			return err
 		}
-	}
-	var list corev1.NodeList
-	if err := r.List(ctx, &list); err != nil {
-		return err
 	}
 	policies, err := r.loadMatchingPolicies(ctx, all.Items, list.Items)
 	if err != nil {
 		return err
 	}
-	if len(all.Items) > 0 {
-		caches, err = r.loadNodeCaches(ctx)
-		if err != nil {
-			return err
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for name := range r.grantRetries {
+		if caches[name] == nil {
+			delete(r.grantRetries, name)
 		}
 	}
+	r.waitingNodes = nil
+	r.enqueueNodeCache(nodeCacheDispatch)
 
 	// Keep caches whose node is gone so the loop below deletes them.
 	nodes := make(map[string]*corev1.Node, len(list.Items))
@@ -170,47 +211,91 @@ func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context) err
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := r.reconcileNode(ctx, name, nodes[name], caches[name], policies); err != nil {
+		node := nodes[name]
+		desired := selectNodeSnapshots(node, policies)
+		cached, known := caches[name]
+		if !known && desired == nil {
+			continue
+		}
+		if err := r.reconcileNode(ctx, name, node, cached, desired); err != nil {
+			r.retryNodeCache(nodeCacheNodeWork, name)
+			if apierrors.IsAlreadyExists(err) {
+				continue
+			}
 			failures = append(failures, fmt.Errorf("reconcile SnapshotNodeCache %s: %w", name, err))
 		}
 	}
 	return errors.Join(failures...)
 }
 
-// reconcileNode creates, updates or deletes one node's cache to match the selection.
-// A nil node means the node is gone.
+// Reconcile the selection first, then use the write result to update the waiting list.
 func (r *SnapshotNodeCacheReconciler) reconcileNode(
-	ctx context.Context, name string, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache, policies []preparedPolicy,
+	ctx context.Context, name string, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache,
+	desired *snapshotv1alpha1.SnapshotNodeCacheSpec,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	desired := selectNodeSnapshots(node, policies)
 	retainKnownDirectories(desired, cache)
-	return r.writeSelection(ctx, name, node, cache, desired)
+	held := cache != nil && cache.Spec.Source != nil
+	current, err := r.updateNodeCache(ctx, name, node != nil, cache, desired)
+	if err != nil {
+		return err
+	}
+	if held && (current == nil || current.Spec.Source == nil) {
+		queueUrgentDispatch(r.workQueue)
+	}
+	r.updateEligibility(name, node, current)
+	return nil
 }
 
-func (r *SnapshotNodeCacheReconciler) writeSelection(ctx context.Context, name string, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache, desired *snapshotv1alpha1.SnapshotNodeCacheSpec) error {
-	if cache == nil {
+// updateNodeCache returns the selected cache, or nil when no cache is needed.
+func (r *SnapshotNodeCacheReconciler) updateNodeCache(
+	ctx context.Context, name string, hasNode bool, current *snapshotv1alpha1.SnapshotNodeCache,
+	desired *snapshotv1alpha1.SnapshotNodeCacheSpec,
+) (*snapshotv1alpha1.SnapshotNodeCache, error) {
+	if current == nil {
 		if desired == nil {
-			return nil
+			return nil, nil
 		}
-		return r.Create(ctx, &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: *desired})
+		created := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: *desired}
+		if err := r.Create(ctx, created); err != nil {
+			return nil, fmt.Errorf("create SnapshotNodeCache %s: %w", name, err)
+		}
+		return created, nil
 	}
-	if node == nil || (desired == nil && len(cache.Status.Snapshots) == 0) {
-		return client.IgnoreNotFound(r.Delete(ctx, cache, client.Preconditions{UID: &cache.UID, ResourceVersion: &cache.ResourceVersion}))
+	if !current.DeletionTimestamp.IsZero() {
+		return current, nil
 	}
-	// Leave the object in place until the agent removes its last copy.
+	if !hasNode || (desired == nil && len(current.Status.Snapshots) == 0) {
+		preconditions := client.Preconditions{UID: &current.UID, ResourceVersion: &current.ResourceVersion}
+		if err := client.IgnoreNotFound(r.Delete(ctx, current, preconditions)); err != nil {
+			return nil, fmt.Errorf("delete SnapshotNodeCache %s: %w", name, err)
+		}
+		return nil, nil
+	}
 	if desired == nil {
 		desired = &snapshotv1alpha1.SnapshotNodeCacheSpec{}
 	}
-	keepExistingFillGrant(desired, &cache.Spec)
-	if apiequality.Semantic.DeepEqual(*desired, cache.Spec) {
-		return nil
+	keepExistingFillGrant(desired, &current.Spec)
+	if apiequality.Semantic.DeepEqual(*desired, current.Spec) {
+		return current, nil
 	}
-	updated := cache.DeepCopy()
+	updated := current.DeepCopy()
 	updated.Spec = *desired
-	return r.Update(ctx, updated)
+	if err := r.Update(ctx, updated); err != nil {
+		return nil, fmt.Errorf("update SnapshotNodeCache %s: %w", name, err)
+	}
+	return updated, nil
+}
+
+func nodeIsReady(node *corev1.Node) bool {
+	for i := range node.Status.Conditions {
+		if node.Status.Conditions[i].Type == corev1.NodeReady {
+			return node.Status.Conditions[i].Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
 // Keep a grant only if the node still needs the same content.

@@ -244,10 +244,12 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
      misattribute their errors to the including template. Includes the
      rendered stagingSizeLimit, not just pageBroker.staging.sizeLimit: the
      default stagingBytes is derived from it together with both containers'
-     memory limits, so a change to either limit must also roll both. The default
-     store name is left out because only the operator reads it. */}}
+     memory limits, so a change to either limit must also roll both. Only the
+     operator reads the default store name and the global fill limit. */}}
 {{- define "snapshot.operatorConfigChecksum" -}}
-{{- toYaml (dict "storage" (omit .Values.storage "defaultStoreName") "pageBrokerS3" .Values.pageBroker.s3 "modelStreamer" .Values.pageBroker.transferEngine.modelStreamer "stagingSizeLimit" (include "snapshot.stagingSizeLimit" .)) | sha256sum -}}
+{{- $storage := omit .Values.storage "defaultStoreName" "nodeCache" -}}
+{{- $_ := set $storage "nodeCache" (omit (.Values.storage.nodeCache | default dict) "maxStoreFills") -}}
+{{- toYaml (dict "storage" $storage "pageBrokerS3" .Values.pageBroker.s3 "modelStreamer" .Values.pageBroker.transferEngine.modelStreamer "stagingSizeLimit" (include "snapshot.stagingSizeLimit" .)) | sha256sum -}}
 {{- end -}}
 {{- define "snapshot.modelStreamerConfigPath" -}}{{ include "snapshot.modelStreamerMountDir" . }}/model-streamer.json{{- end -}}
 
@@ -594,5 +596,81 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Scale a decimal as digits. Intermediate digit products fit int64. This
+     avoids float rounding. Set exact to reject fractional results. */}}
+{{- define "snapshot.nodeCacheScaledNumber" -}}
+{{- $parts := splitList "." .number -}}
+{{- $digits := first $parts -}}
+{{- $scale := 0 -}}
+{{- if eq (len $parts) 2 -}}
+{{- $scale = len (last $parts) -}}
+{{- $digits = printf "%s%s" $digits (last $parts) -}}
+{{- end -}}
+{{- $scale = sub $scale (.exponent | default 0) -}}
+{{- $factor := int64 (.factor | default 1) -}}
+{{- range until (int (.power | default 1)) -}}
+{{- $carry := int64 0 -}}
+{{- $product := "" -}}
+{{- range reverse (splitList "" $digits) -}}
+{{- $value := add (mul (int64 .) $factor) $carry -}}
+{{- $product = printf "%d%s" (mod $value 10) $product -}}
+{{- $carry = div $value 10 -}}
+{{- end -}}
+{{- if gt $carry 0 -}}{{- $product = printf "%d%s" $carry $product -}}{{- end -}}
+{{- $digits = regexReplaceAll "^0+" $product "" | default "0" -}}
+{{- end -}}
+{{- if gt $scale 0 -}}
+{{- $cut := max 0 (sub (len $digits) $scale) | int -}}
+{{- if and .exact (regexMatch "[1-9]" (substr $cut (len $digits) $digits)) -}}{{- fail .error -}}{{- end -}}
+{{- $digits = substr 0 $cut $digits | default "0" -}}
+{{- else if lt $scale 0 -}}
+{{- if gt (add (len $digits) (mul -1 $scale)) 19 -}}{{- fail .error -}}{{- end -}}
+{{- $digits = printf "%s%s" $digits (repeat (int (mul -1 $scale)) "0") -}}
+{{- end -}}
+{{- $digits = regexReplaceAll "^0+" $digits "" | default "0" -}}
+{{- $limit := .limit | default "9223372036854775807" -}}
+{{- if or (gt (len $digits) (len $limit)) (and (eq (len $digits) (len $limit)) (gt $digits $limit)) -}}{{- fail .error -}}{{- end -}}
+{{- $digits -}}
+{{- end -}}
+
+{{/* Managed mode requires an explicit positive size. Go startup validation
+     also checks these values when the process starts. */}}
+{{- define "snapshot.nodeCacheManaged" -}}
+{{- $cache := .Values.storage.nodeCache | default dict -}}
+{{- if and $cache.enabled (hasKey $cache "maxSize") (ne $cache.maxSize nil) -}}
+{{- $size := $cache.maxSize | toString -}}
+{{- $sizeError := "storage.nodeCache.maxSize must be positive whole bytes within int64" -}}
+{{- $number := regexFind "^[0-9]+(\\.[0-9]+)?" $size -}}
+{{- $suffix := trimPrefix $number $size -}}
+{{- if eq $number "" -}}{{- fail $sizeError -}}{{- end -}}
+{{- $args := dict "number" $number "exact" true "error" $sizeError -}}
+{{- if regexMatch "^[eE][+-]?[0-9]+$" $suffix -}}
+{{- $exponent := trimPrefix "e" (lower $suffix) -}}
+{{- $magnitude := regexReplaceAll "^[+-]?0*" $exponent "" | default "0" -}}
+{{- $bound := toString (add (len $number) 19) -}}
+{{- if or (gt (len $magnitude) (len $bound)) (and (eq (len $magnitude) (len $bound)) (gt $magnitude $bound)) -}}{{- fail $sizeError -}}{{- end -}}
+{{- $signed := int64 $magnitude -}}
+{{- if hasPrefix "-" $exponent -}}{{- $signed = mul -1 $signed -}}{{- end -}}
+{{- $_ := set $args "exponent" $signed -}}
+{{- else if has $suffix (list "Ki" "Mi" "Gi" "Ti" "Pi" "Ei") -}}
+{{- $_ := set $args "factor" (include "snapshot.quantityBytes" "1Ki" | int64) -}}
+{{- range $index, $unit := list "Ki" "Mi" "Gi" "Ti" "Pi" "Ei" -}}
+{{- if eq $suffix $unit -}}{{- $_ := set $args "power" (add1 $index) -}}{{- end -}}
+{{- end -}}
+{{- else if has $suffix (list "k" "M" "G" "T" "P" "E") -}}
+{{- range $index, $unit := list "k" "M" "G" "T" "P" "E" -}}
+{{- if eq $suffix $unit -}}{{- $_ := set $args "exponent" (mul 3 (add1 $index)) -}}{{- end -}}
+{{- end -}}
+{{- else if ne $suffix "" -}}{{- fail $sizeError -}}
+{{- end -}}
+{{- $bytes := include "snapshot.nodeCacheScaledNumber" $args -}}
+{{- if or (eq $bytes "0") (and (hasKey $args "factor") (eq $bytes "9223372036854775807")) -}}{{- fail $sizeError -}}{{- end -}}
+{{- if and (hasKey $cache "maxStoreFills") (le (int64 $cache.maxStoreFills) 0) -}}
+{{- fail "storage.nodeCache.maxStoreFills must be a positive integer" -}}
+{{- end -}}
+true
 {{- end -}}
 {{- end -}}

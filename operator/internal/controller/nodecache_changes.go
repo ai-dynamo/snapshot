@@ -7,6 +7,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -15,6 +16,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/controller/priorityqueue"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -37,15 +39,15 @@ func (r *SnapshotNodeCacheReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&api.PodSnapshotContent{}, h).
 		Watches(&corev1.Node{}, h).
 		WatchesRawSource(source.Func(func(_ context.Context, queue nodeCacheQueue) error {
+			r.workQueue = queue
 			queue.Add(nodeCachePass)
 			return nil
 		})).Complete(r)
 }
 
-// nodeCacheEvents maps a change of a watched object to the nodes it affects.
-// Handlers only read the informer cache. The worker uses current state for every write.
+// Handlers use the informer cache to queue affected nodes. Only the worker changes state.
 func (r *SnapshotNodeCacheReconciler) nodeCacheEvents() handler.EventHandler {
-	handle := func(ctx context.Context, before, after client.Object, q nodeCacheQueue) {
+	handle := func(ctx context.Context, before, after client.Object, created bool, q nodeCacheQueue) {
 		if ctx.Err() != nil {
 			return
 		}
@@ -58,7 +60,7 @@ func (r *SnapshotNodeCacheReconciler) nodeCacheEvents() handler.EventHandler {
 		case *api.SnapshotNodeCache:
 			old, _ := before.(*api.SnapshotNodeCache)
 			cache, _ := after.(*api.SnapshotNodeCache)
-			onNodeCacheChange(old, cache, q)
+			onNodeCacheChange(old, cache, created, q)
 		case *api.SnapshotCachePolicy:
 			old, _ := before.(*api.SnapshotCachePolicy)
 			policy, _ := after.(*api.SnapshotCachePolicy)
@@ -82,7 +84,7 @@ func (r *SnapshotNodeCacheReconciler) nodeCacheEvents() handler.EventHandler {
 				q.Add(nodeCachePass)
 				return
 			}
-			handle(ctx, nil, e.Object, q)
+			handle(ctx, nil, e.Object, true, q)
 		},
 		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q nodeCacheQueue) {
 			// A missing old selector or binding can hide nodes that lost a match.
@@ -103,10 +105,10 @@ func (r *SnapshotNodeCacheReconciler) nodeCacheEvents() handler.EventHandler {
 					return
 				}
 			}
-			handle(ctx, e.ObjectOld, e.ObjectNew, q)
+			handle(ctx, e.ObjectOld, e.ObjectNew, false, q)
 		},
 		DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q nodeCacheQueue) {
-			handle(ctx, e.Object, nil, q)
+			handle(ctx, e.Object, nil, false, q)
 		},
 		GenericFunc: func(_ context.Context, _ event.GenericEvent, q nodeCacheQueue) {
 			q.Add(nodeCachePass)
@@ -114,21 +116,86 @@ func (r *SnapshotNodeCacheReconciler) nodeCacheEvents() handler.EventHandler {
 	}
 }
 
-// onNodeChange queues selection for a node that is new, deleted or relabeled.
+// onNodeChange queues selection for a node that is new, deleted or relabeled, and a
+// scheduling check if only its readiness changed.
 func onNodeChange(before, after *corev1.Node, q nodeCacheQueue) {
-	if before != nil && after != nil && before.UID == after.UID && apiequality.Semantic.DeepEqual(before.Labels, after.Labels) {
+	node := cmp.Or(after, before)
+	if node == nil {
+		q.Add(nodeCachePass)
 		return
 	}
-	if node := cmp.Or(after, before); node != nil {
+	if before == nil || after == nil || before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.Labels, after.Labels) {
 		q.Add(nodeCacheRequest(nodeCacheNodeWork, node.Name))
+	} else if nodeIsReady(before) != nodeIsReady(after) {
+		q.Add(nodeCacheRequest(nodeCacheSchedulingWork, node.Name))
 	}
 }
 
-// onNodeCacheChange queues selection for the node of the cache.
-func onNodeCacheChange(before, after *api.SnapshotNodeCache, q nodeCacheQueue) {
-	if cache := cmp.Or(after, before); cache != nil {
-		q.Add(nodeCacheRequest(nodeCacheNodeWork, cache.Name))
+// A slot change can wake dispatch independently of work for the node.
+func onNodeCacheChange(before, after *api.SnapshotNodeCache, created bool, q nodeCacheQueue) {
+	cache := cmp.Or(after, before)
+	if cache == nil {
+		q.Add(nodeCachePass)
+		return
 	}
+
+	lostGrant := before != nil && before.Spec.Source != nil && (after == nil || after.Spec.Source == nil || before.UID != after.UID)
+	if lostGrant || fillFinished(before, after) {
+		queueUrgentDispatch(q)
+	} else if after != nil && after.Spec.Source != nil && (before == nil || before.Spec.Source == nil) {
+		q.Add(nodeCacheDispatch)
+	}
+	if !created && cacheNeedsSelection(before, after) {
+		q.Add(nodeCacheRequest(nodeCacheNodeWork, cache.Name))
+	} else if created || schedulingChanged(before, after) {
+		q.Add(nodeCacheRequest(nodeCacheSchedulingWork, cache.Name))
+	}
+}
+
+// A completed fill should release its slot ahead of queued policy changes.
+func queueUrgentDispatch(q nodeCacheQueue) {
+	if pq, ok := q.(priorityqueue.PriorityQueue[reconcile.Request]); ok {
+		pq.AddWithOpts(priorityqueue.AddOpts{Priority: new(1)}, nodeCacheDispatch)
+	} else if q != nil {
+		q.Add(nodeCacheDispatch)
+	}
+}
+
+// Use a distinct timer key so its priority cannot promote ordinary dispatches.
+func (r *SnapshotNodeCacheReconciler) scheduleGrantCheck() {
+	if pq, ok := r.workQueue.(priorityqueue.PriorityQueue[reconcile.Request]); ok {
+		pq.AddWithOpts(priorityqueue.AddOpts{After: nodeCacheQueueInterval, Priority: new(1)}, nodeCacheHolderCheck)
+	} else if r.workQueue != nil {
+		r.workQueue.AddAfter(nodeCacheHolderCheck, nodeCacheQueueInterval)
+	}
+}
+
+// cacheNeedsSelection reports whether the cache was deleted or replaced, started deletion,
+// lost its last copy after it was deselected, or arrived without its old object.
+func cacheNeedsSelection(before, after *api.SnapshotNodeCache) bool {
+	if before == nil || after == nil {
+		return true
+	}
+	cleanupFinished := len(before.Status.Snapshots) > 0 && len(after.Status.Snapshots) == 0 && len(after.Spec.Snapshots) == 0
+	return cleanupFinished || before.UID != after.UID || !apiequality.Semantic.DeepEqual(before.DeletionTimestamp, after.DeletionTimestamp)
+}
+
+// Dispatch promptly when the granted row finishes, starts removal, or loses room.
+func fillFinished(before, after *api.SnapshotNodeCache) bool {
+	if before == nil || after == nil || before.Spec.Source == nil || after.Spec.Source == nil {
+		return false
+	}
+	return grantStillNeeded(before) && !grantStillNeeded(after)
+}
+
+// schedulingChanged reports whether the update can change a fill decision. It ignores
+// storage totals, retry details and heartbeats.
+func schedulingChanged(before, after *api.SnapshotNodeCache) bool {
+	sameCopy := func(a, b api.NodeCacheSnapshotStatus) bool {
+		return a.ContentUID == b.ContentUID && a.State == b.State
+	}
+	return !apiequality.Semantic.DeepEqual(before.Spec, after.Spec) ||
+		!slices.EqualFunc(before.Status.Snapshots, after.Status.Snapshots, sameCopy)
 }
 
 // onPolicyChange queues the nodes that the policy selects or selected. It includes the old
