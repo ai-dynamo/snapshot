@@ -97,11 +97,12 @@ To scope work to one module, use its own Makefile — `make -C operator test`.
 
 ### Building the agent from macOS
 
-The agent is Linux-only (amd64 and arm64), so it does not build natively on a
-Mac. Use the containerized targets:
+The agent is Linux-only (amd64 and arm64). `make build` cross-compiles its Go
+binaries on a Mac, but its tests and the `cuinterpose` library need Linux. Use
+the containerized targets for those:
 
 ```bash
-make linux-build   # builds agent/ inside a golang container
+make linux-build   # builds agent/ inside a golang container, then cuinterpose
 make linux-test    # runs agent/ tests inside a golang container
 ```
 
@@ -294,6 +295,7 @@ sees describes the capability, not the mechanism behind it.
 ## Where to look first
 
 - [README.md](README.md) — what the system does and how it is used
+- [docs/development/development-environment.md](docs/development/development-environment.md) — set up a checkout, and what each host can build and test
 - [docs/development/build-from-source.md](docs/development/build-from-source.md) — full build instructions
 - [docs/reference](docs/reference) — API reference
 - [docs/operate](docs/operate) — install, storage, and operational guides

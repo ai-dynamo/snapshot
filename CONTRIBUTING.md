@@ -89,8 +89,10 @@ any of that left the working tree dirty. `make test` and `make build` cover the
 other two jobs. Running all three before pushing means CI holds no surprises.
 
 `make check` needs a Linux amd64 toolchain: the pinned `protoc` it installs is
-only downloaded for that platform. On other hosts, run `make linux-build` and
-`make linux-test`, which execute in a container, and let CI run the full gate.
+only downloaded for that platform. On other hosts, let CI run the full gate.
+[Set Up a Development Environment](docs/development/development-environment.md)
+takes a fresh machine to a working checkout and lists the commands that each
+host can run.
 
 **Document the change where readers look for it.** Each kind of fact has one
 page, and a change usually adds a few table rows and a few sentences. See
