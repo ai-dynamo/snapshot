@@ -265,7 +265,7 @@ func TestNodeCacheFullRowTableDoesNotReadForACopyItCannotInspect(t *testing.T) {
 				return nil
 			}
 		}
-		writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+		writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 		h.start()
 		h.call("clean")
 		synctest.Wait()
@@ -303,5 +303,48 @@ func TestNodeCacheFullRowTableDoesNotReadForACopyItCannotInspect(t *testing.T) {
 		synctest.Wait()
 		t.Logf("after freeing a row: %d content reads", inspections.Load()-inspectionsBefore)
 		require.Equal(t, inspectionsBefore+1, inspections.Load(), "retry once when a row is free")
+	})
+}
+
+func TestNodeCacheInspectionTimeoutDoesNotBlockOtherTargets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+		for i := 1; i < snapshotv1alpha1.NodeCacheMaxSnapshots; i++ {
+			s := *obj.Spec.Snapshots[0].DeepCopy()
+			s.ContentUID = fmt.Sprintf("other-%d", i)
+			s.ArtifactUID = s.ContentUID
+			s.ContentName = s.ContentUID
+			obj.Spec.Snapshots = append(obj.Spec.Snapshots, s)
+		}
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		var attempts, others atomic.Int32
+		h.broker.inspect = func(ctx context.Context, uid string) (CopyStatus, error) {
+			if uid != "content-uid" {
+				others.Add(1)
+				return CopyStatus{}, nil
+			}
+			switch attempts.Add(1) {
+			case 1:
+				return CopyStatus{}, context.DeadlineExceeded
+			case 2:
+				return CopyStatus{}, errCacheUnavailable
+			default:
+				return CopyStatus{}, nil
+			}
+		}
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		require.Equal(t, int32(1), attempts.Load())
+		require.Equal(t, int32(snapshotv1alpha1.NodeCacheMaxSnapshots-1), others.Load())
+		h.tick(5 * time.Second)
+		synctest.Wait()
+		require.Equal(t, int32(2), attempts.Load())
+		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+		h.tick(time.Minute)
+		h.call("stage")
+		h.call("commit")
+		r := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+		require.Zero(t, cacheRow(r, "content-uid").Attempts)
 	})
 }

@@ -185,6 +185,35 @@ message DeleteNodeCacheCopyRequest
 }
 message DeleteNodeCacheCopyComplete {}
 
+// The physical UID names a directory. Only presence probes can name one container.
+message InspectNodeCacheCopyRequest
+{
+  string content_uid = 1;
+  bool presence_only = 2;
+  string container_name = 3;
+}
+
+message InspectNodeCacheCopyComplete
+{
+  enum State {
+    UNSPECIFIED = 0;
+    ABSENT = 1;
+    REMOVING = 2;
+    PRESENT = 3;  // Presence probe only. Does not establish ownership.
+    UNMANAGED = 4;
+    MANAGED = 5;  // The agent still validates the manifests before recovery.
+  }
+  message Manifest {
+    string container_name = 1;
+    uint64 length = 2;
+  }
+  State state = 1;
+  // Only MANAGED reports the size and manifests. A sealed memory file holds
+  // the manifest bytes in this order, sorted by container name.
+  uint64 size_bytes = 2;
+  repeated Manifest manifests = 3;
+}
+
 // Returns UNAVAILABLE while managed startup removes interrupted fills.
 // Cancels and drains the captured fills, removes their work and forgets
 // their transactions. Leaves other directories and later fills alone.
@@ -251,6 +280,7 @@ message Request
     FillNodeCacheRequest fill_node_cache = 21;
     DeleteNodeCacheCopyRequest delete_node_cache_copy = 22;
     CleanNodeCacheFillsRequest clean_node_cache_fills = 23;
+    InspectNodeCacheCopyRequest inspect_node_cache_copy = 24;
   }
 }
 
@@ -330,7 +360,8 @@ message Failure
 // Successful storage preparation responses requested with request_broker_pidfd
 // carry exactly one broker pidfd via SCM_RIGHTS on the first frame-header bytes.
 // The broker opens its own pidfd. GPU clients retain it for execution and pass
-// it to nsrestore. Other responses carry no FDs.
+// it to nsrestore. MANAGED inspection replies carry one sealed manifest file
+// instead. Other responses carry no FDs.
 message Response
 {
   optional string request_id = 1;
@@ -351,6 +382,7 @@ message Response
     FillNodeCacheComplete fill_node_cache_complete = 21;
     DeleteNodeCacheCopyComplete delete_node_cache_copy_complete = 22;
     CleanNodeCacheFillsComplete clean_node_cache_fills_complete = 23;
+    InspectNodeCacheCopyComplete inspect_node_cache_copy_complete = 24;
   }
 }
 

@@ -36,7 +36,12 @@ type missingCopyBroker struct {
 
 func (b *missingCopyBroker) StoreReady() bool { return true }
 
-func (b *missingCopyBroker) Clean(context.Context, string) error { close(b.cleaned); return nil }
+func (b *missingCopyBroker) Inspect(context.Context, string) (nodecache.CopyStatus, error) {
+	b.unexpected.Add(1)
+	return nodecache.CopyStatus{}, errors.New("unexpected full inspection")
+}
+func (b *missingCopyBroker) Probe(context.Context, string, string) (bool, error) { return false, nil }
+func (b *missingCopyBroker) Clean(context.Context, string) error                 { close(b.cleaned); return nil }
 func (b *missingCopyBroker) Stage(context.Context, nodecache.FillRequest) (uint64, error) {
 	b.unexpected.Add(1)
 	return 0, errors.New("unexpected fill")
@@ -75,7 +80,7 @@ func TestRestoreReportsMissingThroughCacheController(t *testing.T) {
 				return false, nil, nil
 			})
 			broker := &missingCopyBroker{cleaned: make(chan struct{})}
-			cache := nodecache.New(nodecache.Config{NodeName: obj.Name, BasePath: w.artifacts.nodeCacheBasePath, MaxSize: resource.MustParse("1Mi"), AttemptTimeout: time.Hour}, clocktesting.NewFakeClock(time.Now()), live, dynamic, events, broker)
+			cache := nodecache.New(nodecache.Config{NodeName: obj.Name, MaxSize: resource.MustParse("1Mi"), AttemptTimeout: time.Hour}, clocktesting.NewFakeClock(time.Now()), live, dynamic, events, broker)
 			base := w.artifacts.nodeCacheBasePath
 			w.config.Storage.NodeCacheEnabled = true
 			w = NewNodeController(w.config, w.runtime, Clients{Kubernetes: events, API: live, Dynamic: dynamic}, nil, cache.RestoreAccess(), logr.Discard())

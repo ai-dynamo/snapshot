@@ -258,7 +258,7 @@ func (c *Controller) abort(ctx context.Context, op *operation, containers []stri
 	}
 	if uncertain {
 		// Commit can publish the copy before its reply is lost.
-		switch found := inspectCopy(abortCtx, c.basePath, op.artifactUID, containers); found.state {
+		switch found := c.inspectCopy(abortCtx, op.artifactUID, containers); found.state {
 		case copyPresent:
 			result.published, result.size = true, found.size
 		case copyAbsent, copyBlocked:

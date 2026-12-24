@@ -18,7 +18,6 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
-	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -60,11 +59,11 @@ func TestCacheInspectionFailureDoesNotStarveGrantedUID(t *testing.T) {
 					return cl.Get(ctx, key, result, opts...)
 				}})
 				if kind == "dangling root" {
-					root := filepath.Join(h.controller.basePath, "artifacts", "bad")
+					root := filepath.Join(h.broker.basePath, "artifacts", "bad")
 					require.NoError(t, os.MkdirAll(filepath.Dir(root), 0o700))
 					require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "missing"), root))
 				} else {
-					writeManagedCopy(t, h.controller.basePath, "bad", "bad", "main")
+					writeManagedCopy(t, h.broker.basePath, "bad", "bad", "main")
 					other := content.DeepCopy()
 					other.Name = "bad"
 					other.UID = "bad"
@@ -272,7 +271,7 @@ func TestCacheLostCommitRecoversWithoutSourceMetadata(t *testing.T) {
 		close(entered)
 		<-release
 		for _, container := range []string{"main", "second"} {
-			path, err := nsmount.ResolveArtifactPath(h.controller.basePath, "content-uid", container)
+			path, err := nsmount.ResolveArtifactPath(h.broker.basePath, "content-uid", container)
 			if err != nil {
 				return err
 			}
@@ -476,7 +475,7 @@ func TestCacheUnknownPublicationChecksEveryExpectedContainer(t *testing.T) {
 	content.Status.Storage.Artifacts = append(content.Status.Storage.Artifacts, snapshotv1alpha1.PublishedContainerArtifact{ContainerName: "second", ArtifactHandle: "second-handle"})
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 	h.broker.commit = func(context.Context, string) error {
-		path, err := nsmount.ResolveArtifactPath(h.controller.basePath, "content-uid", "main")
+		path, err := nsmount.ResolveArtifactPath(h.broker.basePath, "content-uid", "main")
 		if err != nil {
 			return err
 		}
@@ -594,7 +593,7 @@ func TestCacheSlowInspectionsDoNotStarveGrantedUID(t *testing.T) {
 		other.UID = ktypes.UID(uid)
 		other.ResourceVersion = ""
 		require.NoError(t, h.client.Create(context.Background(), other))
-		writeManagedCopy(t, h.controller.basePath, uid, uid, "main")
+		writeManagedCopy(t, h.broker.basePath, uid, uid, "main")
 	}
 	h.broker.stage = func(_ context.Context, r FillRequest) (uint64, error) {
 		allow.Store(true)
@@ -641,7 +640,7 @@ func addPublicationWitness(t *testing.T, h *cacheHarness) {
 	content.Name = "publication-witness"
 	content.UID = "publication-witness"
 	require.NoError(t, h.client.Create(context.Background(), content))
-	writeManagedCopy(t, h.controller.basePath, "publication-witness", "", "main")
+	writeManagedCopy(t, h.broker.basePath, "publication-witness", "publication-witness", "witness")
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
 		o.Spec.Snapshots = append(o.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: "witness", ContentName: "publication-witness", ContentUID: "publication-witness", ArtifactUID: "publication-witness", Policies: []string{"policy"}})
 	})
@@ -649,9 +648,6 @@ func addPublicationWitness(t *testing.T, h *cacheHarness) {
 
 func unreadableCachePublication(t *testing.T, kind string, deleteSource bool) (*cacheHarness, func()) {
 	t.Helper()
-	if os.Geteuid() == 0 {
-		t.Skip("requires an unprivileged user to deny filesystem reads")
-	}
 	obj, content := cacheFixture(true)
 	previous := cachePending(obj.Spec.Snapshots[0], nil)
 	previous.Attempts = 1
@@ -672,6 +668,16 @@ func unreadableCachePublication(t *testing.T, kind string, deleteSource bool) (*
 		}
 		return cl.Get(ctx, key, result, opts...)
 	}})
+	var denied atomic.Bool
+	h.broker.inspect = func(_ context.Context, uid string) (CopyStatus, error) {
+		if uid == "content-uid" && denied.Load() {
+			if kind == "walk" {
+				return CopyStatus{}, errCacheStorageRead
+			}
+			return CopyStatus{}, errInspectionDenied
+		}
+		return h.broker.fixture(uid)
+	}
 	entered := make(chan struct{})
 	cancelled := make(chan struct{})
 	h.broker.commit = func(ctx context.Context, _ string) error {
@@ -689,26 +695,10 @@ func unreadableCachePublication(t *testing.T, kind string, deleteSource bool) (*
 	started := &snapshotv1alpha1.SnapshotNodeCache{}
 	require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, started))
 	before := cacheRow(started, "content-uid").DeepCopy()
-	main := writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
-	second, err := nsmount.ResolveArtifactPath(h.controller.basePath, "content-uid", "second")
-	require.NoError(t, err)
-	require.NoError(t, os.MkdirAll(second, 0o700))
-	require.NoError(t, types.WriteManifest(second, &types.CheckpointManifest{Artifact: types.ArtifactManifest{ContentUID: "content-uid", ContainerName: "second"}}))
-	denied := filepath.Join(main, "manifest.yaml")
-	mode := os.FileMode(0o600)
-	if kind == "container" {
-		denied = main
-		mode = 0o700
-	}
-	if kind == "walk" {
-		denied = filepath.Join(main, "payload")
-		require.NoError(t, os.Mkdir(denied, 0o700))
-		mode = 0o700
-	}
-	require.NoError(t, os.Chmod(denied, 0))
-	var once sync.Once
-	restore := func() { once.Do(func() { require.NoError(t, os.Chmod(denied, mode)) }) }
-	t.Cleanup(restore)
+	writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
+	writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "second")
+	denied.Store(true)
+	restore := func() { denied.Store(false) }
 	if deleteSource {
 		require.NoError(t, h.client.Delete(context.Background(), content))
 	}
@@ -851,7 +841,7 @@ func addNamedInspectionWitness(t *testing.T, h *cacheHarness, name string) {
 	content.Name = name
 	content.UID = ktypes.UID(name)
 	require.NoError(t, h.client.Create(context.Background(), content))
-	writeManagedCopy(t, h.controller.basePath, name, "", "main")
+	writeManagedCopy(t, h.broker.basePath, name, name, "witness")
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
 		o.Spec.Snapshots = append(o.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{Namespace: "work", Name: name, ContentName: name, ContentUID: name, ArtifactUID: name, Policies: []string{"policy"}})
 	})
@@ -881,7 +871,7 @@ func TestCacheGrantWaitsForItsOwnConclusiveInspection(t *testing.T) {
 		}
 		return cl.Get(ctx, key, result, opts...)
 	}})
-	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 	h.start()
 	select {
 	case <-first:
@@ -927,7 +917,7 @@ func TestCacheStaleGrantProbeRechecksPlacedCopy(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("first negative probe did not settle")
 	}
-	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+	writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 	h.tick(time.Minute)
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
 		grantCacheCopy(o, 0)
@@ -950,7 +940,7 @@ func TestCacheCommitAllowanceIncludesConcurrentAdoption(t *testing.T) {
 	otherContent.UID = "adopted"
 	otherContent.ResourceVersion = ""
 	require.NoError(t, h.client.Create(context.Background(), otherContent))
-	writeManagedCopy(t, h.controller.basePath, "adopted", "adopted", "main")
+	writeManagedCopy(t, h.broker.basePath, "adopted", "adopted", "main")
 	entered := make(chan uint64, 1)
 	release := make(chan struct{})
 	var once sync.Once
@@ -1014,7 +1004,7 @@ func TestCacheAbsentCopyDoesNotReadContent(t *testing.T) {
 				return cl.Get(ctx, key, result, opts...)
 			}})
 			// The parent exists, but the copy being inspected does not.
-			writeManagedCopy(t, h.controller.basePath, "other-uid", "other-uid", "main")
+			writeManagedCopy(t, h.broker.basePath, "other-uid", "other-uid", "main")
 			h.start()
 			h.call("clean")
 			// A conclusively absent interrupted copy spends its final attempt.
@@ -1029,55 +1019,42 @@ func TestCacheAbsentCopyDoesNotReadContent(t *testing.T) {
 }
 
 func TestCacheInspectionDistinguishesVanishedRootFromMissingChild(t *testing.T) {
-	obj, content := cacheFixture(true)
-	var removed atomic.Bool
-	var h *cacheHarness
-	h = newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
-		if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && key.Name == "content" && !removed.Swap(true) {
-			root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
-			if err != nil {
-				return err
+	for _, absent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("absent-%t", absent), func(t *testing.T) {
+			obj, content := cacheFixture(true)
+			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+			h.broker.inspect = func(context.Context, string) (CopyStatus, error) {
+				if absent {
+					return CopyStatus{}, nil
+				}
+				return CopyStatus{}, errCacheInvalidCopy
 			}
-			if err = os.RemoveAll(root); err != nil {
-				return err
+			h.start()
+			if absent {
+				h.call("stage")
+				h.call("commit")
+				h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+				assert.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
+			} else {
+				cachePermissionFailure(t, h, 1)
+				assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
 			}
-		}
-		return cl.Get(ctx, key, result, opts...)
-	}})
-	writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
-	h.start()
-	h.call("stage")
-	h.call("commit")
-	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
-	assert.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
+		})
+	}
 }
 
-func denyCacheInspection(t *testing.T, h *cacheHarness, kind string) func() {
+// The broker reports the same denial at the manifest, container or ancestor.
+func denyCacheInspection(t *testing.T, h *cacheHarness, _ string) func() {
 	t.Helper()
-	if os.Geteuid() == 0 {
-		t.Skip("requires an unprivileged user to deny filesystem reads")
+	writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
+	var restored atomic.Bool
+	h.broker.inspect = func(_ context.Context, uid string) (CopyStatus, error) {
+		if uid == "content-uid" && !restored.Load() {
+			return CopyStatus{}, errInspectionDenied
+		}
+		return h.broker.fixture(uid)
 	}
-	path := writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
-	manifest := filepath.Join(path, "manifest.yaml")
-	denied := manifest
-	if kind == "container" {
-		denied = path
-	}
-	if kind == "ancestor" {
-		root, err := artifact.ResolveContentRoot(h.controller.basePath, "content-uid")
-		require.NoError(t, err)
-		denied = filepath.Dir(root)
-	}
-	info, err := os.Stat(denied)
-	require.NoError(t, err)
-	mode := info.Mode().Perm()
-	require.NoError(t, os.Chmod(denied, 0))
-	var once sync.Once
-	restore := func() { once.Do(func() { require.NoError(t, os.Chmod(denied, mode)) }) }
-	t.Cleanup(restore)
-	_, err = os.ReadFile(manifest)
-	require.ErrorIs(t, err, os.ErrPermission, "the fixture must deny an actual filesystem read")
-	return restore
+	return func() { restored.Store(true) }
 }
 
 func cachePermissionHarness(t *testing.T, obj *snapshotv1alpha1.SnapshotNodeCache, content *snapshotv1alpha1.PodSnapshotContent) (*cacheHarness, <-chan string) {
@@ -1135,7 +1112,7 @@ func cachePermissionFailure(t *testing.T, h *cacheHarness, attempt int32) *snaps
 		assert.Equal(t, "Warning", event.Type)
 		assert.Contains(t, event.Message, fmt.Sprintf("attempt %d", attempt))
 		assert.Contains(t, event.Message, errCacheInvalidCopy.Error())
-		assert.NotContains(t, event.Message, h.controller.basePath)
+		assert.NotContains(t, event.Message, h.broker.basePath)
 	case <-time.After(10 * time.Second):
 		t.Fatal("persisted failure did not emit CopyFailed")
 	}
@@ -1180,7 +1157,7 @@ func TestCachePermissionDenialExhaustsAuthorizedRetries(t *testing.T) {
 			assert.Empty(t, restarted.events)
 			assert.Empty(t, h.events)
 			restore()
-			path, err := nsmount.ResolveArtifactPath(h.controller.basePath, "content-uid", "main")
+			path, err := nsmount.ResolveArtifactPath(h.broker.basePath, "content-uid", "main")
 			require.NoError(t, err)
 			manifest, err := types.ReadManifest(path)
 			require.NoError(t, err)
@@ -1294,7 +1271,7 @@ func TestCacheAPIPermissionDenialDoesNotSpendAttempt(t *testing.T) {
 			}
 			return cl.Get(ctx, key, result, opts...)
 		}})
-		writeManagedCopy(t, h.controller.basePath, "content-uid", "content-uid", "main")
+		writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 		h.start()
 		h.call("clean")
 		synctest.Wait()
@@ -1314,34 +1291,30 @@ func TestCacheAPIPermissionDenialDoesNotSpendAttempt(t *testing.T) {
 
 func TestCachePermissionFailurePreservesWithdrawalFromFillRequest(t *testing.T) {
 	obj, content := cacheFixture(true)
-	var reads atomic.Int32
+	h, witness := cachePermissionHarness(t, obj, content)
 	withdrawn := make(chan error, 1)
-	witness := make(chan string, 8)
-	h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
-		if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok {
-			if strings.HasPrefix(key.Name, "permission-witness-") {
-				witness <- key.Name
-			}
-			if key.Name == "content" && reads.Add(1) == 1 {
-				live := &snapshotv1alpha1.SnapshotNodeCache{}
-				err := cl.Get(ctx, client.ObjectKey{Name: "node-a"}, live)
-				if err == nil {
-					withdrawCacheGrant(live)
-					err = cl.Update(ctx, live)
-				}
-				withdrawn <- err
-				return context.DeadlineExceeded
-			}
+	h.broker.inspect = func(ctx context.Context, uid string) (CopyStatus, error) {
+		if uid != "content-uid" {
+			return h.broker.fixture(uid)
 		}
-		return cl.Get(ctx, key, result, opts...)
-	}})
-	denyCacheInspection(t, h, "manifest")
+		live := &snapshotv1alpha1.SnapshotNodeCache{}
+		err := h.client.Get(ctx, client.ObjectKey{Name: "node-a"}, live)
+		if err == nil {
+			withdrawCacheGrant(live)
+			err = h.client.Update(ctx, live)
+		}
+		select {
+		case withdrawn <- err:
+		default:
+		}
+		return CopyStatus{}, errInspectionDenied
+	}
 	h.start()
 	select {
 	case err := <-withdrawn:
 		require.NoError(t, err)
 	case <-time.After(10 * time.Second):
-		t.Fatal("inspection did not read content")
+		t.Fatal("inspection did not observe withdrawal")
 	}
 	waitCachePermissionInspection(t, h, witness, "withdrawn")
 	h.stop()

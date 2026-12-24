@@ -1567,12 +1567,19 @@ TEST(DaemonNodeCacheTest, ManagedStartupRefusesCleanAndFillUntilInterruptedWorkI
   });
   CacheDaemonProcess daemon(options);
   ASSERT_TRUE(ReadCacheCleanupEvent(event_read.get()));
+  auto inspect = requests.RequestFor("inspect-startup");
+  auto* probe = inspect.mutable_inspect_node_cache_copy();
+  probe->set_content_uid("fill-uid");
+  probe->set_presence_only(true);
+  const auto refused_inspect = CacheRequest(options, inspect);
   const auto refused_clean = CacheRequest(options, clean);
   const auto refused_fill = CacheRequest(options, fill);
   EXPECT_TRUE(fs::exists(interrupted));
   EXPECT_FALSE(fs::exists(options.node_cache_root / ".fill/fill-uid.new"));
   const char release = 'r';
   ASSERT_EQ(write(release_write.get(), &release, 1), 1);
+  ASSERT_TRUE(refused_inspect);
+  EXPECT_EQ(refused_inspect->failure().code(), Failure::UNAVAILABLE);
   ASSERT_TRUE(refused_clean && refused_fill);
   EXPECT_EQ(refused_clean->failure().code(), Failure::UNAVAILABLE);
   EXPECT_EQ(refused_fill->failure().code(), Failure::UNAVAILABLE);
@@ -1586,6 +1593,10 @@ TEST(DaemonNodeCacheTest, ManagedStartupRefusesCleanAndFillUntilInterruptedWorkI
   const auto committed = CacheRequest(options, commit);
   ASSERT_TRUE(committed && committed->has_commit_complete());
   EXPECT_TRUE(fs::is_regular_file(options.node_cache_root / "artifacts/fill-uid/containers/main/image"));
+  probe->set_container_name("main");
+  const auto present = CacheRequest(options, inspect);
+  ASSERT_TRUE(present);
+  EXPECT_EQ(present->inspect_node_cache_copy_complete().state(), v1::InspectNodeCacheCopyComplete::PRESENT);
 }
 
 TEST(DaemonNodeCacheTest, ManagedStartupRejectsASymlinkedFillRootAndRetries)

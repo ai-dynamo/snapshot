@@ -56,7 +56,7 @@ const (
 // Run owns the state for one node. One fill can run alongside a local operation.
 // Status records progress across restarts. Workers only report results.
 type Controller struct {
-	node, basePath string
+	node           string
 	maxSize        resource.Quantity
 	attemptTimeout time.Duration
 	clock          clock.WithTicker
@@ -101,16 +101,15 @@ type Controller struct {
 
 // Config holds the settings of the node cache controller.
 type Config struct {
-	NodeName, BasePath string
-	MaxSize            resource.Quantity
-	AttemptTimeout     time.Duration
+	NodeName       string
+	MaxSize        resource.Quantity
+	AttemptTimeout time.Duration
 }
 
 // New returns a controller that does nothing until Run.
 func New(cfg Config, clk clock.WithTicker, live client.Client, dynamicClient dynamic.Interface, eventClient kubernetes.Interface, broker Broker) *Controller {
 	c := &Controller{
 		node:           cfg.NodeName,
-		basePath:       cfg.BasePath,
 		maxSize:        cfg.MaxSize.DeepCopy(),
 		attemptTimeout: cfg.AttemptTimeout,
 		clock:          clk,
