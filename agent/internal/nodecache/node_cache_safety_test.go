@@ -57,7 +57,7 @@ func TestCacheNewSelectionReducesAllowanceBeforeStage(t *testing.T) {
 			c.UID = ktypes.UID(uid)
 			c.ResourceVersion = ""
 			require.NoError(t, h.client.Create(context.Background(), c))
-			writeManagedCopy(t, h.controller.basePath, uid, uid, "main")
+			writeManagedCopy(t, h.broker.basePath, uid, uid, "main")
 		}
 		release := make(chan struct{})
 		h.broker.stage = func(ctx context.Context, r FillRequest) (uint64, error) {
@@ -133,7 +133,7 @@ func TestCacheSelectionDuringStageWaitsForPublication(t *testing.T) {
 		other := content.DeepCopy()
 		other.Name, other.UID, other.ResourceVersion = "late", "late", ""
 		require.NoError(t, h.client.Create(context.Background(), other))
-		writeManagedCopy(t, h.controller.basePath, "late", "late", "main")
+		writeManagedCopy(t, h.broker.basePath, "late", "late", "main")
 		release := make(chan struct{})
 		h.broker.stage = func(ctx context.Context, r FillRequest) (uint64, error) {
 			select {

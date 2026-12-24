@@ -167,8 +167,8 @@ func TestCacheImportedPublicationRecoveryUsesDurablePhysicalUID(t *testing.T) {
 	require.Equal(t, "physical-uid", cacheRow(live, "content-uid").ArtifactUID)
 	stage := h.call("stage")
 	assert.Equal(t, "physical-uid", stage.request.ArtifactUID)
-	writeManagedCopy(t, h.controller.basePath, "physical-uid", "physical-uid", "main")
-	unrelated := filepath.Join(h.controller.basePath, "artifacts", "content-uid")
+	writeManagedCopy(t, h.broker.basePath, "physical-uid", "physical-uid", "main")
+	unrelated := filepath.Join(h.broker.basePath, "artifacts", "content-uid")
 	require.NoError(t, os.MkdirAll(unrelated, 0700))
 	require.NoError(t, os.WriteFile(filepath.Join(unrelated, "unrelated"), []byte("leave in place"), 0600))
 	once.Do(func() { close(release) })
@@ -194,7 +194,7 @@ func TestCacheImportedPublicationRecoveryUsesDurablePhysicalUID(t *testing.T) {
 		}
 		return err
 	}})
-	next.controller.basePath = h.controller.basePath
+	next.broker.basePath = h.broker.basePath
 	next.start()
 	select {
 	case ready := <-recovered:
@@ -234,7 +234,7 @@ func TestCacheImportCannotStageBeforeIdentityWrite(t *testing.T) {
 	}
 	h.stop()
 	assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
-	_, err := os.Stat(filepath.Join(h.controller.basePath, "artifacts", "physical-uid"))
+	_, err := os.Stat(filepath.Join(h.broker.basePath, "artifacts", "physical-uid"))
 	assert.True(t, os.IsNotExist(err))
 }
 
@@ -310,7 +310,7 @@ func TestCacheImportsRejectInvalidIdentityAndPreserveFiles(t *testing.T) {
 			}
 			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 			if kind == "wrong manifest" {
-				writeManagedCopy(t, h.controller.basePath, "physical-uid", "other-owner", "main")
+				writeManagedCopy(t, h.broker.basePath, "physical-uid", "other-owner", "main")
 			}
 			h.start()
 			failed := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
@@ -320,7 +320,7 @@ func TestCacheImportsRejectInvalidIdentityAndPreserveFiles(t *testing.T) {
 			assert.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, cacheRow(failed, "content-uid").State)
 			assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
 			if kind == "wrong manifest" {
-				_, err := os.Stat(filepath.Join(h.controller.basePath, "artifacts", "physical-uid"))
+				_, err := os.Stat(filepath.Join(h.broker.basePath, "artifacts", "physical-uid"))
 				assert.NoError(t, err)
 			}
 		})

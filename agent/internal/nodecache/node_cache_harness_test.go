@@ -5,6 +5,8 @@ package nodecache
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,6 +39,8 @@ type fakeCacheCall struct {
 	request            FillRequest
 }
 type fakeCacheBroker struct {
+	basePath         string
+	inspect          func(context.Context, string) (CopyStatus, error)
 	storeUnavailable bool
 	now              func() time.Time
 	mu               sync.Mutex
@@ -197,7 +201,8 @@ func newCacheHarness(t *testing.T, obj *snapshotv1alpha1.SnapshotNodeCache, cont
 	basePath, err := os.MkdirTemp("", "snapshot-node-cache-")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, os.RemoveAll(basePath)) })
-	h.controller = New(Config{NodeName: "node-a", BasePath: basePath, MaxSize: resource.MustParse("1Mi"), AttemptTimeout: 2 * time.Hour}, h.clock, h.client, h.dynamic, eventClient, h.broker)
+	h.broker.basePath = basePath
+	h.controller = New(Config{NodeName: "node-a", MaxSize: resource.MustParse("1Mi"), AttemptTimeout: 2 * time.Hour}, h.clock, h.client, h.dynamic, eventClient, h.broker)
 	return h
 }
 func (h *cacheHarness) start() {
@@ -323,7 +328,8 @@ func restartCacheHarness(t *testing.T, old *cacheHarness) *cacheHarness {
 	h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
 	h.client = old.client
 	h.controller.client = old.client
-	h.controller.basePath = old.controller.basePath
+	h.broker.basePath = old.broker.basePath
+	h.broker.inspect = old.broker.inspect
 	h.queryContext = old.queryContext
 	h.progress = old.progress
 	h.patches = old.patches
@@ -346,4 +352,52 @@ func (h *cacheHarness) event(reason string) {
 			return
 		}
 	}
+}
+
+func (b *fakeCacheBroker) Inspect(ctx context.Context, uid string) (CopyStatus, error) {
+	if b.inspect != nil {
+		return b.inspect(ctx, uid)
+	}
+	return b.fixture(uid)
+}
+
+// Translate existing test fixtures to broker replies. PageBroker tests own layout safety.
+func (b *fakeCacheBroker) fixture(uid string) (CopyStatus, error) {
+	root := filepath.Join(b.basePath, "artifacts", uid)
+	if _, err := os.Lstat(filepath.Join(b.basePath, ".delete", uid)); err == nil {
+		return CopyStatus{}, errCacheUnavailable
+	}
+	if _, err := os.Lstat(root); errors.Is(err, fs.ErrNotExist) {
+		return CopyStatus{}, nil
+	}
+	if marker, err := os.Lstat(filepath.Join(root, ".snapshot-managed")); err != nil || !marker.Mode().IsRegular() || marker.Size() != 0 {
+		return CopyStatus{}, errCacheInvalidCopy
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "containers"))
+	if err != nil || len(entries) == 0 {
+		return CopyStatus{}, errCacheInvalidCopy
+	}
+	var result CopyStatus
+	for _, entry := range entries {
+		name := entry.Name()
+		data, err := os.ReadFile(filepath.Join(root, "containers", name, "manifest.yaml"))
+		if err != nil || validateCacheManifest(uid, name, data) != nil {
+			return CopyStatus{}, errCacheInvalidCopy
+		}
+		result.Containers = append(result.Containers, name)
+	}
+	err = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		if !d.Type().IsRegular() {
+			return errCacheInvalidCopy
+		}
+		info, err := d.Info()
+		if err == nil {
+			result.Size += uint64(info.Size())
+		}
+		return err
+	})
+	return result, err
 }
