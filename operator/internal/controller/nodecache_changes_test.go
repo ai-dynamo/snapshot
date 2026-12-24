@@ -450,3 +450,61 @@ func TestNodeCacheMissingOldSelectorRequiresFullSelection(t *testing.T) {
 		require.Equal(t, nodeCachePass, req)
 	}
 }
+
+func TestNodeCacheInvalidImportDoesNotRetrySelection(t *testing.T) {
+	ctx := t.Context()
+	node := cacheNode("n1", nil)
+	policy := cachePolicy("p", nil, api.CachePolicySnapshot{Namespace: "team-a"})
+	imported := boundSnapshot("team-a", "import", "c1", nil)
+	bad := readyContent("c1")
+	bad.Spec.Source = nil
+	bad.Status.Storage = &api.CheckpointStorageStatus{Artifacts: []api.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "invalid"}}}
+	good := readyContent("c2")
+	sibling := boundSnapshot("team-a", "model", "c2", nil)
+	cl := nodeCacheClient(t, &node, &policy, &imported, &bad, &good, &sibling).Build()
+	r := reselectionReconciler(cl)
+	writes := 0
+	failure := errors.New("cache update failed")
+	r.Client = interceptor.NewClient(cl, interceptor.Funcs{
+		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			writes++
+			if writes == 1 {
+				return failure
+			}
+			return cl.Update(ctx, obj, opts...)
+		},
+	})
+	named := nodeCacheRequest(nodeCacheNodeWork, node.Name)
+	for _, request := range []ctrl.Request{nodeCachePass, nodeCachePass, named} {
+		_, err := r.Reconcile(ctx, request)
+		require.NoError(t, err)
+		cache, err := getNodeCache(t, cl, node.Name)
+		require.NoError(t, err)
+		require.Equal(t, []api.NodeCacheSnapshot{cacheEntry("team-a", "model", "c2", "p")}, cache.Spec.Snapshots)
+	}
+	require.Zero(t, writes)
+
+	// A real write failure must still reach the worker while the import is invalid.
+	require.NoError(t, cl.Delete(ctx, &sibling))
+	_, err := r.Reconcile(ctx, named)
+	require.ErrorIs(t, err, failure)
+	for range 2 {
+		_, err = r.Reconcile(ctx, named)
+		require.NoError(t, err)
+	}
+	require.Equal(t, 2, writes)
+	cache, err := getNodeCache(t, cl, node.Name)
+	require.NoError(t, err)
+	require.Empty(t, cache.Spec.Snapshots)
+
+	repaired := bad.DeepCopy()
+	repaired.Status.Storage.Artifacts[0].ArtifactHandle = "artifacts/original/containers/main"
+	require.NoError(t, cl.Update(ctx, repaired))
+	q := newSelectionQueue(t)
+	r.nodeCacheEvents().Update(ctx, event.UpdateEvent{ObjectOld: &bad, ObjectNew: repaired}, q)
+	runSelections(t, r, q, 1)
+	cache, err = getNodeCache(t, cl, node.Name)
+	require.NoError(t, err)
+	require.Len(t, cache.Spec.Snapshots, 1)
+	require.Equal(t, "original", cache.Spec.Snapshots[0].ArtifactUID)
+}
