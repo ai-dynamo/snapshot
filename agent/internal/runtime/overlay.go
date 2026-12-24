@@ -17,8 +17,11 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
+	"unicode/utf8"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/sys/unix"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
@@ -333,6 +336,26 @@ func CaptureDeletedFiles(upperDir, checkpointDir string) (bool, error) {
 		return false, nil
 	}
 
+	// Use tar's actual selection, including glob exclusions and bind mounts.
+	// Only scan the archive headers when the upperdir contains whiteouts.
+	members, err := archiveMembers(filepath.Join(checkpointDir, rootfsDiffFilename))
+	if err != nil {
+		return false, fmt.Errorf("check archived whiteouts: %w", err)
+	}
+	whiteouts = slices.DeleteFunc(whiteouts, func(path string) bool {
+		_, archived := members[path]
+		return !archived
+	})
+	if len(whiteouts) == 0 {
+		return false, nil
+	}
+	for _, path := range whiteouts {
+		// json.Marshal replaces invalid bytes with U+FFFD, naming another file.
+		if !utf8.ValidString(path) {
+			return false, fmt.Errorf("whiteout path is not valid UTF-8: %q", path)
+		}
+	}
+
 	deletedFilesPath := filepath.Join(checkpointDir, deletedFilesFilename)
 	data, err := json.Marshal(whiteouts)
 	if err != nil {
@@ -466,35 +489,25 @@ func ApplyDeletedFiles(checkpointPath, targetRoot string, log logr.Logger) error
 		return fmt.Errorf("failed to parse deleted files: %w", err)
 	}
 
-	count := 0
-	targetRootAbs, err := filepath.Abs(targetRoot)
+	root, err := os.Open(targetRoot)
 	if err != nil {
-		return fmt.Errorf("failed to resolve target root %s: %w", targetRoot, err)
+		return fmt.Errorf("open deletion root: %w", err)
 	}
-	// "/" already ends in a separator, and "//" would match no entry at all.
-	targetRootPrefix := targetRootAbs
-	if !strings.HasSuffix(targetRootPrefix, string(os.PathSeparator)) {
-		targetRootPrefix += string(os.PathSeparator)
-	}
-	for _, f := range deletedFiles {
-		if f == "" {
+	defer root.Close()
+	count := 0
+	for _, name := range deletedFiles {
+		if !filepath.IsLocal(name) || filepath.Clean(name) != name || name == "." {
 			continue
 		}
-		target := filepath.Join(targetRoot, f)
-		targetAbs, err := filepath.Abs(target)
-		if err != nil || (targetAbs != targetRootAbs && !strings.HasPrefix(targetAbs, targetRootPrefix)) {
-			log.V(1).Info("Skipping out-of-root deleted file entry", "entry", f)
-			continue
+		parent, err := openDeletionDir(int(root.Fd()), filepath.Dir(name))
+		if err == nil {
+			err = removeRootfsEntry(int(parent.Fd()), filepath.Base(name))
+			parent.Close()
 		}
-		// Lstat, so a listed symlink whose target is also gone is still removed.
-		if _, err := os.Lstat(target); os.IsNotExist(err) {
-			continue
-		} else if err != nil {
-			log.V(1).Info("Could not stat deleted file target", "path", target, "error", err)
-			continue
-		}
-		if err := os.RemoveAll(target); err != nil {
-			log.V(1).Info("Could not delete file", "path", target, "error", err)
+		if err != nil {
+			if !errors.Is(err, unix.ENOENT) {
+				log.V(1).Info("Skipping deleted file", "path", name, "error", err)
+			}
 			continue
 		}
 		count++
@@ -503,13 +516,76 @@ func ApplyDeletedFiles(checkpointPath, targetRoot string, log logr.Logger) error
 	return nil
 }
 
+// Resolve each directory on the destination root mount. Checking st_dev
+// alone would miss bind mounts backed by the same filesystem.
+func openDeletionDir(parent int, name string) (*os.File, error) {
+	fd, err := unix.Openat2(parent, name, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
+// Unlink leaves (including symlinks) without following them. For a directory
+// whiteout, check the mount boundary again before descending into each child.
+func removeRootfsEntry(parent int, name string) error {
+	if err := unix.Unlinkat(parent, name, 0); !errors.Is(err, unix.EISDIR) {
+		return err
+	}
+	dir, err := openDeletionDir(parent, name)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	children, err := dir.Readdirnames(-1)
+	if err != nil {
+		return err
+	}
+	// A mount protects its ancestors, but not its siblings.
+	var firstErr error
+	for _, child := range children {
+		err := removeRootfsEntry(int(dir.Fd()), child)
+		if err != nil && !errors.Is(err, unix.ENOENT) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	return unix.Unlinkat(parent, name, unix.AT_REMOVEDIR)
+}
+
 // findWhiteoutFiles finds overlay whiteout files in the upperdir.
 //
 // Kernel overlayfs records a deletion in the upperdir as a 0/0 character
 // device under the deleted name, never as a ".wh."-prefixed file, so a ".wh."
 // name there is an ordinary file the workload created and must not turn into
-// a deletion on restore. Detecting the device is tracked in #676; until then
-// no deletions are reported.
+// a deletion on restore.
 func findWhiteoutFiles(upperDir string) ([]string, error) {
-	return nil, nil
+	var paths []string
+	err := filepath.WalkDir(upperDir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.Type()&os.ModeCharDevice == 0 {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeCharDevice == 0 || info.Sys().(*syscall.Stat_t).Rdev != 0 {
+			return nil
+		}
+		rel, err := filepath.Rel(upperDir, path)
+		if err != nil {
+			return err
+		}
+		paths = append(paths, rel)
+		return nil
+	})
+	return paths, err
 }

@@ -1,0 +1,12 @@
+kind: Fixed
+body: |-
+  Restore now applies individual file deletions from the container image.
+  Files hidden by a directory that the workload removed and recreated can
+  still reappear. To preserve individual deletions, take a new checkpoint.
+  If the agent cannot record deletions, the checkpoint now fails
+  after the dump stops the source. Correct the error and retry with a fresh
+  replica. See
+  [Restore a Pod](docs/using-snapshot/restore.md#how-the-restore-works) and
+  [Troubleshoot
+  Checkpoints](docs/troubleshooting/checkpoints.md#capturing-rootfs-diff).
+time: 2026-12-23T08:22:10Z

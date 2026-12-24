@@ -483,17 +483,24 @@ from a fresh replica after you correct the problem.
 
 After the dump, the agent records the container's upper directory as a rootfs
 diff, keeping every file the dump references even when an exclusion pattern
-matches it. Other diff problems are logged and the checkpoint goes on without
-them; the dump has already stopped the source, so a failure here means
-re-taking the checkpoint from a fresh replica.
+matches it. The agent can omit changes to files that the dump does not
+reference. If it cannot record file deletions, the checkpoint fails.
+The dump has already stopped the source. After you correct the problem, take
+a new checkpoint from a fresh replica.
 
 **Likely causes:**
 
 - The dump's image files cannot be read back from the staging directory
 - A file the dump references is missing from the upper directory, for example one deleted or replaced between the dump and the diff
+- The agent cannot write `deleted-files.json`. Check the available space and
+  write permissions in the staging directory.
+- A deleted file has a name that is not valid UTF-8. Use a valid UTF-8 name
+  in the container image.
+
+Check the agent log for the cause of the failure.
 
 ```bash
-kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'rootfs diff'
+kubectl logs $agent -n <snapshot-ns> -c agent | grep -Ei 'rootfs diff|capture deleted files'
 ```
 
 ### committing PageBroker checkpoint
