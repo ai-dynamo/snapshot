@@ -7,13 +7,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"sort"
 	"time"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/events"
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -206,14 +206,11 @@ func cacheUsed(obj *snapshotv1alpha1.SnapshotNodeCache) (resource.Quantity, erro
 }
 
 func cacheWholeBytes(q resource.Quantity) (uint64, error) {
-	if q.Sign() < 0 || q.CmpInt64(math.MaxInt64) > 0 || (q.Format == resource.BinarySI && q.CmpInt64(math.MaxInt64) == 0) {
+	value, err := types.WholeBytes(q)
+	if err != nil {
 		return 0, errCacheAccounting
 	}
-	value := q.Value()
-	if q.CmpInt64(value) != 0 {
-		return 0, errCacheAccounting
-	}
-	return uint64(value), nil
+	return value, nil
 }
 
 func cacheFreeBytes(obj *snapshotv1alpha1.SnapshotNodeCache, limit resource.Quantity) (uint64, error) {

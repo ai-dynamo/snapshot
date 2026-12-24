@@ -38,7 +38,13 @@ func (c *Controller) confirmStart(ctx context.Context, obj *snapshotv1alpha1.Sna
 // fillCandidate returns the granted copy when a fill attempt can start now.
 func (c *Controller) fillCandidate(next *snapshotv1alpha1.SnapshotNodeCache, now time.Time) *snapshotv1alpha1.NodeCacheSnapshot {
 	grant := cacheGrant(next)
-	if grant == nil || grant.ArtifactUID == "" || c.fill != nil || c.unconfirmed != nil || !c.cleaned || !c.broker.StoreReady() || !c.due(grant.ContentUID, now) {
+	if grant == nil || grant.ArtifactUID == "" {
+		return nil
+	}
+	if c.fill != nil || c.unconfirmed != nil || !c.cleaned {
+		return nil
+	}
+	if !c.broker.StoreReady() || !c.due(grant.ContentUID, now) {
 		return nil
 	}
 	row := cacheRow(next, grant.ContentUID)
