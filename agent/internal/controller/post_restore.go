@@ -150,9 +150,16 @@ func (op *restoreOperation) postRestoreTarget() lifecyclehooks.PostRestoreTarget
 
 // postRestoreWarning returns the warnFn for one destination container of pod.
 // It posts an Event, because the retries are logged at debug level only, and
-// until the restore deadline the Pod otherwise looks like a slow restore.
+// until the restore deadline the Pod otherwise looks like a slow restore. Only
+// the first call posts one, and none does once ctx ended: then nothing is
+// retried.
 func postRestoreWarning(clientset kubernetes.Interface, pod *corev1.Pod, container string) func(context.Context, error) {
+	warned := false
 	return func(ctx context.Context, err error) {
+		if warned || ctx.Err() != nil {
+			return
+		}
+		warned = true
 		emitPodEvent(ctx, clientset, logr.FromContextOrDiscard(ctx), pod, snapshotEventComponent, corev1.EventTypeWarning,
 			postRestoreActionFailedReason,
 			fmt.Sprintf("The post-restore action of container %q failed and is retried until the restore deadline: %v", container, err))
@@ -162,8 +169,7 @@ func postRestoreWarning(clientset kubernetes.Interface, pod *corev1.Pod, contain
 // retryNotify runs notifyFn every period until it succeeds, until notifyFn
 // fails with errContainerReplaced, or until waitFn fails because ctx ended.
 // Every other failure is retried: a 404 or a missing directory may be an
-// application that is still starting. warnFn gets the first of them only, and
-// none once ctx ended: then nothing is retried.
+// application that is still starting. warnFn gets each of them.
 func retryNotify(
 	ctx context.Context,
 	log logr.Logger,
@@ -182,9 +188,7 @@ func retryNotify(
 			return postRestoreStepError(executor.StepPostRestore, fmt.Errorf("after %d attempt(s): %w", n, err))
 		}
 		log.V(1).Info("Post-restore action failed; retrying", "attempt", n, "error", err.Error())
-		if n == 1 && ctx.Err() == nil {
-			warnFn(ctx, err)
-		}
+		warnFn(ctx, err)
 		if waitErr := waitFn(ctx, period); waitErr != nil {
 			return postRestoreStepError(executor.StepPostRestore,
 				fmt.Errorf("no success before the restore deadline after %d attempt(s); last error: %w", n, err))

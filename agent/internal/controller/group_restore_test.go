@@ -2355,10 +2355,12 @@ func TestGroupPostRestoreWarnsOnceWhenTheActionFails(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		stopping     bool // the agent stops during the first attempt
+		notRunning   bool // the Pod status shows the container running only after the first wait
 		wantRequests int
 		wantEvents   int
 	}{
 		{name: "a later attempt succeeds", wantRequests: 3, wantEvents: 1},
+		{name: "the container is not confirmed at first", notRunning: true, wantRequests: 3, wantEvents: 1},
 		{name: "the agent stops", stopping: true, wantRequests: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2366,6 +2368,10 @@ func TestGroupPostRestoreWarnsOnceWhenTheActionFails(t *testing.T) {
 			pod := rg.pods[0]
 			markStarted(pod)
 			withPostRestore(rg, intstr.FromInt32(8000))
+			running := pod.Status.ContainerStatuses[0].State
+			if tc.notRunning {
+				pod.Status.ContainerStatuses[0].State = corev1.ContainerState{}
+			}
 			h := newRestoreHarness(t, rg)
 			h.release(pod, firstDestination)
 			requests := 0
@@ -2380,7 +2386,15 @@ func TestGroupPostRestoreWarnsOnceWhenTheActionFails(t *testing.T) {
 				}
 				return &http.Response{StatusCode: code, Body: http.NoBody}, nil
 			})}
-			h.setup().postWait = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+			h.setup().postWait = func(ctx context.Context, _ time.Duration) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				live := h.live(pod)
+				live.Status.ContainerStatuses[0].State = running
+				_, err := h.pods.CoreV1().Pods(pod.Namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{})
+				return err
+			}
 
 			h.step()
 			h.reconcile(pod)
