@@ -40,7 +40,8 @@ jobs:
 
   artifacts:
     needs: check
-    runs-on: ubuntu-24.04
+    # The GB200 nodes are arm64.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,7 +51,7 @@ jobs:
         shell: bash
         run: |
           # One build writes the artifacts and the test binary that tests them.
-          make -C agent/cmd/cuinterpose gpu-tests
+          make -C agent/cmd/cuinterpose gpu-tests PLATFORM=linux/arm64
           mkdir payload
           cp -a agent/cmd/cuinterpose/build payload/
           printf '%s\n' "$GITHUB_SHA" > payload/revision
@@ -72,7 +73,7 @@ jobs:
     runs-on: prod-deploy-tester-v1
     timeout-minutes: 60
     env:
-      KUBE_CONTEXT: nv-prd-dgxc.teleport.sh-dynamo-nebius-2
+      KUBE_CONTEXT: nv-prd-dgxc.teleport.sh-dynamo-gcp-dev-02
       TEST_NAMESPACE: dynamo-deploy-test
       TEST_POD: snapshot-cuinterpose-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
@@ -101,14 +102,15 @@ jobs:
             terminationGracePeriodSeconds: 1
             automountServiceAccountToken: false
             runtimeClassName: nvidia
+            # This cluster does not add the CI priority class to the Pod.
+            priorityClassName: ci-nightly-high-priority
             nodeSelector:
-              kubernetes.io/arch: amd64
+              kubernetes.io/arch: arm64
               nvidia.com/gpu.present: "true"
-              nvidia.com/gpu.product: NVIDIA-H200
+              nvidia.com/gpu.product: NVIDIA-GB200
             tolerations:
             - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
-            - {key: dedicated, operator: Exists, effect: NoSchedule}
-            - {key: CriticalAddonsOnly, operator: Exists, effect: NoSchedule}
+            - {key: kubernetes.io/arch, operator: Equal, value: arm64, effect: NoSchedule}
             containers:
             - name: tests
               image: ${image}
@@ -137,9 +139,18 @@ jobs:
           mkdir results
           nvidia-smi -q > results/nvidia-smi.txt
           nvidia-smi topo -m > results/topology.txt
-          # The node supplies the driver, and the pinned CUDA base supplies the CUDA runtime
-          # and C compiler. The suite fails if the GPUs, driver, or artifacts do not meet its
-          # requirements, and the check below rejects ignored tests.
+          # The node driver supports CUDA 13.0 and the suite needs 13.1 or newer, so load the
+          # user-mode driver from the forward compatibility package.
+          curl -fsSL --retry 3 -o compat.deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-compat-13-5_620.70.10-1ubuntu1_arm64.deb
+          echo "e9103b161127f6ca24803b07979532798e71efe497653aab404efedcbd149a76  compat.deb" | sha256sum --check
+          dpkg -x compat.deb compat
+          compat=/work/compat/usr/local/cuda-13.5/compat
+          export LD_LIBRARY_PATH="$compat:${LD_LIBRARY_PATH:-}"
+          # One fixture links against libcuda, which the node mounts outside the linker's path.
+          export LIBRARY_PATH="$compat"
+          # The pinned CUDA base supplies the CUDA runtime and C compiler. The suite fails if
+          # the GPUs, driver, or artifacts do not meet its requirements, and the check below
+          # rejects ignored tests.
           build/cuinterpose-gpu-tests --test-threads=1 | tee results/tests.txt
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' results/tests.txt
           SH

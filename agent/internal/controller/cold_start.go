@@ -5,12 +5,16 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
+	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
@@ -176,8 +180,8 @@ func withFallbackFailedSentence(message string, failures []coldStartFailure, tot
 	return endSentence(message) + " " + sentence + " " + strings.Join(causes, "; ") + "."
 }
 
-// requestColdStart writes the cold-start file of one destination, once. There is
-// no node-path fallback, because no proxy reads the file there. When the write
+// requestColdStart writes the cold-start file of one destination, once, in the
+// status directory of its container, where the proxy reads it. When the write
 // fails, the caller ends the destination the old way.
 func (w *NodeController) requestColdStart(ctx context.Context, pod *corev1.Pod, destination string, proxyPID int, failure string) error {
 	if err := w.writeRestoreSentinelFn(proxyPID, podcontract.ColdStartFile, nil); err != nil {
@@ -212,9 +216,240 @@ func (w *NodeController) reportColdStartNotPossible(ctx context.Context, pod *co
 type coldStartTask struct {
 	// pid is the restore proxy to write the trigger to. 0 means not held.
 	pid int
+	// containerID is the container that is held. It is the one to end the old way
+	// if the cold start cannot start, unless the destination was refused.
+	containerID string
+	// refused is true for a destination the compatibility check refused. It has
+	// not started a restore, so its container keeps running as it does today.
+	refused bool
+	// restoreErr is why the restore failed. The old way of ending it reports it.
+	restoreErr error
+	// requested is true once the trigger is written.
+	requested bool
 	// failure is why the cold start could not start.
 	failure string
 }
 
 // held reports whether the destination waits for a cold start.
 func (t coldStartTask) held() bool { return t.pid != 0 }
+
+// startPassColdStarts starts the held cold starts once the pass is over. It runs
+// before the record, so the record sees the outcome.
+func (w *NodeController) startPassColdStarts(ctx context.Context, pod *corev1.Pod, results []restoreResult) {
+	tally := tallyRestoreResults(results)
+	if len(tally.pending) != 0 || len(tally.coldStarted) == 0 {
+		return
+	}
+	w.startColdStarts(ctx, pod, results)
+}
+
+// startColdStarts starts the cold start of each held destination, in order:
+//  1. Record the held destinations on the Pod.
+//  2. Write each trigger, once.
+//  3. Release a destination whose write failed.
+//
+// The condition is not written here. The caller writes it once, after the
+// triggers, with the outcome of the whole Pod.
+//
+// The record is what keeps the agent from restoring into a container that cold
+// starts. An agent that restarts before the caller writes the condition finds the
+// record, and finishColdStartedPod ends the Pod from it. So the record must be
+// written before the first trigger. If it cannot be written, the agent writes no
+// trigger and releases every held destination.
+func (w *NodeController) startColdStarts(ctx context.Context, pod *corev1.Pod, results []restoreResult) {
+	if err := w.recordColdStarts(ctx, pod, results); err != nil {
+		w.log.Error(err, "Cannot record the cold start; ending the held destinations without it",
+			"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name))
+		w.releaseColdStarts(ctx, pod, results, unrequestedCauses(results, fmt.Sprintf("record the cold start: %v", err)))
+		return
+	}
+	w.releaseColdStarts(ctx, pod, results, w.requestColdStarts(ctx, pod, results))
+}
+
+// recordColdStarts writes the held destinations on the Pod, before anything else
+// tells that they cold start. A destination that has an entry keeps it.
+func (w *NodeController) recordColdStarts(ctx context.Context, pod *corev1.Pod, results []restoreResult) error {
+	entries := types.ColdStartStatus{}
+	for _, result := range results {
+		if result.coldStart.held() {
+			entries[result.destination] = types.ColdStartEntry{
+				State:       types.ColdStartHeld,
+				ContainerID: result.coldStart.containerID,
+				Refused:     result.coldStart.refused,
+				PodUID:      pod.UID,
+			}
+		}
+	}
+	return w.coldStartStatus.Record(ctx, pod, entries)
+}
+
+// unrequestedCauses gives each held destination with no trigger the same cause.
+func unrequestedCauses(results []restoreResult, cause string) map[string]string {
+	causes := map[string]string{}
+	for _, result := range results {
+		if result.coldStart.held() && !result.coldStart.requested {
+			causes[result.destination] = cause
+		}
+	}
+	return causes
+}
+
+// requestColdStarts writes each missing trigger. It returns the cause of each
+// failure, by destination.
+func (w *NodeController) requestColdStarts(ctx context.Context, pod *corev1.Pod, results []restoreResult) map[string]string {
+	failures := map[string]string{}
+	for i, result := range results {
+		if !result.coldStart.held() || result.coldStart.requested {
+			continue
+		}
+		if err := w.requestColdStart(ctx, pod, result.destination, result.coldStart.pid, result.reason); err != nil {
+			failures[result.destination] = err.Error()
+			continue
+		}
+		results[i].coldStart.requested = true
+		w.finishedRestoreDestinations.Store(restoreContainerKey(pod.UID, result.destination), results[i])
+	}
+	return failures
+}
+
+// releaseColdStarts ends the old way each held destination that has a cause. A
+// destination whose cleanup failed stays held in the record, so that the check
+// after an agent restart ends it.
+func (w *NodeController) releaseColdStarts(ctx context.Context, pod *corev1.Pod, results []restoreResult, causes map[string]string) {
+	var released []string
+	for i, result := range results {
+		cause, failed := causes[result.destination]
+		if !result.coldStart.held() || !failed {
+			continue
+		}
+		ended := w.endHeldRestore(ctx, pod, result.destination, result.coldStart)
+		result.coldStart = coldStartTask{failure: cause}
+		results[i] = result
+		w.finishedRestoreDestinations.Store(restoreContainerKey(pod.UID, result.destination), result)
+		if ended {
+			released = append(released, result.destination)
+		}
+	}
+	if len(released) == 0 {
+		return
+	}
+	if err := w.coldStartStatus.Mark(ctx, pod, types.ColdStartEnded, released...); err != nil {
+		w.log.Error(err, "Cannot record that the cold start ended",
+			"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "destinations", released)
+	}
+}
+
+// endHeldRestore ends the restore of a held destination the old way: restore-failed,
+// then the kill. It does nothing for a refused destination, which keeps running.
+// It returns false when the cleanup failed. The proxy may still wait then, so the
+// caller keeps the destination held in the record.
+func (w *NodeController) endHeldRestore(ctx context.Context, pod *corev1.Pod, destination string, task coldStartTask) bool {
+	if task.refused {
+		return true
+	}
+	op := w.newRestoreOperation(pod, &restorePlan{artifact: &restoreArtifact{}}, destination, task.containerID, time.Now())
+	if err := op.failRestore(ctx, task.restoreErr); err != task.restoreErr {
+		op.log.Error(err, "Failed to end the restore after its cold start could not start; the destination stays held")
+		return false
+	}
+	return true
+}
+
+// coldStartAfterRefusal cold starts the destinations of a refused Pod, if it asked.
+// It returns handled=false when none can.
+func (w *NodeController) coldStartAfterRefusal(ctx context.Context, pod *corev1.Pod, refusal *preflightRefusalError) (requeue, handled bool) {
+	plan, incompatible := refusal.plan, refusal.incompatible
+	policy, err := podcontract.RestoreFailurePolicyFromAnnotations(pod.Annotations)
+	if err != nil {
+		w.log.Error(err, "Using the default restore failure policy")
+	}
+	if policy != podcontract.RestoreFailurePolicyColdStart {
+		return false, false
+	}
+	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
+	reason := compat.Reasons(incompatible.Mismatches)
+	results := make([]restoreResult, len(plan.mappings))
+	held := false
+	for i, mapping := range plan.mappings {
+		results[i] = restoreResult{destination: mapping.Destination, state: restoreResultIncompatible, reason: reason}
+		containerID, _ := w.resolveRestoreContainerID(ctx, pod, mapping.Destination, podKey)
+		if containerID == "" {
+			w.reportColdStartNotPossible(ctx, pod, mapping.Destination, "the container did not start")
+			continue
+		}
+		op := w.newRestoreOperation(pod, plan, mapping.Destination, containerID, time.Now())
+		if hold := op.holdForColdStart(ctx, incompatible, false); hold != nil {
+			results[i].coldStart = hold.task()
+			held = true
+		}
+	}
+	if !held {
+		return false, false
+	}
+	w.compatibility.logRestoreRefusal(pod, incompatible, reason)
+	base := restoreVerdict{
+		status:  corev1.ConditionFalse,
+		reason:  podcontract.RestoreReasonIncompatible,
+		message: refusalMessage(reason),
+	}
+	w.startColdStarts(ctx, pod, results)
+	verdict := tallyRestoreResults(results).withColdStart(base)
+	// A refused restore reached no container, so it records none, as refuseRestore does.
+	return w.finishRestore(ctx, pod, nil, verdict.status, verdict.reason, verdict.message) != nil, true
+}
+
+// heldForColdStartError is the error of a destination held for a cold start. It
+// reads as the failure it wraps.
+type heldForColdStartError struct {
+	err error
+	// pid is the proxy PID that was checked.
+	pid int
+	// containerID is the container that is held.
+	containerID string
+	// refused is true for a refused destination: its placeholder keeps running.
+	refused bool
+}
+
+func (e *heldForColdStartError) Error() string { return e.err.Error() }
+func (e *heldForColdStartError) Unwrap() error { return e.err }
+
+// task is the cold start the destination is held for.
+func (e *heldForColdStartError) task() coldStartTask {
+	return coldStartTask{pid: e.pid, containerID: e.containerID, refused: e.refused, restoreErr: e.err}
+}
+
+// coldStartTaskOf returns the cold start that err holds its destination for. It
+// returns the zero task when err is not a hold.
+func coldStartTaskOf(err error) coldStartTask {
+	var held *heldForColdStartError
+	if !errors.As(err, &held) {
+		return coldStartTask{}
+	}
+	return held.task()
+}
+
+// failOrHold holds the destination for a cold start if it can, and otherwise
+// ends it the old way.
+func (op *restoreOperation) failOrHold(ctx context.Context, restoreErr error) error {
+	if held := op.holdForColdStart(ctx, restoreErr, true); held != nil {
+		return held
+	}
+	return op.failRestore(ctx, restoreErr)
+}
+
+// holdForColdStart returns the hold, or nil when the restore ends the old way.
+// A Pod that asked and cannot get one gets an event. releasable is false for a
+// refused destination: its placeholder keeps running.
+func (op *restoreOperation) holdForColdStart(ctx context.Context, restoreErr error, releasable bool) *heldForColdStartError {
+	policy, err := podcontract.RestoreFailurePolicyFromAnnotations(op.pod.Annotations)
+	if err != nil {
+		op.log.Error(err, "Using the default restore failure policy")
+	}
+	state := op.newColdStartState(ctx, policy, restoreErr)
+	if !state.canColdStart() {
+		op.controller.reportColdStartBlocked(ctx, op.pod, op.destination, state)
+		return nil
+	}
+	op.log.Info("Holding the container for a cold start", "pid", state.proxyPID)
+	return &heldForColdStartError{err: restoreErr, pid: state.proxyPID, containerID: op.containerID, refused: !releasable}
+}

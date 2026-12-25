@@ -30,113 +30,48 @@ explicitly, because they affect checkpoints that already exist. The full
 commit-level history for each release is on its
 [GitHub release page](https://github.com/ai-dynamo/snapshot/releases).
 
+New entries are files in `changelog.d/unreleased/`, as
+[Changelog Entries](changelog.d/README.md) describes, until the next release
+adds them here.
+
 ## [Unreleased]
 
-### Added
+## [0.4.0](https://github.com/ai-dynamo/snapshot/releases/tag/v0.4.0) - 2026-12-23
 
-- Warmed-serving benchmarks compare io_uring restrictions and restored serving
-  across three model sizes. See [Serving Performance With io_uring Restrictions
-  and Restore](benchmarks/io-uring/REPORT.md).
+### Added
 
 - vLLM with ModelExpress recipes, for one GPU and for eight GPUs: checkpoint
   vLLM without its model weights. A restored replica reloads them through
   ModelExpress, from a running replica over RDMA or from the model cache. See
   [Prepare a vLLM Workload with ModelExpress](docs/using-snapshot/supported-frameworks/vllm-modelexpress.md).
-
 - Restore More Replicas: a section of Restore a Pod that scales the restored
   Deployment, so each new pod restores from the same snapshot. See
   [Restore More Replicas](docs/using-snapshot/restore.md#restore-more-replicas).
-
-- `SharedSnapshot` (short name `sharedsnap`) is a new cluster-scoped kind. With
-  it, a namespace or a cluster restores a snapshot that it did not take, with
-  no new checkpoint and no copy of the data. For a snapshot of the cluster, an
-  administrator names its `PodSnapshot` and the namespaces that can use it.
-  For a snapshot of another cluster, the administrator names a `SnapshotStore`
-  at the location of the snapshot, its artifact handle, and the namespaces
-  that can use it. A `PodSnapshot` in one of those namespaces names the
-  `SharedSnapshot` in `source.sharedSnapshotRef`, and a Pod restores from it
-  as from any other `PodSnapshot`. For a snapshot of another cluster, both
-  clusters need `operator.bindNewContents`, and the store of the cluster that
-  took the snapshot needs `reclaimPolicy: Retain`. **CRD change:** with
-  `crdUpgrade.enabled=false`, apply the new CRDs before the upgrade. With
-  `rbac.create: false`, add the `sharedsnapshots` rules to the role of the
-  operator, or the operator does not start. See
-  [Share Snapshots Across Namespaces and Clusters](docs/operate/share-snapshots.md).
-
-- With `rbac.create`, the chart creates a ValidatingAdmissionPolicy and its
-  binding, `<fullname>-agent-content-users`. The new
-  `status.boundPodSnapshots` of a `PodSnapshotContent` records which
-  `PodSnapshot` objects can restore from it, and only the operator writes it.
-  The policy refuses a status write from the agent's service account that
-  changes this list or `status.sharedSnapshots`. With `rbac.create: false`,
-  create an equal policy yourself. See
-  [Helm Values](docs/reference/helm-values.md). With `rbac.create`, the chart
-  does not render when the agent and the operator have the same service
-  account name, because the policy would then refuse writes from the operator.
-
 - The node agent emits a `LivenessProbeDuringCheckpoint` Warning event when
   the checkpointed container has a liveness probe. A probe that fails during
   the dump restarts the container and fails the checkpoint. See
   [Pod Requirements](docs/reference/workload-contract.md#pod-requirements).
-
-- Refresh environment: before it restores into a container, the node agent
-  writes the container's environment to `refresh-environment` in the control
-  directory, readable only by the user the container's process starts as. A
-  restored process keeps the source Pod's environment, and reads this file for
-  values that must follow the restore Pod, such as its name. A restore into a
-  container with `hostUsers: false` is now refused under the new
-  `user-namespace` check, which the compatibility bypass does not waive.
-  `podcontract.Build` now creates the control volume with `medium: Memory`. Set
-  it on a control volume that you write yourself: the agent emits a
-  `ControlVolumeOnDisk` warning event without it.
-  See
-  [Refreshing the Environment](docs/reference/workload-contract.md#refreshing-the-environment).
-
-- Alpha pod group checkpoint and restore with `podGroups.enabled`. The
-  node agent records the container that started a group checkpoint, restores
-  into the destination pinned by its attempt, and resumes pending cleanup
-  after a restart. Group restore completion markers identify the container
-  instance they release. See
+- Alpha pod group checkpoint and restore with `podGroups.enabled`, for a group
+  of Pods across several nodes. **Experimental and incomplete: do not use it
+  yet.** It is in the release so that the parts can be tested together, not for
+  any workload you care about. The node agent records the container that started
+  a group checkpoint, restores into the destination pinned by its attempt, and
+  resumes pending cleanup after a restart. Group restore completion markers
+  identify the container instance they release. Off by default, and the
+  behavior, the values and the group APIs can change in any release while the
+  work continues. See
   [Group Restore Targets](docs/reference/restore-pod-contract.md#group-restore-targets).
-
 - `pageBroker.transferEngine.modelStreamer.restorePreallocate`: with `false`,
   an S3 restore sizes each staging file instead of reserving it with
   `posix_fallocate`, so the reader threads allocate pages as they download.
   Default `true` keeps today's behavior. Earlier PageBroker builds reject the
   key, so remove it before rolling back. See
   [Model Streamer configuration](agent/pagebroker/MODEL_STREAMER.md#restore-batching).
-
 - Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint
   copy from a directory on its node's local disk, and reads the snapshot store
   when the node holds none. An administrator places and removes the copies.
   Off by default. Deploy the matching agent and PageBroker images together. See
   [Node Cache](docs/operate/configure-storage.md#node-cache).
-
-- The node agent emits a `PostRestoreActionFailed` Warning event on the restore
-  Pod when the first attempt of a `lifecycle.postRestore` action fails. Before,
-  only the agent's debug log showed the failure until the restore deadline. See
-  [running the post-restore action](docs/troubleshooting/restores.md#running-the-post-restore-action).
-
-- Lifecycle hooks: `PodSnapshot.spec.containers` and
-  `SnapshotJob.spec.podSnapshotTemplate.containers` can set a
-  `checkpointReadinessProbe`, which decides when to checkpoint instead of the
-  container's Ready condition, and a `lifecycle.postRestore` action, which
-  notifies the restored application by file or HTTP. A restore succeeds only
-  once its action succeeds. `PodSnapshotContent.spec.containers` keeps the
-  settings for every restore. CRD change: deploy the matching CRDs, operator and
-  node agent together. See
-  [Lifecycle hooks](docs/reference/workload-contract.md#lifecycle-hooks).
-
-- S3 stores work without static keys. With `storage.s3.credentialsSecretRef`
-  empty, PageBroker and the operator use the workload identity of their service
-  accounts, and credentials refresh without a restart. Instance metadata is
-  excluded, so the node's role is never used.
-  `operator.serviceAccount.annotations` is new, and
-  `storage.s3.credentialEndpoint` covers platforms that issue credentials from an
-  endpoint in exchange for a service-account token. Nothing changes when a
-  Secret is set. See
-  [Use Workload Identity for S3](docs/operate/configure-storage.md#use-workload-identity-for-s3).
-
 - The node agent resolves the `SnapshotStore` of bound content before a
   checkpoint or a restore. When it cannot use the store, the operation fails
   with reason `StoreUnavailable` before any I/O. A restore that finds a usable
@@ -144,7 +79,6 @@ commit-level history for each release is on its
   progress waits five minutes before it fails with `StoreUnavailable`. Content
   without a store binding is not affected. See
   [A Restore Fails with `StoreUnavailable`](docs/troubleshooting/restores.md#a-restore-fails-with-storeunavailable).
-
 - `SnapshotStore` (short name `snapstore`) is a new cluster-scoped kind that
   describes a place for snapshots, a PVC claim or an S3 bucket. A `PodSnapshot` or a `SnapshotJob`
   names a store in `snapshotStoreName`; without a name it uses the store named by
@@ -160,12 +94,10 @@ commit-level history for each release is on its
   store. **CRD change:** install the new CRDs before the upgrade. Create stores
   other than the default only after the agent rollout finishes. See
   [Create a Store](docs/operate/configure-storage.md#create-a-store).
-
 - `storage.pvc.claimNames` lists claims that the operator and the agents mount,
   so that PVC stores can use claims other than the default one. Do not list the
   snapshot volume: it is mounted already, and the chart refuses it in the list. A
   store whose claim is not listed is not `Ready`.
-
 - The operator and PageBroker mark each snapshot directory with `.origin`, the
   ID of its cluster. A sweep removes only a directory that names its own cluster,
   so several clusters can share one store. The operator writes `.origin` for
@@ -179,7 +111,6 @@ commit-level history for each release is on its
   `OtherClusterSnapshotsSkipped`. **Before a rollback**, copy retained data out
   of the store that `storage.*` names: the previous release deletes it. See
   [Keep Snapshots with Retain](docs/operate/configure-storage.md#keep-snapshots-with-retain).
-
 - The node agent retries a checkpoint whose store is unavailable, with the
   retries of its `PodSnapshot`. A restore in progress waits five minutes for the
   store, and fails with `StoreUnavailable` if the store is still unusable then.
@@ -190,7 +121,6 @@ commit-level history for each release is on its
   and ConfigMaps that stores name. An install with `rbac.create: false` must add
   the rules that [Install with `rbac.create: false`](docs/operate/configure-storage.md#install-with-rbaccreate-false)
   lists.
-
 - **Breaking:** the operator no longer takes `--artifact-cleanup-s3-credentials-path`
   and `--artifact-cleanup-s3-ca-bundle-path`, and the chart no longer mounts the
   S3 credentials Secret in the operator or in PageBroker. An operator that starts
@@ -200,32 +130,11 @@ commit-level history for each release is on its
   stores when the default store is a PVC. Set `spec.s3.addressing` on each S3
   store: `storage.s3.addressing` applies to the default store only, and a store
   that omits the field uses `virtual`.
-
 - A cluster supports one Snapshot installation. Non-target artifacts are not
   supported when the default store is S3.
-
-- S3 restore tuning accepts
-  `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` to control batch
-  and shared admission bytes. The default remains 10 GB; restart PageBroker
-  after changing it.
-
 - [Deploy Model Revisions With Argo CD](docs/operate/argocd.md): checkpoint each
   revision once and restore replicas from its snapshot using the existing
   recipe manifests.
-
-- `SnapshotJob.spec.nonTargetArtifacts` lets callers declare shared-PVC writers
-  and opt into cleanup after failure; omission or `Retain` preserves output.
-  CRD change: deploy the matching CRD and operator together.
-- `PodSnapshotContent.status.source` records where a snapshot was taken:
-  the source node's name, architecture, kernel version and the instruction
-  sets its CPU offers, the checkpointed container's image, image digest and CPU
-  and memory limits, and the NVIDIA driver version and GPU models the checkpoint
-  could see. Informational only —
-  restore compatibility still compares the snapshot's manifest. CRD change;
-  populated for snapshots that reach `Ready` after the upgrade, so a content
-  already `Ready` before it is not backfilled.
-- `config.checkpoint.timeoutSeconds` (default `3600`) fails a
-  checkpoint that outruns it.
 - Checkpoint retries, off by default. `config.checkpoint.defaultRetryLimit`
   (default `0`) sets how many times a failed checkpoint is retried beyond the
   first attempt, and an attempt a retry follows emits a
@@ -239,19 +148,6 @@ commit-level history for each release is on its
   [Storage shortages](docs/troubleshooting/checkpoints.md#a-checkpoint-fails-with-imagetoolarge-stagingunavailable-or-storeexhausted).
 - A failed CRIU dump records the CRIU version that produced it, which the agent
   also logs at startup.
-- S3 connection and transfer settings for `storage.type: s3`:
-  `storage.s3.addressing`, `storage.s3.allowHttp`, a CA bundle
-  (`storage.s3.caBundleConfigMapRef`), `pageBroker.s3.limits` and
-  `pageBroker.transferEngine.modelStreamer`. Changing one restarts PageBroker.
-  An install that sets none of them is unchanged. The last two also apply with
-  `storage.type: pvc`, to the S3 stores that requests name. See
-  [Storage](docs/operate/configure-storage.md#other-backends).
-- `daemonset.affinity` accepts `nodeAffinity` instead of failing the install.
-  The chart adds the agent's supported architectures to every non-empty
-  required node selector term, so a term such as
-  `example.com/pool DoesNotExist` keeps the agent off those nodes. An install
-  that sets none is unchanged. See
-  [Agent DaemonSet and Access](docs/reference/helm-values.md#agent-daemonset-and-access).
 - Triton Inference Server recipe: checkpoint and restore the stock Triton image,
   with no entrypoint program, on one GPU or on eight B200 GPUs. See
   [Prepare a Triton Inference Server Workload](docs/using-snapshot/supported-frameworks/triton.md).
@@ -272,6 +168,56 @@ commit-level history for each release is on its
   last failure. Only a failure that left the container untouched is retried,
   in the same container. See
   [Restore Retry](docs/design/restore-retry/README.md).
+- Warmed-serving benchmarks compare io_uring restrictions and restored serving
+  across three model sizes. See [Serving Performance With io_uring Restrictions
+  and Restore](benchmarks/io-uring/REPORT.md).
+- With `rbac.create`, the chart creates a ValidatingAdmissionPolicy and its
+  binding, `<fullname>-agent-content-users`. The new
+  `status.boundPodSnapshots` of a `PodSnapshotContent` records which
+  `PodSnapshot` objects can restore from it, and only the operator writes it.
+  The policy refuses a status write from the agent's service account that
+  changes this list or `status.sharedSnapshots`. With `rbac.create: false`,
+  create an equal policy yourself. See
+  [Helm Values](docs/reference/helm-values.md). With `rbac.create`, the chart
+  does not render when the agent and the operator have the same service
+  account name, because the policy would then refuse writes from the operator.
+- `SharedSnapshot` (short name `sharedsnap`) is a new cluster-scoped kind. With
+  it, a namespace or a cluster restores a snapshot that it did not take, with
+  no new checkpoint and no copy of the data. For a snapshot of the cluster, an
+  administrator names its `PodSnapshot` and the namespaces that can use it.
+  For a snapshot of another cluster, the administrator names a `SnapshotStore`
+  at the location of the snapshot, its artifact handle, and the namespaces
+  that can use it. A `PodSnapshot` in one of those namespaces names the
+  `SharedSnapshot` in `source.sharedSnapshotRef`, and a Pod restores from it
+  as from any other `PodSnapshot`. For a snapshot of another cluster, both
+  clusters need `operator.bindNewContents`, and the store of the cluster that
+  took the snapshot needs `reclaimPolicy: Retain`. **CRD change:** with
+  `crdUpgrade.enabled=false`, apply the new CRDs before the upgrade. With
+  `rbac.create: false`, add the `sharedsnapshots` rules to the role of the
+  operator, or the operator does not start. See
+  [Share Snapshots Across Namespaces and Clusters](docs/operate/share-snapshots.md).
+- CuInterpose checkpoints and restores GPU memory and multicast objects that
+  processes share through CUDA FABRIC handles. Sharing in one Pod is supported.
+  Sharing across the Pods of a group needs pod groups, which are experimental
+  and not ready for use. FABRIC restore needs CUDA user-mode driver 620.58 or
+  newer. A standalone checkpoint refuses a FABRIC import from another Pod during
+  inspection. **Breaking:** the shim and coordinator now speak protocol version
+  2. Restart a Pod that runs the older shim before you checkpoint it again;
+  until then, inspection refuses the checkpoint and leaves the Pod running. A
+  restore still needs both CuInterpose libraries at their original paths, with
+  the SHA-256 hashes that the snapshot's manifest records, and a coordinator
+  that supports them. See
+  [Checkpoint files and compatibility](docs/design/multi-gpu/README.md#checkpoint-files-and-compatibility).
+- **CRD change:** the alpha `nvidia.com/v1alpha1` kinds `PodGroupSnapshot`,
+  `PodGroupSnapshotContent` and `PodGroupRestore`, for coordinated checkpoint
+  and restore. `PodSnapshot` and `PodSnapshotContent` get an optional,
+  immutable `spec.podGroup`, which makes the object a member of a group
+  checkpoint; omitted, it is standalone. The chart installs the CRDs with the
+  default `podGroups.enabled: false`. These kinds are experimental and still
+  under development: install the CRDs, but do not build on the group APIs yet.
+  If you manage the CRDs yourself, apply the new ones before the upgrade. See
+  [Pod Group Membership](docs/reference/api.md#pod-group-membership) and
+  [Manage the CRDs Yourself](docs/operate/upgrade.md#manage-the-crds-yourself).
 
 ### Changed
 
@@ -279,11 +225,6 @@ commit-level history for each release is on its
   longer fails the restore. The next agent on the node runs the attempt again.
   With a retry limit above 0, the attempt keeps its deadline. See
   [Restore Retry](docs/design/restore-retry/README.md#agent-restarts).
-- A deleted `PodSnapshot` no longer stays `Terminating` until its
-  `PodSnapshotContent` is gone. The operator starts the delete of the content
-  and removes the `PodSnapshot`. The content then removes the snapshot from
-  the store as before. A cleanup that cannot finish shows on the
-  `PodSnapshotContent` (#740).
 - `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` now limits
   the S3 restore batches of PageBroker as a whole, not of each restore. Restores
   that run at the same time share the slots, so raise the value if they slow
@@ -291,81 +232,6 @@ commit-level history for each release is on its
 - Restore now fails early with a clear error when the agent detects a
   cgroup v1-only destination. See
   [Prerequisites](docs/get-started/prerequisites.md#baseline-prerequisites).
-- **Breaking:** the agent timeout values lost their redundant prefixes.
-  `config.checkpoint.checkpointTimeoutSeconds` is now
-  `config.checkpoint.timeoutSeconds`, and `config.restore.restoreTimeoutSeconds`
-  is now `config.restore.timeoutSeconds`. Defaults are unchanged, so an install
-  that never set either one needs no action. Rename any value you do set: Helm
-  drops an unknown value silently and would leave you on the default, so the
-  chart refuses to render while an old name is still present. The rendered
-  ConfigMap carries both spellings for this release, so a v0.2.0 agent that
-  restarts before the DaemonSet roll reaches its node still finds the key it
-  reads; the old pair goes away in v0.3.0+.
-- The user-facing documentation, the CRD field descriptions (`kubectl explain`)
-  and the condition and failure messages follow the naming guide: the phase is
-  a **checkpoint** (the verb) and what it writes is a **snapshot** (the noun).
-  No condition type, reason or label changed, so nothing that matches on those
-  strings needs updating; only the two values above were renamed.
-- S3 restores prepare up to two batches ahead of downloads by default. Configure
-  `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` in Helm
-  values, or `restorePreparationSlots` in the tuning JSON (1–20, default 3),
-  to bound the batches that PageBroker retains. Restart PageBroker after changing it.
-  Shared native admission limits remain unchanged; oversized files run alone.
-- PageBroker defaults to a 512 MiB S3 read window per client, increased from
-  128 MiB. Explicit `s3Reader.maxInflightMiB` and
-  `RUNAI_STREAMER_S3_MAX_INFLIGHT_MIB` overrides still take precedence.
-  See [Model Streamer configuration](agent/pagebroker/MODEL_STREAMER.md).
-
-- Checkpoint and restore failure messages open with the step they came from,
-  as `while <step>: <cause>`, on the pod's `nvidia.com/Restored` condition, the
-  `PodSnapshotContent` `Failed` condition, the restore events and the agent
-  log, which also carries the step as a structured `step` key. Alerts or log
-  filters that match on the previous wrap text need updating. The
-  troubleshooting guide has one entry per step, including the steps inside
-  nsrestore.
-- Restoring into a container that has an AppArmor profile or SELinux label now
-  requires a snapshot that saved the processes' labels. The checkpoint records
-  whether it did in the manifest, and a restore without that record is refused
-  up front under the new `lsm-labels` check, which the compatibility bypass does
-  not waive. Checkpoints taken by earlier agent versions don't have the record
-  and must be taken again.
-- A restore onto a node whose CPU lacks an instruction set Snapshot knows the
-  source CPU offered, such as AVX-512 on x86_64 or SVE2 on arm64, is refused up
-  front under the new `cpu-features` check rather than restoring a process that
-  dies with `SIGILL`. A snapshot taken before the upgrade recorded no CPU
-  flags and is not checked. See
-  [Runtime compatibility](docs/reference/workload-contract.md#runtime-compatibility).
-- The agent drives checkpoints from a workqueue rather than per-checkpoint
-  `coordination.k8s.io` Leases, so the `LeaseCancelled` failure reason no longer
-  occurs and the agent `ClusterRole`'s now-unused `leases` rule is kept for one
-  more release before removal in v0.3.0+.
-- A checkpoint or restore on a MIG slice is refused up front, under the new
-  `mig-slice` check, because Snapshot supports whole GPUs only. A checkpoint
-  fails before anything is locked, leaving the source process running, with the
-  slice named on the `PodSnapshotContent` `Failed` condition; a restore is
-  refused as incompatible at the inspect gate, and
-  `nvidia.com/snapshot-skip-compat-check` waives it like any other check.
-  Previously nothing named MIG: under
-  DRA, GPU discovery failed with `DRA GPU allocation has no resolvable UUIDs`,
-  and elsewhere a slice was recorded as its parent card.
-- Restore semantics: Snapshot replaces the command of every restore destination
-  container with its restore proxy, `/snapshot-control/snapshot-restore-proxy`.
-  The proxy is the container's PID 1: it waits for the restore, forwards signals
-  to the restored process, and exits with its exit code, so the container ends
-  when the restored workload does. The node agent sets the command through NRI
-  when the container is created, and fails the restore if the proxy is not
-  PID 1. The proxy needs NRI v0.10 or newer, enabled in the container runtime:
-  containerd 2.2 or newer. On a node without it, the agent restores without the
-  proxy, as before, and restore Pods need an inert command there. Restore Pods
-  on nodes with the proxy keep the source's command, which never
-  runs. The agent mounts the runtime's
-  NRI socket directory, `/var/run/nri`, and the new chart value
-  `daemonset.nriHostNamespace` limits it to one host namespace, for clusters
-  that share nodes, such as vCluster tenants: each installation sets its own.
-- Restore semantics: a restored process sees a `/proc` of its own PID
-  namespace rather than the restore container's (#593), so lookups by PID,
-  such as UCX shared-memory endpoints (#802), work after a restore. Only
-  checkpoints taken after the upgrade get it; take older ones again.
 - **Breaking:** restore sentinels live in each destination container's own
   filesystem. The node agent writes `restore-complete` and `restore-failed` in
   `/tmp/snapshot-status`, not in the `snapshot-control` volume. A restore Pod
@@ -396,6 +262,9 @@ commit-level history for each release is on its
   When a container of a Pod restored before the upgrade starts again, the
   restore fails with a message that says to delete the Pod. See
   [Supported Upgrades](docs/operate/upgrade.md#supported-upgrades).
+- `pageBroker.s3.limits` and `pageBroker.transferEngine.modelStreamer` also apply
+  with `storage.type: pvc`, to the S3 stores that requests name. See
+  [Storage](docs/operate/configure-storage.md#other-backends).
 - **Breaking for Go code that imports the `api` module:** three fields are
   now pointers: `PodSnapshotSource.PodRef`,
   `PodSnapshotContentSpec.PodSnapshotRef` and `PodSnapshotContentSpec.Source`.
@@ -403,6 +272,27 @@ commit-level history for each release is on its
   `PodSnapshotContent` for an imported snapshot has no source (#740). Check
   each pointer for `nil` before you read it. The YAML of these objects does
   not change, so objects in a cluster need no action on upgrade.
+- A deleted `PodSnapshot` no longer stays `Terminating` until its
+  `PodSnapshotContent` is gone. The operator starts the delete of the content
+  and removes the `PodSnapshot`. The content then removes the snapshot from
+  the store as before. A cleanup that cannot finish shows on the
+  `PodSnapshotContent` (#740).
+- `podcontract.ClassifyRestoreOutcome` returns `Pending` for the reasons
+  `SnapshotPending`, `ContentPending` and `GroupPending`. Code that read them as
+  `Unknown` must read them as `Pending`. An unknown reason still returns
+  `Unknown`. See
+  [Restore Pod Contract](docs/reference/restore-pod-contract.md).
+
+### Deprecated
+
+- Waiting on `restore-complete` (`podcontract.RestoreCompleteFile`): use a
+  `lifecycle.postRestore` action to learn that the restore ended. The file
+  stays at `/tmp/snapshot-status/restore-complete`.
+- `ready-for-snapshot` in the `snapshot-control` volume
+  (`podcontract.LegacyReadyForSnapshotPath`): write
+  `/tmp/snapshot-status/ready-for-snapshot` (`podcontract.ReadyForSnapshotPath`)
+  instead. The readiness probe that a `SnapshotJob` adds stops accepting the
+  old path in v0.7.0.
 
 ### Fixed
 
@@ -440,7 +330,6 @@ commit-level history for each release is on its
   reads these settings at startup, so the change used to reach the ConfigMap
   and no running agent. See
   [Helm Chart Values](docs/reference/helm-values.md#agent-config-config).
-
 - A checkpoint no longer starts on a target container while another checkpoint
   of that container runs. The node agent could start a second checkpoint of the
   container when two `PodSnapshot` objects that name it were created in the same
@@ -467,6 +356,164 @@ commit-level history for each release is on its
   namespace share them, unless an SCC or `seLinuxOptions.level` sets others
   (#1221). The fix is in the restore, so it also applies to snapshots taken
   before the upgrade.
+- A standalone checkpoint leaves the source Pod running when CuInterpose
+  preparation fails before it removes the process tree's shared GPU mappings.
+  After they are removed, nothing puts them back, and the source can only be
+  terminated.
+- A `SnapshotJob` fails with `InvalidSpec` when the operator refuses its
+  `spec.podSnapshotTemplate` before it creates the `PodSnapshot`. It used to
+  retry without end. Correct the template and create a new `SnapshotJob`. A
+  `SnapshotJob` also does not adopt a `PodSnapshot` whose group membership
+  differs from the one its template asks for.
+
+## [0.3.2](https://github.com/ai-dynamo/snapshot/releases/tag/v0.3.2) - 2026-12-08
+
+### Added
+
+- Refresh environment: before it restores into a container, the node agent
+  writes the container's environment to `refresh-environment` in the control
+  directory, readable only by the user the container's process starts as. A
+  restored process keeps the source Pod's environment, and reads this file for
+  values that must follow the restore Pod, such as its name. A restore into a
+  container with `hostUsers: false` is now refused under the new
+  `user-namespace` check, which the compatibility bypass does not waive.
+  `podcontract.Build` now creates the control volume with `medium: Memory`. Set
+  it on a control volume that you write yourself: the agent emits a
+  `ControlVolumeOnDisk` warning event without it.
+  See
+  [Refreshing the Environment](docs/reference/workload-contract.md#refreshing-the-environment).
+
+## [0.3.1](https://github.com/ai-dynamo/snapshot/releases/tag/v0.3.1) - 2026-12-08
+
+### Added
+
+- S3 stores work without static keys. With `storage.s3.credentialsSecretRef`
+  empty, PageBroker and the operator use the workload identity of their service
+  accounts, and credentials refresh without a restart. Instance metadata is
+  excluded, so the node's role is never used.
+  `operator.serviceAccount.annotations` is new, and
+  `storage.s3.credentialEndpoint` covers platforms that issue credentials from an
+  endpoint in exchange for a service-account token. Nothing changes when a
+  Secret is set. See
+  [Use Workload Identity for S3](docs/operate/configure-storage.md#use-workload-identity-for-s3).
+
+### Changed
+
+- PageBroker reads S3 restores with Model Streamer 0.18.1 instead of 0.17.0. On
+  a restore, the request to a credential endpoint now uses the CA bundle from
+  `storage.s3.caBundleConfigMapRef`, as the S3 requests do. No action is
+  necessary on upgrade. See
+  [Use workload identity for S3](docs/operate/configure-storage.md#use-workload-identity-for-s3).
+
+## [0.3.0](https://github.com/ai-dynamo/snapshot/releases/tag/v0.3.0) - 2026-11-08
+
+### Added
+
+- Lifecycle hooks: `PodSnapshot.spec.containers` and
+  `SnapshotJob.spec.podSnapshotTemplate.containers` can set a
+  `checkpointReadinessProbe`, which decides when to checkpoint instead of the
+  container's Ready condition, and a `lifecycle.postRestore` action, which
+  notifies the restored application by file or HTTP. A restore succeeds only
+  once its action succeeds. `PodSnapshotContent.spec.containers` keeps the
+  settings for every restore. CRD change: deploy the matching CRDs, operator and
+  node agent together. See
+  [Lifecycle hooks](docs/reference/workload-contract.md#lifecycle-hooks).
+- S3 restore tuning accepts
+  `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` to control batch
+  and shared admission bytes. The default remains 10 GB; restart PageBroker
+  after changing it.
+- `SnapshotJob.spec.nonTargetArtifacts` lets callers declare shared-PVC writers
+  and opt into cleanup after failure; omission or `Retain` preserves output.
+  CRD change: deploy the matching CRD and operator together.
+- S3 connection and transfer settings for `storage.type: s3`:
+  `storage.s3.addressing`, `storage.s3.allowHttp`, a CA bundle
+  (`storage.s3.caBundleConfigMapRef`), `pageBroker.s3.limits` and
+  `pageBroker.transferEngine.modelStreamer`. Changing one restarts PageBroker.
+  An install that sets none of them is unchanged. See
+  [Storage](docs/operate/configure-storage.md#other-backends).
+- `daemonset.affinity` accepts `nodeAffinity` instead of failing the install.
+  The chart adds the agent's supported architectures to every non-empty
+  required node selector term, so a term such as
+  `example.com/pool DoesNotExist` keeps the agent off those nodes. An install
+  that sets none is unchanged. See
+  [Agent DaemonSet and Access](docs/reference/helm-values.md#agent-daemonset-and-access).
+- `PodSnapshotContent.status.source.node.cpuFeatures` records the instruction
+  sets that the CPU of the source node offers. CRD change; a content already
+  `Ready` before the upgrade is not backfilled.
+
+### Changed
+
+- **Breaking:** the agent timeout values lost their redundant prefixes.
+  `config.checkpoint.checkpointTimeoutSeconds` is now
+  `config.checkpoint.timeoutSeconds`, and `config.restore.restoreTimeoutSeconds`
+  is now `config.restore.timeoutSeconds`. Defaults are unchanged, so an install
+  that never set either one needs no action. Rename any value you do set: Helm
+  drops an unknown value silently and would leave you on the default, so the
+  chart refuses to render while an old name is still present. The rendered
+  ConfigMap carries both spellings for this release, so a v0.2.0 agent that
+  restarts before the DaemonSet roll reaches its node still finds the key it
+  reads; the old pair goes away in v0.3.0+.
+- The user-facing documentation, the CRD field descriptions (`kubectl explain`)
+  and the condition and failure messages follow the naming guide: the phase is
+  a **checkpoint** (the verb) and what it writes is a **snapshot** (the noun).
+  No condition type, reason or label changed, so nothing that matches on those
+  strings needs updating; only the two values above were renamed.
+- S3 restores prepare up to two batches ahead of downloads by default. Configure
+  `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` in Helm
+  values, or `restorePreparationSlots` in the tuning JSON (1–20, default 3),
+  to bound the batches that PageBroker retains. Restart PageBroker after changing it.
+  Shared native admission limits remain unchanged; oversized files run alone.
+- PageBroker defaults to a 512 MiB S3 read window per client, increased from
+  128 MiB. Explicit `s3Reader.maxInflightMiB` and
+  `RUNAI_STREAMER_S3_MAX_INFLIGHT_MIB` overrides still take precedence.
+  See [Model Streamer configuration](agent/pagebroker/MODEL_STREAMER.md).
+- Checkpoint and restore failure messages open with the step they came from,
+  as `while <step>: <cause>`, on the pod's `nvidia.com/Restored` condition, the
+  `PodSnapshotContent` `Failed` condition, the restore events and the agent
+  log, which also carries the step as a structured `step` key. Alerts or log
+  filters that match on the previous wrap text need updating. The
+  troubleshooting guide has one entry per step, including the steps inside
+  nsrestore.
+- Restoring into a container that has an AppArmor profile or SELinux label now
+  requires a snapshot that saved the processes' labels. The checkpoint records
+  whether it did in the manifest, and a restore without that record is refused
+  up front under the new `lsm-labels` check, which the compatibility bypass does
+  not waive. Checkpoints taken by earlier agent versions don't have the record
+  and must be taken again.
+- A restore onto a node whose CPU lacks an instruction set Snapshot knows the
+  source CPU offered, such as AVX-512 on x86_64 or SVE2 on arm64, is refused up
+  front under the new `cpu-features` check rather than restoring a process that
+  dies with `SIGILL`. A snapshot taken before the upgrade recorded no CPU
+  flags and is not checked. See
+  [Runtime compatibility](docs/reference/workload-contract.md#runtime-compatibility).
+- A checkpoint or restore on a MIG slice is refused up front, under the new
+  `mig-slice` check, because Snapshot supports whole GPUs only. A checkpoint
+  fails before anything is locked, leaving the source process running, with the
+  slice named on the `PodSnapshotContent` `Failed` condition; a restore is
+  refused as incompatible at the inspect gate, and
+  `nvidia.com/snapshot-skip-compat-check` waives it like any other check.
+  Previously nothing named MIG: under
+  DRA, GPU discovery failed with `DRA GPU allocation has no resolvable UUIDs`,
+  and elsewhere a slice was recorded as its parent card.
+- Restore semantics: Snapshot replaces the command of every restore destination
+  container with its restore proxy, `/snapshot-control/snapshot-restore-proxy`.
+  The proxy is the container's PID 1: it waits for the restore, forwards signals
+  to the restored process, and exits with its exit code, so the container ends
+  when the restored workload does. The node agent sets the command through NRI
+  when the container is created, and fails the restore if the proxy is not
+  PID 1. The proxy needs NRI v0.10 or newer, enabled in the container runtime:
+  containerd 2.2 or newer. On a node without it, the agent restores without the
+  proxy, as before, and restore Pods need an inert command there. Restore Pods
+  on nodes with the proxy keep the source's command, which never
+  runs, and are expected to use `restartPolicy: Never`: a restored container
+  that starts again ends in `CrashLoopBackOff`. The agent mounts the runtime's
+  NRI socket directory, `/var/run/nri`, and the new chart value
+  `daemonset.nriHostNamespace` limits it to one host namespace, for clusters
+  that share nodes, such as vCluster tenants: each installation sets its own.
+- Restore semantics: a restored process sees a `/proc` of its own PID
+  namespace rather than the restore container's (#593), so lookups by PID,
+  such as UCX shared-memory endpoints (#802), work after a restore. Only
+  checkpoints taken after the upgrade get it; take older ones again.
 
 ### Deprecated
 
@@ -474,14 +521,27 @@ commit-level history for each release is on its
   containers no longer run their own command, so nothing needs to stay inert.
   Snapshot never injected it. The `DYN_SNAPSHOT_RESTORE_STANDBY` alias is still
   removed in the next release.
-- Waiting on `restore-complete` (`podcontract.RestoreCompleteFile`): use a
-  `lifecycle.postRestore` action to learn that the restore ended. The file
-  stays at `/tmp/snapshot-status/restore-complete`.
-- `ready-for-snapshot` in the `snapshot-control` volume
-  (`podcontract.LegacyReadyForSnapshotPath`): write
-  `/tmp/snapshot-status/ready-for-snapshot` (`podcontract.ReadyForSnapshotPath`)
-  instead. The readiness probe that a `SnapshotJob` adds stops accepting the
-  old path in v0.7.0.
+
+## [0.2.0](https://github.com/ai-dynamo/snapshot/releases/tag/v0.2.0) - 2026-10-18
+
+### Added
+
+- `PodSnapshotContent.status.source` records what a checkpoint was captured on:
+  the source node's name, architecture and kernel version, the captured
+  container's image, image digest and CPU and memory limits, and the NVIDIA
+  driver version and GPU models the capture could see. Informational only —
+  restore compatibility still compares the artifact's manifest. CRD change;
+  populated for captures that reach `Ready` after the upgrade, so a content
+  already `Ready` before it is not backfilled.
+- `config.checkpoint.checkpointTimeoutSeconds` (default `3600`) fails a
+  checkpoint that outruns it.
+
+### Changed
+
+- The agent drives checkpoints from a workqueue rather than per-checkpoint
+  `coordination.k8s.io` Leases, so the `LeaseCancelled` failure reason no longer
+  occurs and the agent `ClusterRole`'s now-unused `leases` rule is kept for one
+  more release before removal in v0.3.0+.
 
 ## [0.1.0] - 2026-09-06
 
@@ -522,7 +582,7 @@ Release candidate for 0.1.0.
 
 First tagged build, published to validate the release pipeline.
 
-[Unreleased]: https://github.com/ai-dynamo/snapshot/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/ai-dynamo/snapshot/tree/main/changelog.d/unreleased
 [0.1.0]: https://github.com/ai-dynamo/snapshot/releases/tag/v0.1.0
 [0.1.0-rc2]: https://github.com/ai-dynamo/snapshot/releases/tag/v0.1.0-rc2
 [0.1.0-rc.1]: https://github.com/ai-dynamo/snapshot/releases/tag/v0.1.0-rc.1
