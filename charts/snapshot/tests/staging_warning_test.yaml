@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The configured value is gone from the rendered byte count, so a lowered cap
+# names both numbers in the release notes. Nothing is rejected; see SNEP-394.
+suite: PageBroker staging warning
+templates:
+  - templates/NOTES.txt
+tests:
+  - it: warns when the cap is lowered to fit the agent memory limit
+    set:
+      pageBroker.staging.sizeLimit: 200Gi
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: "WARNING: pageBroker\\.staging\\.sizeLimit 200Gi was lowered to 60129542144 bytes\\."
+
+  # An increase lowers nothing, so the note must not claim it did.
+  - it: says nothing when the configured cap fits the raised limit
+    set:
+      pageBroker.staging.sizeLimit: 200Gi
+      daemonset.resources.limits.memory: 224Gi
+    asserts:
+      - notMatchRegex:
+          path: raw
+          pattern: "WARNING"
+
+  - it: says nothing at the defaults
+    asserts:
+      # Anchored: a lone newline is not "nothing" — Helm prints a NOTES header
+      # for any non-empty notes string.
+      - matchRegex:
+          path: raw
+          pattern: "^$"
+
+  # Either container may leave resources.limits unset and the other one still
+  # lowers the cap. The note names the unset side instead of failing the render.
+  - it: warns when the agent has no memory limit and PageBroker lowers the cap
+    set:
+      daemonset.resources.limits: null
+      pageBroker.resources.limits.memory: 60Gi
+      pageBroker.staging.sizeLimit: 56Gi
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: "WARNING: pageBroker\\.staging\\.sizeLimit 56Gi was lowered to 56371445760 bytes\\..*\\(daemonset\\.resources\\.limits\\.memory unset, pageBroker\\.resources\\.limits\\.memory 60Gi\\)"
+
+  - it: warns when PageBroker has no memory limit and the agent lowers the cap
+    set:
+      daemonset.resources.limits.memory: 60Gi
+      pageBroker.resources.limits: null
+      pageBroker.staging.sizeLimit: 56Gi
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: "WARNING: pageBroker\\.staging\\.sizeLimit 56Gi was lowered to 56371445760 bytes\\..*\\(daemonset\\.resources\\.limits\\.memory 60Gi, pageBroker\\.resources\\.limits\\.memory unset\\)"
+
+  # Two limits low at once: raising only the smaller one leaves the other
+  # capping staging, so the guidance has to name every limit under the target.
+  - it: tells the operator to raise every limit below the configured size
+    set:
+      pageBroker.staging.sizeLimit: 200Gi
+      daemonset.resources.limits.memory: 64Gi
+      pageBroker.resources.limits.memory: 128Gi
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: "every memory limit below it has to leave at least 8Gi of headroom above it, so raise each limit under that target"
