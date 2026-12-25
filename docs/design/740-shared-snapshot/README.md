@@ -390,12 +390,15 @@ content it is bound to. Two checks change:
   recorded in the artifact manifest equals the UID of the content. This check
   guards against a restore from data that belongs to another content. A shared
   content is the one that took the checkpoint, and the check is unchanged. An
-  imported content has a different UID than the one in the manifest, and the
-  agent skips this comparison for it. It still checks the container name in the
-  manifest. For an import, the identity of the artifact is the store and the
-  artifact handle. The agent passes both to PageBroker, as for any content.
-  PageBroker refuses a handle from another store, and a publication that does
-  not match its handle. These existing checks apply to an import unchanged.
+  imported content has a different UID than the one in the manifest. For it,
+  the agent takes the UID from the artifact handle, which has the form
+  `artifacts/<uid>/containers/<container>`, and compares the manifest with that
+  UID. The lookup in the node cache uses the same UID. The agent still checks
+  the container name in the manifest. For an import, the identity of the
+  artifact is the store and the artifact handle. The agent passes both to
+  PageBroker, as for any content. PageBroker refuses a handle from another
+  store, and a publication that does not match its handle. These existing
+  checks apply to an import unchanged.
 
 The compatibility checks read the artifact manifest and do not change. A restore
 in another cluster is refused on an incompatible node for the same reasons as in
@@ -529,7 +532,7 @@ The following table lists the fields of `SharedSnapshot`.
 | `spec.source` | Required, immutable. Exactly one of `podSnapshotRef` and `storage`. |
 | `spec.source.podSnapshotRef` | The namespace and name of a `PodSnapshot` in this cluster. |
 | `spec.source.storage` | `snapshotStoreName` and `artifacts`. `snapshotStoreName` names a `SnapshotStore` of this cluster, and an empty value selects the default store, as in SNEP-248. `artifacts` has the same shape as `status.storage.artifacts` of a content. |
-| `spec.containers` | Optional, immutable, only with `source.storage`. The container settings a restore applies, with the same shape as `PodSnapshot.spec.containers`. |
+| `spec.containers` | Optional, immutable, only with `source.storage`. The container settings a restore applies, with the same shape as `PodSnapshot.spec.containers`. `checkpointReadinessProbe` is not allowed, because a `SharedSnapshot` does not checkpoint a pod. |
 | `status.contentName` | The content this object resolves to. Written by the operator. |
 | `status.conditions` | `Ready`. |
 
@@ -723,7 +726,7 @@ The following code assumes one `PodSnapshot` for each content and changes:
 | Operator | Mapping of content events to `PodSnapshot` | Enqueue every listed `PodSnapshot`. |
 | Operator | `handleDelete` of `PodSnapshot` | Delete the content only for the last user. |
 | Agent | Checkpoint path | Skip a content with no source pod. |
-| Agent | `validateRestoreManifest` | Skip the content UID check for an import. |
+| Agent | `validateRestoreManifest` | For an import, compare the manifest with the UID in the artifact handle. |
 | Operator | Content reconcile | Add no cleanup finalizer and write no `.origin` file for an import. |
 | Operator | Store access of the maintenance backends | Add a check that a publication exists. |
 

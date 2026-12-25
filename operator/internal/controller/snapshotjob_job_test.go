@@ -64,7 +64,7 @@ func TestBuildSourceJobKeepsTheReadinessProbeForACheckpointReadinessProbe(t *tes
 				assert.Equal(t, []string{"serving-check"}, probe.Exec.Command, "the workload's own readiness probe is kept")
 				return
 			}
-			assert.Equal(t, []string{"cat", podcontract.SnapshotControlMountPath + "/" + podcontract.ReadyForSnapshotFile},
+			assert.Equal(t, []string{"test", "-e", "/tmp/snapshot-status/ready-for-snapshot", "-o", "-e", "/snapshot-control/ready-for-snapshot"},
 				probe.Exec.Command, "Ready gates the checkpoint, so the ready-file probe replaces the workload's")
 		})
 	}
@@ -228,7 +228,7 @@ func TestBuildSourceJob(t *testing.T) {
 		require.NotNil(t, main.ReadinessProbe)
 		require.NotNil(t, main.ReadinessProbe.Exec)
 		assert.Equal(t,
-			[]string{"cat", podcontract.SnapshotControlMountPath + "/" + podcontract.ReadyForSnapshotFile},
+			[]string{"test", "-e", "/tmp/snapshot-status/ready-for-snapshot", "-o", "-e", "/snapshot-control/ready-for-snapshot"},
 			main.ReadinessProbe.Exec.Command)
 
 		var mountPaths []string

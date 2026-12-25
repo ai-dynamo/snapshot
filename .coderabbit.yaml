@@ -66,20 +66,21 @@ reviews:
         change against the merged code and link to the relevant source.
         Skip internal-only changes and behavior already documented.
         Open a follow-up PR containing only the needed documentation changes.
-        Do not edit CHANGELOG.md or published release notes, commit directly
-        to main, or merge the follow-up PR.
+        Do not edit CHANGELOG.md, changelog.d/, or published release notes,
+        commit directly to main, or merge the follow-up PR.
     - name: "Add missing changelog entries"
       prompt: |
-        After a merge into main, check CHANGELOG.md for a missing entry about
-        a notable user-facing change in the merged PR. Skip changes already
-        covered in CHANGELOG.md or in an open follow-up PR, internal
-        refactors, tests, and CI-only changes.
-        Follow the existing format and add only under Unreleased.
+        After a merge into main, check whether a notable user-facing change in
+        the merged PR has no changelog entry. Entries are YAML files under
+        changelog.d/unreleased/, in the format that changelog.d/README.md
+        describes. Skip changes already covered there or in an open follow-up
+        PR, internal refactors, tests, and CI-only changes.
         Verify the entry against the merged code. State compatibility changes
         and required upgrade actions when relevant.
-        Open a follow-up PR changing only CHANGELOG.md.
-        Do not edit published entries or release notes, commit directly to
-        main, or merge the follow-up PR.
+        Open a follow-up PR that adds only one file,
+        changelog.d/unreleased/<kind>-<YYYYMMDD>-<HHMMSS>.yaml.
+        Do not edit CHANGELOG.md or release notes, commit directly to main,
+        or merge the follow-up PR.
     - name: "Track agreed follow-up work"
       prompt: |
         Run this action after every merge into the repository's default
@@ -117,7 +118,7 @@ reviews:
         instructions: "Warn if any kubebuilder RBAC marker or Helm RBAC manifest grants wildcard verbs ('*') or resources ('*') without an explicit justification comment."
       - name: "Docs Updated"
         mode: "warning"
-        instructions: "Warn if the PR changes public APIs, CRDs, Helm values, annotations, environment variables, CLI flags, prerequisites, or user-facing behavior, and does not update the matching page in docs/ to describe each changed behavior. An unrelated edit to the matching page does not count. Use the 'Where Facts Live' table in docs/development/writing-docs.md to find the page. If the PR changes baseline prerequisites, also require an update to the Prerequisites section of README.md, even when the matching page in docs/ is updated. Do not warn for internal-only changes, tests, CI, or CHANGELOG.md. Do not warn if the PR description states why no docs change is needed."
+        instructions: "Warn if the PR changes public APIs, CRDs, Helm values, annotations, environment variables, CLI flags, prerequisites, or user-facing behavior, and does not update the matching page in docs/ to describe each changed behavior. An unrelated edit to the matching page does not count. Use the 'Where Facts Live' table in docs/development/writing-docs.md to find the page. If the PR changes baseline prerequisites, also require an update to the Prerequisites section of README.md, even when the matching page in docs/ is updated. Do not warn for internal-only changes, tests, CI, CHANGELOG.md, or changelog.d/. Do not warn if the PR description states why no docs change is needed."
 
   path_filters:
     - "!**/zz_generated*.go"

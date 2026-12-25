@@ -49,6 +49,8 @@ type destinationFactory struct {
 	podVolumes               podControlVolumes
 	startedRestoreContainers *sync.Map
 	withoutProxy             bool
+	writeRestoreSentinel     func(int, string, []byte) error
+	restoreSentinelExists    func(int, string) (bool, error)
 }
 
 // forMember uses the operator's pin when it exists. An orphan has only the
@@ -72,6 +74,7 @@ func (w *NodeController) destinations() destinationFactory {
 	return destinationFactory{
 		pods: w.client, nodeName: w.config.NodeName, runtime: w.runtime,
 		podVolumes: w.podVolumes, startedRestoreContainers: &w.startedRestoreContainers, withoutProxy: w.withoutProxy,
+		writeRestoreSentinel: w.writeRestoreSentinelFn, restoreSentinelExists: w.restoreSentinelExistsFn,
 	}
 }
 
@@ -305,9 +308,43 @@ func (d destination) checkRunningContainer(ctx context.Context, id string) error
 
 // publishRelease writes a container-bound marker after prepareRelease and the
 // worker's attempt check. It has no session or deadline policy of its own.
+// The restore proxy and the startup gate read the copy in the container. The
+// copy on the volume is the proof of release, so it is written last.
 func (d destination) publishRelease(ctx context.Context, owned ownedDestination, pid int) error {
 	marker := podcontract.FormatRestoreComplete(podcontract.RestoreComplete{PID: pid, Attempt: d.claim, ContainerID: owned.id})
+	if err := d.writeContainerResult(ctx, owned.id, podcontract.RestoreCompleteFile, marker); err != nil {
+		return err
+	}
 	return d.host.podVolumes.Write(ctx, owned.volume, d.name, podcontract.RestoreCompleteFile, marker)
+}
+
+// writeContainerResult writes a restore result in the container's own
+// StatusDirPath, where its restore proxy and startup gate read it.
+func (d destination) writeContainerResult(ctx context.Context, id, name string, data []byte) error {
+	hostPID, _, err := d.host.runtime.ResolveContainer(ctx, id)
+	if err != nil {
+		return fmt.Errorf("resolve restore container %q: %w", id, err)
+	}
+	if err := d.host.writeRestoreSentinel(hostPID, name, data); err != nil {
+		return fmt.Errorf("write %s in restore container %q: %w", name, id, err)
+	}
+	return nil
+}
+
+// writeContainerFailure writes restore-failed in the container. A container
+// the runtime no longer runs has no proxy left to read it.
+func (d destination) writeContainerFailure(ctx context.Context, id string) error {
+	err := d.writeContainerResult(ctx, id, podcontract.RestoreFailedFile, restoreFailedSentinelContents)
+	if err != nil && d.host.containerGone(ctx, id) {
+		return nil
+	}
+	return err
+}
+
+// containerGone reports whether the runtime no longer runs the container.
+func (f destinationFactory) containerGone(ctx context.Context, id string) bool {
+	state, err := f.runtime.ContainerState(ctx, id)
+	return status.Code(err) == codes.NotFound || err == nil && state == runtimeapi.ContainerState_CONTAINER_EXITED
 }
 
 // verifiedPod returns the live Pod only after confirming the pinned container.
@@ -351,8 +388,10 @@ func (d destination) MarkFailed(ctx context.Context) error {
 		return err
 	}
 	var volumeID string
+	running := false
 	if c := containerStatus(pod, d.name); c != nil {
 		volumeID = snapshotruntime.StripCRIScheme(c.ContainerID)
+		running = c.State.Running != nil
 	}
 	uid, err := d.volume(ctx, pod, volumeID)
 	if err != nil {
@@ -379,7 +418,13 @@ func (d destination) MarkFailed(ctx context.Context) error {
 	if _, err := d.claimedPod(ctx); err != nil {
 		return err
 	}
-	return d.host.podVolumes.Write(ctx, uid, d.name, podcontract.RestoreFailedFile, restoreFailedSentinelContents)
+	if err := d.host.podVolumes.Write(ctx, uid, d.name, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
+		return err
+	}
+	if !running || volumeID == "" {
+		return nil
+	}
+	return d.writeContainerFailure(ctx, volumeID)
 }
 
 // EndUnreleased leaves a released destination running. A known replacement may
@@ -469,7 +514,13 @@ func (d destination) markUnreleased(ctx context.Context, owned ownedDestination)
 		}
 		return errors.New("waiting to establish whether the running destination was released")
 	}
-	return d.host.podVolumes.Write(ctx, owned.volume, d.name, podcontract.RestoreFailedFile, restoreFailedSentinelContents)
+	if err := d.host.podVolumes.Write(ctx, owned.volume, d.name, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
+		return err
+	}
+	if owned.exited || owned.id == "" {
+		return nil
+	}
+	return d.writeContainerFailure(ctx, owned.id)
 }
 
 // EndReleased stops a released destination only after its own failed action

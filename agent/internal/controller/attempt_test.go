@@ -109,7 +109,7 @@ func TestAttemptCheckpointSendsTheOriginRecordOfABoundContent(t *testing.T) {
 	content := &snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.NewTime(time.Date(2026, 12, 6, 9, 30, 0, 0, time.UTC))},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "team-a", Name: "snapshot-1"},
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "team-a", Name: "snapshot-1"},
 			Storage:        &snapshotv1alpha1.CheckpointStorageBinding{StoreID: "store-a"},
 		},
 	}
@@ -172,6 +172,56 @@ func TestAttemptCheckpointSendsNoOriginForAContentWithNoStore(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Empty(t, got.Origin)
+}
+
+func TestAttemptCheckpointPassesThePostRestoreFile(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		lifecycle *snapshotv1alpha1.SnapshotLifecycle
+		want      string
+	}{
+		{name: "no lifecycle"},
+		{
+			name: "file action",
+			lifecycle: &snapshotv1alpha1.SnapshotLifecycle{PostRestore: &snapshotv1alpha1.PostRestoreAction{
+				PostRestoreHandler: snapshotv1alpha1.PostRestoreHandler{File: &snapshotv1alpha1.ControlFileAction{Path: "/run/app/resume"}},
+			}},
+			want: "/run/app/resume",
+		},
+		{
+			name: "HTTP action",
+			lifecycle: &snapshotv1alpha1.SnapshotLifecycle{PostRestore: &snapshotv1alpha1.PostRestoreAction{
+				PostRestoreHandler: snapshotv1alpha1.PostRestoreHandler{HTTPPost: &snapshotv1alpha1.HTTPPostAction{}},
+			}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got CheckpointParams
+			w := &NodeController{
+				config: &types.AgentConfig{},
+				checkpointFn: func(_ context.Context, p CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+					got = p
+					return nil, nil
+				},
+			}
+			content := &snapshotv1alpha1.PodSnapshotContent{Spec: snapshotv1alpha1.PodSnapshotContentSpec{
+				Containers: []snapshotv1alpha1.ContainerSnapshotConfig{
+					{Name: "sidecar", Lifecycle: &snapshotv1alpha1.SnapshotLifecycle{PostRestore: &snapshotv1alpha1.PostRestoreAction{
+						PostRestoreHandler: snapshotv1alpha1.PostRestoreHandler{File: &snapshotv1alpha1.ControlFileAction{Path: "/other"}},
+					}}},
+					{Name: "main", Lifecycle: tc.lifecycle},
+				},
+			}}
+
+			if _, err := w.attemptCheckpoint(context.Background(), content, &corev1.Pod{},
+				"main", "cid", 42, false, "uid", "/artifacts/uid", 0, nil, nil); err != nil {
+				t.Fatalf("attemptCheckpoint() = %v", err)
+			}
+			if got.PostRestoreFile != tc.want {
+				t.Errorf("PostRestoreFile = %q, want %q", got.PostRestoreFile, tc.want)
+			}
+		})
+	}
 }
 
 // A retry loop applies one budget around its attempts. An attempt that started
@@ -905,6 +955,7 @@ func TestCheckpointRequestCarriesStoreAndStagingCheck(t *testing.T) {
 	backend := &pagebroker.StorageBackend{}
 	capacityErr := errors.New("staging cannot hold the image")
 	pod := makeSourcePod()
+	pod.Spec.HostNetwork = true
 	req := checkpointRequest("node-a", nil, CheckpointParams{
 		Pod: pod, ContainerName: "main", StoreID: testStoreID,
 		Storage: backend, Origin: []byte("origin"),
@@ -912,6 +963,7 @@ func TestCheckpointRequestCarriesStoreAndStagingCheck(t *testing.T) {
 	})
 
 	assert.Equal(t, string(pod.UID), req.PodUID)
+	assert.True(t, req.HostNetwork)
 	assert.Equal(t, testStoreID, req.StoreID)
 	assert.Same(t, backend, req.Storage)
 	assert.Equal(t, []byte("origin"), req.Origin)

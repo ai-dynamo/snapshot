@@ -24,6 +24,21 @@ here too.
 > Note: "agent" in this file means an AI coding assistant. The `agent/` module
 > is a different thing entirely — the node-level Snapshot agent daemon.
 
+## Writing GitHub issues
+
+Before you draft, open, or edit a Snapshot issue, read
+[Writing an Issue](CONTRIBUTING.md#writing-an-issue) and use the fields in the
+matching [issue form](.github/ISSUE_TEMPLATE), even through the CLI or API.
+
+Write one issue about one specific problem. Keep only details that help a
+maintainer reproduce it, decide what to change, or check the result. Cut
+generic background, repeated summaries, and unsupported claims. Do not invent
+reproduction steps, causes, impact, or test results. Say what is unknown when
+it matters. Leave optional fields blank if they add no useful detail.
+
+Use short, active sentences and exact technical terms. Treat 80-100% ASD-STE100
+adherence as a writing target, not a measured score.
+
 ## What this project is
 
 Snapshot is a Kubernetes-native checkpoint and restore system for NVIDIA GPU
@@ -73,7 +88,8 @@ make generate     # regenerate CRDs from api/ types
 `make check` is the one that matters before opening a pull request. It runs, in
 order: `verify-crds`, `install-tools`, `generate`, `pagebroker-check-generated`,
 `add-license-headers`, `fmt`, `tidy`, `verify-license-headers`, `lint`,
-`govulncheck`, `helm-lint`, `verify-toc`, and `verify-troubleshooting-steps`.
+`govulncheck`, `helm-lint`, `verify-toc`, `verify-troubleshooting-steps`, and
+`verify-changelog`.
 It deliberately does not run in parallel
 (`.NOTPARALLEL:`) because the stages mutate files that later stages read.
 
@@ -232,9 +248,11 @@ and document the variable name — never the value.
 
 ## Documentation and names
 
-Before you add or change Markdown under `docs/`, a README, or `CHANGELOG.md`, or
-add a version requirement such as a minimum driver or CUDA version, read
-[docs/development/writing-docs.md](docs/development/writing-docs.md).
+Before you add or change Markdown under `docs/`, a README, or a changelog entry,
+or add a version requirement such as a minimum driver or CUDA version, read
+[docs/development/writing-docs.md](docs/development/writing-docs.md). A
+changelog entry is a file in `changelog.d/unreleased/`, not an edit to
+`CHANGELOG.md`; see [changelog.d/README.md](changelog.d/README.md).
 For all new and rewritten documentation, including SNEPs, target 80-100%
 adherence to ASD-STE100 Simplified Technical English. Preserve technical
 meaning. Treat this range as a writing target, not a measured score. Do not

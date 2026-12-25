@@ -3,17 +3,17 @@
 
 """Inference framework workloads under e2e test.
 
-Each framework's program and manifests live under docs/using-snapshot/<name>/ in the
-repository root. This module pins what the tests need to know about each one:
-which control-dir files it writes, how long each phase may take, and which
-model it serves.
+Each framework's manifests, and its program if the guide has one, live under
+docs/using-snapshot/<name>/ in the repository root. This module pins what the
+tests need to know about each one: which control-dir files it writes, how long
+each phase may take, and which model it serves.
 """
 
 from __future__ import annotations
 
-import json
 import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from pathlib import Path
 
 import yaml
@@ -45,17 +45,34 @@ RESTORE_TIMEOUT_SECONDS = 300
 POD_DELETE_TIMEOUT_SECONDS = 180
 
 
+class InferenceAPI(StrEnum):
+    GENERATE = "/generate"
+    OPENAI = "/v1/completions"
+    KSERVE = "/v2/models/{model}/infer"
+
+
 @dataclass(frozen=True)
 class FrameworkSpec:
     name: str
+    # The model the guide downloads and serves. test_guide_deploys_the_expected_model
+    # holds every Hugging Face guide to these three.
     model: str
+    revision: str | None = None
+    tensor_parallel_size: int = 1
+    # The Secrets the guide has the user create, as name to key. The e2e fills
+    # each with a random value.
+    secrets: dict[str, str] = field(default_factory=dict)
     # Written by the restored process once its API is listening; holds the
-    # first post-restore generation.
-    restore_ready_file: str
+    # first post-restore generation. None for a stock server with no guide
+    # program: the restored Pod's readiness is then the traffic signal.
+    restore_ready_file: str | None = None
     # Written by the restored process if resuming or serving raised; holds the
     # traceback. The restored process keeps the dead source container's stdout,
     # so this file is the only place such a failure is visible.
-    restore_error_file: str
+    restore_error_file: str | None = None
+    # The API the e2e queries on the source and restored Pods; GENERATE is
+    # the guide program's.
+    inference_api: InferenceAPI = InferenceAPI.GENERATE
     # The guides' model cache PVC manifest, relative to manifest_dir.
     model_cache_manifest: str | None = None
     # Overrides RESTORE_TIMEOUT_SECONDS for this framework's restore-condition
@@ -64,10 +81,18 @@ class FrameworkSpec:
     source_ready_timeout_seconds: int = SOURCE_READY_TIMEOUT_SECONDS
     checkpoint_timeout_seconds: int = CHECKPOINT_TIMEOUT_SECONDS
     recipe: str | None = None
+    capture_manifest: str = "qwen3-0.6b"
+    # Logged only when the container's own command starts the workload, which
+    # the restore proxy replaces: in a restore Pod's log it means a cold start.
+    cold_start_log: str = "pre-checkpoint output="
 
     @property
     def case_name(self) -> str:
         return f"{self.name}-{self.recipe}" if self.recipe else self.name
+
+    @property
+    def has_guide_program(self) -> bool:
+        return self.restore_ready_file is not None
 
     @property
     def manifest_dir(self) -> Path:
@@ -75,7 +100,11 @@ class FrameworkSpec:
 
     @property
     def deployment_manifest(self) -> Path:
-        return self.manifest_dir / "capture" / f"{self.recipe or 'qwen3-0.6b'}.yaml"
+        return self.manifest_dir / "capture" / f"{self.recipe or self.capture_manifest}.yaml"
+
+    @property
+    def podsnapshot_manifest(self) -> Path:
+        return self.manifest_dir / "capture" / f"{self.recipe or self.capture_manifest}-podsnapshot.yaml"
 
     @property
     def restore_deployment_manifest(self) -> Path:
@@ -107,16 +136,20 @@ FRAMEWORKS: dict[str, FrameworkSpec] = {
     "vllm": FrameworkSpec(
         name="vllm",
         model="Qwen/Qwen3-0.6B",
-        restore_ready_file="/snapshot-control/vllm-restore-ready",
+        restore_ready_file="/tmp/vllm-restore-ready",
         restore_error_file="/snapshot-control/vllm-restore-error",
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
     ),
     "sglang": FrameworkSpec(
         name="sglang",
         model="Qwen/Qwen3-0.6B",
-        restore_ready_file="/snapshot-control/sglang-restore-ready",
+        restore_ready_file="/tmp/sglang-restore-ready",
         restore_error_file="/snapshot-control/sglang-restore-error",
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
+        secrets={"sglang-admin-api-key": "key"},
+        # SGLang's own log line, so it holds for the guide program and the
+        # stock server alike.
+        cold_start_log="Load weight begin",
         # engine.resume_memory_occupation() has come within seconds of the
         # default 300s budget in CI; give it more room than the other
         # frameworks need.
@@ -125,21 +158,29 @@ FRAMEWORKS: dict[str, FrameworkSpec] = {
     "tensorrt-llm": FrameworkSpec(
         name="tensorrt-llm",
         model="Qwen/Qwen3-0.6B",
-        restore_ready_file="/snapshot-control/trtllm-restore-ready",
+        restore_ready_file="/tmp/trtllm-restore-ready",
         restore_error_file="/snapshot-control/trtllm-restore-error",
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
+    ),
+    "triton": FrameworkSpec(
+        name="triton",
+        model="densenet_onnx",
+        inference_api=InferenceAPI.KSERVE,
+        model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
+        capture_manifest="densenet-onnx",
+        cold_start_log="Started HTTPService",
     ),
 }
 
 
-def guide_model(args: list[str]) -> tuple[str, str | None, int]:
-    """Model, revision, and tensor-parallel size from a guide program's engine kwargs."""
-    kwargs = json.loads(args[-1])
-    return (
-        kwargs.get("model", kwargs.get("model_path")),
-        kwargs.get("revision"),
-        kwargs.get("tensor_parallel_size", kwargs.get("tp_size", 1)),
-    )
+# The model, revision and tensor-parallel size of each multi-GPU recipe, the
+# same in every framework's guide that has the recipe.
+RECIPE_MODELS: dict[str, tuple[str, str, int]] = {
+    "glm-5.3": ("RadixArk/GLM-5.3-NVFP4", "363e8f086905afd83db356a620f9aa401c23800a", 8),
+    "deepseek-v4.1-flash": (
+        "deepseek-ai/DeepSeek-V4.1-Flash", "2cba9e42aa026125f3ed06c6d98c1db82f7ca027", 8,
+    ),
+}
 
 
 def framework_spec(name: str) -> FrameworkSpec:
@@ -147,17 +188,17 @@ def framework_spec(name: str) -> FrameworkSpec:
     recipe = os.environ.get("SNAPSHOT_E2E_RECIPE", "")
     if not recipe:
         return spec
-    if recipe not in {"glm-5.3", "deepseek-v4.1-flash"}:
+    if recipe not in RECIPE_MODELS:
         raise ValueError(f"unknown SNAPSHOT_E2E_RECIPE: {recipe}")
     spec = replace(spec, recipe=recipe)
     if not spec.deployment_manifest.is_file():
         raise ValueError(f"{name} has no {recipe} recipe")
-    with spec.deployment_manifest.open(encoding="utf-8") as handle:
-        deployment = yaml.safe_load(handle)
-    main = next(c for c in deployment["spec"]["template"]["spec"]["containers"] if c["name"] == CONTAINER)
+    model, revision, tensor_parallel_size = RECIPE_MODELS[recipe]
     return replace(
         spec,
-        model=guide_model(main["args"])[0],
+        model=model,
+        revision=revision,
+        tensor_parallel_size=tensor_parallel_size,
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
         source_ready_timeout_seconds=3600,
         checkpoint_timeout_seconds=1800,
@@ -167,7 +208,8 @@ def framework_spec(name: str) -> FrameworkSpec:
 
 @dataclass(frozen=True)
 class SharedModelCache:
-    """An NFS export holding a Hugging Face cache in HF_HOME layout.
+    """An NFS export holding a Hugging Face cache in HF_HOME layout, and the
+    Triton model repository in its triton directory.
 
     CI clusters commonly block or throttle model downloads from the pods, and
     even where they work, pulling weights on every run is wasted minutes. With
