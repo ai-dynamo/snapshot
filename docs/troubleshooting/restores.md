@@ -301,13 +301,21 @@ The path is
 member is restored. A post-restore action that fails later does not change the
 outcome.
 
-With this setting, CRIU writes its log in the container to
-`restore-<number>.log` instead of `restore.log`, so restores that share a work
-directory do not overwrite each other's logs. The agent does not remove these
-files. They go with the container, but if `config.criu.workDir` is on a shared
-volume, they stay there until you delete them. A later checkpoint of the
-container leaves out the `restore-<number>.log` files in the work directory. If
-you change `config.criu.workDir`, add the files in the old directory to
+With this setting, CRIU writes its log to `restore-<number>.log` instead of
+`restore.log` in the container. Restores that share a work directory do not
+overwrite each other's logs. The agent does not remove these files. They go
+with the container, but if `config.criu.workDir` is on a shared volume, they
+stay there until you delete them.
+
+At each checkpoint, the agent excludes the regular files named
+`restore-<number>.log` in the work directory. If the work directory is a
+symbolic link, the agent excludes these files at its target. The agent excludes
+these files also when this setting is off. Directories and symbolic links with
+these names stay in the checkpoint. Do not give other files in the work
+directory these names. If the work directory has more than 100 of these files,
+the agent excludes none of them. As with other exclusions, the agent keeps files
+that the processes hold open or map into memory. If you change
+`config.criu.workDir`, add the files in the old directory to
 `config.overlay.exclusions`.
 
 When the Pod or the agent log is gone, find the copies on each agent. Each line

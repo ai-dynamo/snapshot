@@ -7,11 +7,13 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	mathrand "math/rand/v2"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/go-logr/logr"
@@ -138,12 +140,62 @@ func ValidName(name string) bool {
 	return sentName.MatchString(name)
 }
 
-// Pattern matches the logs that Send creates in workDir. It is a tar exclusion,
-// where * also matches /, so it uses none. Wildcards in workDir are escaped, so
-// that they match only themselves.
-func Pattern(workDir string) string {
-	return filepath.Join(globEscaper.Replace(workDir), "restore-"+strings.Repeat("[0-9]", 10)+".log")
+// Exclusions returns tar exclusions for the logs that Send created in workDir,
+// a path in the container with no symlinks, as found in the container's overlay
+// upper directory. Only regular files with a name that Send returns are
+// excluded, each by its exact path, so a directory with such a name stays in
+// the checkpoint. Wildcards in workDir are escaped, so that they match only
+// themselves. The directory is not looked for through a symlink in upperDir,
+// as tar does not archive anything there.
+func Exclusions(upperDir, workDir string) ([]string, error) {
+	dir := upperDir
+	for part := range strings.SplitSeq(strings.TrimPrefix(filepath.Clean(workDir), "/"), "/") {
+		if part == "" {
+			continue
+		}
+		dir = filepath.Join(dir, part)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() {
+			return nil, nil
+		}
+	}
+	file, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	var exclusions []string
+	for {
+		entries, err := file.ReadDir(128)
+		for _, entry := range entries {
+			if !entry.Type().IsRegular() || !ValidName(entry.Name()) {
+				continue
+			}
+			if len(exclusions) == maxExclusions {
+				return nil, fmt.Errorf("%s holds more than %d regular files with restore log names", workDir, maxExclusions)
+			}
+			exclusions = append(exclusions, filepath.Join(globEscaper.Replace(workDir), entry.Name()))
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	slices.Sort(exclusions)
+	return exclusions, nil
 }
+
+// maxExclusions bounds the tar arguments that Exclusions returns. A restore
+// leaves one log in the container it restores.
+const maxExclusions = 100
 
 var globEscaper = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`, `]`, `\]`)
 

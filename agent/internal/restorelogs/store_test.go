@@ -5,6 +5,7 @@ package restorelogs
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -384,23 +385,56 @@ func TestSaveAddsNoLogWhenAnOldOneCannotBeRemoved(t *testing.T) {
 	assert.Equal(t, map[string]string{logPath("old"): "old\n"}, files(t, dir))
 }
 
-func TestPatternMatchesOnlyTheLogsSendCreates(t *testing.T) {
-	parent := t.TempDir()
-	workDir := filepath.Join(parent, "criu[1]")
+func TestExclusionsLeaveTooManyLogsIn(t *testing.T) {
+	upperDir := t.TempDir()
+	dir := filepath.Join(upperDir, "var", "criu-work")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	for i := range maxExclusions + 1 {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("restore-%010d.log", i)), nil, 0o600))
+	}
+	exclusions, err := Exclusions(upperDir, "/var/criu-work")
+	require.ErrorContains(t, err, "more than 100 regular files")
+	assert.Nil(t, exclusions)
+
+	require.NoError(t, os.Remove(filepath.Join(dir, "restore-0000000000.log")))
+	exclusions, err = Exclusions(upperDir, "/var/criu-work")
+	require.NoError(t, err)
+	assert.Len(t, exclusions, maxExclusions)
+}
+
+func TestExclusionsCoverOnlyTheLogsSendCreates(t *testing.T) {
+	upperDir := t.TempDir()
+	const workDir = "/var/criu[1]"
+	dir := filepath.Join(upperDir, workDir)
+	// Names that Send could return, but not on a regular file. Send skips them.
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "restore-0000000001.log", "data"), 0o755))
+	for _, other := range []string{"restore.log", "restore-audit.log", "restore-2026-debug.log", "restore-1.log"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, other), nil, 0o600))
+	}
+	require.NoError(t, os.Symlink("restore.log", filepath.Join(dir, "restore-0000000002.log")))
 	attempt := New(t.TempDir(), 1024, 10).Begin(logr.Discard(), Source{})
 	defer attempt.End(false)
-	name, err := Send(attempt.Socket(), workDir)
+	name, err := Send(attempt.Socket(), dir)
 	require.NoError(t, err)
+
+	exclusions, err := Exclusions(upperDir, workDir)
+	require.NoError(t, err)
+	require.Equal(t, []string{`/var/criu\[1\]/` + name}, exclusions)
 	for path, want := range map[string]bool{
-		filepath.Join(workDir, name):                     true,
-		filepath.Join(workDir, "restore.log"):            false,
-		filepath.Join(workDir, "restore-audit.log"):      false,
-		filepath.Join(workDir, "restore-2026-debug.log"): false,
-		filepath.Join(workDir, "restore-1.log"):          false,
-		filepath.Join(parent, "criu1", name):             false,
+		filepath.Join(workDir, name):      true,
+		filepath.Join("/var/criu1", name): false,
 	} {
-		matched, err := filepath.Match(Pattern(workDir), path)
+		matched, err := filepath.Match(exclusions[0], path)
 		require.NoError(t, err)
 		assert.Equal(t, want, matched, path)
 	}
+
+	exclusions, err = Exclusions(upperDir, "/var/criu-work")
+	require.NoError(t, err)
+	assert.Empty(t, exclusions, "a work directory missing from the upper directory")
+
+	require.NoError(t, os.Symlink("criu[1]", filepath.Join(upperDir, "var", "link")))
+	exclusions, err = Exclusions(upperDir, "/var/link")
+	require.NoError(t, err)
+	assert.Empty(t, exclusions, "a work directory behind a symlink, which tar does not follow")
 }

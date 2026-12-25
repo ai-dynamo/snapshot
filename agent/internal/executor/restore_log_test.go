@@ -214,3 +214,75 @@ func TestNSRestoreChildReceivesTheRestoreLogSocket(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "x", string(data))
 }
+
+func TestKeptRestoreLogDirFollowsSymlinksInTheContainer(t *testing.T) {
+	for _, tc := range []struct {
+		name, workDir, link, target, want string
+	}{
+		{name: "a directory", workDir: "/tmp/criu-work", want: "/tmp/criu-work"},
+		{name: "a symlink", workDir: "/var/criu-work", link: "/var/criu-work", target: "/work/logs", want: "/work/logs"},
+		{name: ".. after a symlink", workDir: "/var/link/../logs", link: "/var/link", target: "/work/sub", want: "/work/logs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootFS := t.TempDir()
+			if tc.link != "" {
+				require.NoError(t, os.MkdirAll(filepath.Join(rootFS, tc.target), 0o755))
+				require.NoError(t, os.MkdirAll(filepath.Join(rootFS, filepath.Dir(tc.link)), 0o755))
+				require.NoError(t, os.Symlink(tc.target, filepath.Join(rootFS, tc.link)))
+			}
+			state := &types.CheckpointContainerSnapshot{RootFS: rootFS, UpperDir: t.TempDir()}
+			assert.Equal(t, tc.want, keptRestoreLogDir(&types.CRIUSettings{WorkDir: tc.workDir}, state, logr.Discard()))
+		})
+	}
+
+	loop := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(loop, "var"), 0o755))
+	require.NoError(t, os.Symlink("/var/loop", filepath.Join(loop, "var", "loop")))
+	state := &types.CheckpointContainerSnapshot{RootFS: loop, UpperDir: t.TempDir()}
+	assert.Empty(t, keptRestoreLogDir(&types.CRIUSettings{WorkDir: "/var/loop"}, state, logr.Discard()), "a path that does not resolve")
+	assert.Empty(t, keptRestoreLogDir(nil, state, logr.Discard()), "no CRIU settings")
+	state = &types.CheckpointContainerSnapshot{RootFS: t.TempDir()}
+	assert.Empty(t, keptRestoreLogDir(&types.CRIUSettings{WorkDir: "/var/criu-work"}, state, logr.Discard()), "no upper directory")
+}
+
+func TestDumpLeavesKeptRestoreLogsOutOfTheRootfsDiff(t *testing.T) {
+	rootFS, upperDir, checkpointDir := t.TempDir(), t.TempDir(), t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(rootFS, "var"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(rootFS, "work", "logs"), 0o755))
+	require.NoError(t, os.Symlink("/work/logs", filepath.Join(rootFS, "var", "criu-work")))
+	logs := filepath.Join(upperDir, "work", "logs")
+	for _, name := range []string{"restore-0123456789.log", "restore-0000000001.log", "restore.log"} {
+		writeOverlayTestFile(t, logs, name, name)
+	}
+	writeOverlayTestDump(t, checkpointDir)
+
+	// The fake CRIU puts a directory where a log was before it replies, so a
+	// list of the logs taken before the dump would leave that directory out.
+	resp, err := (&criurpc.CriuResp{Type: criurpc.CriuReqType_DUMP.Enum(), Success: proto.Bool(true)}).MarshalVT()
+	require.NoError(t, err)
+	fixture := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(fixture, "reply"), resp, 0o600))
+	binary := filepath.Join(fixture, "criu")
+	t.Setenv("REPLACED_LOG", filepath.Join(logs, "restore-0000000001.log"))
+	script := `#!/bin/sh
+set -e
+dd bs=65536 count=1 <&"$2" >/dev/null 2>/dev/null
+rm "$REPLACED_LOG"
+mkdir "$REPLACED_LOG"
+echo data >"$REPLACED_LOG/data"
+cat "${0%/*}/reply" >&"$2"
+`
+	require.NoError(t, os.WriteFile(binary, []byte(script), 0o700))
+
+	state := &types.CheckpointContainerSnapshot{RootFS: rootFS, UpperDir: upperDir}
+	data := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
+		types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
+	require.NoError(t, dumpCheckpoint(t.Context(), &criurpc.CriuOpts{}, &types.CRIUSettings{BinaryPath: binary, WorkDir: "/var/criu-work"},
+		data, state, checkpointDir, &checkpointPhaseTimings{}, logr.Discard()))
+
+	assert.Equal(t, []string{"/work/logs/restore-0123456789.log"}, data.Overlay.Exclusions.Exclusions)
+	members := overlayTestArchiveMembers(t, filepath.Join(checkpointDir, "rootfs-diff.tar"))
+	assert.NotContains(t, members, "./work/logs/restore-0123456789.log", "the kept log")
+	assert.Contains(t, members, "./work/logs/restore-0000000001.log/data", "a directory with a log's name")
+	assert.Contains(t, members, "./work/logs/restore.log", "CRIU's usual log")
+}
