@@ -723,9 +723,10 @@ Likely causes:
 - **A NetworkPolicy blocks the agent.**
 
 When the first attempt fails, the restore Pod gets a `PostRestoreActionFailed`
-warning event with the error. Later attempts add no event. If the application
-was still starting, a later attempt can succeed, and the event needs no action.
-After an agent restart, the event can come again.
+warning event with the error of that attempt. If the application was still
+starting, a later attempt can succeed, and the event needs no action. If the
+restore stays in progress, a later attempt can fail for another reason: read
+the agent log at debug level. To see the event, run:
 
 ```bash
 kubectl get events -n <ns> --field-selector involvedObject.name=<restore-pod>,reason=PostRestoreActionFailed
