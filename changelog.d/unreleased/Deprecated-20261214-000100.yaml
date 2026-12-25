@@ -1,8 +1,0 @@
-kind: Deprecated
-body: |-
-  `ready-for-snapshot` in the `snapshot-control` volume
-  (`podcontract.LegacyReadyForSnapshotPath`): write
-  `/tmp/snapshot-status/ready-for-snapshot` (`podcontract.ReadyForSnapshotPath`)
-  instead. The readiness probe that a `SnapshotJob` adds stops accepting the
-  old path in v0.7.0.
-time: 2026-12-14T00:01:00Z

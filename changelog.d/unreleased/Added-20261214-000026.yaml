@@ -1,6 +1,0 @@
-kind: Added
-body: |-
-  Triton Inference Server recipe: checkpoint and restore the stock Triton image,
-  with no entrypoint program, on one GPU or on eight B200 GPUs. See
-  [Prepare a Triton Inference Server Workload](docs/using-snapshot/supported-frameworks/triton.md).
-time: 2026-12-14T00:00:26Z
