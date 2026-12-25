@@ -1313,6 +1313,7 @@ func (w *groupRestorer) groupPostRestoreAction(ctx context.Context, target desti
 		destination: target,
 		action:      plan.postRestore,
 		target:      lifecyclehooks.PostRestoreTarget{Pod: target.pod, Container: m.mapping.Destination, ContainerID: target.id},
+		warnFn:      postRestoreWarning(w.clientset, target.pod, m.mapping.Destination),
 	}
 	return retryGroupNotify(ctx, logr.FromContextOrDiscard(ctx), plan.postRestorePeriod, w.wait, notification)
 }

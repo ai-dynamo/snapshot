@@ -2351,6 +2351,71 @@ func withPostRestore(rg *restoreGroup, port intstr.IntOrString) {
 	}}
 }
 
+func TestGroupPostRestoreWarnsOnceWhenTheActionFails(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		stopping     bool // the agent stops during the first attempt
+		notRunning   bool // the Pod status shows the container running only after the first wait
+		wantRequests int
+		wantEvents   int
+	}{
+		{name: "a later attempt succeeds", wantRequests: 3, wantEvents: 1},
+		{name: "the container is not confirmed at first", notRunning: true, wantRequests: 3, wantEvents: 1},
+		{name: "the agent stops", stopping: true, wantRequests: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			pod := rg.pods[0]
+			markStarted(pod)
+			withPostRestore(rg, intstr.FromInt32(8000))
+			running := pod.Status.ContainerStatuses[0].State
+			if tc.notRunning {
+				pod.Status.ContainerStatuses[0].State = corev1.ContainerState{}
+			}
+			h := newRestoreHarness(t, rg)
+			h.release(pod, firstDestination)
+			requests := 0
+			h.setup().hookHTTP = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+				requests++
+				if tc.stopping {
+					h.cancel()
+				}
+				code := http.StatusServiceUnavailable
+				if requests == 3 {
+					code = http.StatusOK
+				}
+				return &http.Response{StatusCode: code, Body: http.NoBody}, nil
+			})}
+			h.setup().postWait = func(ctx context.Context, _ time.Duration) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				live := h.live(pod)
+				live.Status.ContainerStatuses[0].State = running
+				_, err := h.pods.CoreV1().Pods(pod.Namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{})
+				return err
+			}
+
+			h.step()
+			h.reconcile(pod)
+
+			assert.Equal(t, tc.wantRequests, requests)
+			events := eventsForReason(h.pods, postRestoreActionFailedReason)
+			require.Len(t, events, tc.wantEvents)
+			if tc.stopping {
+				return
+			}
+			restored := h.condition(pod.Name, podcontract.RestoredCondition)
+			require.NotNil(t, restored)
+			assert.Equal(t, corev1.ConditionTrue, restored.Status)
+			assert.Equal(t, corev1.EventTypeWarning, events[0].Type)
+			assert.Equal(t, pod.UID, events[0].InvolvedObject.UID)
+			assert.Contains(t, events[0].Message, `container "engine"`)
+			assert.Contains(t, events[0].Message, "503")
+		})
+	}
+}
+
 func successfulGroupNotification(calls *atomic.Int32) *http.Client {
 	return &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
 		calls.Add(1)

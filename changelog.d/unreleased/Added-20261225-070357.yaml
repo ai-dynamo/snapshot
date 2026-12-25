@@ -1,0 +1,7 @@
+kind: Added
+body: |-
+  The node agent emits a `PostRestoreActionFailed` Warning event on the restore
+  Pod when the first attempt of a `lifecycle.postRestore` action fails. Before,
+  only the agent's debug log showed the failure until the restore deadline. See
+  [running the post-restore action](docs/troubleshooting/restores.md#running-the-post-restore-action).
+time: 2026-12-25T07:03:57Z

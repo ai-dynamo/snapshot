@@ -21,6 +21,9 @@ type groupNotification struct {
 	destination destination
 	action      postRestoreHandler
 	target      lifecyclehooks.PostRestoreTarget
+	// warnFn gets the errors of the action itself, not those of the checks
+	// before it.
+	warnFn func(context.Context, error)
 }
 
 func (n groupNotification) Notify(ctx context.Context) (bool, error) {
@@ -42,7 +45,11 @@ func (n groupNotification) Notify(ctx context.Context) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, postRestoreStepError(executor.StepPostRestore, err)
 	}
-	return true, n.action.Notify(ctx, n.target)
+	if err := n.action.Notify(ctx, n.target); err != nil {
+		n.warnFn(ctx, err)
+		return true, err
+	}
+	return true, nil
 }
 
 // retryGroupNotify retries an action that failed while the application starts.
