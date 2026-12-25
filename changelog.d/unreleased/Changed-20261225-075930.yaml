@@ -1,0 +1,8 @@
+kind: Changed
+body: |-
+  The API server now refuses a `SnapshotJob` whose `spec.podTemplate` sets
+  `nvidia.com/restore-from` or `nvidia.com/restore-container-map`. Such a
+  `SnapshotJob` used to be accepted and then fail with reason `InvalidSpec`.
+  **CRD change:** with `crdUpgrade.enabled=false`, this starts after you apply the
+  new CRDs. See [SnapshotJob](docs/reference/api.md#snapshotjob).
+time: 2026-12-25T07:59:30Z

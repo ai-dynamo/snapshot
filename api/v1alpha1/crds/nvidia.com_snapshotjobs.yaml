@@ -9245,6 +9245,14 @@ spec:
                     !(''nvidia.com/snapshot-multi-gpu'' in self.metadata.annotations)
                     || self.metadata.annotations[''nvidia.com/snapshot-multi-gpu''].trim()
                     in [''enabled'', ''disabled'']'
+                - message: metadata.annotations must not set restore annotation nvidia.com/restore-from
+                  optionalOldSelf: true
+                  rule: oldSelf.hasValue() || !has(self.metadata) || !has(self.metadata.annotations)
+                    || !('nvidia.com/restore-from' in self.metadata.annotations)
+                - message: metadata.annotations must not set restore annotation nvidia.com/restore-container-map
+                  optionalOldSelf: true
+                  rule: oldSelf.hasValue() || !has(self.metadata) || !has(self.metadata.annotations)
+                    || !('nvidia.com/restore-container-map' in self.metadata.annotations)
             required:
             - podSnapshotTemplate
             - podTemplate
