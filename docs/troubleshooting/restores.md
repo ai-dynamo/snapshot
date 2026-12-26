@@ -276,12 +276,15 @@ of these messages are at the `info` level:
 - The log is larger than `maxTotalBytes`.
 - 32 logs already wait for their copy, for example because a file system does
   not respond.
-- The agent stops before the restore or the copy ends. It waits for them, but
-  not longer than 10 seconds after it is asked to stop, and not at all while
-  another agent uses the directory.
+- The agent stops before the restore or the copy ends. It waits up to 10 seconds
+  after it is asked to stop. It does not wait while another agent uses the
+  directory.
 - The snapshot was taken with an empty `config.criu.workDir`. CRIU then writes
   the log next to the checkpoint images, where the agent does not read it. Set a
   work directory before you take the snapshot.
+- nsrestore cannot give the log file to the agent. CRIU then writes to
+  `restore.log`, as it does without this setting. Restores that share a work
+  directory can overwrite each other's `restore.log`.
 
 The agent log gives the path of each copy. Copy the file from the agent on the
 restore Pod's node:
@@ -301,20 +304,21 @@ The path is
 member is restored. A post-restore action that fails later does not change the
 outcome.
 
-With this setting, CRIU writes its log to `restore-<number>.log` instead of
-`restore.log` in the container. Restores that share a work directory do not
-overwrite each other's logs. The agent does not remove these files. They go
-with the container, but if `config.criu.workDir` is on a shared volume, they
-stay there until you delete them.
+When nsrestore gives the log file to the agent, CRIU writes its log to
+`restore-<number>.log` in the container, and not to `restore.log`. Each of these
+restores has its own file, also when they share a work directory. The agent does
+not remove these files. They go with the container, but if `config.criu.workDir`
+is on a shared volume, they stay there until you delete them.
 
 At each checkpoint, the agent excludes the regular files named
-`restore-<number>.log` in the work directory. If the work directory is a
-symbolic link, the agent excludes these files at its target. The agent excludes
-these files also when this setting is off. Directories and symbolic links with
-these names stay in the checkpoint. Do not give other files in the work
-directory these names. If the work directory has more than 100 of these files,
-the agent excludes none of them. As with other exclusions, the agent keeps files
-that the processes hold open or map into memory. If you change
+`restore-<number>.log` in the work directory. The number has exactly ten digits,
+so a file named `restore-123.log` stays in the checkpoint. If the work directory
+is a symbolic link, the agent excludes these files at its target. The agent
+excludes these files also when this setting is off. Directories and symbolic
+links with these names stay in the checkpoint. Do not give other files in the
+work directory these names. If the work directory has more than 100 of these
+files, the agent excludes none of them. As with other exclusions, the agent
+keeps files that the processes hold open or map into memory. If you change
 `config.criu.workDir`, add the files in the old directory to
 `config.overlay.exclusions`.
 
