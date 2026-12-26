@@ -196,7 +196,7 @@ func TestRestoreFailureSaysWhatIsLeftForTheNextAttempt(t *testing.T) {
 				}
 				return &RestoreInNamespaceResult{RestoredPID: 4242}, nil
 			}
-			validateRestoredProcessFunc = func(string, int, logr.Logger) error { return tt.validateErr }
+			validateRestoredProcessFunc = func(string, int, string, logr.Logger) error { return tt.validateErr }
 			if tt.initCmdline != "" {
 				readInitCmdline = func(int) (string, error) { return tt.initCmdline, nil }
 			}

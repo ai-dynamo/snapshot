@@ -48,18 +48,19 @@ func LogProcessDiagnostics(procRoot string, pid int, restoreLogPath string, log 
 	logRestoreLog(restoreLogPath, entry)
 }
 
-// LogRestoreErrors finds the CRIU restore.log and logs key lines from it.
-func LogRestoreErrors(checkpointPath, workDir string, log logr.Logger) {
-	if logPath := findRestoreLog(checkpointPath, workDir); logPath != "" {
+// LogRestoreErrors finds the CRIU restore log called name and logs key lines
+// from it.
+func LogRestoreErrors(checkpointPath, workDir, name string, log logr.Logger) {
+	if logPath := findRestoreLog(checkpointPath, workDir, name); logPath != "" {
 		logRestoreLog(logPath, log)
 	}
 }
 
-// LastRestoreError returns the last error CRIU logged in restore.log, or "" when
-// there is none. CRIU's RPC response carries the first error it logged instead,
+// LastRestoreError returns the last error CRIU logged in its restore log called
+// name, or "" when there is none. CRIU's RPC response carries the first error it logged instead,
 // which is often an earlier, non-fatal one.
-func LastRestoreError(checkpointPath, workDir string) string {
-	logPath := findRestoreLog(checkpointPath, workDir)
+func LastRestoreError(checkpointPath, workDir, name string) string {
+	logPath := findRestoreLog(checkpointPath, workDir, name)
 	if logPath == "" {
 		return ""
 	}
@@ -135,14 +136,14 @@ func criuErrorMessage(line string) string {
 	return strings.TrimSpace(msg)
 }
 
-// findRestoreLog returns the CRIU restore.log path, trying the work dir first
-// and then the checkpoint dir, or "" when neither has one.
-func findRestoreLog(checkpointPath, workDir string) string {
+// findRestoreLog returns the path of the CRIU restore log called name, trying
+// the work dir first and then the checkpoint dir, or "" when neither has one.
+func findRestoreLog(checkpointPath, workDir, name string) string {
 	for _, dir := range []string{workDir, checkpointPath} {
 		if dir == "" {
 			continue
 		}
-		logPath := filepath.Join(dir, "restore.log")
+		logPath := filepath.Join(dir, name)
 		if _, err := os.Stat(logPath); err == nil {
 			return logPath
 		}

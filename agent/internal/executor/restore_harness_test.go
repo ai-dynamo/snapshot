@@ -61,7 +61,7 @@ func stubRestoredProcessCheck(t *testing.T, err error) {
 	t.Helper()
 	original := validateRestoredProcessFunc
 	t.Cleanup(func() { validateRestoredProcessFunc = original })
-	validateRestoredProcessFunc = func(string, int, logr.Logger) error { return err }
+	validateRestoredProcessFunc = func(string, int, string, logr.Logger) error { return err }
 }
 
 // pageBrokerExchange is one connection the fake PageBroker answers: the

@@ -1,0 +1,136 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: restore logs
+templates:
+  - templates/configmap.yaml
+  - templates/daemonset.yaml
+release:
+  name: snapshot
+  namespace: storage-ns
+tests:
+  - it: keeps no restore logs by default
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: preserveLogs
+        template: templates/configmap.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: restore-logs
+          any: true
+        template: templates/daemonset.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: restore-logs
+          any: true
+        template: templates/daemonset.yaml
+
+  - it: treats a missing preserveLogs map as disabled
+    set:
+      config:
+        restore:
+          preserveLogs: null
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: preserveLogs
+        template: templates/configmap.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: restore-logs
+          any: true
+        template: templates/daemonset.yaml
+
+  - it: mounts the node directory into the agent and passes the limits
+    set:
+      config.restore.preserveLogs.enabled: true
+      config.restore.preserveLogs.path: /mnt/logs/snapshot-restore
+      config.restore.preserveLogs.maxTotalBytes: 5368709120
+      config.restore.preserveLogs.maxFiles: 50
+    asserts:
+      # Rendered as integers: a large value must not come out in exponent form.
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'preserveLogs:\s+enabled: true\s+maxTotalBytes: 5368709120\s+maxFiles: 50\n'
+        template: templates/configmap.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: restore-logs
+            hostPath:
+              path: /mnt/logs/snapshot-restore
+              type: DirectoryOrCreate
+        template: templates/daemonset.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: restore-logs
+            mountPath: /restore-logs
+        template: templates/daemonset.yaml
+      # Only the agent writes the logs.
+      - notContains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content:
+            name: restore-logs
+          any: true
+        template: templates/daemonset.yaml
+
+  - it: rejects a path that is not absolute and normalized
+    set:
+      config.restore.preserveLogs.enabled: true
+      config.restore.preserveLogs.path: var/lib/snapshot/../restore-logs
+    asserts:
+      - failedTemplate:
+          errorPattern: config.restore.preserveLogs.path must be an absolute path
+        template: templates/daemonset.yaml
+
+  - it: rejects limits below one
+    set:
+      config.restore.preserveLogs.enabled: true
+      config.restore.preserveLogs.maxFiles: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: minimum
+        template: templates/configmap.yaml
+
+  # The agent reads no limits while the logs are off.
+  - it: accepts any limit when disabled
+    set:
+      config.restore.preserveLogs.maxFiles: 0
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: preserveLogs
+        template: templates/configmap.yaml
+
+  # Helm reads numbers as floats, which hold integers exactly up to this one.
+  - it: rejects a limit that Helm cannot render exactly
+    set:
+      config.restore.preserveLogs.enabled: true
+      config.restore.preserveLogs.maxTotalBytes: 9223372036854775807
+    asserts:
+      - failedTemplate:
+          errorPattern: maximum
+        template: templates/configmap.yaml
+
+  # A string "false" is not empty, so the template would read it as on.
+  - it: rejects an enabled value that is not a boolean
+    set:
+      config.restore.preserveLogs.enabled: "false"
+    asserts:
+      - failedTemplate:
+          errorPattern: boolean
+        template: templates/configmap.yaml
+
+  - it: rejects a missing limit
+    set:
+      config.restore.preserveLogs.enabled: true
+      config.restore.preserveLogs.maxFiles: null
+    asserts:
+      - failedTemplate:
+          errorPattern: config.restore.preserveLogs.maxFiles is required
+        template: templates/configmap.yaml

@@ -261,7 +261,7 @@ func TestGroupRestoreRechecksProcessesAtRelease(t *testing.T) {
 				return &RestoreInNamespaceResult{RestoredPID: 4242}, nil
 			}
 			validations := 0
-			validateRestoredProcessFunc = func(_ string, pid int, _ logr.Logger) error {
+			validateRestoredProcessFunc = func(_ string, pid int, _ string, _ logr.Logger) error {
 				validations++
 				assert.Equal(t, 4242, pid)
 				if rt.changed.Load() {

@@ -257,6 +257,81 @@ kubectl get podsnapshotcontent <name> -o jsonpath='{.status.storage.artifacts[0]
 
 See [Share Snapshots Across Namespaces and Clusters](../operate/share-snapshots.md).
 
+## The Agent Log Has Only Part of the Restore Log
+
+The agent log shows only some lines of the restore log. The full log is in the
+restore Pod's container, and it goes when the container is removed.
+
+To keep a copy of each restore log, set `config.restore.preserveLogs.enabled`
+to `true`. See [Helm Chart Values](../reference/helm-values.md#agent-config-config)
+for the directory and the limits. The agent keeps the copies on the restore
+Pod's node, also for a successful restore, and for each member of a pod group.
+The agent copies one log at a time in the background, so the restore does not
+wait for the copy.
+
+The agent does not keep the log in these cases, and says so in its own log. Most
+of these messages are at the `info` level:
+
+- The attempt fails before CRIU starts, so there is no log.
+- The log is larger than `maxTotalBytes`.
+- 32 logs already wait for their copy, for example because a file system does
+  not respond.
+- The agent stops before the restore or the copy ends. It waits up to 10 seconds
+  after it is asked to stop. It does not wait while another agent uses the
+  directory.
+- The snapshot was taken with an empty `config.criu.workDir`. CRIU then writes
+  the log next to the checkpoint images, where the agent does not read it. Set a
+  work directory before you take the snapshot.
+- nsrestore cannot give the log file to the agent. CRIU then writes to
+  `restore.log`, as it does without this setting. Restores that share a work
+  directory can overwrite each other's `restore.log`.
+
+The agent log gives the path of each copy. Copy the file from the agent on the
+restore Pod's node:
+
+```bash
+node=$(kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.spec.nodeName}')
+agent=$(kubectl get pods -n <snapshot-ns> -l app.kubernetes.io/component=snapshot-agent \
+  --field-selector spec.nodeName=$node -o name)
+kubectl logs $agent -n <snapshot-ns> -c agent | grep 'Kept the restore log'
+kubectl cp <snapshot-ns>/${agent#pod/}:<path> ./restore.log -c agent
+```
+
+The path is
+`/restore-logs/<content-uid>/<namespace>/<pod>/<container>-<id>-<outcome>.log`.
+`<outcome>` is `succeeded` when the agent released the restored container, and
+`failed` in all other cases. A pod group member is released only when every
+member is restored. A post-restore action that fails later does not change the
+outcome.
+
+When nsrestore gives the log file to the agent, CRIU writes its log to
+`restore-<number>.log` in the container, and not to `restore.log`. Each of these
+restores has its own file, also when they share a work directory. The agent does
+not remove these files. They go with the container, but if `config.criu.workDir`
+is on a shared volume, they stay there until you delete them.
+
+At each checkpoint, the agent excludes the regular files named
+`restore-<number>.log` in the work directory. The number has exactly ten digits,
+so a file named `restore-123.log` stays in the checkpoint. If the work directory
+is a symbolic link, the agent excludes these files at its target. The agent
+excludes these files also when this setting is off. Directories and symbolic
+links with these names stay in the checkpoint. Do not give other files in the
+work directory these names. If the work directory has more than 100 of these
+files, the agent excludes none of them. As with other exclusions, the agent
+keeps files that the processes hold open or map into memory. If you change
+`config.criu.workDir`, add the files in the old directory to
+`config.overlay.exclusions`.
+
+When the Pod or the agent log is gone, find the copies on each agent. Each line
+is a source for `kubectl cp`:
+
+```bash
+for agent in $(kubectl get pods -n <snapshot-ns> -l app.kubernetes.io/component=snapshot-agent -o name); do
+  kubectl exec $agent -n <snapshot-ns> -c agent -- find /restore-logs -path '*/<ns>/<restore-pod>/*.log' \
+    -printf "<snapshot-ns>/${agent#pod/}:%p\n"
+done
+```
+
 ## Restore Fails at a Step
 
 ### resolving checkpoint artifact

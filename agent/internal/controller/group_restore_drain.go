@@ -49,7 +49,7 @@ func (d *restoreDrain) end() {
 	}
 }
 
-func (d *restoreDrain) close() {
+func (d *restoreDrain) close(deadline time.Time) {
 	d.mu.Lock()
 	d.closed = true
 	if d.workers == 0 {
@@ -57,7 +57,7 @@ func (d *restoreDrain) close() {
 	}
 	d.mu.Unlock()
 
-	cutoff := time.AfterFunc(restoreShutdownDrainBudget, d.cancel)
+	cutoff := time.AfterFunc(time.Until(deadline), d.cancel)
 	defer cutoff.Stop()
 	defer d.cancel()
 	select {
