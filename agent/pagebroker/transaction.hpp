@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -92,6 +93,10 @@ class Transaction {
       std::chrono::steady_clock::duration lifetime = kDefaultTransactionLifetime, std::string origin = {});
   void OwnDirectory(Path directory) noexcept;
   bool OwnsAnyDirectory() const noexcept { return !transfer_directory_.empty(); }
+  // Mark before staging so Clean can signal cancellation without taking the transaction lock.
+  void MarkNodeCacheFill() { node_cache_fill_.store(true); }
+  bool is_node_cache_fill() const { return node_cache_fill_.load(); }
+
   bool OwnsDirectory(const Path& directory) const;
   // A successful rename releases the old path so cleanup cannot remove a new owner's files.
   void RenameStaging(const Path& directory, const Path& destination);
@@ -126,5 +131,6 @@ class Transaction {
   std::optional<CheckpointPublication> publication_;
   Path transfer_directory_;
   bool transfer_expired_ = false;
+  std::atomic<bool> node_cache_fill_{false};
 };
 }  // namespace snapshot::pagebroker

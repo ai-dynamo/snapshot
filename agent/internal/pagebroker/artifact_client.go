@@ -7,8 +7,11 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -275,6 +278,39 @@ func (c Client) FillNodeCache(ctx context.Context, transactionID, contentUID str
 	return result.GetSizeBytes(), nil
 }
 
+// DeleteNodeCacheCopy removes a published node cache copy. A copy in use by a
+// restore or fill returns NODE_CACHE_COPY_IN_USE.
+func (c Client) DeleteNodeCacheCopy(ctx context.Context, transactionID, contentUID string) error {
+	if contentUID == "" {
+		return fmt.Errorf("PageBroker node cache delete requires a content UID")
+	}
+	response, err := c.request(ctx, transactionID, &Request_DeleteNodeCacheCopy{
+		DeleteNodeCacheCopy: &DeleteNodeCacheCopyRequest{ContentUid: contentUID},
+	})
+	if err != nil {
+		return err
+	}
+	if response.GetDeleteNodeCacheCopyComplete() == nil {
+		return fmt.Errorf("unexpected PageBroker node cache delete response")
+	}
+	return nil
+}
+
+// CleanNodeCacheFills drains the captured fills and removes only their work.
+// Retry on UNAVAILABLE while PageBroker cleans up interrupted fills at startup.
+func (c Client) CleanNodeCacheFills(ctx context.Context, transactionID string) error {
+	response, err := c.request(ctx, transactionID, &Request_CleanNodeCacheFills{
+		CleanNodeCacheFills: &CleanNodeCacheFillsRequest{},
+	})
+	if err != nil {
+		return err
+	}
+	if response.GetCleanNodeCacheFillsComplete() == nil {
+		return fmt.Errorf("unexpected PageBroker node cache clean response")
+	}
+	return nil
+}
+
 func validateArtifactTarget(target *ArtifactTarget) error {
 	if target.GetStoreId() == "" || target.GetArtifact().GetArtifactUid() == "" || target.GetArtifact().GetContainerName() == "" {
 		return fmt.Errorf("PageBroker artifact target requires store ID, artifact UID and container name")
@@ -293,4 +329,97 @@ func validatePublishedArtifact(artifact *PublishedArtifact) error {
 // capture can write to directly. An object store is not.
 func IsFilesystemStore(storage *StorageBackend) bool {
 	return storage.GetFilesystem().GetDirectory() != ""
+}
+
+// InspectNodeCacheCopy passes one manifest at a time to validate. A nil
+// validator requests a presence probe, optionally for one container.
+func (c Client) InspectNodeCacheCopy(ctx context.Context, id, uid, container string, validate func(string, []byte) error) (*InspectNodeCacheCopyComplete, error) {
+	if err := artifact.ValidatePathElement("artifact UID", uid); err != nil {
+		return nil, err
+	}
+	if container != "" {
+		if err := artifact.ValidatePathElement("container", container); err != nil {
+			return nil, err
+		}
+		if validate != nil {
+			return nil, fmt.Errorf("only a presence probe can name one container")
+		}
+	}
+	query := &InspectNodeCacheCopyRequest{ContentUid: uid, PresenceOnly: validate == nil, ContainerName: container}
+	response, file, err := c.requestResponse(ctx, newRequest(id, &Request_InspectNodeCacheCopy{InspectNodeCacheCopy: query}))
+	if err != nil {
+		return nil, err
+	}
+	if file != nil {
+		defer file.Close()
+	}
+	result := response.GetInspectNodeCacheCopyComplete()
+	switch result.GetState() {
+	case InspectNodeCacheCopyComplete_MANAGED:
+		if validate == nil || file == nil {
+			return nil, fmt.Errorf("unexpected managed inspection")
+		}
+		if err := readCacheManifests(ctx, result, file, validate); err != nil {
+			return nil, err
+		}
+		return result, nil
+	case InspectNodeCacheCopyComplete_PRESENT:
+		if validate != nil {
+			return nil, fmt.Errorf("unexpected presence probe response")
+		}
+	case InspectNodeCacheCopyComplete_UNMANAGED:
+		if validate == nil {
+			return nil, fmt.Errorf("unexpected full inspection response")
+		}
+	case InspectNodeCacheCopyComplete_REMOVING, InspectNodeCacheCopyComplete_ABSENT:
+	default:
+		return nil, fmt.Errorf("unexpected PageBroker inspection response")
+	}
+	if result.SizeBytes != 0 || len(result.Manifests) != 0 {
+		return nil, fmt.Errorf("unexpected inspection metadata")
+	}
+	return result, nil
+}
+
+// Verify the entire descriptor before any manifest can influence a decision.
+func readCacheManifests(ctx context.Context, result *InspectNodeCacheCopyComplete, file *os.File, validate func(string, []byte) error) error {
+	const required = unix.F_SEAL_SEAL | unix.F_SEAL_WRITE | unix.F_SEAL_GROW | unix.F_SEAL_SHRINK
+	seals, err := unix.FcntlInt(file.Fd(), unix.F_GET_SEALS, 0)
+	if err != nil || seals&required != required {
+		return fmt.Errorf("unsealed node cache manifests")
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || result.SizeBytes > math.MaxInt64 || uint64(info.Size()) > result.SizeBytes {
+		return fmt.Errorf("invalid node cache manifest file")
+	}
+	remaining := uint64(info.Size())
+	var previous string
+	for _, m := range result.Manifests {
+		if m.GetContainerName() <= previous || artifact.ValidatePathElement("container", m.ContainerName) != nil {
+			return fmt.Errorf("invalid node cache container")
+		}
+		if m.Length == 0 || m.Length > remaining || m.Length > math.MaxInt {
+			return fmt.Errorf("invalid node cache manifest length")
+		}
+		remaining -= m.Length
+		previous = m.ContainerName
+	}
+	if remaining != 0 {
+		return fmt.Errorf("unexpected node cache manifest bytes")
+	}
+	var offset int64
+	for _, m := range result.Manifests {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		data := make([]byte, int(m.Length))
+		if _, err := file.ReadAt(data, offset); err != nil {
+			return fmt.Errorf("read node cache manifest: %w", err)
+		}
+		if err := validate(m.ContainerName, data); err != nil {
+			return err
+		}
+		offset += int64(m.Length)
+	}
+	return ctx.Err()
 }
