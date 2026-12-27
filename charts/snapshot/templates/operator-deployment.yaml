@@ -53,6 +53,19 @@ spec:
           image: "{{ .Values.image.operator.repository }}:{{ .Values.image.operator.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.operator.pullPolicy }}
           command: ["/crd-installer"]
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            {{- /* OpenShift's anyuid SCC does not allow seccomp profiles. */}}
+            {{- if not .Values.openshift.enabled }}
+            seccompProfile:
+              type: RuntimeDefault
+            {{- end }}
           env:
             - name: SNAPSHOT_LOG_LEVEL
               value: {{ .Values.crdUpgrade.logLevel | quote }}

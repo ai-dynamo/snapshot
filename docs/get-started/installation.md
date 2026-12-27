@@ -130,6 +130,9 @@ It runs as UID/GID `0` when `storage.type` is `pvc` or
 `storage.pvc.claimNames` lists one or more claims.
 It needs root in those cases to remove root-owned CRIU files.
 
+The `crd-installer` init container omits the seccomp profile for compatibility
+with `anyuid` (see [How the CRDs Are Updated](../operate/upgrade.md#how-the-crds-are-updated)).
+
 The chart creates these SCC permissions only while `rbac.create` is `true`, the
 default. If you set it to `false`, grant the agent and the operator permission
 to use their SCCs yourself.
