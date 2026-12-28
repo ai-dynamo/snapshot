@@ -183,6 +183,9 @@ tests:
           metadata:
             name: snapshot-node-cache
             namespace: storage-ns
+          spec:
+            accessModes:
+              - ReadWriteMany
           status:
             phase: Bound
     asserts:
@@ -238,6 +241,9 @@ tests:
           metadata:
             name: snapshot-node-cache
             namespace: storage-ns
+          spec:
+            accessModes:
+              - ReadWriteMany
           status:
             phase: Bound
     asserts:
@@ -267,7 +273,7 @@ tests:
           claimName: snapshot-node-cache
     asserts:
       - failedTemplate:
-          errorPattern: "maxItems: got 2, want 1"
+          errorPattern: "storage.nodeCache.sources supports one source in this release"
 
   - it: refuses a pvc source without claimName
     template: templates/daemonset.yaml
@@ -277,7 +283,7 @@ tests:
         - type: pvc
     asserts:
       - failedTemplate:
-          errorPattern: "missing property 'claimName'"
+          errorPattern: "a pvc source needs claimName"
 
   - it: refuses createIfMissing on a pvc source
     template: templates/daemonset.yaml
@@ -289,7 +295,7 @@ tests:
           createIfMissing: true
     asserts:
       - failedTemplate:
-          errorPattern: "'not' failed"
+          errorPattern: "createIfMissing applies to hostPath sources only"
 
   - it: refuses an unknown source type
     template: templates/daemonset.yaml
@@ -353,3 +359,32 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: 'claim "snapshot-node-cache" in namespace "storage-ns" is not bound'
+
+  - it: refuses a pvc source whose claim is not shared across agent nodes
+    template: templates/daemonset.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.sources:
+        - type: pvc
+          claimName: snapshot-node-cache
+    kubernetesProvider:
+      scheme:
+        "v1/PersistentVolumeClaim":
+          gvr:
+            version: v1
+            resource: persistentvolumeclaims
+          namespaced: true
+      objects:
+        - apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: snapshot-node-cache
+            namespace: storage-ns
+          spec:
+            accessModes:
+              - ReadWriteOnce
+          status:
+            phase: Bound
+    asserts:
+      - failedTemplate:
+          errorPattern: "must be ReadWriteMany or ReadOnlyMany so every agent node can mount it"

@@ -389,8 +389,6 @@ spec:
             claimName: {{ . | quote }}
         {{- end }}
         {{- if (.Values.storage.nodeCache | default dict).enabled }}
-        # By default a node without the directory gets an empty one, so its
-        # agent still starts and its restores read the snapshot store.
         - name: node-cache
           {{- include "snapshot.nodeCacheVolume" . | nindent 10 }}
         {{- end }}

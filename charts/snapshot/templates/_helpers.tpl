@@ -543,16 +543,31 @@ The agent and the privileged mount helper pin the same path.
 {{- end -}}
 
 {{/*
+Validates one node cache directory path and returns it. Takes
+(dict "path" <value> "label" <context for the error>), so the legacy
+setting and the sources entries share one check and one rule.
+*/}}
+{{- define "snapshot.nodeCachePath" -}}
+{{- $path := .path | toString -}}
+{{- if or (not (hasPrefix "/" $path)) (ne (clean $path) $path) (eq $path "/") -}}
+{{- fail (printf "%s must be an absolute path to a directory, got %q" .label $path) -}}
+{{- end -}}
+{{- $path -}}
+{{- end -}}
+
+{{/*
 The effective node cache source, as a JSON object. A non-empty
 storage.nodeCache.sources list wins; legacy storage.nodeCache.path and
 createIfMissing keep working as one hostPath source. This release supports at
 most one source; multiple sources with ordered fallback land in a follow-up.
-A hostPath source needs an absolute, normalized path, exactly as the legacy
-`storage.nodeCache.path` always required. A pvc source names an existing,
-bound claim in the release namespace, and takes no createIfMissing: the
-storage controller decides what backs the claim, and Snapshot never creates
-or writes it. Client-side renders cannot read the cluster, so the claim
-check is skipped there, as for the store claims.
+A hostPath source needs an absolute, normalized path. A pvc source names an
+existing, bound claim in the release namespace whose accessModes let every
+agent node mount it (ReadWriteMany or ReadOnlyMany) — a ReadWriteOnce claim
+would leave every agent Pod but one Pending, the opposite of the hostPath
+behavior. It takes no createIfMissing: the storage controller decides what
+backs the claim, and Snapshot never creates or writes it. Client-side renders
+cannot read the cluster, so the claim check is skipped there, as for the
+store claims.
 */}}
 {{- define "snapshot.nodeCacheSource" -}}
 {{- $nc := .Values.storage.nodeCache | default dict -}}
@@ -565,11 +580,11 @@ check is skipped there, as for the store claims.
 {{- $entry := index $sources 0 -}}
 {{- $type := $entry.type | default "" -}}
 {{- if eq $type "hostPath" -}}
-{{- $path := $entry.path | toString -}}
-{{- if or (not (hasPrefix "/" $path)) (ne (clean $path) $path) (eq $path "/") -}}
-{{- fail (printf "storage.nodeCache.sources: hostPath must be an absolute path to a directory, got %q" $path) -}}
-{{- end -}}
+{{- $path := include "snapshot.nodeCachePath" (dict "path" $entry.path "label" "storage.nodeCache.sources: hostPath") -}}
 {{- $cim := true -}}
+{{- if hasKey $nc "createIfMissing" -}}
+{{- if $nc.createIfMissing -}}{{- $cim = true -}}{{- else -}}{{- $cim = false -}}{{- end -}}
+{{- end -}}
 {{- if hasKey $entry "createIfMissing" -}}
 {{- if $entry.createIfMissing -}}{{- $cim = true -}}{{- else -}}{{- $cim = false -}}{{- end -}}
 {{- end -}}
@@ -583,13 +598,20 @@ check is skipped there, as for the store claims.
 {{- fail "storage.nodeCache.sources: createIfMissing applies to hostPath sources only" -}}
 {{- end -}}
 {{- $claims := lookup "v1" "PersistentVolumeClaim" .Release.Namespace "" -}}
+{{- if kindIs "map" $claims -}}
 {{- if hasKey $claims "items" -}}
 {{- $found := false -}}
 {{- $bound := false -}}
+{{- $shared := false -}}
+{{- $modes := list -}}
 {{- range $claims.items -}}
 {{- if eq .metadata.name $claim -}}
 {{- $found = true -}}
 {{- $bound = eq ((.status | default dict).phase | default "") "Bound" -}}
+{{- $modes = ((.spec | default dict).accessModes | default list) -}}
+{{- if or (has "ReadWriteMany" $modes) (has "ReadOnlyMany" $modes) -}}
+{{- $shared = true -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- if not $found -}}
@@ -598,16 +620,17 @@ check is skipped there, as for the store claims.
 {{- if not $bound -}}
 {{- fail (printf "storage.nodeCache.sources: claim %q in namespace %q is not bound" $claim $.Release.Namespace) -}}
 {{- end -}}
+{{- if not $shared -}}
+{{- fail (printf "storage.nodeCache.sources: claim %q must be ReadWriteMany or ReadOnlyMany so every agent node can mount it, got %v" $claim $modes) -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- $source = dict "type" "pvc" "claimName" $claim -}}
 {{- else -}}
 {{- fail (printf "storage.nodeCache.sources: unknown source type %q (expected hostPath or pvc)" $type) -}}
 {{- end -}}
 {{- else -}}
-{{- $path := $nc.path | toString -}}
-{{- if or (not (hasPrefix "/" $path)) (ne (clean $path) $path) (eq $path "/") -}}
-{{- fail (printf "storage.nodeCache.path must be an absolute path to a directory when storage.nodeCache.enabled is true, got %q" $path) -}}
-{{- end -}}
+{{- $path := include "snapshot.nodeCachePath" (dict "path" $nc.path "label" "storage.nodeCache.path") -}}
 {{- $cim := false -}}
 {{- if $nc.createIfMissing -}}{{- $cim = true -}}{{- end -}}
 {{- $source = dict "type" "hostPath" "path" $path "createIfMissing" $cim -}}
@@ -619,10 +642,12 @@ check is skipped there, as for the store claims.
 {{- define "snapshot.nodeCacheVolume" -}}
 {{- $source := include "snapshot.nodeCacheSource" . | fromJson -}}
 {{- if eq $source.type "hostPath" -}}
+# By default a node without the directory gets an empty one, so its
+# agent still starts and its restores read the snapshot store.
 hostPath:
   path: {{ $source.path | quote }}
   type: {{ ternary "DirectoryOrCreate" "Directory" $source.createIfMissing }}
-{{- else -}}
+{{- else if eq $source.type "pvc" -}}
 persistentVolumeClaim:
   claimName: {{ $source.claimName | quote }}
   # Forces read-only even if a mount forgets it: Snapshot never writes the

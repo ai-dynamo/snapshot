@@ -81,6 +81,7 @@
         },
         "nodeCache": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
             "enabled": {
               "type": "boolean"
@@ -88,11 +89,15 @@
             "path": {
               "type": "string"
             },
+            "createIfMissing": {},
             "sources": {
               "type": "array",
-              "maxItems": 1,
               "items": {
                 "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "type"
+                ],
                 "properties": {
                   "type": {
                     "enum": [
@@ -111,45 +116,7 @@
                   "createIfMissing": {
                     "type": "boolean"
                   }
-                },
-                "required": [
-                  "type"
-                ],
-                "allOf": [
-                  {
-                    "if": {
-                      "properties": {
-                        "type": {
-                          "const": "pvc"
-                        }
-                      }
-                    },
-                    "then": {
-                      "required": [
-                        "claimName"
-                      ],
-                      "not": {
-                        "required": [
-                          "createIfMissing"
-                        ]
-                      }
-                    }
-                  },
-                  {
-                    "if": {
-                      "properties": {
-                        "type": {
-                          "const": "hostPath"
-                        }
-                      }
-                    },
-                    "then": {
-                      "required": [
-                        "path"
-                      ]
-                    }
-                  }
-                ]
+                }
               }
             }
           }

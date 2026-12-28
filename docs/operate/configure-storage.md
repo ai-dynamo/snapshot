@@ -405,9 +405,10 @@ storage:
 The chart mounts the claim read-only at the same `/node-cache` path. Create
 the claim in the release namespace and bind it before the upgrade, as for
 [listed store claims](#add-claims-for-pvc-stores). One claim serves every
-node that runs the agent; the storage controller decides what backs it — a
-parallel filesystem on NVMe, or a local-provisioner volume, for example.
-Snapshot never writes the cache: place and remove copies as before.
+node that runs the agent. Its `accessModes` must include `ReadWriteMany` or
+`ReadOnlyMany`, so every agent node can mount it — the storage controller
+decides what backs the claim. Snapshot never writes the cache: place and
+remove copies as before.
 
 A `sources` entry can also be a `hostPath`, with the same `path` and
 `createIfMissing` values as above. This release supports one source;
