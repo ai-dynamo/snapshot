@@ -264,7 +264,9 @@ func TestDumpLeavesKeptRestoreLogsOutOfTheRootfsDiff(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(fixture, "reply"), resp, 0o600))
 	binary := filepath.Join(fixture, "criu")
 	t.Setenv("REPLACED_LOG", filepath.Join(logs, "restore-0000000001.log"))
-	script := `#!/bin/sh
+	// bash, not sh: dash cannot duplicate a file descriptor above 9, and the
+	// RPC socket lands on a two-digit number often enough to fail.
+	script := `#!/bin/bash
 set -e
 dd bs=65536 count=1 <&"$2" >/dev/null 2>/dev/null
 rm "$REPLACED_LOG"
