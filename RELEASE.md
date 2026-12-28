@@ -108,7 +108,9 @@ has landed there since.
 6. Close the milestone for the version and open the next one. The
    `Set release milestone` workflow assigns a merged pull request to the lowest
    open milestone above the newest published release, so with no such milestone
-   it has nowhere to put the next merge and only warns.
+   it has nowhere to put the next merge and only warns. Skip this step for a
+   release candidate: the version it precedes has not shipped, and its milestone
+   is still the one being filled.
 7. After a patch release, open a pull request to `main` that adds the new
    `X.Y.Z` section to `CHANGELOG.md`, in version order, and deletes the entry
    files that the release used. Merge it before the next minor release does

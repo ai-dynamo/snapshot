@@ -137,12 +137,18 @@ jobs:
                   repository(owner: $owner, name: $repo) {
                     pullRequest(number: $number) {
                       closingIssuesReferences(first: 50) {
-                        nodes { number state milestone { title } }
+                        nodes {
+                          number state milestone { title }
+                          repository { nameWithOwner }
+                        }
                       }
                     }
                   }
                 }`, { owner, repo, number: prNumber });
-              return repository.pullRequest.closingIssuesReferences.nodes;
+              // A closing reference can name another repository, whose issue
+              // numbers mean nothing here. Milestones are per repository.
+              return repository.pullRequest.closingIssuesReferences.nodes
+                .filter(i => i.repository.nameWithOwner === `${owner}/${repo}`);
             };
 
             let issues = await closingIssues();
