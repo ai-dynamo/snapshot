@@ -326,15 +326,32 @@ WriteOriginIfAbsent(const StorageBackend& destination, const Path& storage_root,
   }
 }
 
+namespace {
+// The caller decides whether an existing entry is acceptable.
+bool
+CreateDirectory(const Path& directory, fs::perms permissions)
+{
+  if (mkdir(directory.c_str(), static_cast<mode_t>(permissions)) == 0)
+    return true;
+  const int error = errno;
+  if (error == EEXIST)
+    return false;
+  throw std::system_error(error, std::generic_category(), "create directory");
+}
+}  // namespace
+
+void
+EnsureDirectory(const Path& directory, fs::perms permissions)
+{
+  if (!CreateDirectory(directory, permissions) && !fs::is_directory(fs::symlink_status(directory)))
+    throw TransferError(Failure::STORAGE_ERROR, "expected a directory");
+}
+
 void
 CreateDirectoryExclusive(const Path& directory, fs::perms permissions)
 {
-  if (mkdir(directory.c_str(), static_cast<mode_t>(permissions)) == 0)
-    return;
-  const int error = errno;
-  if (error == EEXIST)
+  if (!CreateDirectory(directory, permissions))
     throw TransferError(Failure::TRANSACTION_CONFLICT, "transaction directory already exists");
-  throw std::system_error(error, std::generic_category(), "create transaction directory");
 }
 
 void
@@ -373,7 +390,7 @@ RenameWithoutOverwrite(const Path& from, const Path& to)
 }
 
 namespace {
-void
+fs::perms
 CheckCopySource(const CheckpointFile& file, int descriptor)
 {
   struct stat status {};
@@ -381,6 +398,7 @@ CheckCopySource(const CheckpointFile& file, int descriptor)
     throw std::system_error(errno, std::generic_category(), "stat publication source");
   if (!S_ISREG(status.st_mode) || status.st_size < 0 || static_cast<uintmax_t>(status.st_size) != file.size_bytes)
     throw TransferError(Failure::ARTIFACT_CORRUPT, "publication source does not match its inventoried size");
+  return static_cast<fs::perms>(status.st_mode) & fs::perms::mask;
 }
 
 void
@@ -389,7 +407,7 @@ CopyAndVerifyFile(const CheckpointFile& file, const Path& destination, const Can
   const FileDescriptor source_fd(open(file.source_locator.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
   if (source_fd.get() < 0)
     throw std::system_error(errno, std::generic_category(), "open publication file");
-  CheckCopySource(file, source_fd.get());
+  const auto source_permissions = CheckCopySource(file, source_fd.get());
   cancellation.ThrowIfCancelled();
   const FileDescriptor destination_fd(open(destination.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
   if (destination_fd.get() < 0)
@@ -418,21 +436,14 @@ CopyAndVerifyFile(const CheckpointFile& file, const Path& destination, const Can
   if (status.st_size < 0 || static_cast<uintmax_t>(status.st_size) != file.size_bytes)
     throw TransferError(Failure::STORAGE_ERROR, "publication copy does not match its inventoried size");
   cancellation.ThrowIfCancelled();
+  const auto permissions = file.permissions == fs::perms::unknown ? source_permissions : file.permissions;
+  if (fchmod(destination_fd.get(), static_cast<mode_t>(permissions)) != 0)
+    throw std::system_error(errno, std::generic_category(), "set publication file permissions");
 }
-
-// A restore keeps fs::copy_file, which keeps the mode of the source file when
-// the inventory records none.
-void
-CopyRestoreFile(const CheckpointFile& file, const Path& destination, const Cancellation&)
-{
-  fs::copy_file(file.source_locator, destination);
-}
-
-using FileCopy = void (*)(const CheckpointFile& file, const Path& destination, const Cancellation& cancellation);
+}  // namespace
 
 void
-CopyTree(const CheckpointInventory& inventory, const Path& destination, const Cancellation& cancellation,
-    FileCopy copy_file)
+StageRestore(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation)
 {
   cancellation.ThrowIfCancelled();
   for (const auto& directory : inventory.directories) {
@@ -450,11 +461,7 @@ CopyTree(const CheckpointInventory& inventory, const Path& destination, const Ca
   }
   for (const auto& file : inventory.files) {
     cancellation.ThrowIfCancelled();
-    const auto target = destination / file.relative_path;
-    copy_file(file, target, cancellation);
-    cancellation.ThrowIfCancelled();
-    if (file.permissions != fs::perms::unknown)
-      fs::permissions(target, file.permissions);
+    CopyAndVerifyFile(file, destination / file.relative_path, cancellation);
   }
   // Apply directory modes only after all children have been populated.
   for (auto directory = inventory.directories.rbegin(); directory != inventory.directories.rend(); ++directory) {
@@ -466,20 +473,6 @@ CopyTree(const CheckpointInventory& inventory, const Path& destination, const Ca
   if (inventory.root_permissions != fs::perms::unknown)
     fs::permissions(destination, inventory.root_permissions);
   cancellation.ThrowIfCancelled();
-}
-
-}  // namespace
-
-void
-StageRestore(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation)
-{
-  CopyTree(inventory, destination, cancellation, CopyRestoreFile);
-}
-
-void
-CopyPublication(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation)
-{
-  CopyTree(inventory, destination, cancellation, CopyAndVerifyFile);
 }
 
 namespace {
@@ -570,19 +563,26 @@ OpenDirectory(const Path& directory)
 
 PreparedRestore
 PrepareRestore(const StorageBackend& source, const Path& storage_root, TransferMode mode, Cancellation cancellation,
-    bool metadata_only)
+    InventoryScope scope)
 {
   cancellation.ThrowIfCancelled();
   PreparedRestore prepared;
   prepared.mode = mode;
   prepared.local_source = SourcePath(source, storage_root);
   prepared.source = OpenDirectory(prepared.local_source);
-  if (metadata_only)
-    prepared.inventory = BuildManifestInventory(prepared.local_source);
-  else if (mode == TransferMode::Staged)
-    prepared.inventory = BuildCpuRestoreInventory(prepared.local_source, cancellation);
-  else if (mode == TransferMode::FullCopy)
-    prepared.inventory = BuildCheckpointInventory(prepared.local_source, cancellation);
+  if (mode == TransferMode::Direct)
+    return prepared;
+  switch (scope) {
+    case InventoryScope::Manifest:
+      prepared.inventory = BuildManifestInventory(prepared.local_source);
+      break;
+    case InventoryScope::Restore:
+      prepared.inventory = BuildCpuRestoreInventory(prepared.local_source, cancellation);
+      break;
+    case InventoryScope::FullPublication:
+      prepared.inventory = BuildCheckpointInventory(prepared.local_source, cancellation);
+      break;
+  }
   return prepared;
 }
 

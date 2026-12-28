@@ -242,27 +242,27 @@ func (c Client) artifactMetadata(ctx context.Context, transactionID string, requ
 
 // FillNodeCache copies the publications into the node cache and returns their
 // total size. Commit publishes the copy and Abort discards it.
-func (c Client) FillNodeCache(ctx context.Context, transactionID, contentUID string, sources []*NodeCacheSource, freeBytes uint64, lifetime time.Duration) (uint64, error) {
+func (c Client) FillNodeCache(ctx context.Context, transactionID, contentUID string, sources []*NodeCacheSource, freeBytes uint64, timeout time.Duration) (uint64, error) {
 	if contentUID == "" || len(sources) == 0 {
 		return 0, fmt.Errorf("PageBroker node cache fill requires a content UID and sources")
 	}
-	if lifetime < 0 {
-		return 0, fmt.Errorf("PageBroker node cache fill lifetime must be nonnegative")
+	if timeout < 0 {
+		return 0, fmt.Errorf("PageBroker node cache fill timeout must be nonnegative")
 	}
-	// Round up so a positive subsecond lifetime never selects the broker default.
-	seconds := lifetime / time.Second
-	if lifetime%time.Second != 0 {
+	// Round up so a positive subsecond timeout never selects the broker default.
+	seconds := timeout / time.Second
+	if timeout%time.Second != 0 {
 		seconds++
 	}
 	if seconds > math.MaxUint32 {
-		return 0, fmt.Errorf("PageBroker node cache fill lifetime exceeds the protocol limit")
+		return 0, fmt.Errorf("PageBroker node cache fill timeout exceeds the protocol limit")
 	}
 	response, err := c.request(ctx, transactionID, &Request_FillNodeCache{
 		FillNodeCache: &FillNodeCacheRequest{
-			ContentUid:      contentUID,
-			Sources:         sources,
-			FreeBytes:       freeBytes,
-			LifetimeSeconds: uint32(seconds),
+			ContentUid:                contentUID,
+			Sources:                   sources,
+			FreeBytes:                 freeBytes,
+			TransactionTimeoutSeconds: uint32(seconds),
 		},
 	})
 	if err != nil {

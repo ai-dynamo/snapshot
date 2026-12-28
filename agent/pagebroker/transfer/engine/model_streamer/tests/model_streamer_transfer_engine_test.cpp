@@ -487,7 +487,7 @@ TEST_F(ModelStreamerTransferEngineTest, S3DirectModeIsRejectedThroughGenericInte
   target.mutable_artifact()->set_artifact_uid("direct");
   target.mutable_artifact()->set_container_name("main");
   const auto artifact = engine.ResolveArtifactTarget(target);
-  EXPECT_THROW(engine.PrepareRestore({}, {}, &artifact, false, TransferMode::Direct), TransferError);
+  EXPECT_THROW(engine.PrepareRestore({}, {}, &artifact, InventoryScope::Restore, TransferMode::Direct), TransferError);
   EXPECT_THROW(engine.PrepareCheckpoint({}, root_.path() / "unused", "direct", TransferMode::Direct, &artifact), TransferError);
   EXPECT_FALSE(fs::exists(root_.path() / "unused"));
   EXPECT_EQ(starts, 0u);
@@ -508,8 +508,8 @@ TEST_F(ModelStreamerTransferEngineTest, ConfiguredStoreDistinguishesCancellation
     try {
       engine.StageRestore({}, root_.path() / "staged", cancellation);
       FAIL() << "interrupted restore succeeded";
-    } catch (const TransferError& error) {
-      EXPECT_EQ(error.code, expired ? Failure::TRANSACTION_EXPIRED : Failure::INTERNAL_ERROR);
+    } catch (const CancellationError& error) {
+      EXPECT_EQ(error.reason, expired ? CancellationError::Reason::DEADLINE_EXCEEDED : CancellationError::Reason::CANCELLED);
     }
     EXPECT_FALSE(fs::exists(root_.path() / "staged"));
   }
@@ -772,8 +772,8 @@ TEST_F(ModelStreamerTransferEngineTest, CancelledRestoreDrainsBeforeEngineReplac
   try {
     stage.get();
     FAIL() << "cancelled restore succeeded";
-  } catch (const TransferError& error) {
-    EXPECT_EQ(error.code, Failure::INTERNAL_ERROR);
+  } catch (const CancellationError& error) {
+    EXPECT_EQ(error.reason, CancellationError::Reason::CANCELLED);
   }
   EXPECT_EQ(ends, 1U);
   char byte = 0;
@@ -967,7 +967,7 @@ TEST_F(ModelStreamerTransferEngineTest, RestoresAPreparedRequestWithTheConnectio
   const auto target = RequestTarget("request-store");
   const auto artifact = engine.ResolveArtifactTarget(target);
 
-  auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, false, TransferMode::Staged);
+  auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, InventoryScope::Restore);
   EXPECT_NO_THROW(engine.StageRestore(std::move(prepared), root_.path() / "restored"));
   EXPECT_EQ(configured.at("region"), "us-east-1");
   EXPECT_EQ(configured.at("access_key_id"), "request-key");
@@ -989,20 +989,41 @@ TEST_F(ModelStreamerTransferEngineTest, NodeCacheFillReportsDiskFullBeforeStarti
 {
   disk_full = true;
   model_streamer::settings::Options settings;
-  settings.restore_preallocate = false;
+  settings.restore_preallocate = true;
   ModelStreamerTransferEngine engine(options_, settings);
   const auto target = RequestTarget("request-store");
   const auto artifact = engine.ResolveArtifactTarget(target);
-  auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, false, TransferMode::FullCopy);
+  auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, InventoryScope::FullPublication);
 
   try {
     engine.StageRestore(std::move(prepared), root_.path() / "cache");
     FAIL() << "node cache fill accepted a destination without backing storage";
   }
-  catch (const TransferError& error) {
-    EXPECT_EQ(error.code, Failure::INSUFFICIENT_STORAGE);
+  catch (const std::system_error& error) {
+    EXPECT_EQ(error.code(), std::errc::no_space_on_device);
   }
   EXPECT_EQ(starts, 0);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, NodeCacheFillHonorsDisabledPreallocation)
+{
+  disk_full = true;  // Any call to posix_fallocate would fail.
+  fail_first_session = false;
+  fake_s3_root = root_.path();
+  const auto payload = root_.path() / "artifacts/content-1/containers/main/data";
+  fs::create_directories(payload);
+  std::ofstream(payload / "data") << "requested";
+  std::ofstream(payload / "manifest.yaml") << "manifest";
+  model_streamer::settings::Options settings;
+  settings.restore_preallocate = false;
+  ModelStreamerTransferEngine engine(options_, settings);
+  const auto target = RequestTarget("request-store");
+  const auto artifact = engine.ResolveArtifactTarget(target);
+  auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, InventoryScope::FullPublication);
+  ASSERT_NO_THROW(engine.StageRestore(std::move(prepared), root_.path() / "cache"));
+  EXPECT_EQ(fs::file_size(root_.path() / "cache/data"), 9u);
+  std::ifstream staged(root_.path() / "cache/data");
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(staged), std::istreambuf_iterator<char>()), "requested");
 }
 
 TEST_F(ModelStreamerTransferEngineTest, RefusesARestoreThatTheEngineDidNotPrepare)
@@ -1013,7 +1034,7 @@ TEST_F(ModelStreamerTransferEngineTest, RefusesARestoreThatTheEngineDidNotPrepar
 }
 
 namespace snapshot::pagebroker {
-TEST_F(ModelStreamerTransferEngineTest, FullCopyPreservesCancellationInPreparationAndStaging)
+TEST_F(ModelStreamerTransferEngineTest, CacheFillPreservesCancellationInPreparationAndStaging)
 {
   for (const bool preparation : {true, false}) {
     SCOPED_TRACE(preparation ? "prepare" : "stage");
@@ -1022,7 +1043,7 @@ TEST_F(ModelStreamerTransferEngineTest, FullCopyPreservesCancellationInPreparati
       ModelStreamerTransferEngine engine(options_);
       const auto target = RequestTarget("request-store");
       const auto artifact = engine.ResolveArtifactTarget(target);
-      auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, false, TransferMode::FullCopy);
+      auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, InventoryScope::FullPublication);
       Cancellation cancellation;
       if (!expired)
         cancellation.Cancel();
@@ -1030,7 +1051,7 @@ TEST_F(ModelStreamerTransferEngineTest, FullCopyPreservesCancellationInPreparati
         cancellation = cancellation.WithDeadline(Cancellation::Clock::now());
       try {
         if (preparation)
-          engine.PrepareRestore(target.storage(), cancellation, &artifact, false, TransferMode::FullCopy);
+          engine.PrepareRestore(target.storage(), cancellation, &artifact, InventoryScope::FullPublication);
         else
           engine.StageRestore(std::move(prepared), root_.path() / "interrupted", cancellation);
         FAIL() << "interrupted full copy succeeded";
@@ -1047,14 +1068,14 @@ TEST_F(ModelStreamerTransferEngineTest, FullCopyPreservesCancellationInPreparati
   }
 }
 
-TEST_F(ModelStreamerTransferEngineTest, FullCopyPreservesCancellationWhenTheIndexReadFails)
+TEST_F(ModelStreamerTransferEngineTest, CacheFillPreservesCancellationWhenTheIndexReadFails)
 {
   ModelStreamerTransferEngine engine(options_);
   const auto target = RequestTarget("request-store");
   const auto artifact = engine.ResolveArtifactTarget(target);
   cancel_index_with_s3_error = true;
   try {
-    engine.PrepareRestore(target.storage(), {}, &artifact, false, TransferMode::FullCopy);
+    engine.PrepareRestore(target.storage(), {}, &artifact, InventoryScope::FullPublication);
     FAIL() << "cancelled full copy preparation succeeded";
   }
   catch (const CancellationError& error) {

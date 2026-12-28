@@ -54,8 +54,9 @@ const (
 	Failure_OUTCOME_UNKNOWN      Failure_Code = 26 // Cannot establish publication outcome; never authorizes process replay.
 	// The fixed deadline passed while PageBroker still remembers the transaction; no new storage operations
 	// start. Unknown or reaped transactions return TRANSACTION_NOT_FOUND.
-	Failure_TRANSACTION_EXPIRED   Failure_Code = 27
-	Failure_NODE_CACHE_SIZE_LIMIT Failure_Code = 28 // The copy does not fit under the policy cache size limit.
+	Failure_TRANSACTION_EXPIRED    Failure_Code = 27
+	Failure_NODE_CACHE_SIZE_LIMIT  Failure_Code = 28 // The copy does not fit under the policy cache size limit.
+	Failure_NODE_CACHE_COPY_EXISTS Failure_Code = 30 // A final entry exists. Verify the copy before treating it as ready.
 )
 
 // Enum value maps for Failure_Code.
@@ -78,25 +79,27 @@ var (
 		26: "OUTCOME_UNKNOWN",
 		27: "TRANSACTION_EXPIRED",
 		28: "NODE_CACHE_SIZE_LIMIT",
+		30: "NODE_CACHE_COPY_EXISTS",
 	}
 	Failure_Code_value = map[string]int32{
-		"UNSPECIFIED":           0,
-		"INVALID_REQUEST":       1,
-		"TRANSACTION_NOT_FOUND": 2,
-		"TRANSACTION_CONFLICT":  3,
-		"INSUFFICIENT_STORAGE":  4,
-		"STORAGE_ERROR":         5,
-		"INTERNAL_ERROR":        6,
-		"UNAVAILABLE":           7,
-		"STORE_MISMATCH":        20,
-		"ACCESS_DENIED":         21,
-		"STORAGE_UNAVAILABLE":   22,
-		"ARTIFACT_NOT_FOUND":    23,
-		"ARTIFACT_CORRUPT":      24,
-		"UNSUPPORTED_ARTIFACT":  25,
-		"OUTCOME_UNKNOWN":       26,
-		"TRANSACTION_EXPIRED":   27,
-		"NODE_CACHE_SIZE_LIMIT": 28,
+		"UNSPECIFIED":            0,
+		"INVALID_REQUEST":        1,
+		"TRANSACTION_NOT_FOUND":  2,
+		"TRANSACTION_CONFLICT":   3,
+		"INSUFFICIENT_STORAGE":   4,
+		"STORAGE_ERROR":          5,
+		"INTERNAL_ERROR":         6,
+		"UNAVAILABLE":            7,
+		"STORE_MISMATCH":         20,
+		"ACCESS_DENIED":          21,
+		"STORAGE_UNAVAILABLE":    22,
+		"ARTIFACT_NOT_FOUND":     23,
+		"ARTIFACT_CORRUPT":       24,
+		"UNSUPPORTED_ARTIFACT":   25,
+		"OUTCOME_UNKNOWN":        26,
+		"TRANSACTION_EXPIRED":    27,
+		"NODE_CACHE_SIZE_LIMIT":  28,
+		"NODE_CACHE_COPY_EXISTS": 30,
 	}
 )
 
@@ -1433,18 +1436,21 @@ func (x *NodeCacheSource) GetArtifact() *PublishedArtifact {
 // Copies every container of one content into the node cache. Commit publishes
 // the copy and Abort removes it. The request names no destination path.
 // PageBroker does not add up fills that run together: the caller runs one fill
-// at a time. A copy that already exists fails with TRANSACTION_CONFLICT.
+// at a time. NODE_CACHE_COPY_EXISTS requires inspection before accepting the copy.
+// The cache disk must also have 1 GiB free beyond the size of the copy.
 // S3 fills share local S3 transaction slots, without reserving staging bytes.
 // A full slot pool returns UNAVAILABLE before any store I/O.
 type FillNodeCacheRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// UID naming the copy directory; for imported content, the UID in its artifact handle.
-	ContentUid      string             `protobuf:"bytes,1,opt,name=content_uid,json=contentUid,proto3" json:"content_uid,omitempty"`
-	Sources         []*NodeCacheSource `protobuf:"bytes,2,rep,name=sources,proto3" json:"sources,omitempty"`
-	FreeBytes       uint64             `protobuf:"varint,3,opt,name=free_bytes,json=freeBytes,proto3" json:"free_bytes,omitempty"`                   // Room left under the node cache size limit.
-	LifetimeSeconds uint32             `protobuf:"varint,4,opt,name=lifetime_seconds,json=lifetimeSeconds,proto3" json:"lifetime_seconds,omitempty"` // 0 selects the default transaction lifetime.
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	ContentUid string             `protobuf:"bytes,1,opt,name=content_uid,json=contentUid,proto3" json:"content_uid,omitempty"`
+	Sources    []*NodeCacheSource `protobuf:"bytes,2,rep,name=sources,proto3" json:"sources,omitempty"`
+	FreeBytes  uint64             `protobuf:"varint,3,opt,name=free_bytes,json=freeBytes,proto3" json:"free_bytes,omitempty"` // Room left under the node cache size limit.
+	// Covers staging through Commit. Zero uses the broker default.
+	// The published copy remains until removed.
+	TransactionTimeoutSeconds uint32 `protobuf:"varint,4,opt,name=transaction_timeout_seconds,json=transactionTimeoutSeconds,proto3" json:"transaction_timeout_seconds,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
 }
 
 func (x *FillNodeCacheRequest) Reset() {
@@ -1498,9 +1504,9 @@ func (x *FillNodeCacheRequest) GetFreeBytes() uint64 {
 	return 0
 }
 
-func (x *FillNodeCacheRequest) GetLifetimeSeconds() uint32 {
+func (x *FillNodeCacheRequest) GetTransactionTimeoutSeconds() uint32 {
 	if x != nil {
-		return x.LifetimeSeconds
+		return x.TransactionTimeoutSeconds
 	}
 	return 0
 }
@@ -2919,14 +2925,14 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	"\bselector\"\x7f\n" +
 	"\x0fNodeCacheSource\x12%\n" +
 	"\x0econtainer_name\x18\x01 \x01(\tR\rcontainerName\x12E\n" +
-	"\bartifact\x18\x02 \x01(\v2).snapshot.pagebroker.v1.PublishedArtifactR\bartifact\"\xc4\x01\n" +
+	"\bartifact\x18\x02 \x01(\v2).snapshot.pagebroker.v1.PublishedArtifactR\bartifact\"\xd9\x01\n" +
 	"\x14FillNodeCacheRequest\x12\x1f\n" +
 	"\vcontent_uid\x18\x01 \x01(\tR\n" +
 	"contentUid\x12A\n" +
 	"\asources\x18\x02 \x03(\v2'.snapshot.pagebroker.v1.NodeCacheSourceR\asources\x12\x1d\n" +
 	"\n" +
-	"free_bytes\x18\x03 \x01(\x04R\tfreeBytes\x12)\n" +
-	"\x10lifetime_seconds\x18\x04 \x01(\rR\x0flifetimeSeconds\"6\n" +
+	"free_bytes\x18\x03 \x01(\x04R\tfreeBytes\x12>\n" +
+	"\x1btransaction_timeout_seconds\x18\x04 \x01(\rR\x19transactionTimeoutSeconds\"6\n" +
 	"\x15FillNodeCacheComplete\x12\x1d\n" +
 	"\n" +
 	"size_bytes\x18\x01 \x01(\x04R\tsizeBytes\"\xf9\x01\n" +
@@ -2981,10 +2987,10 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	"\x1bGetArtifactMetadataComplete\x12-\n" +
 	"\x12manifest_directory\x18\x01 \x01(\tR\x11manifestDirectory\x12E\n" +
 	"\bartifact\x18\x02 \x01(\v2).snapshot.pagebroker.v1.PublishedArtifactR\bartifact\"\x0f\n" +
-	"\rAbortComplete\"\x83\x04\n" +
+	"\rAbortComplete\"\x9f\x04\n" +
 	"\aFailure\x12=\n" +
 	"\x04code\x18\x01 \x01(\x0e2$.snapshot.pagebroker.v1.Failure.CodeH\x00R\x04code\x88\x01\x01\x12\x1d\n" +
-	"\amessage\x18\x02 \x01(\tH\x01R\amessage\x88\x01\x01\"\x84\x03\n" +
+	"\amessage\x18\x02 \x01(\tH\x01R\amessage\x88\x01\x01\"\xa0\x03\n" +
 	"\x04Code\x12\x0f\n" +
 	"\vUNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fINVALID_REQUEST\x10\x01\x12\x19\n" +
@@ -3002,7 +3008,8 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	"\x14UNSUPPORTED_ARTIFACT\x10\x19\x12\x13\n" +
 	"\x0fOUTCOME_UNKNOWN\x10\x1a\x12\x17\n" +
 	"\x13TRANSACTION_EXPIRED\x10\x1b\x12\x19\n" +
-	"\x15NODE_CACHE_SIZE_LIMIT\x10\x1cB\a\n" +
+	"\x15NODE_CACHE_SIZE_LIMIT\x10\x1c\x12\x1a\n" +
+	"\x16NODE_CACHE_COPY_EXISTS\x10\x1eB\a\n" +
 	"\x05_codeB\n" +
 	"\n" +
 	"\b_message\"\x86\n" +

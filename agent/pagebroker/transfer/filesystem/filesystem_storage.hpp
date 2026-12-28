@@ -49,6 +49,9 @@ void RequirePublished(const StorageBackend& directory, const Path& storage_root)
 // Returns a destination beneath storage_root, rejecting symlink components.
 Path DestinationPath(const StorageBackend& destination, const Path& storage_root);
 
+// Accepts an existing real directory without changing its permissions.
+void EnsureDirectory(const Path& directory, std::filesystem::perms permissions);
+
 // Creates a new directory with permissions filtered by umask; parents must exist.
 // Any existing final entry, including a symlink, is a transaction conflict.
 void CreateDirectoryExclusive(const Path& directory, std::filesystem::perms permissions);
@@ -58,10 +61,6 @@ void RemoveStaging(const Path& directory);
 
 // Copies the planned files into staging and applies saved permissions.
 void StageRestore(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation = {});
-
-// Copies a whole publication to disk and checks cancellation between file chunks.
-// A failed copy leaves partial files, which the caller removes.
-void CopyPublication(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation = {});
 
 // Makes a finished copy survive a node crash: flushes the files and directory
 // entries of the filesystem that contains directory. The call also waits for
@@ -84,7 +83,7 @@ FileDescriptor OpenDirectory(const Path& directory);
 // Retains the source descriptor and scans files for staged restores and full copies.
 // A metadata read takes the manifest alone and does not scan.
 PreparedRestore PrepareRestore(const StorageBackend& source, const Path& storage_root,
-    TransferMode mode, Cancellation cancellation = {}, bool metadata_only = false);
+    TransferMode mode, Cancellation cancellation = {}, InventoryScope scope = InventoryScope::Restore);
 
 // Returns local access, borrowing the original GPU source when one was prepared.
 RestoreAccess CompleteRestore(PreparedRestore preparation, const Path& destination);

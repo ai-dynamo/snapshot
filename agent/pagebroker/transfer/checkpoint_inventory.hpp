@@ -89,12 +89,11 @@ struct CheckpointInventory {
   }
 };
 
-enum class TransferMode {
-  Staged,
-  Direct,
-  // Copies every file of a publication, including GPU data, to a local directory.
-  FullCopy
-};
+enum class TransferMode { Staged, Direct };
+
+// Restore selects the files the backend needs. PVC reads GPU data directly,
+// while S3 stages the whole publication. Cache fills always need every file.
+enum class InventoryScope { Manifest, Restore, FullPublication };
 
 // Preparation retains borrowed local access separately from the files to transfer.
 struct PreparedRestore {

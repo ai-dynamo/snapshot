@@ -152,10 +152,13 @@ so set `false` only when the staging volume can hold all of these at once:
 
 Without that headroom, keep `true`.
 
-A node cache fill always reserves each file, whatever `restorePreallocate` is,
-because a disk that fills during an unreserved download stops PageBroker. A
-fill uses the same batches and slots as restores, and it is not counted
-against `stagingBytes`.
+S3 node cache fills also use `restorePreallocate`. They share batches and
+transaction slots with restores and use the cache disk outside the
+`stagingBytes` budget. PageBroker checks that the copy leaves 1 GiB free
+at admission. Other writers can still use that space. With preallocation
+enabled, a reservation that runs out of disk space fails the fill with
+`INSUFFICIENT_STORAGE`. With it disabled, a mapped write to a full cache
+disk can stop PageBroker with `SIGBUS`.
 
 `false` shortens restores whose staging files are large. On a tmpfs mounted
 with `huge=always`, a restore of a 338 GB checkpoint with two 158.5 GB files

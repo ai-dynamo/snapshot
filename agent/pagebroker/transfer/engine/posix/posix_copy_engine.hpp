@@ -15,12 +15,12 @@ class PosixCopyEngine final : public TransferEngine {
   // Identifies the POSIX transfer implementation.
   IoEngine type() const override;
 
-  // Validates the source and prepares direct access or a CPU staging inventory.
+  // Validates the source and selects the files for staged access.
   PreparedRestore PrepareRestore(const StorageBackend& source, Cancellation cancellation = {},
-      const PublishedArtifact* artifact = nullptr, bool metadata_only = false,
+      const PublishedArtifact* artifact = nullptr, InventoryScope scope = InventoryScope::Restore,
       TransferMode mode = TransferMode::Staged) const override;
 
-  // Returns direct access or copies CPU files into owned staging.
+  // Returns direct access or copies the prepared inventory into staging.
   RestoreAccess StageRestore(PreparedRestore preparation, const Path& destination,
       Cancellation cancellation = {}) const override;
 

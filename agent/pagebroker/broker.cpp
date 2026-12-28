@@ -671,11 +671,11 @@ Broker::FillNodeCache(const Request& request)
 
   try {
     if (node_cache_.CopyExists(fill.content_uid()))
-      return RejectBeforeOwnership(request, transaction, Failure::TRANSACTION_CONFLICT, "node cache copy already exists");
+      return RejectBeforeOwnership(request, transaction, Failure::NODE_CACHE_COPY_EXISTS, "node cache copy already exists");
 
-    const auto lifetime = fill.lifetime_seconds() == 0 ? lifetime_ : std::chrono::seconds(fill.lifetime_seconds());
-    transaction->PrepareNodeCacheFill(
-        is_s3 ? ResourcesFor(fill.sources(0).artifact().storage(), false) : nullptr, lifetime);
+    const auto timeout = fill.transaction_timeout_seconds();
+    transaction->PrepareNodeCacheFill(is_s3 ? ResourcesFor(fill.sources(0).artifact().storage(), false) : nullptr,
+        timeout == 0 ? lifetime_ : std::chrono::seconds(timeout));
     transaction->set_state(Transaction::State::PREPARING);
     const auto& engine = is_s3 ? ArtifactEngine() : FilesystemArtifactEngine();
     const auto size_bytes = node_cache_.StageFill(fill, engine, *transaction, fill_directory);
@@ -716,11 +716,11 @@ Broker::StageRestore(const Request& request, const StorageBackend& source, const
   try {
     if (fs::exists(staging_directory) || (artifact && fs::is_symlink(staging_directory)))
       throw TransferError(Failure::TRANSACTION_CONFLICT, "restore transaction conflicts");
-    const bool metadata_only = request.has_get_artifact_metadata();
+    const auto scope = request.has_get_artifact_metadata() ? InventoryScope::Manifest : InventoryScope::Restore;
     transaction->PrepareTransfer(ResourcesFor(source, direct), 0, nullptr, lifetime_);
     transaction->set_state(Transaction::State::PREPARING);
     // Preparation can scan storage; it shares the transfer's deadline and cancellation.
-    auto prepared = engine.PrepareRestore(source, transaction->cancellation(), artifact, metadata_only, mode);
+    auto prepared = engine.PrepareRestore(source, transaction->cancellation(), artifact, scope, mode);
     transaction->cancellation().ThrowIfCancelled();
     source_prepared = true;
     bytes = prepared.inventory.size_bytes();
@@ -909,9 +909,6 @@ Broker::Commit(const Request& request)
     catch (const std::exception& error) {
       return Fail(request, NodeCache::FailureCode(error), error.what());
     }
-    // Publication already succeeded. The reaper retries any ownership cleanup.
-    std::error_code cleanup_error;
-    transaction->RemoveStaging(fill->fill_directory, cleanup_error);
     (void)transaction->TryClearDescriptor();
     transaction->set_state(Transaction::State::COMMITTED);
     return CommitSucceeded(request);

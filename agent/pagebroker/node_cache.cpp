@@ -25,17 +25,8 @@ namespace {
 constexpr char kNodeCacheFillDirectory[] = ".fill";
 constexpr char kManagedCopyMarker[] = ".snapshot-managed";
 
-void
-EnsureNodeCacheDirectory(const Path& directory)
-{
-  if (mkdir(directory.c_str(), S_IRWXU) == 0)
-    return;
-  const int error = errno;
-  if (error != EEXIST)
-    throw std::system_error(error, std::generic_category(), "create node cache directory");
-  if (!fs::is_directory(fs::symlink_status(directory)))
-    throw TransferError(Failure::STORAGE_ERROR, "node cache path must be a directory");
-}
+// Leave 1 GiB free at admission. Other writers may still use it during the copy.
+constexpr uintmax_t kCacheHeadroomBytes = 1ULL << 30;
 
 // Prepares every source and returns their total size. Fails with the size
 // limit when the total exceeds the room that the request allows.
@@ -52,7 +43,7 @@ PrepareNodeCacheSources(const v1::FillNodeCacheRequest& fill, const TransferEngi
     // An S3 engine reads the store of the artifact; a filesystem engine reads its directory.
     const auto& storage = artifact.storage();
     auto prepared = engine.PrepareRestore(storage.has_s3() ? storage : filesystem_storage::ArtifactDirectory(artifact),
-        cancellation, &artifact, false, TransferMode::FullCopy);
+        cancellation, &artifact, InventoryScope::FullPublication, TransferMode::Staged);
     cancellation.ThrowIfCancelled();
     const auto publication_bytes = prepared.inventory.size_bytes();
     if (publication_bytes > fill.free_bytes() - size_bytes)
@@ -133,12 +124,21 @@ NodeCache::StageFill(const v1::FillNodeCacheRequest& fill, const TransferEngine&
 
   std::vector<PreparedRestore> publications;
   const auto size_bytes = PrepareNodeCacheSources(fill, engine, cancellation, publications);
-  if (filesystem_storage::AvailableBytes(root_) < size_bytes)
+  const auto free = filesystem_storage::AvailableBytes(root_);
+  const auto usable = free > kCacheHeadroomBytes ? free - kCacheHeadroomBytes : 0;
+  if (size_bytes > usable)
     throw TransferError(Failure::INSUFFICIENT_STORAGE, "insufficient node cache disk space");
 
   cancellation.ThrowIfCancelled();
-  EnsureNodeCacheDirectory(fill_directory.parent_path());
-  transaction.CreateFillDirectory(fill_directory);
+  if (transaction.OwnsAnyDirectory())
+    throw std::logic_error("transaction already owns a directory");
+  filesystem_storage::EnsureDirectory(fill_directory.parent_path(), fs::perms::owner_all);
+  cancellation.ThrowIfCancelled();
+  // Prepare the path before mkdir so taking ownership cannot allocate.
+  Path owned_directory = fill_directory;
+  filesystem_storage::CreateDirectoryExclusive(owned_directory, fs::perms::owner_all);
+  transaction.OwnDirectory(std::move(owned_directory));
+  cancellation.ThrowIfCancelled();
   const Path container_root = fill_directory / kContainersDirectory;
   fs::create_directory(container_root);
   for (int i = 0; i < fill.sources_size(); ++i) {
@@ -161,8 +161,11 @@ NodeCache::StageFill(const v1::FillNodeCacheRequest& fill, const TransferEngine&
 void
 NodeCache::PublishFill(Transaction& transaction, const NodeCacheFillDescriptor& fill)
 {
-  EnsureNodeCacheDirectory(fill.final_directory.parent_path());
+  filesystem_storage::EnsureDirectory(fill.final_directory.parent_path(), fs::perms::owner_all);
   transaction.cancellation().ThrowIfCancelled();
-  filesystem_storage::RenameWithoutOverwrite(fill.fill_directory, fill.final_directory);
+  transaction.RenameStaging(fill.fill_directory, fill.final_directory);
+  // The path is no longer ours. Cleanup only releases the S3 slot, if any.
+  std::error_code ignored;
+  transaction.CleanupTransfer(ignored);
 }
 }  // namespace snapshot::pagebroker

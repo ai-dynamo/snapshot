@@ -825,7 +825,6 @@ ModelStreamerRestore::StreamerEntry::Wait() noexcept
 struct ModelStreamerRestore::RestoreProgress {
   const CheckpointInventory& inventory;
   const Path& destination;
-  bool reserve_files;
   std::vector<CheckpointFile>::const_iterator next_file;
   Cancellation stage_stop;
   std::shared_ptr<RestoreState> restore_state;
@@ -867,7 +866,7 @@ ModelStreamerRestore::PrepareNextBatch(RestoreProgress& progress)
     if (file->size_bytes == 0) {
       CreateEmptyFile(*file, staged, entry.cancellation);
     }
-    else if (!entry.TryAddFile(*file, staged, restore_batch_bytes_, progress.reserve_files)) {
+    else if (!entry.TryAddFile(*file, staged, restore_batch_bytes_, restore_preallocate_)) {
       break;
     }
     CheckRestoreProgress(progress);
@@ -929,10 +928,9 @@ ModelStreamerRestore::CancelAndDrain(RestoreProgress& progress) noexcept
 }
 
 void
-ModelStreamerRestore::RestoreFiles(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation,
-    bool reserve_files)
+ModelStreamerRestore::RestoreFiles(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation)
 {
-  RestoreProgress progress{inventory, destination, reserve_files, inventory.files.begin(),
+  RestoreProgress progress{inventory, destination, inventory.files.begin(),
                            Cancellation::ChildOf(cancellation), std::make_shared<RestoreState>(), {}};
   try {
     while (progress.next_file != inventory.files.end()) {
@@ -958,13 +956,12 @@ ModelStreamerRestore::RestoreFiles(const CheckpointInventory& inventory, const P
 }
 
 void
-ModelStreamerRestore::Stage(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation,
-    FileReservation reservation)
+ModelStreamerRestore::Stage(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation)
 {
   cancellation.ThrowIfCancelled();
   CreateDirectoryTree(inventory, destination, cancellation);
   std::call_once(start_once_, [this] { worker_ = std::thread([this] { Run(); }); });
-  RestoreFiles(inventory, destination, cancellation, restore_preallocate_ || reservation == FileReservation::Always);
+  RestoreFiles(inventory, destination, cancellation);
   ApplyTreePermissions(inventory, destination, cancellation);
 }
 }  // namespace snapshot::pagebroker

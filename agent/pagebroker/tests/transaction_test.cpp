@@ -639,6 +639,39 @@ TEST(TransactionTest, SlotOnlyAdmissionIgnoresBytesAndReleasesExactlyOnce)
   expect_full();
 }
 
+TEST(TransactionTest, PublicationReleasesOnlyTheOriginalStagingDirectory)
+{
+  test::TemporaryDirectory root;
+  const auto staged = root.path() / "staging";
+  const auto published = root.path() / "published";
+  auto resources = std::make_shared<TransactionResources>(0, 1);
+  {
+    Transaction fill;
+    fill.PrepareNodeCacheFill(resources, kDefaultTransactionLifetime);
+    EXPECT_FALSE(fill.OwnsAnyDirectory());
+    fs::create_directory(staged);
+    std::ofstream(staged / "data") << "copy";
+    fill.OwnDirectory(staged);
+    EXPECT_TRUE(fill.OwnsAnyDirectory());
+    EXPECT_THROW(fill.RenameStaging(published, staged), std::logic_error);
+    fs::create_directory(published);
+    EXPECT_THROW(fill.RenameStaging(staged, published), TransferError);
+    EXPECT_TRUE(fill.OwnsDirectory(staged));
+    EXPECT_EQ(resources->active, 1u);
+
+    fs::remove(published);
+    fill.RenameStaging(staged, published);
+    EXPECT_FALSE(fill.OwnsAnyDirectory());
+    fs::create_directory(staged);
+    std::ofstream(staged / "new-owner") << "keep";
+    ExpectCleanup(fill);
+    ExpectCleanup(fill);
+    EXPECT_EQ(resources->active, 0u);
+  }
+  EXPECT_EQ(resources->active, 0u);
+  EXPECT_TRUE(fs::is_regular_file(staged / "new-owner"));
+  EXPECT_TRUE(fs::is_regular_file(published / "data"));
+}
 
 TEST(TransactionTest, SlotOnlyExpiryRetainsItsSlotUntilFailedCleanupIsRetried)
 {

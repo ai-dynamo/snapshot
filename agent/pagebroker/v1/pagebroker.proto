@@ -162,7 +162,8 @@ message NodeCacheSource
 // Copies every container of one content into the node cache. Commit publishes
 // the copy and Abort removes it. The request names no destination path.
 // PageBroker does not add up fills that run together: the caller runs one fill
-// at a time. A copy that already exists fails with TRANSACTION_CONFLICT.
+// at a time. NODE_CACHE_COPY_EXISTS requires inspection before accepting the copy.
+// The cache disk must also have 1 GiB free beyond the size of the copy.
 // S3 fills share local S3 transaction slots, without reserving staging bytes.
 // A full slot pool returns UNAVAILABLE before any store I/O.
 message FillNodeCacheRequest
@@ -171,7 +172,9 @@ message FillNodeCacheRequest
   string content_uid = 1;
   repeated NodeCacheSource sources = 2;
   uint64 free_bytes = 3;        // Room left under the node cache size limit.
-  uint32 lifetime_seconds = 4;  // 0 selects the default transaction lifetime.
+  // Covers staging through Commit. Zero uses the broker default.
+  // The published copy remains until removed.
+  uint32 transaction_timeout_seconds = 4;
 }
 message FillNodeCacheComplete { uint64 size_bytes = 1; }
 
@@ -303,6 +306,7 @@ message Failure
     // start. Unknown or reaped transactions return TRANSACTION_NOT_FOUND.
     TRANSACTION_EXPIRED = 27;
     NODE_CACHE_SIZE_LIMIT = 28; // The copy does not fit under the policy cache size limit.
+    NODE_CACHE_COPY_EXISTS = 30; // A final entry exists. Verify the copy before treating it as ready.
   }
   optional Code code = 1;
   optional string message = 2; // Storage-extension codes: at most 1024 UTF-8 bytes, no credentials or SDK bodies.

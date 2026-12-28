@@ -56,7 +56,7 @@ Transaction::TryClearDescriptor()
 bool
 Transaction::HasPendingCleanup() const
 {
-  return !transfer_directory_.empty() || (resources_ && !released_);
+  return OwnsAnyDirectory() || (resources_ && !released_);
 }
 
 bool
@@ -132,18 +132,18 @@ Transaction::PrepareTransfer(std::shared_ptr<TransactionResources> resources, ui
 }
 
 void
-Transaction::OwnDirectory(const Path& directory)
+Transaction::OwnDirectory(Path directory) noexcept
 {
-  transfer_directory_ = directory;
+  transfer_directory_ = std::move(directory);
 }
 
 void
-Transaction::CreateFillDirectory(Path directory)
+Transaction::RenameStaging(const Path& directory, const Path& destination)
 {
-  if (!transfer_directory_.empty())
-    throw std::logic_error("transaction already owns a directory");
-  filesystem_storage::CreateDirectoryExclusive(directory, std::filesystem::perms::owner_all);
-  transfer_directory_ = std::move(directory);
+  if (!OwnsDirectory(directory))
+    throw std::logic_error("transaction does not own the directory");
+  filesystem_storage::RenameWithoutOverwrite(directory, destination);
+  transfer_directory_.clear();
 }
 
 bool
