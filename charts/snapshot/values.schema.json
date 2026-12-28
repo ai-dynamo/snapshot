@@ -76,6 +76,37 @@
               }
             }
           }
+        },
+        "nodeCache": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "path": {
+              "type": "string"
+            },
+            "createIfMissing": {},
+            "sources": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["type"],
+                "properties": {
+                  "type": { "enum": ["hostPath", "pvc"] },
+                  "path": { "type": "string" },
+                  "claimName": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 253
+                  },
+                  "createIfMissing": { "type": "boolean" }
+                }
+              }
+            }
+          }
         }
       }
     },
