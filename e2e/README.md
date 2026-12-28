@@ -570,7 +570,8 @@ supplies a `Deployment` through scale-to-zero, scale-up, and `Pod` replacement.
 The CPU case also scales to two replicas and runs in the CPU cluster workflow.
 Each transition checks the restored state, resource UIDs, and snapshot bindings.
 
-Run the opt-in GPU framework case sequentially with this command:
+The opt-in GPU case covers vLLM, SGLang, and TensorRT-LLM.
+Run it sequentially with this command:
 
 ```bash
 SNAPSHOT_E2E_DEPLOYMENT_REUSE=true SNAPSHOT_E2E_FRAMEWORK=vllm \

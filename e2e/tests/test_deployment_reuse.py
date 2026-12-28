@@ -83,7 +83,7 @@ def test_completed_snapshot_reused_by_deployment(config, run, owned):
         raise
 
 
-@pytest.fixture(params=sorted(frameworks.FRAMEWORKS))
+@pytest.fixture(params=("vllm", "sglang", "tensorrt-llm"))
 def framework(request):
     if os.environ.get("SNAPSHOT_E2E_DEPLOYMENT_REUSE") != "true":
         pytest.skip(
@@ -175,9 +175,6 @@ def test_framework_snapshot_reused_by_deployment(config, run, framework, owned):
             deployments.restore_deployment(pod, run.restore_pod),
         )
         owned["deployment"] = True
-        model, revision, _ = frameworks.guide_model(
-            fw.main_container(source).get("args")
-        )
 
         def verify(pod):
             _, text = snap.wait_for_restore_traffic_ready(
@@ -189,7 +186,7 @@ def test_framework_snapshot_reused_by_deployment(config, run, framework, owned):
             )
             assert text.strip()
             prompts = inference.chat_prompts(
-                config.namespace, pod.metadata.name, model, revision
+                config.namespace, pod.metadata.name, framework.model, framework.revision
             )
             inference.verify_chat_answers(config.namespace, pod.metadata.name, prompts)
             assert "pre-checkpoint output=" not in k8s.pod_logs(
