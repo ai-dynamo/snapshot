@@ -31,7 +31,7 @@ Source for the base image's own contents is published by NVIDIA and is not
 duplicated here:
 
   https://developer.download.nvidia.com/assets/dlfw/
-  (cuda_dl_base-25.11-cuda13.0-devel-ubuntu24.04.tar)
+  (cuda_dl_base-26.10-cuda13.4-devel-ubuntu24.04.tar)
 
 NVIDIA-authored code in this image is Apache-2.0 and published at
 https://github.com/ai-dynamo/snapshot.
