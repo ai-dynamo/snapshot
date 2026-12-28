@@ -190,7 +190,7 @@ def test_framework_snapshot_reused_by_deployment(config, run, framework, owned):
             )
             inference.verify_chat_answers(config.namespace, pod.metadata.name, prompts)
             assert "pre-checkpoint output=" not in k8s.pod_logs(
-                config.namespace, pod.metadata.name, tail_lines=2000
+                config.namespace, pod.metadata.name, tail_lines=2000, strict=True
             )
 
         deployments.exercise_reuse(

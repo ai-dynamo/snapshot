@@ -346,7 +346,9 @@ def pod_logs(
     *,
     tail_lines: int | None = 120,
     container: str | None = None,
+    strict: bool = False,
 ) -> str:
+    """Read pod logs, raising on API errors when the caller needs evidence."""
     try:
         # Decode the raw response: some client versions stringify bytes when
         # preloading text/plain, turning real newlines into literal escapes.
@@ -362,6 +364,8 @@ def pod_logs(
         finally:
             response.release_conn()
     except ApiException as exc:
+        if strict:
+            raise
         return f"<logs unavailable: {api_error_detail(exc)}>"
 
 

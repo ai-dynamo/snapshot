@@ -6,6 +6,7 @@
 from types import SimpleNamespace
 
 import pytest
+from kubernetes.client.exceptions import ApiException
 
 from snapshot_e2e import k8s
 from snapshot_e2e import lifecycle
@@ -37,6 +38,23 @@ def test_pod_logs_decodes_raw_response_and_releases_connection(monkeypatch):
         'CR_PHASE {"checkpoint_token":"test"}\nUTF-8: é\n'
     )
     assert released == [True]
+
+
+def test_pod_logs_raises_on_api_error_in_strict_mode(monkeypatch):
+    error = ApiException(status=403, reason="Forbidden")
+
+    def read_logs(**kwargs):
+        raise error
+
+    monkeypatch.setattr(
+        k8s.client,
+        "CoreV1Api",
+        lambda: SimpleNamespace(read_namespaced_pod_log=read_logs),
+    )
+    assert k8s.pod_logs("ns", "pod").startswith("<logs unavailable:")
+    with pytest.raises(ApiException) as exc_info:
+        k8s.pod_logs("ns", "pod", strict=True)
+    assert exc_info.value is error
 
 
 def test_restart_operator_waits_for_terminating_previous_pod(monkeypatch) -> None:
