@@ -136,7 +136,13 @@ payload checksums.
 | `operator.nodeSelector` | `{}` | Node selector for the operator pod. |
 | `operator.affinity` | `{}` | Affinity rules for the operator pod. |
 | `operator.tolerations` | `[]` | Tolerations for the operator pod. |
+| `operator.readinessProbe` | `initialDelaySeconds: 5`, `periodSeconds: 10`, `timeoutSeconds: 1`, `failureThreshold: 3` | Timing of the readiness probe on the manager's `/readyz` endpoint, port 8081. |
+| `operator.livenessProbe` | `initialDelaySeconds: 15`, `periodSeconds: 20`, `timeoutSeconds: 1`, `failureThreshold: 3` | Timing of the liveness probe on the manager's `/healthz` endpoint, port 8081. Kubernetes restarts the manager after `failureThreshold` failed probes in a row. |
 | `operator.serviceAccount.annotations` | `{}` | Annotations for the operator's service account, for example to bind a workload identity. Applied only with `rbac.create: true`, and a change does not restart the operator; see [Use Workload Identity for S3](../operate/configure-storage.md#use-workload-identity-for-s3). |
+
+Both probes accept only these four fields. The endpoints answer when the
+manager starts, on standby replicas and on the leader. A ready operator Pod is
+not necessarily the replica that reconciles.
 
 ## Agent DaemonSet and Access
 

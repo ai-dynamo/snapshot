@@ -39,6 +39,20 @@ operator:
       cpu: 50m
       memory: 64Mi
 
+  # Timing of the probes on the manager's /readyz and /healthz endpoints. Both
+  # endpoints answer once the manager starts, on standby replicas as well as on
+  # the leader.
+  readinessProbe:
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 1
+    failureThreshold: 3
+  livenessProbe:
+    initialDelaySeconds: 15
+    periodSeconds: 20
+    timeoutSeconds: 1
+    failureThreshold: 3
+
   # Node selector for the operator pod
   nodeSelector: {}
 
