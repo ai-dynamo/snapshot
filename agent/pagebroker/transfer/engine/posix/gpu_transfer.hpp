@@ -5,6 +5,7 @@
 
 #include <cuda.h>
 #include "cancellation.hpp"
+#include "transfer/chunk_reader.hpp"
 #include <memory>
 #include <span>
 #include <vector>
@@ -49,6 +50,8 @@ class TransferPool {
   explicit TransferPool(std::vector<std::unique_ptr<TransferPoolDevice>> devices);
   ~TransferPool();
   void Restore(int fd, CUcontext context, CUdeviceptr device, size_t size,
+               CUstream stream, const Cancellation& cancellation);
+  void Restore(ChunkReader& reader, CUcontext context, CUdeviceptr device, size_t size,
                CUstream stream, const Cancellation& cancellation);
   void Checkpoint(int fd, CUcontext context, CUdeviceptr device, size_t size,
                   CUstream stream, const Cancellation& cancellation);
