@@ -672,18 +672,26 @@ kubectl exec <restore-pod> -n <ns> -c <container> -- nvidia-smi -L
 
 ### restoring with CRIU
 
-nsrestore prepares the placeholder's mounts for CRIU, runs the
-CRIU restore, and reads the restored process table. For a CRIU failure the
-cause is the last error CRIU logged and the agent log holds the key lines of
-`restore.log`. The other causes name the operation that failed, such as
-`failed to unmount /dev/shm before restore`, and `restore.log` has nothing on
-them. When the unmount fails because `/dev/shm` is busy, the error lists
-possible holders found through `/proc`, for example
-`pid 42 "tritonserver" (fd, mmap)`. This inspection is best effort: no listed
-holder does not prove the mount is unused. On a node without the restore proxy,
-recreate the restore Pod with an inert destination command as required by the
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:f03579126f51fa92de9d5d9396fc388c299048ee6b362262cf58ead8b7d3be43 -->
+
+nsrestore prepares the placeholder's mounts for CRIU, runs the CRIU restore,
+and reads the restored process table. When CRIU logs an error, the failure
+message uses the last error CRIU logged. The agent log shows key lines from
+the CRIU restore log when available.
+
+A failure before CRIU starts names the operation that failed, such as
+`failed to unmount /dev/shm before restore`. When the unmount fails because
+`/dev/shm` is busy, the error lists possible holders found through `/proc`,
+for example `pid 42 "tritonserver" (fd, mmap)`. This inspection is best effort:
+no listed holder does not prove the mount is unused. On a node without the
+restore proxy, recreate the restore Pod with an inert destination command as
+required by the
 [Restore Pod Contract](../reference/restore-pod-contract.md#nodes-without-the-restore-proxy).
 Otherwise investigate the listed processes or a nested mount before retrying.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 **Likely causes:**
 
@@ -741,9 +749,15 @@ Likely cause: the restored process exited as soon as CRIU resumed it, typically
 because something it had open at checkpoint is not there now: a file, a
 listening port, a peer, or GPU state.
 
-The agent log carries the process diagnostics and the `restore.log` lines
-recorded at the failure. The workload's own output is in the restore pod's
-container logs.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:09adae5af81c2f9dbad101b1726853c82799e8cf950dba852943e9023a0ea212 -->
+
+The agent log carries the process diagnostics. It includes lines from the
+attempt's CRIU restore log if the agent finds the file in `/var/criu-work`.
+The workload's own output is in the restore Pod's container logs.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### waiting for the pod group's other members
 

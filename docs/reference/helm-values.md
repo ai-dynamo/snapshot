@@ -344,7 +344,16 @@ restarts the agent pod on each node.
 - `config.restore.preserveLogs.maxTotalBytes` - Maximum total size of the logs kept on one node. The agent removes the oldest logs to make room for a new one, and does not keep a log larger than this value. Default `1073741824` (1 GiB).
 - `config.restore.preserveLogs.maxFiles` - Maximum number of logs kept on one node. Default `200`.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:18f70d50af99ac16a450d8ebe087cb7d51813e04b70889d487a5349cac7f4e40 -->
+
+When `config.restore.preserveLogs.enabled` is `true`, both retention limits
+must be integers from `1` to `9007199254740991`.
+
 `config.criu.*` - CRIU options:
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 | Value               | Default                                | Description                                                                              |
 |---------------------|----------------------------------------|------------------------------------------------------------------------------------------|
