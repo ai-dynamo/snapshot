@@ -46,6 +46,12 @@ empty commit. Maintainers can waive the requirement for a specific pull request
 by adding the `skip-issue-check` label; pull requests opened by bots, such as
 Dependabot, are exempt automatically.
 
+A pull request that merges into `main` is put in the milestone of the release
+that will carry it, by the `Set release milestone` workflow. The issue it closes
+joins that milestone once the issue is closed, so a pull request that is one
+step of a larger issue is milestoned on its own. A milestone set by hand is left
+alone.
+
 Questions and open-ended design discussions belong in
 [Discussions](https://github.com/ai-dynamo/snapshot/discussions) rather than in
 an issue. Security vulnerabilities are never reported in a public issue; see
