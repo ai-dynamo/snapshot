@@ -14,7 +14,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -32,12 +31,9 @@ import (
 )
 
 const (
-	// podSnapshotFinalizer is set on the PodSnapshot so its bound PodSnapshotContent is
-	// deleted before the PodSnapshot is removed.
+	// podSnapshotFinalizer is set on the PodSnapshot so that the delete of its bound
+	// PodSnapshotContent starts before the PodSnapshot is removed.
 	podSnapshotFinalizer = "nvidia.com/podsnapshotcontent-cleanup"
-
-	// snapshotContentDeleteRequeue is the delay between cascade-delete progress checks.
-	snapshotContentDeleteRequeue = time.Second
 
 	// testCaptureFailureReadyRequeue keeps the test-only failure hook from racing
 	// workload-defined readiness.
@@ -86,6 +82,7 @@ type PodSnapshotReconciler struct {
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshotcontents,verbs=create;get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshotcontents/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=nvidia.com,resources=snapshotstores,verbs=create;get;list;watch
+// +kubebuilder:rbac:groups=nvidia.com,resources=sharedsnapshots,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 
@@ -104,6 +101,16 @@ func (sr *PodSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 	if isPodSnapshotTerminal(snap) {
+		return ctrl.Result{}, nil
+	}
+
+	// A PodSnapshot that names a SharedSnapshot checkpoints no pod. It binds
+	// to the content of the SharedSnapshot. The paths below it checkpoint a
+	// source Pod.
+	if snap.Spec.Source.SharedSnapshotRef != nil {
+		return sr.reconcileSharedSnapshotSource(ctx, snap)
+	}
+	if snap.Spec.Source.PodRef == nil {
 		return ctrl.Result{}, nil
 	}
 
@@ -146,8 +153,39 @@ func (sr *PodSnapshotReconciler) mirrorBoundContent(ctx context.Context, snap *s
 	if err := sr.Get(ctx, client.ObjectKey{Name: boundName}, content); err != nil {
 		return ctrl.Result{}, fmt.Errorf("get bound PodSnapshotContent %q: %w", boundName, err)
 	}
-	// Defense-in-depth: the content's backref to this snapshot. Its spec is immutable, so this is a
-	// no-op after the first pass; it never triggers an extra API read (the Get above is needed anyway).
+	// Content from before status.boundPodSnapshots existed does not list the
+	// PodSnapshot that asked for the checkpoint. Add it. A failed write does
+	// not stop this pass: until the write succeeds, content with an empty
+	// list still admits this PodSnapshot.
+	retryFill := false
+	if content.IsCheckpointOf(snap) && !content.ListsPodSnapshot(snap) {
+		if err := sr.addPodSnapshotToContent(ctx, snap, content); err != nil {
+			// A list with other entries does not admit this PodSnapshot until
+			// the write succeeds. Return the error and try again: the check
+			// below would fail the PodSnapshot for good.
+			if !content.AdmitsPodSnapshot(snap) {
+				return ctrl.Result{}, err
+			}
+			// A conflict means that the content changed, and its watch event
+			// runs the reconcile again. No event follows any other error, so
+			// ask for another pass.
+			retryFill = !apierrors.IsConflict(err)
+			log.FromContext(ctx).V(1).Info("PodSnapshot is not listed on its content yet",
+				"content", content.Name, "error", err.Error())
+		}
+	}
+	result, err := sr.mirrorAdmittedContent(ctx, snap, content)
+	if err == nil && retryFill && result.RequeueAfter == 0 {
+		result.RequeueAfter = contentListRetryRequeue
+	}
+	return result, err
+}
+
+// mirrorAdmittedContent checks that the content admits the PodSnapshot and
+// mirrors the status of the content onto it.
+func (sr *PodSnapshotReconciler) mirrorAdmittedContent(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) (ctrl.Result, error) {
+	// Defense-in-depth: the content must list this snapshot. It never triggers an extra API read
+	// (the Get in the caller is needed anyway).
 	if err := verifyContentBacklink(snap, content); err != nil {
 		return sr.failPodSnapshot(ctx, snap, "ContentConflict", err)
 	}
@@ -273,7 +311,7 @@ func (sr *PodSnapshotReconciler) readAuthoritativeSourcePod(ctx context.Context,
 func pendingCaptureSourceFailure(snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod) (string, error) {
 	key := client.ObjectKeyFromObject(pod)
 	wantUID := snap.Spec.Source.PodRef.UID
-	if wantUID == "" {
+	if wantUID == "" && content.Spec.Source != nil {
 		wantUID = content.Spec.Source.PodRef.UID
 	}
 	if wantUID != "" && pod.UID != wantUID {
@@ -318,7 +356,7 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if err = validateSourcePod(snap.Spec.Source.PodRef, pod); err != nil {
+	if err = validateSourcePod(*snap.Spec.Source.PodRef, pod); err != nil {
 		if errors.Is(err, errPodSnapshotPodUnscheduled) {
 			// The Pod watch re-enqueues this snapshot when the source is scheduled.
 			return ctrl.Result{}, sr.recordPendingReason(ctx, snap, snapshotv1alpha1.ReasonSourcePodUnscheduled,
@@ -372,16 +410,20 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 	// The agent may have started the checkpoint of content that an earlier
 	// reconcile created, so only content created here is checked and deleted.
 	if created && resolution.Store != nil {
-		if err := sr.confirmStoreStillUsable(ctx, resolution.Store.Name, content); err != nil {
+		if err := confirmStoreStillUsable(ctx, sr.NonCacheReadClient, sr.Client, resolution.Store.Name, content); err != nil {
 			return sr.waitForStore(ctx, snap, err)
 		}
 	}
-	return sr.bindContent(ctx, snap, content.Name)
+	return sr.bindContent(ctx, snap, content)
 }
 
 // deletedContentRequeue is the wait for content of this PodSnapshot that is
 // being deleted, before new content is created.
 const deletedContentRequeue = 5 * time.Second
+
+// contentListRetryRequeue is the wait before another try to add a PodSnapshot
+// to the list of its content, after a write that failed without a conflict.
+const contentListRetryRequeue = 30 * time.Second
 
 // waitForStore records why the content of the PodSnapshot was deleted: its
 // store is terminating, gone or replaced. The PodSnapshot waits for a usable
@@ -404,7 +446,7 @@ func (sr *PodSnapshotReconciler) bindLeftoverContent(ctx context.Context, snap *
 	if err != nil || leftover == nil {
 		return false, ctrl.Result{}, err
 	}
-	result, err := sr.bindContent(ctx, snap, leftover.Name)
+	result, err := sr.bindContent(ctx, snap, leftover)
 	return true, result, err
 }
 
@@ -420,7 +462,7 @@ func (sr *PodSnapshotReconciler) leftoverContent(ctx context.Context, snap *snap
 		}
 		return nil, fmt.Errorf("read PodSnapshotContent %q: %w", podSnapshotContentName(snap), err)
 	}
-	if verifyContentBacklink(snap, content) != nil || !content.DeletionTimestamp.IsZero() {
+	if verifyCheckpointContent(snap, content) != nil || !content.DeletionTimestamp.IsZero() {
 		return nil, nil
 	}
 	return content, nil
@@ -435,16 +477,30 @@ func containerReady(pod *corev1.Pod, name string) bool {
 	return false
 }
 
-// verifyContentBacklink errors when a content's complete backref does not point at this PodSnapshot
-// (namespace, name, and UID). It is pod-free: the content↔pod relationship is the
-// PodSnapshotContent's own concern, not the PodSnapshot reconciler's.
+// verifyContentBacklink errors when the content does not admit this PodSnapshot. The content
+// admits a PodSnapshot that status.boundPodSnapshots names by namespace, name, and UID. Content
+// with an empty list admits the PodSnapshot that asked for the checkpoint. The check is pod-free:
+// the content↔pod relationship is the PodSnapshotContent's own concern, not the PodSnapshot
+// reconciler's.
 func verifyContentBacklink(snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) error {
-	if ref := content.Spec.PodSnapshotRef; ref.Namespace != snap.Namespace || ref.Name != snap.Name ||
-		ref.UID == "" || ref.UID != snap.UID {
-		return fmt.Errorf("PodSnapshotContent %q is bound to %s/%s (uid %q), not %s/%s (uid %q)",
-			content.Name, ref.Namespace, ref.Name, ref.UID, snap.Namespace, snap.Name, snap.UID)
+	if content.AdmitsPodSnapshot(snap) {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("PodSnapshotContent %q does not list PodSnapshot %s/%s (uid %q) as bound",
+		content.Name, snap.Namespace, snap.Name, snap.UID)
+}
+
+// verifyCheckpointContent errors when the content is not the checkpoint that this PodSnapshot
+// asked for: spec.snapshotRef must name it by namespace, name, and UID. It decides which content
+// a checkpoint PodSnapshot adopts and enters. verifyContentBacklink decides the use of content
+// after that.
+func verifyCheckpointContent(snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) error {
+	if content.IsCheckpointOf(snap) {
+		return nil
+	}
+	ref := ptr.Deref(content.Spec.PodSnapshotRef, snapshotv1alpha1.PodSnapshotReference{})
+	return fmt.Errorf("PodSnapshotContent %q holds the snapshot of %s/%s (uid %q), not %s/%s (uid %q)",
+		content.Name, ref.Namespace, ref.Name, ref.UID, snap.Namespace, snap.Name, snap.UID)
 }
 
 // getSourcePod loads the source pod referenced by the PodSnapshot.
@@ -488,7 +544,7 @@ func (sr *PodSnapshotReconciler) ensurePodSnapshotContent(ctx context.Context, s
 			if err := sr.NonCacheReadClient.Get(ctx, client.ObjectKey{Name: contentName}, existing); err != nil {
 				return nil, false, fmt.Errorf("get existing PodSnapshotContent %q: %w", contentName, err)
 			}
-			if err := verifyContentBacklink(snap, existing); err != nil {
+			if err := verifyCheckpointContent(snap, existing); err != nil {
 				// %v on the inner: only errContentConflict needs to be unwrappable by the caller.
 				return nil, false, fmt.Errorf("%w: %v", errContentConflict, err)
 			}
@@ -515,9 +571,11 @@ var errStoreReplaced = errors.New("snapshot store was replaced by a store with a
 // created. It is called only for content created in the same reconcile.
 // The store finalizer lists content live, so a store that is still there cannot
 // be released before the content goes.
-func (sr *PodSnapshotReconciler) confirmStoreStillUsable(ctx context.Context, storeName string, content *snapshotv1alpha1.PodSnapshotContent) error {
+func confirmStoreStillUsable(
+	ctx context.Context, apiReader client.Reader, writer client.Writer, storeName string, content *snapshotv1alpha1.PodSnapshotContent,
+) error {
 	store := &snapshotv1alpha1.SnapshotStore{}
-	err := sr.NonCacheReadClient.Get(ctx, client.ObjectKey{Name: storeName}, store)
+	err := apiReader.Get(ctx, client.ObjectKey{Name: storeName}, store)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("re-read SnapshotStore %q: %w", storeName, err)
 	}
@@ -534,7 +592,7 @@ func (sr *PodSnapshotReconciler) confirmStoreStillUsable(ctx context.Context, st
 	}
 	// A content that changed after it was created may hold a capture that the
 	// agent started or finished, so it is kept and bound.
-	err = sr.Delete(ctx, content, client.Preconditions{UID: &content.UID, ResourceVersion: &content.ResourceVersion})
+	err = writer.Delete(ctx, content, client.Preconditions{UID: &content.UID, ResourceVersion: &content.ResourceVersion})
 	switch {
 	case apierrors.IsConflict(err):
 		return nil
@@ -567,12 +625,12 @@ func (sr *PodSnapshotReconciler) buildPodSnapshotContent(snap *snapshotv1alpha1.
 			Labels:     labels,
 		},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{
 				Namespace: snap.Namespace,
 				Name:      snap.Name,
 				UID:       snap.UID,
 			},
-			Source: snapshotv1alpha1.PodSnapshotContentSource{
+			Source: &snapshotv1alpha1.PodSnapshotContentSource{
 				PodRef:   snapshotv1alpha1.PodReference{Name: pod.Name, UID: pod.UID, Containers: snap.Spec.Source.PodRef.Containers},
 				NodeName: pod.Spec.NodeName,
 			},
@@ -584,12 +642,19 @@ func (sr *PodSnapshotReconciler) buildPodSnapshotContent(snap *snapshotv1alpha1.
 	}
 }
 
-// bindContent records the one-time binding of the created/adopted PodSnapshotContent. Mirroring the
-// content's status is the bound path's job (mirrorBoundContent), driven by the content watch.
-func (sr *PodSnapshotReconciler) bindContent(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, contentName string) (ctrl.Result, error) {
-	snap.Status.BoundPodSnapshotContentName = ptr.To(contentName)
+// bindContent records the one-time binding of the created/adopted PodSnapshotContent. It writes
+// the content before the PodSnapshot. If it stops between the two writes, the next reconcile
+// adopts the content (ensurePodSnapshotContent, or bindLeftoverContent when the source pod or the
+// store can no longer be used), finds the PodSnapshot listed, and completes the binding. The
+// reverse order could leave a bound PodSnapshot that the content does not list. Mirroring the content's status is the bound path's
+// job (mirrorBoundContent), driven by the content watch.
+func (sr *PodSnapshotReconciler) bindContent(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) (ctrl.Result, error) {
+	if err := sr.addPodSnapshotToContent(ctx, snap, content); err != nil {
+		return ctrl.Result{}, err
+	}
+	snap.Status.BoundPodSnapshotContentName = ptr.To(content.Name)
 	if err := sr.Status().Update(ctx, snap); err != nil {
-		return ctrl.Result{}, fmt.Errorf("record bound PodSnapshotContent %q: %w", contentName, err)
+		return ctrl.Result{}, fmt.Errorf("record bound PodSnapshotContent %q: %w", content.Name, err)
 	}
 	return ctrl.Result{}, nil
 }
@@ -675,9 +740,10 @@ func (sr *PodSnapshotReconciler) failPodSnapshot(ctx context.Context, snap *snap
 	return ctrl.Result{}, nil
 }
 
-// handleDelete cascades deletion to the bound PodSnapshotContent and blocks (requeues) until
-// it is gone before dropping the PodSnapshot finalizer. The PodSnapshotContent carries no
-// finalizer of its own, so the Delete takes effect immediately.
+// handleDelete removes the PodSnapshot from its PodSnapshotContent and deletes the content when
+// no other object uses it. It then drops the PodSnapshot finalizer. It does not wait until the
+// content is gone: content that is being deleted takes no new user, and the artifact cleanup
+// finalizer of the content removes the stored data without the PodSnapshot.
 func (sr *PodSnapshotReconciler) handleDelete(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(snap, podSnapshotFinalizer) {
 		return ctrl.Result{}, nil
@@ -686,39 +752,72 @@ func (sr *PodSnapshotReconciler) handleDelete(ctx context.Context, snap *snapsho
 	// status.BoundPodSnapshotContentName is the authoritative record of the content we created;
 	// cascade-delete keys off it (we do NOT reconstruct the name from the PodSnapshot UID, because
 	// a future bring-your-own-content mode will let the content name diverge from podsnapshotcontent-
-	// <uid>). If it is unset, nothing was bound, so drop the finalizer.
+	// <uid>). If it is unset, a PodSnapshot with a source pod is not bound, so drop the finalizer.
+	// A PodSnapshot that names a SharedSnapshot is looked up in the lists of the contents first.
 	//
 	// Accepted orphan risk (deemed acceptable, not guarded here): a content created via Create whose
 	// status write did not land before the process crashed AND the PodSnapshot was deleted during
 	// that downtime would leak. A future GC/cleanup policy will reclaim unbound content.
 	contentName := ptr.Deref(snap.Status.BoundPodSnapshotContentName, "")
 	if contentName == "" {
-		original := snap.DeepCopy()
-		controllerutil.RemoveFinalizer(snap, podSnapshotFinalizer)
-		if err := sr.Patch(ctx, snap, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
-			return ctrl.Result{}, fmt.Errorf("remove snapshot finalizer: %w", err)
+		// A PodSnapshot that names a SharedSnapshot can be in the list of a
+		// content before its status names that content.
+		var err error
+		if contentName, err = sr.contentOfUnboundSharedPodSnapshot(ctx, snap); err != nil {
+			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, nil
+	}
+	if contentName == "" {
+		return ctrl.Result{}, sr.removeSnapshotFinalizer(ctx, snap)
 	}
 
-	content := &snapshotv1alpha1.PodSnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: contentName}}
-	if err := sr.Delete(ctx, content); err != nil && !apierrors.IsNotFound(err) {
+	// The content is read from the API server, not from the cache. The cache of the content can
+	// be behind the cache of the PodSnapshot. A cache that does not have the content yet would
+	// release the PodSnapshot and leave the content with no object to delete it. A cache with an
+	// old list would leave the entry of this PodSnapshot in the list.
+	content := &snapshotv1alpha1.PodSnapshotContent{}
+	if err := sr.NonCacheReadClient.Get(ctx, client.ObjectKey{Name: contentName}, content); apierrors.IsNotFound(err) {
+		return ctrl.Result{}, sr.removeSnapshotFinalizer(ctx, snap)
+	} else if err != nil {
+		return ctrl.Result{}, fmt.Errorf("get PodSnapshotContent %q: %w", contentName, err)
+	}
+	// Content that is being deleted takes no new user, and nothing is written to it. Its
+	// artifact cleanup finalizer can hold it for a while. The PodSnapshot does not wait for it.
+	if !content.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, sr.removeSnapshotFinalizer(ctx, snap)
+	}
+
+	if err := sr.removeBoundPodSnapshot(ctx, snap, content); err != nil {
+		return ctrl.Result{}, err
+	}
+	inUse, err := contentHasUser(ctx, sr.Client, sr.NonCacheReadClient, content, snap.UID)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if inUse {
+		log.FromContext(ctx).V(1).Info("PodSnapshotContent has another user and is kept", "content", contentName)
+		return ctrl.Result{}, sr.removeSnapshotFinalizer(ctx, snap)
+	}
+
+	// The precondition on the resource version makes the delete fail with a conflict when the
+	// content changed after it was read, for example because a new user was added. The
+	// PodSnapshot is then not released: the error runs the reconcile again, and the next pass
+	// reads the content again.
+	err = sr.Delete(ctx, content, client.Preconditions{UID: &content.UID, ResourceVersion: &content.ResourceVersion})
+	if err != nil && !apierrors.IsNotFound(err) {
 		return ctrl.Result{}, fmt.Errorf("delete PodSnapshotContent %q: %w", contentName, err)
 	}
+	// The API server accepted the delete, so the content takes no new user.
+	return ctrl.Result{}, sr.removeSnapshotFinalizer(ctx, snap)
+}
 
-	// Block until the content is confirmed gone before releasing the PodSnapshot.
-	if err := sr.Get(ctx, client.ObjectKey{Name: contentName}, &snapshotv1alpha1.PodSnapshotContent{}); err == nil {
-		return ctrl.Result{RequeueAfter: snapshotContentDeleteRequeue}, nil
-	} else if !apierrors.IsNotFound(err) {
-		return ctrl.Result{}, fmt.Errorf("confirm PodSnapshotContent %q deleted: %w", contentName, err)
-	}
-
+func (sr *PodSnapshotReconciler) removeSnapshotFinalizer(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot) error {
 	original := snap.DeepCopy()
 	controllerutil.RemoveFinalizer(snap, podSnapshotFinalizer)
 	if err := sr.Patch(ctx, snap, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
-		return ctrl.Result{}, fmt.Errorf("remove snapshot finalizer: %w", err)
+		return fmt.Errorf("remove snapshot finalizer: %w", err)
 	}
-	return ctrl.Result{}, nil
+	return nil
 }
 
 // SetupWithManager wires content and source-pod events to their PodSnapshots. The source-pod
@@ -735,12 +834,36 @@ func (sr *PodSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	); err != nil {
 		return fmt.Errorf("index PodSnapshots by source pod: %w", err)
 	}
+	if err := mgr.GetFieldIndexer().IndexField(
+		context.Background(),
+		&snapshotv1alpha1.PodSnapshot{},
+		podSnapshotBoundContentField,
+		podSnapshotBoundContentIndexValues,
+	); err != nil {
+		return fmt.Errorf("index PodSnapshots by bound content: %w", err)
+	}
+	if err := mgr.GetFieldIndexer().IndexField(
+		context.Background(),
+		&snapshotv1alpha1.PodSnapshot{},
+		podSnapshotSharedSnapshotField,
+		podSnapshotSharedSnapshotIndexValues,
+	); err != nil {
+		return fmt.Errorf("index PodSnapshots by SharedSnapshot: %w", err)
+	}
+	if err := mgr.GetFieldIndexer().IndexField(
+		context.Background(),
+		&snapshotv1alpha1.PodSnapshotContent{},
+		contentBoundPodSnapshotField,
+		contentBoundPodSnapshotIndexValues,
+	); err != nil {
+		return fmt.Errorf("index PodSnapshotContents by bound PodSnapshot: %w", err)
+	}
 
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&snapshotv1alpha1.PodSnapshot{}).
 		Watches(
 			&snapshotv1alpha1.PodSnapshotContent{},
-			handler.EnqueueRequestsFromMapFunc(podSnapshotContentToPodSnapshot),
+			handler.EnqueueRequestsFromMapFunc(sr.contentToPodSnapshots),
 		).
 		Watches(
 			&corev1.Pod{},
@@ -750,6 +873,10 @@ func (sr *PodSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(
 			&snapshotv1alpha1.SnapshotStore{},
 			handler.EnqueueRequestsFromMapFunc(sr.storeToWaitingPodSnapshots),
+		).
+		Watches(
+			&snapshotv1alpha1.SharedSnapshot{},
+			handler.EnqueueRequestsFromMapFunc(sr.sharedSnapshotToPodSnapshots),
 		).
 		Complete(sr)
 }
@@ -769,7 +896,9 @@ func (sr *PodSnapshotReconciler) storeToWaitingPodSnapshots(ctx context.Context,
 	var requests []reconcile.Request
 	for i := range snaps.Items {
 		snap := &snaps.Items[i]
-		if ptr.Deref(snap.Status.BoundPodSnapshotContentName, "") != "" || isPodSnapshotTerminal(snap) {
+		// A PodSnapshot that names a SharedSnapshot names no store.
+		if ptr.Deref(snap.Status.BoundPodSnapshotContentName, "") != "" || isPodSnapshotTerminal(snap) ||
+			snap.Spec.Source.PodRef == nil {
 			continue
 		}
 		name := snap.Spec.SnapshotStoreName
@@ -785,7 +914,8 @@ func (sr *PodSnapshotReconciler) storeToWaitingPodSnapshots(ctx context.Context,
 
 func podSnapshotSourcePodIndexValues(obj client.Object) []string {
 	snap, ok := obj.(*snapshotv1alpha1.PodSnapshot)
-	if !ok || snap.Spec.Source.PodRef.Name == "" {
+	// A PodSnapshot that names a SharedSnapshot has no source pod.
+	if !ok || snap.Spec.Source.PodRef == nil || snap.Spec.Source.PodRef.Name == "" {
 		return nil
 	}
 	return []string{snap.Spec.Source.PodRef.Name}
@@ -837,34 +967,28 @@ func sourcePodCapturePredicate() predicate.Predicate {
 	}
 }
 
-// podSnapshotContentToPodSnapshot maps a PodSnapshotContent (including a delete-event tombstone) back
-// to its bound PodSnapshot. It MUST unwrap cache.DeletedFinalStateUnknown so that the final
-// PodSnapshotContent delete still re-enqueues the PodSnapshot and the cascade can complete.
-func podSnapshotContentToPodSnapshot(ctx context.Context, obj client.Object) []reconcile.Request {
-	ref, err := podSnapshotRefFromContentObj(obj)
-	if err != nil {
-		log.FromContext(ctx).Error(err, "Failed to map PodSnapshotContent to PodSnapshot")
-		return nil
-	}
-	if ref.Name == "" {
-		return nil
-	}
-	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}}}
-}
-
-// podSnapshotRefFromContentObj extracts the bound PodSnapshot reference from a PodSnapshotContent,
-// unwrapping a cache.DeletedFinalStateUnknown tombstone first so the final delete event
-// still re-enqueues the PodSnapshot and the cascade can complete (F-2.2). It errors when the
-// object is not a PodSnapshotContent (a malformed watch event, not a control-flow skip).
-func podSnapshotRefFromContentObj(obj any) (snapshotv1alpha1.PodSnapshotReference, error) {
-	if tombstone, isTombstone := obj.(cache.DeletedFinalStateUnknown); isTombstone {
-		obj = tombstone.Obj
-	}
+// podSnapshotContentToPodSnapshot returns the PodSnapshots that an event on a PodSnapshotContent
+// wakes: the one in spec.snapshotRef, and each one in status.boundPodSnapshots. Imported content
+// has no spec.snapshotRef. A PodSnapshot can be in both places: controller-runtime adds equal
+// requests to the queue one time. It also takes the object out of a delete-event tombstone
+// before it calls this function.
+func podSnapshotContentToPodSnapshot(_ context.Context, obj client.Object) []reconcile.Request {
 	content, ok := obj.(*snapshotv1alpha1.PodSnapshotContent)
 	if !ok {
-		return snapshotv1alpha1.PodSnapshotReference{}, fmt.Errorf("expected *PodSnapshotContent, got %T", obj)
+		return nil
 	}
-	return content.Spec.PodSnapshotRef, nil
+	var requests []reconcile.Request
+	if ref := content.Spec.PodSnapshotRef; ref != nil {
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name},
+		})
+	}
+	for _, bound := range content.Status.BoundPodSnapshots {
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: bound.Namespace, Name: bound.Name},
+		})
+	}
+	return requests
 }
 
 // podSnapshotContentName composes the deterministic cluster-scoped PodSnapshotContent name from

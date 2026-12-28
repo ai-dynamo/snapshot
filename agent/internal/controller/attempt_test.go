@@ -109,7 +109,7 @@ func TestAttemptCheckpointSendsTheOriginRecordOfABoundContent(t *testing.T) {
 	content := &snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.NewTime(time.Date(2026, 12, 6, 9, 30, 0, 0, time.UTC))},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "team-a", Name: "snapshot-1"},
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "team-a", Name: "snapshot-1"},
 			Storage:        &snapshotv1alpha1.CheckpointStorageBinding{StoreID: "store-a"},
 		},
 	}

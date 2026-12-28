@@ -43,11 +43,13 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/coldstartstatus"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	"github.com/ai-dynamo/snapshot/agent/internal/restorelogs"
 	"github.com/ai-dynamo/snapshot/agent/internal/retrystatus"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
@@ -77,6 +79,8 @@ type NodeController struct {
 	sendSignalFn            func(logr.Logger, int, syscall.Signal, string) error
 	// hostProcPath is where the agent reads the node's processes; tests point it elsewhere.
 	hostProcPath string
+	// restoreLogs keeps a copy of each restore log. Nil when off.
+	restoreLogs *restorelogs.Store
 
 	reviveGPUProcessesFn func(context.Context, []int, string, logr.Logger) error
 	restoreQueue         workqueue.TypedRateLimitingInterface[client.ObjectKey]
@@ -151,6 +155,9 @@ type NodeController struct {
 	// records, and retryStatusStore keeps that status.
 	retryStatusQueue workqueue.TypedRateLimitingInterface[retrystatus.PodRef]
 	retryStatusStore retryStatusStore
+	// coldStartStatus keeps on each restore Pod which destinations the agent held
+	// for a cold start, where a restarted agent reads it back.
+	coldStartStatus *coldstartstatus.AnnotationStore
 
 	// stores reads the SnapshotStore informer initialized in Run.
 	stores  snapshotstore.Source
@@ -201,7 +208,11 @@ type restoreArtifact struct {
 }
 
 type restoreTarget struct {
-	SnapshotName        string
+	SnapshotName string
+	// ContentUID is the UID of the content that took the checkpoint. It names
+	// the artifact in the snapshot store, in the node cache and in the
+	// checkpoint manifest. Imported content did not take the checkpoint, so
+	// for it this UID comes from the artifact handle.
 	ContentUID          string
 	SourceContainerName string
 }
@@ -238,6 +249,8 @@ type restoreResult struct {
 	// containerID is the container the restore ran in, empty when the
 	// destination had none.
 	containerID string
+	// coldStart is the destination's cold start. The zero value means none.
+	coldStart coldStartTask
 }
 
 type restorePendingError struct {
@@ -260,6 +273,7 @@ type restoreOperation struct {
 	containerID       string
 	startedAt         time.Time
 	log               logr.Logger
+	restoreLog        *restorelogs.Attempt
 }
 
 const (
@@ -279,8 +293,12 @@ const (
 	controlVolumeOnDiskReason          = "ControlVolumeOnDisk"
 	restorePodFinalizer                = "snapshot/restore-protection"
 	restoreStatusFieldManager          = targetstatus.RestoreFieldManager
-	snapshotEventComponent             = "snapshot"
-	restoreSafetyRequeueInterval       = 30 * time.Second
+	// coldStartStatusFieldManager owns the cold start status annotation. It is not
+	// restoreStatusFieldManager, which owns the retry status annotation: an apply
+	// that leaves out an annotation of the same manager removes it.
+	coldStartStatusFieldManager  = "snapshot-agent-restore-cold-start"
+	snapshotEventComponent       = "snapshot"
+	restoreSafetyRequeueInterval = 30 * time.Second
 	// restoreStoreWaitTimeout is how long a restore in progress is retried
 	// while its store cannot be used.
 	restoreStoreWaitTimeout = 5 * time.Minute
@@ -365,6 +383,7 @@ func newDefaultController(
 		),
 		retryStatusQueue: newRetryStatusQueue(retryStatusRetryDelay),
 		retryStatusStore: retrystatus.NewAnnotationStore(clientset, restoreStatusFieldManager),
+		coldStartStatus:  coldstartstatus.NewAnnotationStore(clientset, coldStartStatusFieldManager),
 
 		restoreFn:               executor.Restore,
 		writeRestoreSentinelFn:  snapshotruntime.WriteRestoreSentinel,
@@ -387,6 +406,9 @@ func newDefaultController(
 		w.artifacts.nodeCacheBasePath = types.NodeCacheBasePath
 	}
 	w.captureLimiter = captureLimiter
+	if logs := cfg.Restore.PreserveLogs; logs.Enabled {
+		w.restoreLogs = restorelogs.New(types.RestoreLogsBasePath, logs.MaxTotalBytes, logs.MaxFiles)
+	}
 	w.requeueCaptureFn = w.captureQueue.AddAfter
 	w.snapshotBoundFn = w.snapshotBoundToContent
 	w.storage.resolveStoreFn = func(binding *snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
@@ -433,6 +455,20 @@ func (w *NodeController) Run(ctx context.Context) error {
 		"node", w.config.NodeName,
 		"restore_from_annotation", podcontract.RestoreFromAnnotation,
 	)
+
+	// The drains at shutdown share one deadline, set when ctx ends.
+	var deadline time.Time
+	drainDeadline := func() time.Time {
+		if deadline.IsZero() {
+			deadline = time.Now().Add(restoreShutdownDrainBudget)
+		}
+		return deadline
+	}
+	if w.restoreLogs != nil {
+		go w.restoreLogs.Run(w.log)
+		// Runs after the pod groups' drain, whose restores can still add logs.
+		defer func() { w.drainRestoreLogs(ctx, drainDeadline()) }()
+	}
 
 	w.log.Info("Watching pods cluster-wide (all namespaces)")
 
@@ -523,7 +559,7 @@ func (w *NodeController) Run(ctx context.Context) error {
 			return fmt.Errorf("index PodGroupRestores by UID: %w", err)
 		}
 		drain := newRestoreDrain(ctx)
-		defer drain.close()
+		defer func() { drain.close(drainDeadline()) }()
 		w.groupRestore = w.newGroupRestorer(informer.GetIndexer(), informer.HasSynced, drain)
 		enqueue := w.groupRestore.enqueueGroupTargets
 		if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -558,10 +594,23 @@ func (w *NodeController) Run(ctx context.Context) error {
 	go w.runRetryStatusQueue(ctx)
 	w.log.Info("PodSnapshot node controller started and caches synced")
 	<-ctx.Done()
+	drainDeadline()
 	w.restoreQueue.ShutDown()
 	w.captureQueue.ShutDown()
 	w.retryStatusQueue.ShutDown()
 	return nil
+}
+
+// drainRestoreLogs gives the restores that still run at shutdown time to end,
+// and their logs time to be copied. The container a log comes from can be gone
+// before the next agent starts. The pod groups' drain, which runs before it,
+// has the same deadline.
+func (w *NodeController) drainRestoreLogs(ctx context.Context, deadline time.Time) {
+	ctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	defer cancel()
+	if err := w.restoreLogs.Drain(ctx); err != nil {
+		w.log.Error(err, "Stopping before every restore log was kept")
+	}
 }
 
 func groupRestoreUIDIndex(obj any) ([]string, error) {
@@ -609,6 +658,7 @@ func (w *NodeController) forgetRestorePod(obj interface{}) {
 	forgetPodContainers(&w.restoreAttemptRecords, pod.UID)
 	w.attemptSeeds.Delete(pod.UID)
 	w.retryStatusStore.Forget(pod.UID)
+	w.coldStartStatus.Forget(pod.UID)
 }
 
 // forgetPodContainers deletes every restoreContainerKey of one Pod.
@@ -757,6 +807,13 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		}
 		return
 	}
+	// A Pod that cold started is out of the restore flow: its container runs its
+	// own command, or soon will. Finish its paperwork and stop, before the skip
+	// request, so that a skip request on it changes nothing.
+	if podColdStarted(pod) {
+		requeue = w.finishColdStartedPod(ctx, pod)
+		return
+	}
 	// Read before containerRestarted, which can keep the annotation's record in memory.
 	handled := w.restoreHandled(pod)
 	if w.skipRequestedAfterRefusal(pod) {
@@ -883,6 +940,11 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 	// captured on is readable, and still before any of the restore is attempted.
 	skipCompatCheck := w.compatibility.skipCompatCheckRequested(pod)
 	if err := w.compatibility.preflightCompatibility(ctx, pod, artifact, mappings, skipCompatCheck); err != nil {
+		var incompatible *compat.IncompatibleError
+		if errors.As(err, &incompatible) {
+			// The refusal keeps the plan, for a cold start.
+			return nil, &preflightRefusalError{incompatible: incompatible, plan: &restorePlan{artifact: artifact, mappings: mappings}}
+		}
 		return nil, err
 	}
 	if w.config.CRIU.TcpEstablished && pod.Status.PodIP == "" {
@@ -958,9 +1020,11 @@ func (w *NodeController) getPodSnapshotContentFromSnapshot(ctx context.Context, 
 		w.log.Error(err, "Failed to read PodSnapshotContent during restore preflight", "snapshot", client.ObjectKeyFromObject(snapshot).String(), "content", contentName)
 		return nil, newRestorePendingError("ContentPending", fmt.Sprintf("Unable to read bound PodSnapshotContent %s; retrying", contentName))
 	}
-	ref := content.Spec.PodSnapshotRef
-	if ref.Namespace != snapshot.Namespace || ref.Name != snapshot.Name || ref.UID == "" || ref.UID != snapshot.UID {
-		return nil, fmt.Errorf("PodSnapshotContent %s has a stale backlink to %s/%s uid %q", content.Name, ref.Namespace, ref.Name, ref.UID)
+	// status.boundPodSnapshots of the content decides who can restore from it.
+	// The status of the PodSnapshot, which names the content, is not proof.
+	if !content.AdmitsPodSnapshot(snapshot) {
+		return nil, fmt.Errorf("PodSnapshotContent %s does not list PodSnapshot %s/%s uid %q as bound",
+			content.Name, snapshot.Namespace, snapshot.Name, snapshot.UID)
 	}
 	return content, nil
 }
@@ -987,8 +1051,10 @@ func validatePodSnapshotContentForRestore(content *snapshotv1alpha1.PodSnapshotC
 // restores into. When the Pod carries no container map, the destination is the
 // captured container, which the PodSnapshot's spec names. That spec is set at
 // creation and immutable, so this works while the snapshot is still being
-// taken. It checks nothing else: the restore itself still runs the full
-// preflight, including the bound PodSnapshotContent.
+// taken. A PodSnapshot with no source pod names no container, so the bound
+// PodSnapshotContent is read for it. It checks nothing else: the restore
+// itself still runs the full preflight, including the bound
+// PodSnapshotContent.
 func (w *NodeController) RestoreDestinations(ctx context.Context, pod *corev1.Pod) ([]string, error) {
 	if _, declared := pod.Annotations[podcontract.RestoreFromGroupAnnotation]; declared {
 		if w.podGroups == nil {
@@ -1006,7 +1072,7 @@ func (w *NodeController) RestoreDestinations(ctx context.Context, pod *corev1.Po
 		if err != nil {
 			return nil, err
 		}
-		if source, err = singleTargetContainer(snapshot.Spec.Source.PodRef.Containers); err != nil {
+		if source, err = w.snapshotCapturedContainer(ctx, snapshot); err != nil {
 			return nil, err
 		}
 	}
@@ -1021,10 +1087,34 @@ func (w *NodeController) RestoreDestinations(ctx context.Context, pod *corev1.Po
 	return destinations, nil
 }
 
+// snapshotCapturedContainer returns the name of the container that the
+// checkpoint of a PodSnapshot holds. A PodSnapshot that took the checkpoint
+// names it in its spec. One that refers to a SharedSnapshot has no source pod,
+// so the name comes from the PodSnapshotContent it is bound to.
+func (w *NodeController) snapshotCapturedContainer(ctx context.Context, snapshot *snapshotv1alpha1.PodSnapshot) (string, error) {
+	if ref := snapshot.Spec.Source.PodRef; ref != nil {
+		return singleTargetContainer(ref.Containers)
+	}
+	key := client.ObjectKeyFromObject(snapshot)
+	contentName := strings.TrimSpace(ptr.Deref(snapshot.Status.BoundPodSnapshotContentName, ""))
+	if contentName == "" {
+		return "", fmt.Errorf("PodSnapshot %s has no source pod and is not bound to a PodSnapshotContent yet", key.String())
+	}
+	content := &snapshotv1alpha1.PodSnapshotContent{}
+	if err := w.client.Get(ctx, client.ObjectKey{Name: contentName}, content); err != nil {
+		return "", fmt.Errorf("get PodSnapshotContent %s of PodSnapshot %s: %w", contentName, key.String(), err)
+	}
+	return capturedContainer(content)
+}
+
 // validateRestoreTarget resolves the captured source and validates every
 // requested destination against the restore Pod.
 func validateRestoreTarget(pod *corev1.Pod, snapshot *snapshotv1alpha1.PodSnapshot, content *snapshotv1alpha1.PodSnapshotContent) (*restoreTarget, []podcontract.ContainerMapping, error) {
-	containerName, err := singleTargetContainer(content.Spec.Source.PodRef.Containers)
+	containerName, err := capturedContainer(content)
+	if err != nil {
+		return nil, nil, err
+	}
+	artifactUID, err := restoreArtifactUID(content)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1039,7 +1129,7 @@ func validateRestoreTarget(pod *corev1.Pod, snapshot *snapshotv1alpha1.PodSnapsh
 	}); err != nil {
 		return nil, nil, err
 	}
-	return &restoreTarget{SnapshotName: snapshot.Name, ContentUID: string(content.UID), SourceContainerName: containerName}, mappings, nil
+	return &restoreTarget{SnapshotName: snapshot.Name, ContentUID: artifactUID, SourceContainerName: containerName}, mappings, nil
 }
 
 // restoreSourceMessage names the source a restore reads, for the Pod event.
@@ -1107,6 +1197,7 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 	}
 	workers.Wait()
 
+	w.startPassColdStarts(ctx, pod, results)
 	return w.recordRestoreResults(ctx, pod, plan.artifact, results)
 }
 
@@ -1138,6 +1229,10 @@ type restoreTally struct {
 	incompatibilityReasons []string
 	// failureReasons holds "<destination>: <cause>" for each failed destination.
 	failureReasons []string
+	// coldStarted are the destinations held for a cold start.
+	coldStarted []string
+	// coldStartFailures are those whose cold start could not start.
+	coldStartFailures []coldStartFailure
 }
 
 type restoreVerdict struct {
@@ -1174,6 +1269,7 @@ func tallyRestoreResults(results []restoreResult) restoreTally {
 			tally.succeeded = append(tally.succeeded, result.destination)
 		case restoreResultFailed:
 			tally.failed = append(tally.failed, result.destination)
+			tally.tallyColdStart(result)
 			reason := result.destination
 			if result.reason != "" {
 				reason = fmt.Sprintf("%s: %s", result.destination, result.reason)
@@ -1183,6 +1279,7 @@ func tallyRestoreResults(results []restoreResult) restoreTally {
 			tally.pending = append(tally.pending, result.destination)
 		case restoreResultIncompatible:
 			tally.incompatible = append(tally.incompatible, result.destination)
+			tally.tallyColdStart(result)
 			reason := result.reason
 			if len(results) > 1 {
 				reason = fmt.Sprintf("%s: %s", result.destination, reason)
@@ -1201,9 +1298,38 @@ func logWithStep(log logr.Logger, err error) logr.Logger {
 	return log
 }
 
-// verdict concludes one pass, still in progress or terminal, from the counts
-// alone.
+// tallyColdStart lists a result that is held to cold start, or whose cold start
+// failed. Most results are neither, and are not listed.
+func (t *restoreTally) tallyColdStart(result restoreResult) {
+	if result.coldStart.held() {
+		t.coldStarted = append(t.coldStarted, result.destination)
+	}
+	if result.coldStart.failure != "" {
+		t.coldStartFailures = append(t.coldStartFailures, coldStartFailure{destination: result.destination, cause: result.coldStart.failure})
+	}
+}
+
+// verdict concludes a pass from the counts. A terminal message ends with the
+// cold-start sentences.
 func (t restoreTally) verdict(snapshotName string) restoreVerdict {
+	return t.withColdStart(t.outcomeVerdict(snapshotName))
+}
+
+// withColdStart adds the cold-start sentences to a terminal verdict.
+func (t restoreTally) withColdStart(verdict restoreVerdict) restoreVerdict {
+	if len(t.pending) != 0 {
+		return verdict
+	}
+	if len(t.coldStarted) != 0 {
+		verdict.message = withFallbackSentence(verdict.message, t.coldStarted, t.total)
+	}
+	if len(t.coldStartFailures) != 0 {
+		verdict.message = withFallbackFailedSentence(verdict.message, t.coldStartFailures, t.total)
+	}
+	return verdict
+}
+
+func (t restoreTally) outcomeVerdict(snapshotName string) restoreVerdict {
 	switch {
 	case len(t.pending) != 0:
 		return restoreVerdict{
@@ -1327,6 +1453,7 @@ func (w *NodeController) restoreDestinationOnce(
 			// Not an outcome: a later pass, or the next agent, carries it on.
 			return result
 		}
+		result.coldStart = coldStartTaskOf(err)
 		var incompatible *compat.IncompatibleError
 		if errors.As(err, &incompatible) {
 			result.state = restoreResultIncompatible
@@ -1430,7 +1557,7 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 		return err
 	}
 	if err != nil {
-		return op.failRestore(ctx, err)
+		return op.failOrHold(ctx, err)
 	}
 	op.announceAttempt(ctx, record)
 
@@ -1449,6 +1576,10 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 	}
 
 	attemptCtx, endAttempt := op.watchContainer(restoreCtx, record)
+	op.restoreLog = w.restoreLogs.Begin(op.log, restorelogs.Source{
+		ContentUID: op.artifact.ContentUID, PodNamespace: pod.Namespace, PodName: pod.Name, Container: destination,
+	})
+	defer op.restoreLog.End(false)
 	restored, err := op.executeRestore(attemptCtx)
 	containerStopped := endAttempt()
 	if err != nil {
@@ -1458,6 +1589,10 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 			// straight back into the same refusal.
 			if record.RetryLimit > 0 {
 				op.forgetAttempts()
+			}
+			// A refused destination keeps its placeholder: nothing to release.
+			if held := op.holdForColdStart(ctx, incompatible, false); held != nil {
+				return held
 			}
 			return incompatible
 		}
@@ -1472,6 +1607,7 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 	if err := op.completeRestore(ctx, restored); err != nil {
 		return err
 	}
+	op.restoreLog.End(true)
 	if err := op.notifyPostRestore(restoreCtx); err != nil {
 		return op.failPostRestore(ctx, err)
 	}
@@ -1569,6 +1705,7 @@ func (op *restoreOperation) executeRestore(ctx context.Context) (executor.Restor
 		PageBrokerControlSocketPath: w.config.PageBroker.ControlSocketPath,
 		PageBrokerRestoreMode:       op.artifact.RestoreMode,
 		PublishedArtifact:           op.artifact.PublishedArtifact,
+		RestoreLog:                  op.restoreLog.Socket(),
 	}
 	return w.restoreFn(ctx, w.runtime, op.log, req, w.injector)
 }
@@ -1837,12 +1974,14 @@ func (w *NodeController) writeRestoreCompletion(ctx context.Context, current *co
 	verdict := completion.verdict
 	var conflict error
 	for range restoreCompletionConflictLimit {
-		// A lost reply may have left the desired condition in the API.
+		// The desired condition can already be in the API: a lost reply left it
+		// there. The completion event was not emitted yet, because it follows
+		// the write that this pass did not make.
 		condition := findRestoredCondition(current)
 		if condition != nil && condition.Status == verdict.status && condition.Reason == verdict.reason && condition.Message == verdict.message {
 			w.restoreCompletions.Delete(completion.request.uid)
 			w.keepRestoreRecord(current, completion.record)
-			return w.finishRestoreFinalizer(ctx, current)
+			return w.finishRestoreReport(ctx, current, verdict.status, verdict.reason, verdict.message, nil)
 		}
 
 		// Use the returned Pod for finalizer cleanup only after the fenced write.
@@ -1960,9 +2099,13 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 		}
 		return w.finishRestore(ctx, pod, nil, corev1.ConditionFalse, podcontract.RestoreReasonIncompatible, message) != nil
 	}
-	var incompatible *compat.IncompatibleError
-	if errors.As(cause, &incompatible) {
-		return w.refuseRestore(ctx, pod, incompatible)
+	// The compatibility check is the only preflight step that refuses a restore as
+	// incompatible, and it always returns the refusal with the plan.
+	if refusal := preflightRefusalOf(cause); refusal != nil {
+		if requeue, handled := w.coldStartAfterRefusal(ctx, pod, refusal); handled {
+			return requeue
+		}
+		return w.refuseRestore(ctx, pod, refusal.incompatible)
 	}
 
 	var unavailable *snapshotstore.UnavailableError
@@ -2052,7 +2195,7 @@ func (w *NodeController) enqueueContentUpdate(oldObj, newObj any) {
 	if oldOK && currentOK && old.UID == current.UID {
 		stoppedOwning := captureEligibleContent(old) && !captureEligibleContent(current)
 		settled := sourceCleanupRequired(old) && !sourceCleanupRequired(current)
-		if stoppedOwning || settled {
+		if (stoppedOwning || settled) && hasCaptureSource(current) {
 			w.enqueueCaptureForPod(current.Spec.PodSnapshotRef.Namespace, current.Spec.Source.PodRef.Name)
 		}
 	}
@@ -2061,7 +2204,7 @@ func (w *NodeController) enqueueContentUpdate(oldObj, newObj any) {
 // forgetContent releases an unstarted member's source and discards its
 // retained result. Cleanup uses the membership carried by the content.
 func (w *NodeController) forgetContent(obj any) {
-	if content, ok := contentFromInformerObj(obj); ok && content.Spec.PodGroup != nil {
+	if content, ok := contentFromInformerObj(obj); ok && content.Spec.PodGroup != nil && hasCaptureSource(content) {
 		w.checkpointGates.Delete(content.Name)
 		w.memberCapture.enqueueDeleted(content)
 		// Deletion may be the only event that wakes the next capture.

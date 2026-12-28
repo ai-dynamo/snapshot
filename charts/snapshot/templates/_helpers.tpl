@@ -146,15 +146,13 @@ Convert a Kubernetes quantity to bytes, or empty when it is not a form we parse.
 {{- end }}
 
 {{/*
-The staging sizeLimit, lowered to leave the agent room to survive filling it.
-Sizing is in docs/operate/configure-storage.md. Falls back when pageBroker.staging is
-explicitly null, as helm upgrade --reuse-values leaves it.
+The byte cap snapshot.stagingSizeLimit enforces: the smaller container memory
+limit less headroom, or empty when neither limit parses. Both containers write
+this volume — the agent on checkpoint, PageBroker on staged restore — and the
+pages charge to whichever wrote them, so the smaller limit is the one that has
+to hold.
 */}}
-{{- define "snapshot.stagingSizeLimit" -}}
-{{- $configured := ((.Values.pageBroker).staging | default dict).sizeLimit | default "56Gi" -}}
-{{- /* Both containers write this volume — the agent on checkpoint, PageBroker
-       on staged restore — and the pages charge to whichever wrote them, so the
-       smaller limit is the one that has to hold. */ -}}
+{{- define "snapshot.stagingCapBytes" -}}
 {{- $limitBytes := "" -}}
 {{- range $container := list (((.Values.daemonset).resources).limits).memory (((.Values.pageBroker).resources).limits).memory -}}
 {{- if $container -}}
@@ -164,14 +162,54 @@ explicitly null, as helm upgrade --reuse-values leaves it.
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- $configuredBytes := include "snapshot.quantityBytes" $configured -}}
-{{- if or (not $limitBytes) (not $configuredBytes) -}}
-{{- $configured -}}
-{{- else -}}
+{{- if $limitBytes -}}
 {{- /* Reserve 8Gi for the agent process and CRIU, or an eighth of a smaller limit. */ -}}
 {{- $reserve := min (include "snapshot.quantityBytes" "8Gi" | int64) (div (int64 $limitBytes) 8) -}}
-{{- $maxBytes := sub (int64 $limitBytes) $reserve -}}
-{{- if le (int64 $configuredBytes) $maxBytes }}{{ $configured }}{{ else }}{{ $maxBytes }}{{ end -}}
+{{- sub (int64 $limitBytes) $reserve -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+The staging sizeLimit as configured, with the chart's default. Kept in one
+helper so snapshot.stagingSizeLimit and the warning about lowering it cannot
+disagree. Falls back when pageBroker.staging is explicitly null, as helm upgrade
+--reuse-values leaves it.
+*/}}
+{{- define "snapshot.stagingSizeLimitConfigured" -}}
+{{- ((.Values.pageBroker).staging | default dict).sizeLimit | default "56Gi" -}}
+{{- end -}}
+
+{{/*
+The staging sizeLimit, lowered to leave the agent room to survive filling it.
+Sizing is in docs/operate/configure-storage.md.
+*/}}
+{{- define "snapshot.stagingSizeLimit" -}}
+{{- $configured := include "snapshot.stagingSizeLimitConfigured" . -}}
+{{- $cap := include "snapshot.stagingCapBytes" . -}}
+{{- $configuredBytes := include "snapshot.quantityBytes" $configured -}}
+{{- if or (not $cap) (not $configuredBytes) -}}
+{{- $configured -}}
+{{- else if le (int64 $configuredBytes) (int64 $cap) -}}
+{{- $configured -}}
+{{- else -}}
+{{- $cap -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+The lowering snapshot.stagingSizeLimit just did, as a sentence, or empty when
+the configured value is the one that renders. Both come from
+snapshot.stagingSizeLimit, so the note names the configured value against the
+one that actually rendered and cannot claim a lowering that did not happen.
+Both numbers are named so a staging volume smaller than the configured cap
+explains itself in the release notes after an upgrade. See
+docs/operate/configure-storage.md#how-the-cap-is-chosen.
+*/}}
+{{- define "snapshot.stagingSizeLimitLowered" -}}
+{{- $configured := include "snapshot.stagingSizeLimitConfigured" . -}}
+{{- $cap := include "snapshot.stagingSizeLimit" . -}}
+{{- if ne $configured $cap -}}
+pageBroker.staging.sizeLimit {{ $configured }} was lowered to {{ $cap }} bytes. The staging volume and the container that writes it share one memory budget, so the chart keeps the cap below the smaller memory limit (daemonset.resources.limits.memory {{ (((.Values.daemonset).resources).limits).memory | default "unset" }}, pageBroker.resources.limits.memory {{ (((.Values.pageBroker).resources).limits).memory | default "unset" }}), less 8Gi of headroom, or an eighth of a smaller limit. To keep {{ $configured }}, every memory limit below it has to leave at least 8Gi of headroom above it, so raise each limit under that target; a limit already that high can stay. See docs/operate/configure-storage.md#how-the-cap-is-chosen.
 {{- end -}}
 {{- end }}
 
@@ -543,15 +581,117 @@ The agent and the privileged mount helper pin the same path.
 {{- end -}}
 
 {{/*
-Node directory of the node cache. Fails when the cache is enabled without an
-absolute, normalized path, so a typo cannot mount an unintended directory.
+Validates one node cache directory path and returns it. Takes
+(dict "path" <value> "label" <context for the error>), so the legacy
+setting and the sources entries share one check and one rule.
 */}}
-{{- define "snapshot.nodeCacheHostPath" -}}
-{{- $path := .Values.storage.nodeCache.path | toString -}}
+{{- define "snapshot.nodeCachePath" -}}
+{{- $path := .path | toString -}}
 {{- if or (not (hasPrefix "/" $path)) (ne (clean $path) $path) (eq $path "/") -}}
-{{- fail (printf "storage.nodeCache.path must be an absolute path to a directory when storage.nodeCache.enabled is true, got %q" $path) -}}
+{{- fail (printf "%s must be an absolute path to a directory, got %q" .label $path) -}}
 {{- end -}}
 {{- $path -}}
+{{- end -}}
+
+{{/*
+The effective node cache source, as a JSON object. A non-empty
+storage.nodeCache.sources list wins; legacy storage.nodeCache.path and
+createIfMissing keep working as one hostPath source. This release supports at
+most one source; multiple sources with ordered fallback land in a follow-up.
+A hostPath source needs an absolute, normalized path. A pvc source names an
+existing, bound claim in the release namespace whose accessModes let every
+agent node mount it (ReadWriteMany or ReadOnlyMany) — a ReadWriteOnce claim
+would leave every agent Pod but one Pending, the opposite of the hostPath
+behavior. It takes no createIfMissing: the storage controller decides what
+backs the claim, and Snapshot never creates or writes it. Client-side renders
+cannot read the cluster, so the claim check is skipped there, as for the
+store claims.
+*/}}
+{{- define "snapshot.nodeCacheSource" -}}
+{{- $nc := .Values.storage.nodeCache | default dict -}}
+{{- $sources := $nc.sources | default list -}}
+{{- if gt (len $sources) 1 -}}
+{{- fail "storage.nodeCache.sources supports one source in this release; multiple sources with ordered fallback land in a follow-up" -}}
+{{- end -}}
+{{- $source := dict -}}
+{{- if $sources -}}
+{{- $entry := index $sources 0 -}}
+{{- $type := $entry.type | default "" -}}
+{{- if eq $type "hostPath" -}}
+{{- $path := include "snapshot.nodeCachePath" (dict "path" $entry.path "label" "storage.nodeCache.sources: hostPath") -}}
+{{- $cim := true -}}
+{{- if hasKey $nc "createIfMissing" -}}
+{{- if $nc.createIfMissing -}}{{- $cim = true -}}{{- else -}}{{- $cim = false -}}{{- end -}}
+{{- end -}}
+{{- if hasKey $entry "createIfMissing" -}}
+{{- if $entry.createIfMissing -}}{{- $cim = true -}}{{- else -}}{{- $cim = false -}}{{- end -}}
+{{- end -}}
+{{- $source = dict "type" "hostPath" "path" $path "createIfMissing" $cim -}}
+{{- else if eq $type "pvc" -}}
+{{- $claim := $entry.claimName | default "" -}}
+{{- if eq $claim "" -}}
+{{- fail "storage.nodeCache.sources: a pvc source needs claimName" -}}
+{{- end -}}
+{{- if hasKey $entry "createIfMissing" -}}
+{{- fail "storage.nodeCache.sources: createIfMissing applies to hostPath sources only" -}}
+{{- end -}}
+{{- $claims := lookup "v1" "PersistentVolumeClaim" .Release.Namespace "" -}}
+{{- if kindIs "map" $claims -}}
+{{- if hasKey $claims "items" -}}
+{{- $found := false -}}
+{{- $bound := false -}}
+{{- $shared := false -}}
+{{- $modes := list -}}
+{{- range $claims.items -}}
+{{- if eq .metadata.name $claim -}}
+{{- $found = true -}}
+{{- $bound = eq ((.status | default dict).phase | default "") "Bound" -}}
+{{- $modes = ((.spec | default dict).accessModes | default list) -}}
+{{- if or (has "ReadWriteMany" $modes) (has "ReadOnlyMany" $modes) -}}
+{{- $shared = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if not $found -}}
+{{- fail (printf "storage.nodeCache.sources: claim %q does not exist in namespace %q" $claim $.Release.Namespace) -}}
+{{- end -}}
+{{- if not $bound -}}
+{{- fail (printf "storage.nodeCache.sources: claim %q in namespace %q is not bound" $claim $.Release.Namespace) -}}
+{{- end -}}
+{{- if not $shared -}}
+{{- fail (printf "storage.nodeCache.sources: claim %q must be ReadWriteMany or ReadOnlyMany so every agent node can mount it, got %v" $claim $modes) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $source = dict "type" "pvc" "claimName" $claim -}}
+{{- else -}}
+{{- fail (printf "storage.nodeCache.sources: unknown source type %q (expected hostPath or pvc)" $type) -}}
+{{- end -}}
+{{- else -}}
+{{- $path := include "snapshot.nodeCachePath" (dict "path" $nc.path "label" "storage.nodeCache.path") -}}
+{{- $cim := false -}}
+{{- if $nc.createIfMissing -}}{{- $cim = true -}}{{- end -}}
+{{- $source = dict "type" "hostPath" "path" $path "createIfMissing" $cim -}}
+{{- end -}}
+{{- $source | toJson -}}
+{{- end -}}
+
+{{/* The volume body of the node cache, from the effective source. */}}
+{{- define "snapshot.nodeCacheVolume" -}}
+{{- $source := include "snapshot.nodeCacheSource" . | fromJson -}}
+{{- if eq $source.type "hostPath" -}}
+# By default a node without the directory gets an empty one, so its
+# agent still starts and its restores read the snapshot store.
+hostPath:
+  path: {{ $source.path | quote }}
+  type: {{ ternary "DirectoryOrCreate" "Directory" $source.createIfMissing }}
+{{- else if eq $source.type "pvc" -}}
+persistentVolumeClaim:
+  claimName: {{ $source.claimName | quote }}
+  # Forces read-only even if a mount forgets it: Snapshot never writes the
+  # cache.
+  readOnly: true
+{{- end -}}
 {{- end -}}
 
 {{/* Volume name of a listed claim. A claim name may be longer than a volume
@@ -595,4 +735,24 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
+
+{{/*
+Fixed mount path of the restore log directory in the agent container. The
+agent pins the same path.
+*/}}
+{{- define "snapshot.restoreLogsMountPath" -}}
+/restore-logs
+{{- end -}}
+
+{{/*
+Node directory that keeps restore logs. Fails when it is enabled without an
+absolute, normalized path, so a typo cannot mount an unintended directory.
+*/}}
+{{- define "snapshot.restoreLogsHostPath" -}}
+{{- $path := .Values.config.restore.preserveLogs.path | toString -}}
+{{- if or (not (hasPrefix "/" $path)) (ne (clean $path) $path) (eq $path "/") -}}
+{{- fail (printf "config.restore.preserveLogs.path must be an absolute path to a directory when config.restore.preserveLogs.enabled is true, got %q" $path) -}}
+{{- end -}}
+{{- $path -}}
 {{- end -}}

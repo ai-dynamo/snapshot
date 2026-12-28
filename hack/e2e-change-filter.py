@@ -39,6 +39,7 @@ NON_EXECUTABLE_METADATA_PATHS = frozenset(
         ".gitignore",
         ".gitattributes",
         ".coderabbit.yaml",
+        ".changie.yaml",
         ".github/CODEOWNERS",
         "hack/.notableofcontents",
     }
@@ -48,6 +49,8 @@ NON_EXECUTABLE_METADATA_PATHS = frozenset(
 # recognized template extensions (other files under these prefixes default to E2E).
 ISSUE_TEMPLATE_PREFIX = ".github/ISSUE_TEMPLATE/"
 ISSUE_TEMPLATE_EXTENSIONS = frozenset({".yml", ".yaml", ".md"})
+CHANGELOG_ENTRY_PREFIX = "changelog.d/unreleased/"
+CHANGELOG_ENTRY_EXTENSIONS = frozenset({".yaml"})
 
 
 def _normalize(path: str) -> str:
@@ -71,6 +74,8 @@ def is_non_code_path(path: str) -> bool:
 
     suffix = PurePosixPath(normalized).suffix.lower()
     if normalized.startswith(ISSUE_TEMPLATE_PREFIX) and suffix in ISSUE_TEMPLATE_EXTENSIONS:
+        return True
+    if normalized.startswith(CHANGELOG_ENTRY_PREFIX) and suffix in CHANGELOG_ENTRY_EXTENSIONS:
         return True
 
     if suffix in PROSE_EXTENSIONS:

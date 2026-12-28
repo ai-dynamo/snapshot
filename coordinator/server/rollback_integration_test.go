@@ -50,7 +50,7 @@ func TestGroupDeletionFreesFailedRollback(t *testing.T) {
 	members := []session.Member{{ID: "a"}, {ID: "b", Rank: 1}}
 	for _, m := range members {
 		g.Spec.Members = append(g.Spec.Members, v1alpha1.PodGroupSnapshotMember{
-			ID: m.ID, Source: v1alpha1.PodSnapshotSource{PodRef: v1alpha1.PodReference{
+			ID: m.ID, Source: v1alpha1.PodSnapshotSource{PodRef: &v1alpha1.PodReference{
 				Name: "pod-" + m.ID, UID: types.UID("uid-" + m.ID), Containers: []string{"main"},
 			}},
 		})

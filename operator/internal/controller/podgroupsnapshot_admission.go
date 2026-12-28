@@ -201,7 +201,7 @@ func resolveCheckpointSources(ctx context.Context, reader client.Reader, group *
 	sources := make([]*snapshotv1alpha1.PodGroupMemberSourcePod, len(group.Spec.Members))
 	var unscheduled []string
 	for i, member := range group.Spec.Members {
-		ref := member.Source.PodRef
+		ref := *member.Source.PodRef
 		var pod corev1.Pod
 		if err := reader.Get(ctx, client.ObjectKey{Namespace: group.Namespace, Name: ref.Name}, &pod); err != nil {
 			if apierrors.IsNotFound(err) {

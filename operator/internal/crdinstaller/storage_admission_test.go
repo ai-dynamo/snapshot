@@ -122,8 +122,8 @@ func newStorageContent(name string, bound bool, storeID string) *snapshotv1.PodS
 	content := &snapshotv1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: snapshotv1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1.PodSnapshotReference{Namespace: "workload", Name: "snapshot"},
-			Source: snapshotv1.PodSnapshotContentSource{
+			PodSnapshotRef: &snapshotv1.PodSnapshotReference{Namespace: "workload", Name: "snapshot"},
+			Source: &snapshotv1.PodSnapshotContentSource{
 				NodeName: "node-a",
 				PodRef:   snapshotv1.PodReference{Name: "source", Containers: []string{"main"}},
 			},

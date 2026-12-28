@@ -89,8 +89,8 @@ func newRestoreGroup(t *testing.T) *restoreGroup {
 		content := &snapshotv1alpha1.PodSnapshotContent{
 			ObjectMeta: metav1.ObjectMeta{Name: contentName, UID: types.UID(contentName + "-uid")},
 			Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-				PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "pair-" + id, UID: types.UID("pair-" + id + "-uid")},
-				Source: snapshotv1alpha1.PodSnapshotContentSource{
+				PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "pair-" + id, UID: types.UID("pair-" + id + "-uid")},
+				Source: &snapshotv1alpha1.PodSnapshotContentSource{
 					PodRef: snapshotv1alpha1.PodReference{Name: fmt.Sprintf("worker-%d", rank), Containers: []string{"main"}}, NodeName: "source-node"},
 				Storage: &snapshotv1alpha1.CheckpointStorageBinding{StoreID: "store"},
 			},

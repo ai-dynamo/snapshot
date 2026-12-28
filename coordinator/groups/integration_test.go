@@ -222,7 +222,7 @@ func createCapture(t *testing.T, members []member, pinned, finalizer bool) *v1al
 	}
 	for _, m := range members {
 		g.Spec.Members = append(g.Spec.Members, v1alpha1.PodGroupSnapshotMember{ID: m.id,
-			Source: v1alpha1.PodSnapshotSource{PodRef: v1alpha1.PodReference{Name: "pod-" + m.id,
+			Source: v1alpha1.PodSnapshotSource{PodRef: &v1alpha1.PodReference{Name: "pod-" + m.id,
 				UID: types.UID("pod-uid-" + m.id), Containers: []string{"main"}}}})
 	}
 	require.NoError(t, k8s.Create(ctx, g))

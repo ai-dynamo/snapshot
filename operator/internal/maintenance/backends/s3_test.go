@@ -35,6 +35,8 @@ type fakeS3API struct {
 	objects       map[string][]byte
 	putErr        error
 	putInputs     []*s3.PutObjectInput
+	headErr       error
+	headInputs    []*s3.HeadObjectInput
 }
 
 func (f *fakeS3API) ListObjectsV2(_ context.Context, _ *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
@@ -81,6 +83,17 @@ func (f *fakeS3API) PutObject(_ context.Context, params *s3.PutObjectInput, _ ..
 	}
 	f.objects[aws.ToString(params.Key)] = data
 	return &s3.PutObjectOutput{}, nil
+}
+
+func (f *fakeS3API) HeadObject(_ context.Context, params *s3.HeadObjectInput, _ ...func(*s3.Options)) (*s3.HeadObjectOutput, error) {
+	f.headInputs = append(f.headInputs, params)
+	if f.headErr != nil {
+		return nil, f.headErr
+	}
+	if _, ok := f.objects[aws.ToString(params.Key)]; !ok {
+		return nil, &s3types.NotFound{}
+	}
+	return &s3.HeadObjectOutput{}, nil
 }
 
 func newTestS3Backend(api s3API) *S3Backend {
@@ -656,6 +669,92 @@ func TestS3WriteMarkerHandlesALostRaceAndAStoreThatRefusesTheCondition(t *testin
 			default:
 				require.NoError(t, err, "a lost race is not an error")
 			}
+		})
+	}
+}
+
+func TestS3ArtifactExistsLooksForTheIndexOfTheHandle(t *testing.T) {
+	api := &fakeS3API{objects: map[string][]byte{
+		"snapshots/artifacts/uid-1/containers/main/index.json": []byte("{}"),
+		// The payload of an artifact that has no index yet.
+		"snapshots/artifacts/uid-2/containers/main/data/pages": []byte("x"),
+	}}
+	backend := newTestS3Backend(api)
+
+	exists, err := backend.ArtifactExists(context.Background(), "artifacts/uid-1/containers/main")
+	require.NoError(t, err)
+	assert.True(t, exists)
+	require.Len(t, api.headInputs, 1)
+	assert.Equal(t, "checkpoints", aws.ToString(api.headInputs[0].Bucket))
+	assert.Equal(t, "snapshots/artifacts/uid-1/containers/main/index.json", aws.ToString(api.headInputs[0].Key))
+
+	exists, err = backend.ArtifactExists(context.Background(), "artifacts/uid-2/containers/main")
+	require.NoError(t, err)
+	assert.False(t, exists, "an artifact is complete only with its index")
+}
+
+func TestS3ArtifactExistsReportsAStoreFailureAsAnError(t *testing.T) {
+	backend := newTestS3Backend(&fakeS3API{headErr: apiError{code: "AccessDenied"}})
+
+	exists, err := backend.ArtifactExists(context.Background(), "artifacts/uid-1/containers/main")
+
+	require.ErrorContains(t, err, "AccessDenied")
+	assert.False(t, exists)
+}
+
+func TestS3ArtifactExistsSendsNoRequestForAHandleThatDoesNotNameAnArtifact(t *testing.T) {
+	api := &fakeS3API{}
+	backend := newTestS3Backend(api)
+
+	for _, handle := range []string{
+		"", "artifacts/uid-1", "artifacts/uid-1/containers/main/index.json", "artifacts/../containers/main",
+		"artifacts/uid-1/containers/..", "other/uid-1/containers/main", "artifacts/uid-1/containers/Main",
+	} {
+		_, err := backend.ArtifactExists(context.Background(), handle)
+		require.ErrorIs(t, err, ErrInvalidHandle, "handle %q", handle)
+	}
+	assert.Empty(t, api.headInputs)
+}
+
+// The S3 client, not a fake, decides how a missing object looks. This test
+// runs it against an HTTP server.
+func TestS3ArtifactExistsReadsTheAnswerOfTheStore(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		exists  bool
+		wantErr bool
+	}{
+		{name: "the index exists", status: http.StatusOK, exists: true},
+		{name: "the index is absent", status: http.StatusNotFound},
+		{name: "the store refuses the request", status: http.StatusForbidden, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests []*http.Request
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests = append(requests, r.Clone(context.Background()))
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(server.Close)
+			credentialsPath := filepath.Join(t.TempDir(), "credentials")
+			writeS3Credentials(t, credentialsPath, "FAKEACCESSKEY")
+			backend, err := NewS3Backend(context.Background(), S3Config{
+				Bucket: "checkpoints", Prefix: "snapshots", Region: "us-east-1", Endpoint: server.URL,
+				CredentialsPath: credentialsPath,
+			})
+			require.NoError(t, err)
+
+			exists, err := backend.ArtifactExists(context.Background(), "artifacts/uid-1/containers/main")
+
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.exists, exists)
+			require.NotEmpty(t, requests)
+			assert.Equal(t, http.MethodHead, requests[0].Method)
+			assert.Equal(t, "/checkpoints/snapshots/artifacts/uid-1/containers/main/index.json", requests[0].URL.Path)
 		})
 	}
 }

@@ -108,7 +108,7 @@ func longestPodGroupMembers(n int) []snapshotv1alpha1.PodGroupSnapshotMember {
 		id, pod := fmt.Sprintf("member-%d", i), fmt.Sprintf("pod-%d", i)
 		members[i] = snapshotv1alpha1.PodGroupSnapshotMember{
 			ID: id + strings.Repeat("x", 63-len(id)),
-			Source: snapshotv1alpha1.PodSnapshotSource{PodRef: snapshotv1alpha1.PodReference{
+			Source: snapshotv1alpha1.PodSnapshotSource{PodRef: &snapshotv1alpha1.PodReference{
 				Name:       pod + strings.Repeat("x", 253-len(pod)),
 				UID:        types.UID(fmt.Sprintf("source-uid-%d", i)),
 				Containers: []string{"main"},

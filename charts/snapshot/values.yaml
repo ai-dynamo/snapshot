@@ -39,6 +39,20 @@ operator:
       cpu: 50m
       memory: 64Mi
 
+  # Timing of the probes on the manager's /readyz and /healthz endpoints. Both
+  # endpoints answer once the manager starts, on standby replicas as well as on
+  # the leader.
+  readinessProbe:
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 1
+    failureThreshold: 3
+  livenessProbe:
+    initialDelaySeconds: 15
+    periodSeconds: 20
+    timeoutSeconds: 1
+    failureThreshold: 3
+
   # Node selector for the operator pod
   nodeSelector: {}
 
@@ -199,6 +213,22 @@ storage:
     # Create the directory on a node that does not have it. With false, the
     # agent Pod does not start on such a node.
     createIfMissing: true
+    # Explicit sources for the cache, tried in order. When set, path is
+    # ignored, and a hostPath source that omits createIfMissing inherits it
+    # (an explicit key on the source wins). This release supports at most one
+    # source; multiple sources with ordered fallback land in a follow-up. Two
+    # one-source examples — set one, not both:
+    # a directory on the node:
+    # sources:
+    #   - type: hostPath
+    #     path: /mnt/nvme/snapshot-cache
+    #     createIfMissing: true
+    # or an existing, bound claim in the release namespace, mounted read-only
+    # (the storage controller decides what backs it; Snapshot never writes
+    # the cache):
+    # sources:
+    #   - type: pvc
+    #     claimName: snapshot-node-cache
 
 # PageBroker sidecar: stages CRIU images in memory and publishes them to
 # the snapshot volume it shares with the agent. See docs/operate/configure-storage.md.
@@ -443,6 +473,19 @@ config:
     # restore can opt out with the nvidia.com/snapshot-skip-compat-check
     # annotation on the restore pod.
     skipCompatCheck: false
+    # Keep a copy of each restore attempt's log on the node, so a restore can
+    # be investigated after its Pod is gone. Off by default. See
+    # docs/troubleshooting/restores.md.
+    preserveLogs:
+      enabled: false
+      # Directory on the node. The same path is used on every node that runs
+      # the agent, and the directory is created where it is missing.
+      path: /var/lib/snapshot/restore-logs
+      # Limits for the whole directory on one node. The oldest logs are
+      # removed to make room for a new one. A log larger than maxTotalBytes
+      # is not kept.
+      maxTotalBytes: 1073741824
+      maxFiles: 200
 
   criu:
     # Path to the criu binary
@@ -492,6 +535,8 @@ config:
 # Alpha: pod groups (SNEP-324), which checkpoint a group of cooperating Pods
 # together and restore it. True turns pod groups on, with everything the chart
 # deploys for them. The chart installs their CRDs either way.
+# Experimental and still being built: leave this off. Group resources created
+# now have no migration path.
 podGroups:
   enabled: false
   # Time allowed for a restore after all members form the group.

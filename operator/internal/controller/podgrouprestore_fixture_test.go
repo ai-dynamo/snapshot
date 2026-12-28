@@ -44,7 +44,7 @@ func newRestoreFixture(t *testing.T, ids []string, options ...restoreFixtureOpti
 			ObjectMeta: metav1.ObjectMeta{Name: "content-" + id, UID: types.UID("content-uid-" + id)},
 			Spec: snapshotv1alpha1.PodSnapshotContentSpec{
 				PodGroup: groupContentMembership(record, id),
-				Source: snapshotv1alpha1.PodSnapshotContentSource{
+				Source: &snapshotv1alpha1.PodSnapshotContentSource{
 					PodRef: snapshotv1alpha1.PodReference{Containers: []string{"main"}},
 				},
 			},

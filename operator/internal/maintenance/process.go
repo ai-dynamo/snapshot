@@ -52,6 +52,13 @@ func (q *Queue) processDeleteContent(ctx context.Context, key WorkItemKey) error
 	if !controllerutil.ContainsFinalizer(content, PodSnapshotContentArtifactCleanupFinalizer) {
 		return nil
 	}
+	// Imported content has no directory of its own in the store: its handles are
+	// below the directory of the content that took the checkpoint. The operator
+	// adds no finalizer to it. One that has the finalizer is released here, and
+	// nothing is read from the store or written to it.
+	if content.IsImported() {
+		return q.removeFinalizer(ctx, content)
+	}
 
 	backend, err := q.backendForContent(ctx, content)
 	if err != nil {
@@ -209,6 +216,9 @@ func (q *Queue) processEnsureOrigin(ctx context.Context, key WorkItemKey) error 
 
 // originRecord returns the content of `.origin` for a content.
 func (q *Queue) originRecord(content *snapshotv1alpha1.PodSnapshotContent) ([]byte, error) {
+	if content.Spec.PodSnapshotRef == nil {
+		return nil, fmt.Errorf("PodSnapshotContent %s has no backlink to a PodSnapshot", content.Name)
+	}
 	return json.Marshal(originRecord{
 		Version:   markerVersion,
 		ClusterID: q.config.ClusterID,

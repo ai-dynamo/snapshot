@@ -30,6 +30,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
+	"github.com/ai-dynamo/snapshot/agent/internal/restorelogs"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 	"github.com/ai-dynamo/snapshot/agent/internal/targetstatus"
@@ -66,6 +67,7 @@ type groupRestorer struct {
 	hookExec         lifecyclehooks.Execer
 	hookHTTP         *http.Client
 	withoutProxy     bool
+	restoreLogs      *restorelogs.Store
 	restoreQueue     workqueue.TypedRateLimitingInterface[client.ObjectKey]
 	restorePodLister corelisters.PodLister
 	attempts         cache.Indexer
@@ -81,7 +83,7 @@ func (w *NodeController) newGroupRestorer(attempts cache.Indexer, synced cache.I
 		artifacts: w.artifacts, compatibility: w.compatibility, restore: w.restoreFn, config: w.config, clientset: w.clientset,
 		client: w.client, reader: groupRestoreReader{client: w.client},
 		targets: w.destinations(), injector: w.injector, status: w.groupStatus,
-		now: w.nowFn, wait: w.postRestoreWaitFn, hookExec: w.hookExec, hookHTTP: w.hookHTTP, withoutProxy: w.withoutProxy,
+		now: w.nowFn, wait: w.postRestoreWaitFn, hookExec: w.hookExec, hookHTTP: w.hookHTTP, withoutProxy: w.withoutProxy, restoreLogs: w.restoreLogs,
 		restoreQueue: w.restoreQueue, restorePodLister: w.restorePodLister, attempts: attempts, synced: synced, drain: drain, joiner: w.podGroups.joiner,
 	}
 }
@@ -716,7 +718,7 @@ func (w *groupRestorer) outcomeFor(target destination, groupReason string, cause
 }
 
 // runGroupRestore joins, reconstructs, and publishes one pinned destination.
-func (w *groupRestorer) runGroupRestore(ctx context.Context, target destination, m *restoreMember, plan *restorePlan, containerID string) error {
+func (w *groupRestorer) runGroupRestore(ctx context.Context, target destination, m *restoreMember, plan *restorePlan, containerID string) (retErr error) {
 	artifact := plan.artifact
 	log := logr.FromContextOrDiscard(ctx).WithValues("snapshot", artifact.SnapshotName, "content_uid", artifact.ContentUID,
 		"source_container", artifact.SourceContainerName, "destination_container", m.mapping.Destination, "container_id", containerID)
@@ -750,6 +752,12 @@ func (w *groupRestorer) runGroupRestore(ctx context.Context, target destination,
 	}()
 	defer failMemberOnPanic(ctx, session, &left)
 
+	restoreLog := w.restoreLogs.Begin(log, restorelogs.Source{
+		ContentUID: artifact.ContentUID, PodNamespace: pod.Namespace, PodName: pod.Name, Container: m.mapping.Destination,
+	})
+	// A requeue means that the release landed although its publication failed.
+	defer func() { restoreLog.End(errors.Is(retErr, errRestoreRequeue)) }()
+
 	// Reconstruct the pinned container, then record its release distinctly.
 	req := executor.RestoreRequest{
 		ContentUID:                  artifact.ContentUID,
@@ -769,6 +777,7 @@ func (w *groupRestorer) runGroupRestore(ctx context.Context, target destination,
 		PageBrokerControlSocketPath: w.config.PageBroker.ControlSocketPath,
 		PageBrokerRestoreMode:       artifact.RestoreMode,
 		PublishedArtifact:           artifact.PublishedArtifact,
+		RestoreLog:                  restoreLog.Socket(),
 		Group:                       session,
 		RecordMemberStarted: func(ctx context.Context) error {
 			return w.recordMemberStarted(ctx, target, m, artifact.SnapshotName)
@@ -790,6 +799,8 @@ func (w *groupRestorer) runGroupRestore(ctx context.Context, target destination,
 	if err := w.publishGroupRelease(releaseCtx, target, m, session, restored.RestoredPID); err != nil {
 		return w.reportRestoreError(ctx, target, m, session, err)
 	}
+
+	restoreLog.End(true)
 
 	// Departure and notification are independent after release.
 	left = true

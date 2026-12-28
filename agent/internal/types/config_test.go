@@ -237,3 +237,38 @@ func TestCheckpointSpecBoundsTheDefaultRetryLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestRestoreSpecParsesPreserveLogs(t *testing.T) {
+	document := "restore:\n  timeoutSeconds: 60\n  preserveLogs:\n    enabled: true\n    maxTotalBytes: 1073741824\n    maxFiles: 200\n"
+	cfg := &AgentConfig{}
+	require.NoError(t, yaml.Unmarshal([]byte(document), cfg))
+	assert.Equal(t, PreserveLogsSpec{Enabled: true, MaxTotalBytes: 1 << 30, MaxFiles: 200}, cfg.Restore.PreserveLogs)
+}
+
+// A ConfigMap that predates the setting, or turns it off, needs no limits.
+func TestPreserveLogsNeedsLimitsOnlyWhenEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		spec  PreserveLogsSpec
+		field string
+	}{
+		{name: "disabled", spec: PreserveLogsSpec{}},
+		{name: "enabled", spec: PreserveLogsSpec{Enabled: true, MaxTotalBytes: 1, MaxFiles: 1}},
+		{name: "no size limit", spec: PreserveLogsSpec{Enabled: true, MaxFiles: 1}, field: "restore.preserveLogs.maxTotalBytes"},
+		{name: "negative size limit", spec: PreserveLogsSpec{Enabled: true, MaxTotalBytes: -1, MaxFiles: 1}, field: "restore.preserveLogs.maxTotalBytes"},
+		{name: "no file limit", spec: PreserveLogsSpec{Enabled: true, MaxTotalBytes: 1}, field: "restore.preserveLogs.maxFiles"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validAgentConfig()
+			cfg.Restore.PreserveLogs = tc.spec
+			err := cfg.Validate()
+			if tc.field == "" {
+				assert.NoError(t, err)
+				return
+			}
+			var configErr *ConfigError
+			require.ErrorAs(t, err, &configErr)
+			assert.Equal(t, tc.field, configErr.Field)
+		})
+	}
+}

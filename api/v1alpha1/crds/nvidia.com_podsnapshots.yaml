@@ -319,9 +319,8 @@ spec:
                 pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$
                 type: string
               source:
-                description: |-
-                  Source identifies the checkpointed workload. It is a struct (rather than an
-                  inlined reference) so future source variants can be added additively.
+                description: Source is the pod to checkpoint, or the SharedSnapshot
+                  to bind to.
                 properties:
                   podRef:
                     description: |-
@@ -358,9 +357,25 @@ spec:
                     - containers
                     - name
                     type: object
-                required:
-                - podRef
+                  sharedSnapshotRef:
+                    description: |-
+                      SharedSnapshotRef names a SharedSnapshot. The PodSnapshot checkpoints no
+                      pod. The operator binds it to the snapshot of the SharedSnapshot when
+                      that object allows the namespace of the PodSnapshot.
+                    properties:
+                      name:
+                        description: Name of the SharedSnapshot.
+                        maxLength: 253
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                        type: string
+                    required:
+                    - name
+                    type: object
                 type: object
+                x-kubernetes-validations:
+                - message: exactly one of podRef and sharedSnapshotRef is required
+                  rule: has(self.podRef) != has(self.sharedSnapshotRef)
             required:
             - source
             type: object
@@ -368,7 +383,12 @@ spec:
             - message: spec is immutable
               rule: self == oldSelf
             - message: containers must name containers in source.podRef.containers
-              rule: '!has(self.containers) || self.containers.all(c, c.name in self.source.podRef.containers)'
+              rule: '!has(self.containers) || !has(self.source.podRef) || self.containers.all(c,
+                c.name in self.source.podRef.containers)'
+            - message: containers, snapshotStoreName, podGroup and checkpointRetryLimit
+                are not allowed with source.sharedSnapshotRef
+              rule: '!has(self.source.sharedSnapshotRef) || (!has(self.containers)
+                && !has(self.snapshotStoreName) && !has(self.podGroup) && !has(self.checkpointRetryLimit))'
           status:
             description: PodSnapshotStatus defines the observed state of PodSnapshot.
             properties:

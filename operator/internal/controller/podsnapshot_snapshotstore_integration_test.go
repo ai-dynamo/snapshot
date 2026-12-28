@@ -36,6 +36,7 @@ func TestPodSnapshotBindsThroughItsStoreAgainstAnAPIServer(t *testing.T) {
 	var defs []*apiextensionsv1.CustomResourceDefinition
 	for _, def := range []string{
 		crds.PodSnapshotCRD(), crds.PodSnapshotContentCRD(), crds.SnapshotJobCRD(), crds.SnapshotStoreCRD(),
+		crds.SharedSnapshotCRD(),
 	} {
 		var crd apiextensionsv1.CustomResourceDefinition
 		require.NoError(t, yaml.Unmarshal([]byte(def), &crd))
@@ -104,7 +105,7 @@ func TestPodSnapshotBindsThroughItsStoreAgainstAnAPIServer(t *testing.T) {
 		snap := &snapshotv1alpha1.PodSnapshot{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "workload", Name: name},
 			Spec: snapshotv1alpha1.PodSnapshotSpec{
-				Source:            snapshotv1alpha1.PodSnapshotSource{PodRef: snapshotv1alpha1.PodReference{Name: podName, Containers: []string{"main"}}},
+				Source:            snapshotv1alpha1.PodSnapshotSource{PodRef: &snapshotv1alpha1.PodReference{Name: podName, Containers: []string{"main"}}},
 				SnapshotStoreName: storeName,
 			},
 		}

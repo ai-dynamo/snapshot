@@ -182,6 +182,10 @@ restore time into:
    The agent sets `nvidia.com/Restored=True`, and the proxy follows the restored
    process from there, forwarding signals and exiting with its code.
 
+With `config.restore.preserveLogs.enabled`, the agent copies the CRIU log of each
+attempt to a directory on the node. See
+[The Agent Log Has Only Part of the Restore Log](../troubleshooting/restores.md#the-agent-log-has-only-part-of-the-restore-log).
+
 With a retry limit above 0, the agent retries a failed attempt that left the
 container untouched, in the same container; see
 [Restore Retry](../design/restore-retry/README.md). When the restore fails, the

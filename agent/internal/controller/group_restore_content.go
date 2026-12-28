@@ -79,6 +79,11 @@ func (w groupRestoreReader) readGroupMemberContent(ctx context.Context, groupCon
 			return nil, fmt.Errorf("PodSnapshotContent %s has UID %s, not %s: %w", ref.Name, content.UID, ref.UID,
 				apierrors.NewNotFound(snapshotv1alpha1.GroupVersion.WithResource("podsnapshotcontents").GroupResource(), ref.Name))
 		}
+		// A member took a checkpoint, so it names its source pod. The callers
+		// read that source. Imported content has none and is never a member.
+		if content.IsImported() {
+			return nil, fmt.Errorf("PodSnapshotContent %s has no source pod, so it is not a member of a pod group", ref.Name)
+		}
 		return content, nil
 	}
 	return nil, fmt.Errorf("PodGroupSnapshotContent %s has no bound content for member %q", groupContent.Name, id)

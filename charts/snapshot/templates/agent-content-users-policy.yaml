@@ -1,0 +1,46 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+{{- if .Values.rbac.create }}
+{{- if eq (include "snapshot.serviceAccountName" .) (include "snapshot.operatorServiceAccountName" .) }}
+{{- fail (printf "serviceAccount.name %q is reserved for the operator: name a different agent ServiceAccount" (include "snapshot.serviceAccountName" .)) }}
+{{- end }}
+
+# status.boundPodSnapshots and status.sharedSnapshots of a PodSnapshotContent
+# decide who can restore from the content, and when the content is deleted. The
+# operator is their only writer. The agent writes the checkpoint result to the
+# same status, and RBAC cannot give access to a part of a status. This policy
+# refuses a status write from the agent that changes one of the two lists.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "snapshot.fullname" . }}-agent-content-users
+  labels:
+    {{- include "snapshot.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["nvidia.com"]
+        apiVersions: ["*"]
+        operations: ["UPDATE"]
+        resources: ["podsnapshotcontents/status"]
+  matchConditions:
+    - name: written-by-the-agent
+      expression: request.userInfo.username == "system:serviceaccount:{{ .Release.Namespace }}:{{ include "snapshot.serviceAccountName" . }}"
+  validations:
+    - expression: object.?status.?boundPodSnapshots.orValue([]) == oldObject.?status.?boundPodSnapshots.orValue([])
+      message: the agent cannot change status.boundPodSnapshots
+    - expression: object.?status.?sharedSnapshots.orValue([]) == oldObject.?status.?sharedSnapshots.orValue([])
+      message: the agent cannot change status.sharedSnapshots
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "snapshot.fullname" . }}-agent-content-users
+  labels:
+    {{- include "snapshot.labels" . | nindent 4 }}
+spec:
+  policyName: {{ include "snapshot.fullname" . }}-agent-content-users
+  validationActions: ["Deny"]
+{{- end }}

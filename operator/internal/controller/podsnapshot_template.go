@@ -34,7 +34,7 @@ func newPodSnapshot(
 		ObjectMeta: objectMeta,
 		Spec: snapshotv1alpha1.PodSnapshotSpec{
 			Source: snapshotv1alpha1.PodSnapshotSource{
-				PodRef: snapshotv1alpha1.PodReference{
+				PodRef: &snapshotv1alpha1.PodReference{
 					Name:       source.Name,
 					UID:        source.UID,
 					Containers: slices.Clone(source.Containers),

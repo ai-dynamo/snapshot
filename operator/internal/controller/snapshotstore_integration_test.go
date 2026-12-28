@@ -142,8 +142,8 @@ func TestSnapshotStoreControllerAgainstAnAPIServer(t *testing.T) {
 		store := &snapshotv1alpha1.SnapshotStore{}
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "z-copy"}, store))
 		content := contentFor("uses-copy", "z-copy", store.Status.StoreID)
-		content.Spec.PodSnapshotRef = snapshotv1alpha1.PodSnapshotReference{Namespace: "workload", Name: "snapshot"}
-		content.Spec.Source = snapshotv1alpha1.PodSnapshotContentSource{
+		content.Spec.PodSnapshotRef = &snapshotv1alpha1.PodSnapshotReference{Namespace: "workload", Name: "snapshot"}
+		content.Spec.Source = &snapshotv1alpha1.PodSnapshotContentSource{
 			NodeName: "node-a", PodRef: snapshotv1alpha1.PodReference{Name: "source", Containers: []string{"main"}},
 		}
 		content.Spec.Storage.ReclaimPolicy = snapshotv1alpha1.ReclaimPolicyDelete

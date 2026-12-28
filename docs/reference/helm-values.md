@@ -45,6 +45,7 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 | `storage.nodeCache.enabled`               | `false`                   | Restore from a checkpoint copy on the node's local disk when one is there. See [Node Cache](../operate/configure-storage.md#node-cache).                                                                  |
 | `storage.nodeCache.path`                  | `/var/lib/snapshot/cache` | Absolute, normalized path of the directory on the node, and not `/`. The same path is used on every node that runs the agent.                                                                  |
 | `storage.nodeCache.createIfMissing`       | `true`                    | Create the directory, empty, on a node that does not have it. With `false`, the agent Pod does not start on such a node.                                                                                  |
+| `storage.nodeCache.sources`               | —                         | Explicit cache sources, tried in order; when set, `path` is ignored. This release supports one source: `type: hostPath` with `path` and optional `createIfMissing` (inherited from the legacy value when omitted), or `type: pvc` with an existing, bound `claimName` mounted read-only. See [Node Cache](../operate/configure-storage.md#node-cache).                                                                  |
 | `storage.s3.endpoint`                     | `""`                      | Required with `storage.type: s3`. S3-compatible endpoint, an absolute http(s) URL.                                                                                                                        |
 | `storage.s3.region`                       | `""`                      | Required with `storage.type: s3`. Bucket region.                                                                                                                                                          |
 | `storage.s3.bucket`                       | `""`                      | Required with `storage.type: s3`. Bucket holding the snapshots.                                                                                                                                         |
@@ -136,7 +137,13 @@ payload checksums.
 | `operator.nodeSelector` | `{}` | Node selector for the operator pod. |
 | `operator.affinity` | `{}` | Affinity rules for the operator pod. |
 | `operator.tolerations` | `[]` | Tolerations for the operator pod. |
+| `operator.readinessProbe` | `initialDelaySeconds: 5`, `periodSeconds: 10`, `timeoutSeconds: 1`, `failureThreshold: 3` | Timing of the readiness probe on the manager's `/readyz` endpoint, port 8081. |
+| `operator.livenessProbe` | `initialDelaySeconds: 15`, `periodSeconds: 20`, `timeoutSeconds: 1`, `failureThreshold: 3` | Timing of the liveness probe on the manager's `/healthz` endpoint, port 8081. Kubernetes restarts the manager after `failureThreshold` failed probes in a row. |
 | `operator.serviceAccount.annotations` | `{}` | Annotations for the operator's service account, for example to bind a workload identity. Applied only with `rbac.create: true`, and a change does not restart the operator; see [Use Workload Identity for S3](../operate/configure-storage.md#use-workload-identity-for-s3). |
+
+Both probes accept only these four fields. The endpoints answer when the
+manager starts, on standby replicas and on the leader. A ready operator Pod is
+not necessarily the replica that reconciles.
 
 ## Agent DaemonSet and Access
 
@@ -158,7 +165,12 @@ payload checksums.
 
 ## Pod Groups
 
-Pod groups are alpha. See
+> **Do not use pod groups yet.** They are alpha and experimental, and the work
+> continues. Keep `podGroups.enabled` at `false`. The behavior, these values
+> and the group APIs can change in any release, and group resources you create
+> now have no migration path.
+
+See
 [SNEP-324: Coordinated multi-Pod snapshot and restore](https://github.com/ai-dynamo/snapshot/pull/325).
 
 With `podGroups.enabled`, the chart runs the coordinator in the
@@ -208,6 +220,17 @@ The chart also deploys these resources:
 With `rbac.create`, the agent has `patch` on `PodSnapshotContent` for the
 source-cleanup finalizer. The grant stays when pod groups are off so the agent
 can finish recovery for a member that already started.
+
+With `rbac.create`, the chart also creates a ValidatingAdmissionPolicy and its
+binding, both named `<fullname>-agent-content-users`. The agent writes the
+checkpoint result to the status of a `PodSnapshotContent`. The policy refuses
+a status write from the agent's service account that changes
+`status.boundPodSnapshots` or `status.sharedSnapshots`. These two lists decide
+who can restore from the content, and only the operator writes them. With
+`rbac.create: false`, create an equal policy yourself, or the agent's service
+account can change the lists. The agent and the operator must then have
+different service accounts. With one shared account, the policy also refuses
+the list writes of the operator.
 
 With pod groups enabled and no external TLS settings, the operator issues the
 coordinator's certificate under a private CA. It writes three resources in
@@ -323,6 +346,10 @@ restarts the agent pod on each node.
 - `config.checkpoint.defaultRetryLimit` - Times a failed checkpoint may be retried, beyond the first attempt. The agent makes one dump attempt for each pod group member. Default `0`, which keeps retry off. It applies to a request that asks for no particular number; a `PodSnapshot` sets its own with `spec.checkpointRetryLimit`. It is a default, not a ceiling: a request may ask for more, including when this is `0`. Both are capped at 10, since each fresh attempt suspends the workload again. The agent refuses to start on a value outside 0 to 10, and the chart's schema rejects one at install. `config.checkpoint.timeoutSeconds` above covers every attempt together, and a fresh attempt waits 5 seconds, doubling to at most 60, before it starts, so a large limit ends at that deadline, as `CheckpointTimeout`, rather than with `RetriesExhausted`. See [A Checkpoint Fails with `RetriesExhausted`](../troubleshooting/checkpoints.md#a-checkpoint-fails-with-retriesexhausted).
 - `config.restore.timeoutSeconds` - Maximum seconds for a restore, across all of its attempts, before the agent marks it failed. Default `7200`. A target of a `PodGroupRestore` is bounded by the group's `deadlineSeconds` instead.
 - `config.restore.defaultRetryLimit` - How many more restore attempts each destination container gets after its first attempt fails. A restore Pod overrides it with `nvidia.com/restore-retry-limit`. Default `0`. The agent refuses to start on a negative value, and the chart's schema rejects one at install.
+- `config.restore.preserveLogs.enabled` - Keep a copy of the log of each restore attempt on the restore Pod's node. Default `false`. See [The Agent Log Has Only Part of the Restore Log](../troubleshooting/restores.md#the-agent-log-has-only-part-of-the-restore-log).
+- `config.restore.preserveLogs.path` - Absolute, normalized path of the directory on the node, and not `/`. The same path is used on every node that runs the agent, and the directory is created where it is missing. Installations that share a node each need their own path. This is a chart value only: the chart mounts the directory at `/restore-logs` in the agent. Default `/var/lib/snapshot/restore-logs`.
+- `config.restore.preserveLogs.maxTotalBytes` - Maximum total size of the logs kept on one node. The agent removes the oldest logs to make room for a new one, and does not keep a log larger than this value. Default `1073741824` (1 GiB).
+- `config.restore.preserveLogs.maxFiles` - Maximum number of logs kept on one node. Default `200`.
 
 `config.criu.*` - CRIU options:
 

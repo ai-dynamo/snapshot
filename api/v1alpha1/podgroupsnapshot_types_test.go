@@ -41,7 +41,7 @@ func TestPodGroupSnapshotDeepCopyIsIndependent(t *testing.T) {
 			Members: []PodGroupSnapshotMember{{
 				ID: "worker-0",
 				Source: PodSnapshotSource{
-					PodRef: PodReference{Name: "llm-worker-0", UID: "pod-uid-0", Containers: []string{"main"}},
+					PodRef: &PodReference{Name: "llm-worker-0", UID: "pod-uid-0", Containers: []string{"main"}},
 				},
 				PodSnapshotTemplate: &PodGroupMemberTemplate{
 					Containers: []ContainerSnapshotConfig{{

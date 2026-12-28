@@ -65,6 +65,8 @@ def test_ci_helper_changes_trigger_e2e(jobs, tmp_path):
         ["docs/using-snapshot/supported-frameworks/vllm.md", "docs/images/diagram.png"],
         ["LICENSE", ".github/CODEOWNERS", ".coderabbit.yaml", ".github/ISSUE_TEMPLATE/bug.yml"],
         ["CONTRIBUTING.md", ".agents/skills/snep/SKILL.md", "hack/.notableofcontents"],
+        ["docs/operate/upgrade.md", "changelog.d/unreleased/Fixed-20261222-150000.yaml"],
+        [".changie.yaml", "changelog.d/README.md"],
     ],
 )
 def test_non_code_only_changes_skip_e2e(paths, tmp_path):
@@ -83,6 +85,7 @@ def test_non_code_only_changes_skip_e2e(paths, tmp_path):
         ["e2e/fixtures/note.md"],
         [".github/workflows/ci.yml"],
         [".github/ISSUE_TEMPLATE/helper.py"],
+        ["changelog.d/unreleased/helper.py"],
         ["Makefile"],
         ["go.mod"],
         ["some/unknown.ext"],

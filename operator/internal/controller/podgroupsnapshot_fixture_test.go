@@ -97,9 +97,9 @@ func newCheckpointMemberFixture(group *snapshotv1alpha1.PodGroupSnapshot, rank i
 	content := &snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: "content-" + id, UID: types.UID("content-uid-" + id)},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: pgNamespace, Name: snap.Name, UID: snap.UID},
+			PodSnapshotRef: &snapshotv1alpha1.PodSnapshotReference{Namespace: pgNamespace, Name: snap.Name, UID: snap.UID},
 			PodGroup:       snap.Spec.PodGroup.DeepCopy(),
-			Source:         snapshotv1alpha1.PodSnapshotContentSource{PodRef: snap.Spec.Source.PodRef, NodeName: "node-1"},
+			Source:         &snapshotv1alpha1.PodSnapshotContentSource{PodRef: *snap.Spec.Source.PodRef, NodeName: "node-1"},
 		},
 		Status: snapshotv1alpha1.PodSnapshotContentStatus{Conditions: contentConditions},
 	}

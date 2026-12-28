@@ -46,7 +46,8 @@ type PodGroupSnapshotSpec struct {
 }
 
 // PodGroupSnapshotMember is one Pod of a PodGroupSnapshot.
-// +kubebuilder:validation:XValidation:rule="!has(self.podSnapshotTemplate) || !has(self.podSnapshotTemplate.containers) || self.podSnapshotTemplate.containers.all(c, c.name in self.source.podRef.containers)",message="podSnapshotTemplate.containers must name containers in source.podRef.containers"
+// +kubebuilder:validation:XValidation:rule="has(self.source.podRef)",message="a member requires source.podRef"
+// +kubebuilder:validation:XValidation:rule="!has(self.podSnapshotTemplate) || !has(self.podSnapshotTemplate.containers) || !has(self.source.podRef) || self.podSnapshotTemplate.containers.all(c, c.name in self.source.podRef.containers)",message="podSnapshotTemplate.containers must name containers in source.podRef.containers"
 type PodGroupSnapshotMember struct {
 	// ID names the member from checkpoint to restore: the PodGroupRestore
 	// target with the same ID restores this member. It must be a DNS label.

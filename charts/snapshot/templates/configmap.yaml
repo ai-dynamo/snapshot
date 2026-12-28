@@ -139,6 +139,14 @@ data:
       restoreTimeoutSeconds: {{ .Values.config.restore.timeoutSeconds }}
       defaultRetryLimit: {{ .Values.config.restore.defaultRetryLimit | default 0 }}
       skipCompatCheck: {{ .Values.config.restore.skipCompatCheck }}
+      {{- with .Values.config.restore.preserveLogs }}
+      {{- if .enabled }}
+      preserveLogs:
+        enabled: true
+        maxTotalBytes: {{ required "config.restore.preserveLogs.maxTotalBytes is required when config.restore.preserveLogs.enabled is true" .maxTotalBytes | int64 }}
+        maxFiles: {{ required "config.restore.preserveLogs.maxFiles is required when config.restore.preserveLogs.enabled is true" .maxFiles | int64 }}
+      {{- end }}
+      {{- end }}
 
     criu:
       binaryPath: {{ .Values.config.criu.binaryPath | quote }}
