@@ -134,6 +134,7 @@ class CheckpointTiming:
 
     podsnapshot_created_at: datetime.datetime | None = None
     ready_at: datetime.datetime | None = None
+    throughput_gb_per_s: float | None = None  # artifact bytes / agent_seconds
     agent_seconds: float | None = None
 
     @property

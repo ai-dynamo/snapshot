@@ -1,0 +1,6 @@
+kind: Added
+body: |-
+  The benchmark report shows the effective data transfer throughput of the
+  checkpoint and the restores, in GB/s. See
+  [Reproducing the Benchmarks](docs/development/benchmarks-guide.md#measurements-and-verification).
+time: 2026-12-28T14:55:00Z

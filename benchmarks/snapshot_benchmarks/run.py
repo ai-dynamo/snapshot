@@ -49,6 +49,7 @@ from snapshot_benchmarks.schema import (
     RestoreTiming,
     RunResult,
 )
+from snapshot_benchmarks.timing import gigabytes_per_second
 
 
 @dataclasses.dataclass(frozen=True)
@@ -389,6 +390,9 @@ def run_benchmark(
                 folder,
             )
             result.model.checkpoint_artifact_bytes = checkpoint_bytes
+            result.checkpoint.throughput_gb_per_s = gigabytes_per_second(
+                checkpoint_bytes, checkpoint_seconds
+            )
             result.checkpoint.agent_seconds = checkpoint_seconds
 
             progress(f"[{run_id}] deleting source pod {source_name} to free the GPU")
@@ -458,6 +462,11 @@ def run_benchmark(
                     restore_folder,
                 )
                 timing.measurement = metrics
+                # The agent duration covers every read of the snapshot; the
+                # application wake after it reads none.
+                metrics["throughput_gb_per_s"] = gigabytes_per_second(
+                    checkpoint_bytes, metrics["agent_s"]
+                )
                 if repeat == 1:
                     # Keep the first raw record for compatibility; reports use all attempts.
                     result.restore = timing

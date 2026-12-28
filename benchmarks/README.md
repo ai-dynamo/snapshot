@@ -4,7 +4,8 @@ Measure cold start, checkpoint time and restores for vLLM, SGLang or
 TensorRT-LLM. Each run saves timings, checkpoint size, environment metadata and
 logs under `results/`. Reports show restore mean ± sample standard deviation across
 the recorded attempts; speedup uses the mean restore time. Three restores run by
-default; `--restore-count` changes the count.
+default; `--restore-count` changes the count. Reports also show the effective
+data transfer throughput of the checkpoint and the restores.
 
 See the [benchmark guide](../docs/development/benchmarks-guide.md) for setup and
 commands, and [Performance Benchmarks](../docs/overview/performance.md) for

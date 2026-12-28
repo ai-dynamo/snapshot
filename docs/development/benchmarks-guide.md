@@ -218,6 +218,16 @@ files. Sharing them through NFS can break repeated restores.
 Total startup and restore timings are always collected. Use `--detailed-timing` to
 collect the cold-start breakdown. This patches engine functions and traces imports.
 
+The report shows the effective data transfer throughput of the checkpoint and
+the restores. This is the snapshot size divided by the time that the node agent
+takes, in decimal GB/s. The snapshot size is the sum of the logical file sizes.
+The restore value is the mean ± sample standard deviation of the rate of each
+attempt, and excludes the application wake. The agent time includes work that
+moves no snapshot data, so the value is not the bandwidth of the network or the
+storage. Data in the page cache can increase it. The report shows `-` when a
+size or a time is missing or zero. The JSON results contain each value as
+`throughput_gb_per_s`.
+
 Timing logs use a 2 GiB memory volume. The runner copies them to the local results
 before the checkpoint. Trace transfer uses gzip to handle large multi-GPU logs. Restore pods
 start with `sleep infinity` so a second engine does not start before checkpoint injection.
