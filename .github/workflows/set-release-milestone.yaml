@@ -1,0 +1,172 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# A milestone is the planning view of a release, so a merged pull request joins
+# the milestone of the release that will carry it: the lowest open milestone
+# above the highest published release. The issue it closes joins that milestone
+# too, but only once the issue is closed. A pull request that is one step of a
+# larger issue ships now; the issue ships in whichever release completes it.
+# A milestone already set is never overwritten.
+name: Set release milestone
+
+on:
+  # A fork's pull request gets a read-only token on `pull_request`, which cannot
+  # set a milestone. Nothing here reads the head ref, so the base repository's
+  # token runs no code from the pull request.
+  pull_request_target:
+    types:
+      - closed
+  # Only a merge triggers this workflow. A pull request that merged before it
+  # existed, or while it was broken, is corrected by hand from here.
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: Number of a merged pull request to set the milestone on
+        required: true
+        type: number
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || inputs.pull_request }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  milestone:
+    name: Set the release milestone on the merged pull request
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      # Read the published releases that decide which milestone comes next.
+      contents: read
+      # Set the milestone on the pull request and on the issue it closes.
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Set the release milestone
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pull_request }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const prNumber = Number(process.env.PR_NUMBER);
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner, repo, pull_number: prNumber,
+            });
+            if (!pr.merged) {
+              core.info(`PR #${prNumber} was closed without merging - nothing ships.`);
+              return;
+            }
+
+            // A pull request onto a maintenance or a stacked branch does not
+            // ship on its own. The patch release or the parent pull request
+            // carries it, and that is what the milestone has to name.
+            const defaultBranch = context.payload.repository.default_branch;
+            if (pr.base.ref !== defaultBranch) {
+              core.info(`PR #${prNumber} merged into ${pr.base.ref}, not ${defaultBranch} - skipping.`);
+              return;
+            }
+
+            // Milestone titles are not consistent about the `v` prefix.
+            const parseVersion = (text) => {
+              const m = /^v?(\d+)\.(\d+)\.(\d+)$/.exec((text || '').trim());
+              return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+            };
+            const compare = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+
+            // Not `getLatestRelease`: that is the one published most recently,
+            // so a patch on an older line would answer for the newest version.
+            // A pre-release does not count either - the version it precedes has
+            // not shipped, and its milestone is the one still being filled.
+            const releases = await github.paginate(github.rest.repos.listReleases, {
+              owner, repo, per_page: 100,
+            });
+            const released = releases
+              .filter(r => !r.draft && !r.prerelease)
+              .map(r => parseVersion(r.tag_name))
+              .filter(Boolean)
+              .sort(compare)
+              .pop();
+            core.info(released
+              ? `Highest published release: ${released.join('.')}.`
+              : 'No published release yet.');
+
+            const milestones = await github.paginate(github.rest.issues.listMilestones, {
+              owner, repo, state: 'open', per_page: 100,
+            });
+            const next = milestones
+              .map(m => ({ milestone: m, version: parseVersion(m.title) }))
+              .filter(m => m.version && (!released || compare(m.version, released) > 0))
+              .sort((a, b) => compare(a.version, b.version))
+              .shift();
+
+            if (!next) {
+              const message =
+                'No open milestone names a version above the highest published release, ' +
+                `so PR #${prNumber} has no release to join. Open the next release milestone.`;
+              core.warning(message);
+              await core.summary.addHeading('No release milestone to set').addRaw(message).write();
+              return;
+            }
+            const { milestone } = next;
+            core.info(`Next release milestone: ${milestone.title} (#${milestone.number}).`);
+
+            const setMilestone = async (number, kind) => {
+              await github.rest.issues.update({
+                owner, repo, issue_number: number, milestone: milestone.number,
+              });
+              core.info(`Set milestone ${milestone.title} on ${kind} #${number}.`);
+              return `- ${kind} #${number} joined \`${milestone.title}\``;
+            };
+
+            const done = [];
+            if (pr.milestone) {
+              core.info(`PR #${prNumber} is already in milestone ${pr.milestone.title}.`);
+            } else {
+              done.push(await setMilestone(prNumber, 'pull request'));
+            }
+
+            // `closingIssuesReferences` is what GitHub itself closes on merge,
+            // so it follows the `Fixes #123` keywords and nothing else.
+            const closingIssues = async () => {
+              const { repository } = await github.graphql(`
+                query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $number) {
+                      closingIssuesReferences(first: 50) {
+                        nodes { number state milestone { title } }
+                      }
+                    }
+                  }
+                }`, { owner, repo, number: prNumber });
+              return repository.pullRequest.closingIssuesReferences.nodes;
+            };
+
+            let issues = await closingIssues();
+            // GitHub closes the linked issues as it merges. This workflow can
+            // win that race and read a completed issue as still open.
+            if (context.eventName === 'pull_request_target' && issues.some(i => i.state !== 'CLOSED')) {
+              core.info('A linked issue is still open right after the merge - reading again.');
+              await new Promise(resolve => setTimeout(resolve, 15000));
+              issues = await closingIssues();
+            }
+
+            for (const issue of issues) {
+              if (issue.state !== 'CLOSED') {
+                core.info(`Issue #${issue.number} is still open - PR #${prNumber} is one step of it.`);
+              } else if (issue.milestone) {
+                core.info(`Issue #${issue.number} is already in milestone ${issue.milestone.title}.`);
+              } else {
+                done.push(await setMilestone(issue.number, 'issue'));
+              }
+            }
+
+            if (done.length > 0) {
+              await core.summary
+                .addHeading(`Release milestone ${milestone.title}`)
+                .addRaw(done.join('\n'), true)
+                .write();
+            }
