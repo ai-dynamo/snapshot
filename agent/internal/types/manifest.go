@@ -140,6 +140,8 @@ type CRIUDumpManifest struct {
 	ExtMnt   map[string]string `yaml:"extMnt,omitempty"`
 	External []string          `yaml:"external,omitempty"`
 	SkipMnt  []string          `yaml:"skipMnt,omitempty"`
+	// NativeTmpfs records additional tmpfs paths and their mountinfo size options.
+	NativeTmpfs map[string]string `yaml:"nativeTmpfs,omitempty"`
 	// LSMLabels is set when the dump recorded a security label for every
 	// process with credentials, as criu.RecordedLSMLabels reads the images.
 	// A checkpoint captured before it was recorded reads as unlabeled.

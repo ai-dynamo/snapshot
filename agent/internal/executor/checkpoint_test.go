@@ -1317,3 +1317,27 @@ cat "${0%/*}/reply" >&"$2"
 		})
 	}
 }
+
+func TestCheckpointNestedTmpfs(t *testing.T) {
+	const path = "/dev/shm/metrics"
+	spec := &specs.Spec{Mounts: []specs.Mount{{Destination: path, Source: "/pods/id/volumes/kubernetes.io~empty-dir/data", Type: "bind"}}}
+	state := &types.CheckpointContainerSnapshot{PID: 42, RootFS: "/", NetNSInode: 7, OCISpec: spec, Mounts: []types.MountInfo{
+		{MountPoint: path, Root: "/", FSType: "tmpfs", Device: "0:42", VFSOptions: "rw,size=1048576k", IsOCIManaged: true},
+		{MountPoint: "/dev/shm", FSType: "tmpfs"},
+	}}
+	capture := func() types.CRIUDumpManifest {
+		dir := t.TempDir()
+		_, _, err := configureCheckpoint(logr.Discard(), state, CheckpointRequest{ContentUID: "content", ContainerName: "main"}, &types.AgentConfig{}, dir, false)
+		require.NoError(t, err)
+		m, err := types.ReadManifest(dir)
+		require.NoError(t, err)
+		require.NotContains(t, m.CRIUDump.ExtMnt, "/dev/shm")
+		return m.CRIUDump
+	}
+	d := capture()
+	require.Equal(t, "size=1048576k", d.NativeTmpfs[path])
+	require.NotContains(t, d.ExtMnt, path)
+	require.NotContains(t, d.SkipMnt, path)
+	spec.Mounts[0].Source = "/pods/id/volumes/kubernetes.io~secret/data"
+	require.Equal(t, path, capture().ExtMnt[path])
+}

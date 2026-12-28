@@ -138,6 +138,7 @@ func BuildDumpOptions(
 	settings *types.CRIUSettings,
 	checkpointDir string,
 	log logr.Logger,
+	nativeTmpfs map[string]string,
 ) (*criurpc.CriuOpts, error) {
 	var maskedPaths []string
 	if state.OCISpec != nil && state.OCISpec.Linux != nil {
@@ -145,6 +146,10 @@ func BuildDumpOptions(
 	}
 
 	externalized, skipped := snapshotruntime.BuildMountPolicy(state.Mounts, state.RootFS, maskedPaths)
+	for path := range nativeTmpfs {
+		delete(externalized, path)
+		log.Info("Capturing additional tmpfs with CRIU", "path", path)
+	}
 	log.V(1).Info("Resolved mount policy for CRIU dump",
 		"externalized_count", len(externalized),
 		"skipped_count", len(skipped),

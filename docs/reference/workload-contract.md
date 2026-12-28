@@ -249,6 +249,16 @@ and the optional startup gate.
 Producing them programmatically is the
 [Restore Pod Contract](restore-pod-contract.md).
 
+Snapshot saves writable `emptyDir` volumes with `medium: Memory` mounted
+directly under `/dev/shm`, such as `/dev/shm/prom`. Mount each volume once
+at the same path in both Pods. Do not use `subPath`, share the volume with
+other containers, or mount anything inside it.
+
+Restore requires the same effective tmpfs capacity on both Pods. Snapshot
+rejects a smaller or larger destination volume. For predictable restores
+across nodes, set the same explicit `emptyDir.sizeLimit` in both Pods.
+Without it, the effective capacity can vary by node or Pod memory limit.
+
 ## Multi-GPU Workloads
 
 A workload that uses several GPUs meets the same contract, with its GPUs on a

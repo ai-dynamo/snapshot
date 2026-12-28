@@ -234,3 +234,13 @@ func restoreSessionSocket(t *testing.T) (peer, socket *os.File) {
 	})
 	return peer, socket
 }
+
+func TestRestoreRejectsMissingTmpfsBeforeChangingContainer(t *testing.T) {
+	var m types.CheckpointManifest
+	m.CRIUDump.NativeTmpfs = map[string]string{"/dev/shm/snapshot-test-missing": "size=1024k"}
+	var progress strings.Builder
+	_, _, _, err := executeRestore(t.Context(), nil, &m, RestoreOptions{CheckpointPath: t.TempDir()}, "", &progress, logr.Discard())
+	require.Equal(t, StepPrepareCRIURestore, StepOf(err))
+	require.ErrorContains(t, err, "missing tmpfs mount")
+	require.Empty(t, progress.String())
+}
