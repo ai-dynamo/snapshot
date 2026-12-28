@@ -391,7 +391,7 @@ kubectl delete pod --namespace <snapshot-namespace> \
 ### Use a PVC as the Cache
 
 The cache can also live on an existing PVC. Set it with `sources`, which
-replaces `path` and `createIfMissing`:
+replaces `path`:
 
 ```yaml
 storage:
@@ -411,7 +411,8 @@ decides what backs the claim. Snapshot never writes the cache: place and
 remove copies as before.
 
 A `sources` entry can also be a `hostPath`, with the same `path` and
-`createIfMissing` values as above. This release supports one source;
+`createIfMissing` values as above; a hostPath source that omits
+`createIfMissing` inherits that value. This release supports one source;
 multiple sources with ordered fallback land in a follow-up.
 
 ### Place a Copy

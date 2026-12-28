@@ -360,6 +360,32 @@ tests:
       - failedTemplate:
           errorPattern: 'claim "snapshot-node-cache" in namespace "storage-ns" is not bound'
 
+  - it: lets a hostPath source inherit the legacy createIfMissing
+    template: templates/daemonset.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.createIfMissing: false
+      storage.nodeCache.sources:
+        - type: hostPath
+          path: /mnt/nvme/snapshot-cache
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: node-cache
+            hostPath:
+              path: /mnt/nvme/snapshot-cache
+              type: Directory
+
+  - it: refuses a typo in the nodeCache block
+    template: templates/daemonset.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.sourcs: /var/lib/snapshot/cache
+    asserts:
+      - failedTemplate:
+          errorPattern: "additional properties 'sourcs' not allowed"
+
   - it: refuses a pvc source whose claim is not shared across agent nodes
     template: templates/daemonset.yaml
     set:
