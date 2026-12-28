@@ -26,6 +26,10 @@ const ListedClaimsDirectory = ".claims"
 // privileged mount helper enforces the same path.
 const NodeCacheBasePath = "/node-cache"
 
+// RestoreLogsBasePath is the fixed agent-side mount of the node directory that
+// keeps restore logs when restore.preserveLogs is enabled.
+const RestoreLogsBasePath = "/restore-logs"
+
 // AgentConfig holds static checkpoint settings plus runtime fields populated at startup.
 type AgentConfig struct {
 	NodeName               string          `yaml:"-"`
@@ -224,6 +228,33 @@ type RestoreSpec struct {
 	// restore this agent handles. It is the per-node escape hatch, for a
 	// cluster admin who would otherwise be stuck annotating pods one by one.
 	SkipCompatCheck bool `yaml:"skipCompatCheck"`
+
+	// PreserveLogs keeps a copy of each restore attempt's log on the node,
+	// under RestoreLogsBasePath, after the restore Pod is gone.
+	PreserveLogs PreserveLogsSpec `yaml:"preserveLogs"`
+}
+
+// PreserveLogsSpec bounds the restore logs kept on a node. Both limits cover
+// the whole directory; the oldest logs are removed to make room for a new one.
+// The chart mounts the directory from the node, so its path is a chart value
+// only.
+type PreserveLogsSpec struct {
+	Enabled       bool  `yaml:"enabled"`
+	MaxTotalBytes int64 `yaml:"maxTotalBytes"`
+	MaxFiles      int   `yaml:"maxFiles"`
+}
+
+func (c *PreserveLogsSpec) Validate() error {
+	if !c.Enabled {
+		return nil
+	}
+	if c.MaxTotalBytes <= 0 {
+		return &ConfigError{Field: "restore.preserveLogs.maxTotalBytes", Message: "restore.preserveLogs.maxTotalBytes must be greater than zero"}
+	}
+	if c.MaxFiles <= 0 {
+		return &ConfigError{Field: "restore.preserveLogs.maxFiles", Message: "restore.preserveLogs.maxFiles must be greater than zero"}
+	}
+	return nil
 }
 
 // ResolveRetryLimit reports the retries a restore may take, defaulting when the config omits it.
@@ -254,7 +285,7 @@ func (c *RestoreSpec) Validate() error {
 			Message: fmt.Sprintf("restore.timeoutSeconds must not exceed %d", maxTimeoutSeconds),
 		}
 	}
-	return nil
+	return c.PreserveLogs.Validate()
 }
 
 // CRIUSettings holds CRIU-specific configuration options.

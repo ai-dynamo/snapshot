@@ -45,6 +45,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	"github.com/ai-dynamo/snapshot/agent/internal/restorelogs"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 	agenttypes "github.com/ai-dynamo/snapshot/agent/internal/types"
@@ -67,6 +68,7 @@ type groupHarnessHooks struct {
 	join              func(context.Context, coordinator.Config) (*group.Member, error)
 	sessionConfig     func(context.Context, string, string, group.SessionNode) (coordinator.Config, error)
 	postWait          func(context.Context, time.Duration) error
+	restoreLogs       *restorelogs.Store
 }
 
 type groupHarness struct {
@@ -524,6 +526,9 @@ func (h *groupHarness) buildController() (*NodeController, <-chan struct{}) {
 	}
 	if hooks.restore != nil {
 		w.restoreFn = hooks.restore
+	}
+	if hooks.restoreLogs != nil {
+		w.restoreLogs = hooks.restoreLogs
 	}
 	w.nowFn = func() time.Time {
 		if now := h.clock.Load(); now != nil {

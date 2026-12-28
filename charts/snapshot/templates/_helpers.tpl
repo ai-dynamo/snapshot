@@ -596,3 +596,23 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Fixed mount path of the restore log directory in the agent container. The
+agent pins the same path.
+*/}}
+{{- define "snapshot.restoreLogsMountPath" -}}
+/restore-logs
+{{- end -}}
+
+{{/*
+Node directory that keeps restore logs. Fails when it is enabled without an
+absolute, normalized path, so a typo cannot mount an unintended directory.
+*/}}
+{{- define "snapshot.restoreLogsHostPath" -}}
+{{- $path := .Values.config.restore.preserveLogs.path | toString -}}
+{{- if or (not (hasPrefix "/" $path)) (ne (clean $path) $path) (eq $path "/") -}}
+{{- fail (printf "config.restore.preserveLogs.path must be an absolute path to a directory when config.restore.preserveLogs.enabled is true, got %q" $path) -}}
+{{- end -}}
+{{- $path -}}
+{{- end -}}

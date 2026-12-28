@@ -61,6 +61,7 @@ func run(restore func(context.Context, executor.RestoreOptions, logr.Logger) (*e
 		holdFDs = append(holdFDs, fd)
 		return err
 	})
+	restoreLogFD := flag.Int("restore-log-fd", -1, "Inherited socket that takes the restore log to the agent")
 	bundleDir := flag.String("bundle-dir", nsmount.SnapshotBinDst, "Path where the agent binary bundle is mounted in this namespace")
 	flag.Parse()
 
@@ -110,6 +111,13 @@ func run(restore func(context.Context, executor.RestoreOptions, logr.Logger) (*e
 			Session: os.NewFile(uintptr(*relaySessionFD), "relay-session"),
 			Args:    strings.Fields(*relayArgs),
 		}
+	}
+
+	if *restoreLogFD >= 0 {
+		if err := validateInheritedDescriptors([]inheritedDescriptor{{"restore log socket", *restoreLogFD, unix.S_IFSOCK}}); err != nil {
+			fatal(log, err, "invalid restore log socket")
+		}
+		opts.RestoreLog = os.NewFile(uintptr(*restoreLogFD), "restore-log")
 	}
 
 	var err error

@@ -93,13 +93,16 @@ func TestLastRestoreErrorPrefersWorkDir(t *testing.T) {
 	writeRestoreLog(t, workDir, "(00.1) 1: Error (criu/files.c:10): work dir error\n")
 	writeRestoreLog(t, checkpointDir, "(00.1) 1: Error (criu/files.c:10): checkpoint dir error\n")
 
-	if got := LastRestoreError(checkpointDir, workDir); got != "work dir error" {
+	if got := LastRestoreError(checkpointDir, workDir, "restore.log"); got != "work dir error" {
 		t.Errorf("LastRestoreError() = %q, want work dir error", got)
 	}
-	if got := LastRestoreError(checkpointDir, ""); got != "checkpoint dir error" {
+	if got := LastRestoreError(checkpointDir, "", "restore.log"); got != "checkpoint dir error" {
 		t.Errorf("LastRestoreError() without work dir = %q, want checkpoint dir error", got)
 	}
-	if got := LastRestoreError(t.TempDir(), ""); got != "" {
+	if got := LastRestoreError(checkpointDir, workDir, "restore-1.log"); got != "" {
+		t.Errorf("LastRestoreError() = %q from another attempt's log, want empty", got)
+	}
+	if got := LastRestoreError(t.TempDir(), "", "restore.log"); got != "" {
 		t.Errorf("LastRestoreError() without restore.log = %q, want empty", got)
 	}
 }

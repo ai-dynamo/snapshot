@@ -1,0 +1,7 @@
+kind: Added
+body: |-
+  Restore logs: with `config.restore.preserveLogs.enabled`, the agent keeps a
+  copy of the log of each restore attempt on the restore Pod's node, within a
+  limit on total size and on the number of files. Off by default. See
+  [The Agent Log Has Only Part of the Restore Log](docs/troubleshooting/restores.md#the-agent-log-has-only-part-of-the-restore-log).
+time: 2026-12-23T08:29:46Z

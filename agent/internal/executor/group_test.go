@@ -1200,7 +1200,7 @@ func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) 
 			}
 			validated := make(chan struct{})
 			firstValidation := sync.OnceFunc(func() { close(validated) })
-			validateRestoredProcessFunc = func(string, int, logr.Logger) error {
+			validateRestoredProcessFunc = func(string, int, string, logr.Logger) error {
 				steps <- "validate"
 				firstValidation()
 				return nil
@@ -1272,7 +1272,7 @@ func TestGroupRestoreFailsTheAttemptWhenNSRestoreReportsACoordinatorFailure(t *t
 		}
 		return nil, nsrestoreOutputOf(t, string(stdout), "").failure(exitStatusError(t, "exit 1"), nil)
 	}
-	validateRestoredProcessFunc = func(string, int, logr.Logger) error {
+	validateRestoredProcessFunc = func(string, int, string, logr.Logger) error {
 		t.Error("the restore went on past nsrestore")
 		return nil
 	}
@@ -2063,7 +2063,7 @@ func TestGroupRestoreKeepsNoConnectionOfACaptureThatClosedThem(t *testing.T) {
 		}
 		return &RestoreInNamespaceResult{RestoredPID: 4242}, nil
 	}
-	validateRestoredProcessFunc = func(string, int, logr.Logger) error { return nil }
+	validateRestoredProcessFunc = func(string, int, string, logr.Logger) error { return nil }
 	req := RestoreRequest{
 		BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
 		TargetPodIP: "10.0.0.1", HostNetwork: true, WithoutProxy: true, SkipCompatCheck: true, Group: member,

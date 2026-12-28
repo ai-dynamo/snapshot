@@ -136,9 +136,9 @@ func ExecuteRestore(
 	if err := c.Restore(criuOpts, notify); err != nil {
 		restore = time.Since(restoreStart)
 		log.Error(err, "go-criu Restore returned error")
-		logging.LogRestoreErrors(imageDirPath, settings.WorkDir, log)
+		logging.LogRestoreErrors(imageDirPath, settings.WorkDir, criuOpts.GetLogFile(), log)
 		// Read before cleanup: without a work dir the log lives in the image dir.
-		lastErr := logging.LastRestoreError(imageDirPath, settings.WorkDir)
+		lastErr := logging.LastRestoreError(imageDirPath, settings.WorkDir, criuOpts.GetLogFile())
 		cleanupAfterError()
 		if lastErr != "" {
 			// The RPC error carries CRIU's first logged error, which can be an

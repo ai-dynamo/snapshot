@@ -226,6 +226,18 @@ func collectOCIManagedPaths(ociSpec *specs.Spec, rootFS string) map[string]struc
 	return set
 }
 
+// ResolveContainerPath returns the path in the container that p leads to,
+// following symlinks under rootFS as the container would. Unlike
+// normalizeOCIPath, it does not clean p first, so ".." after a symlink goes up
+// from the symlink's target.
+func ResolveContainerPath(p, rootFS string) (string, error) {
+	resolved, err := securejoin.SecureJoin(rootFS, p)
+	if err != nil {
+		return "", err
+	}
+	return "/" + strings.TrimPrefix(strings.TrimPrefix(resolved, filepath.Clean(rootFS)), "/"), nil
+}
+
 // normalizeOCIPath resolves an OCI spec path relative to rootFS, following
 // symlinks within the rootfs boundary (matching runc's addCriuDumpMount pattern).
 // Example: "/run/secrets" → "/var/run/secrets" when the container's /run symlinks to /var/run.

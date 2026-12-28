@@ -26,6 +26,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	"github.com/ai-dynamo/snapshot/agent/internal/restorelogs"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
@@ -924,6 +925,36 @@ func dumpRetryDelay(attempt int) time.Duration {
 	return delay
 }
 
+// keptRestoreLogDir returns the CRIU work directory resolved in the source
+// container, or "" when there is no rootfs diff to keep restore logs out of. A
+// restore with restore.preserveLogs enabled leaves its CRIU log there, and the
+// path can go through symlinks, so it is resolved while the source exists.
+func keptRestoreLogDir(settings *types.CRIUSettings, state *types.CheckpointContainerSnapshot, log logr.Logger) string {
+	if settings == nil || settings.WorkDir == "" || state.UpperDir == "" {
+		return ""
+	}
+	dir, err := snapshotruntime.ResolveContainerPath(settings.WorkDir, state.RootFS)
+	if err != nil {
+		log.Error(err, "Failed to resolve the CRIU work directory; the checkpoint can contain kept restore logs", "work_dir", settings.WorkDir)
+		return ""
+	}
+	return dir
+}
+
+// excludeKeptRestoreLogs leaves the restore logs in dir, from keptRestoreLogDir,
+// out of the rootfs diff. It runs after the dump has ended the source, so the
+// directory does not change before tar reads it.
+func excludeKeptRestoreLogs(data *types.CheckpointManifest, upperDir, dir string, log logr.Logger) {
+	if dir == "" {
+		return
+	}
+	logs, err := restorelogs.Exclusions(upperDir, dir)
+	if err != nil {
+		log.Error(err, "Failed to find the kept restore logs; the checkpoint can contain them", "work_dir", dir)
+	}
+	data.Overlay.Exclusions.Exclusions = append(data.Overlay.Exclusions.Exclusions, logs...)
+}
+
 // dumpCheckpoint writes the image of a workload that is already suspended.
 //
 // Separate from the suspend because only the suspend is expensive: it moves GPU
@@ -948,6 +979,7 @@ func dumpCheckpoint(
 	// successful dump keeps and a failed one removes, or by the agent's hold
 	// in its place. Past the deadline, the capture
 	// then fails at its commit, the first step after the dump that takes ctx.
+	keptLogDir := keptRestoreLogDir(criuSettings, state, log)
 	criuDumpDuration, err := criu.ExecuteDump(criuOpts, checkpointDir, criuSettings, log)
 	if err != nil {
 		return failStep(StepDumpCRIU, err)
@@ -961,6 +993,7 @@ func dumpCheckpoint(
 	if err != nil {
 		return failStep(StepReadSecurityLabels, err)
 	}
+	excludeKeptRestoreLogs(data, state.UpperDir, keptLogDir, log)
 	if err := types.WriteManifest(checkpointDir, data); err != nil {
 		return failStep(StepUpdateManifest, err)
 	}
