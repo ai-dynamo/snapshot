@@ -31,7 +31,7 @@ const (
 	NodeCacheCopyState_ABSENT                            NodeCacheCopyState = 1
 	NodeCacheCopyState_DELETION_PENDING                  NodeCacheCopyState = 2 // Detached from publication, still occupies disk space.
 	NodeCacheCopyState_PRESENT                           NodeCacheCopyState = 3 // Probe only. Does not establish ownership.
-	NodeCacheCopyState_UNMANAGED                         NodeCacheCopyState = 4 // Inspect only. Never adopt this directory.
+	NodeCacheCopyState_UNMANAGED                         NodeCacheCopyState = 4 // Inspect only. No valid ownership marker. Never adopt this directory.
 	NodeCacheCopyState_MANAGED                           NodeCacheCopyState = 5 // Inspect only. Published under the managed marker.
 )
 
@@ -1801,6 +1801,7 @@ func (x *ProbeNodeCacheCopyComplete) GetState() NodeCacheCopyState {
 }
 
 // Recover ownership and size without reading file contents.
+// A valid ownership marker with an invalid layout yields ARTIFACT_CORRUPT.
 type InspectNodeCacheCopyRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ArtifactUid   string                 `protobuf:"bytes,1,opt,name=artifact_uid,json=artifactUid,proto3" json:"artifact_uid,omitempty"`
@@ -1898,6 +1899,7 @@ func (x *InspectNodeCacheCopyComplete) GetSizeBytes() uint64 {
 }
 
 // Signal all registered fills before attempting cleanup for each one.
+// Committed fills retain their results for Commit retries until normal expiry.
 // Failed cleanups remain tracked. Later fills and other transfers are untouched.
 type AbortTrackedNodeCacheFillsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`

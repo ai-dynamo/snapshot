@@ -818,6 +818,8 @@ Broker::AbortTrackedNodeCacheFills(const Request& request)
   bool pending = false;
   for (const auto& [id, transaction] : fills) {
     std::unique_lock lock(transaction->mutex());
+    if (transaction->state() == Transaction::State::COMMITTED)
+      continue;
     std::error_code error;
     if (transaction->IsTerminal())
       transaction->CleanupTransfer(error);

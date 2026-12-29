@@ -54,9 +54,6 @@ using snapshot::pagebroker::Response;
 namespace {
 constexpr char kStorageConfigOption[] = "--storage-config";
 constexpr char kModelStreamerConfigOption[] = "--model-streamer-config";
-constexpr char kOptionOn[] = "on";
-constexpr char kOptionOff[] = "off";
-constexpr char kCustomStorageEngineOption[] = "--custom-storage-engine";
 constexpr char kNodeCacheRootOption[] = "--node-cache-root";
 constexpr char kFilesystemStoreRootOption[] = "--filesystem-store-root";
 // Bounds the serialized request that follows the 4-byte length header.
@@ -730,16 +727,6 @@ Serve(FileDescriptor& listener, Broker& broker, size_t max_concurrent_requests)
   WaitForHandlers(handlers);
 }
 
-bool
-ParseOnOff(std::string_view option, std::string_view input)
-{
-  if (input == kOptionOn)
-    return true;
-  if (input == kOptionOff)
-    return false;
-  throw std::invalid_argument("invalid value for " + std::string(option) + ": " + std::string(input));
-}
-
 size_t
 ParseSize(std::string_view option, std::string_view input, bool allow_zero)
 {
@@ -778,8 +765,11 @@ ParseDaemonOptions(std::span<const std::string_view> arguments)
     const auto input = arguments[index];
     if (input.empty())
       throw std::invalid_argument("empty value for " + std::string(option));
-    if (option == kCustomStorageEngineOption) {
-      options.enable_gpu = ParseOnOff(option, input);
+    if (option == "--custom-storage-engine") {
+      if (input != "on" && input != "off") {
+        throw std::invalid_argument("invalid value for --custom-storage-engine: " + std::string(input));
+      }
+      options.enable_gpu = input == "on";
     } else if (option == "--max-concurrent-requests") {
       options.max_concurrent_requests = ParseSize(option, input, false);
     } else if (option == "--custom-storage-staging-bytes-per-gpu") {

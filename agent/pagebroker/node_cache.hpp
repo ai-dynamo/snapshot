@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -62,13 +61,10 @@ class NodeCache {
   void DeleteCopy(const std::string& artifact_uid);
 
  private:
-  std::unique_lock<std::mutex> AcquireInspectionSlot();
   Path CopyDirectory(const std::string& artifact_uid) const;
   Path DetachedCopyPath(const std::string& uid) const;
   bool HasDetachedCopy(const std::string& uid) const;
 
-  // A stuck filesystem call can hold one handler. Retries never wait behind it.
-  std::mutex inspection_slot_;
   Path root_;
 };
 }  // namespace snapshot::pagebroker

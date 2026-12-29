@@ -745,6 +745,18 @@ func TestNodeCacheInspectionStates(t *testing.T) {
 	}
 }
 
+func TestNodeCacheInspectionPreservesCorruptionFailure(t *testing.T) {
+	client := artifactTestServer(t, func(conn net.Conn, req *Request) error {
+		failure := &Failure{Code: Failure_ARTIFACT_CORRUPT.Enum(), Message: proto.String("invalid cache copy layout")}
+		return sendResponse(conn, replyFor(req, &Response_Failure{Failure: failure}))
+	})
+	result, err := client.InspectNodeCacheCopy(t.Context(), "uid")
+	var failure *FailureError
+	if result != nil || !errors.As(err, &failure) || failure.Code() != Failure_ARTIFACT_CORRUPT {
+		t.Fatalf("corrupt copy inspection returned %v, %v", result, err)
+	}
+}
+
 func TestNodeCacheInspectionRejectsUnexpectedDescriptor(t *testing.T) {
 	file, err := os.CreateTemp(t.TempDir(), "unexpected")
 	if err != nil {

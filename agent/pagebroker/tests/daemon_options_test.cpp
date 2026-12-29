@@ -57,7 +57,6 @@ TEST(DaemonOptionsTest, RejectsMissingDuplicateAndInvalidArguments)
 TEST(DaemonOptionsTest, RejectsObsoleteCacheSwitch)
 {
   EXPECT_FALSE(Parse({"--node-cache-root", "/cache", "--manage-node-cache", "on"}));
-  EXPECT_FALSE(Parse({"--custom-storage-engine", "yes"}));
 }
 
 TEST(DaemonOptionsTest, NodeCacheRootIsOptionalAndAbsolute)

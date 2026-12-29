@@ -268,24 +268,32 @@ Inspection
 InspectPublishedCopy(const Path& root, const std::string& uid, const CheckCancelled& check)
 {
   const PublishedCopy copy(root, uid);
+  bool marked = false;
   try {
-    bool marked = false;
+    // An unexpected entry can appear before the ownership marker.
+    bool invalid_layout = false;
     VisitEntries(copy.directory.get(), check, [&](std::string_view entry, const struct stat& info) {
       if (entry == kManagedCopyMarker && S_ISREG(info.st_mode) && info.st_size == 0)
         marked = true;
       else if (entry != kContainersDirectory || !S_ISDIR(info.st_mode))
-        throw InvalidLayout{};
+        invalid_layout = true;
     });
     if (!marked)
       return InspectionResult(v1::UNMANAGED);
+    if (invalid_layout)
+      throw InvalidLayout{};
     auto result = InspectionResult(v1::MANAGED);
     result.set_size_bytes(InspectContainers(copy.directory.get(), uid, check));
     return result;
   } catch (const std::system_error& error) {
-    if (error.code() != std::errc::no_such_file_or_directory)
+    if (error.code() == std::errc::no_such_file_or_directory) {
+      // If the copy itself vanished, let InspectCopy report ABSENT.
+      StatEntry(copy.artifacts.get(), uid.c_str());
+    } else if (error.code() != std::errc::not_a_directory && error.code() != std::errc::too_many_symbolic_link_levels) {
       throw;
-    // A missing child means an incomplete layout unless the copy itself vanished.
-    StatEntry(copy.artifacts.get(), uid.c_str());
+    }
+    if (marked)
+      throw InvalidLayout{};
     return InspectionResult(v1::UNMANAGED);
   }
 }
@@ -300,15 +308,6 @@ ReportInspectionFailure(const std::system_error& error)
 }
 }  // namespace
 
-std::unique_lock<std::mutex>
-NodeCache::AcquireInspectionSlot()
-{
-  std::unique_lock slot(inspection_slot_, std::try_to_lock);
-  if (!slot)
-    throw TransferError(Failure::UNAVAILABLE, "node cache inspection busy");
-  return slot;
-}
-
 v1::NodeCacheCopyState
 NodeCache::ProbeCopy(const std::string& uid, const std::string& name)
 {
@@ -317,7 +316,6 @@ NodeCache::ProbeCopy(const std::string& uid, const std::string& name)
   if (!name.empty())
     filesystem_storage::ValidateArtifactIdentity(uid, name);
 
-  auto slot = AcquireInspectionSlot();
   try {
     if (HasDetachedCopy(uid))
       return v1::DELETION_PENDING;
@@ -339,7 +337,6 @@ NodeCache::InspectCopy(const std::string& uid, const CheckCancelled& check)
 {
   if (!enabled() || !IsSafePathComponent(uid))
     throw std::invalid_argument("invalid node cache inspection");
-  auto slot = AcquireInspectionSlot();
   check();
   try {
     if (HasDetachedCopy(uid))
@@ -347,7 +344,7 @@ NodeCache::InspectCopy(const std::string& uid, const CheckCancelled& check)
     check();
     return InspectPublishedCopy(root_, uid, check);
   } catch (const InvalidLayout&) {
-    return InspectionResult(v1::UNMANAGED);
+    throw TransferError(Failure::ARTIFACT_CORRUPT, "invalid managed node cache copy layout");
   } catch (const std::system_error& error) {
     if (error.code() == std::errc::no_such_file_or_directory) {
       check();

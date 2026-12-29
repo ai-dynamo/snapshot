@@ -195,7 +195,7 @@ enum NodeCacheCopyState {
   ABSENT = 1;
   DELETION_PENDING = 2; // Detached from publication, still occupies disk space.
   PRESENT = 3;          // Probe only. Does not establish ownership.
-  UNMANAGED = 4;        // Inspect only. Never adopt this directory.
+  UNMANAGED = 4;        // Inspect only. No valid ownership marker. Never adopt this directory.
   MANAGED = 5;          // Inspect only. Published under the managed marker.
 }
 
@@ -208,6 +208,7 @@ message ProbeNodeCacheCopyRequest
 message ProbeNodeCacheCopyComplete { NodeCacheCopyState state = 1; }
 
 // Recover ownership and size without reading file contents.
+// A valid ownership marker with an invalid layout yields ARTIFACT_CORRUPT.
 message InspectNodeCacheCopyRequest
 {
   string artifact_uid = 1;
@@ -223,6 +224,7 @@ message InspectNodeCacheCopyComplete
 }
 
 // Signal all registered fills before attempting cleanup for each one.
+// Committed fills retain their results for Commit retries until normal expiry.
 // Failed cleanups remain tracked. Later fills and other transfers are untouched.
 message AbortTrackedNodeCacheFillsRequest {}
 message AbortTrackedNodeCacheFillsComplete {}
