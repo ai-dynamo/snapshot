@@ -371,14 +371,6 @@ RemoveStaging(const Path& directory)
 }
 
 void
-SyncFilesystem(const Path& directory)
-{
-  const auto descriptor = OpenDirectory(directory);
-  if (syncfs(descriptor.get()) != 0)
-    throw std::system_error(errno, std::generic_category(), "sync publication filesystem");
-}
-
-void
 RenameWithoutOverwrite(const Path& from, const Path& to)
 {
   if (renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0)
@@ -402,7 +394,7 @@ CheckCopySource(const CheckpointFile& file, int descriptor)
 }
 
 void
-CopyAndVerifyFile(const CheckpointFile& file, const Path& destination, const Cancellation& cancellation)
+CopyAndVerifyFile(const CheckpointFile& file, const Path& destination, const Cancellation& cancellation, bool sync_files)
 {
   const FileDescriptor source_fd(open(file.source_locator.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
   if (source_fd.get() < 0)
@@ -439,11 +431,13 @@ CopyAndVerifyFile(const CheckpointFile& file, const Path& destination, const Can
   const auto permissions = file.permissions == fs::perms::unknown ? source_permissions : file.permissions;
   if (fchmod(destination_fd.get(), static_cast<mode_t>(permissions)) != 0)
     throw std::system_error(errno, std::generic_category(), "set publication file permissions");
+  if (sync_files && fsync(destination_fd.get()) != 0)
+    throw std::system_error(errno, std::generic_category(), "sync publication file");
 }
 }  // namespace
 
 void
-StageRestore(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation)
+StageRestore(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation, bool sync_files)
 {
   cancellation.ThrowIfCancelled();
   for (const auto& directory : inventory.directories) {
@@ -461,7 +455,7 @@ StageRestore(const CheckpointInventory& inventory, const Path& destination, Canc
   }
   for (const auto& file : inventory.files) {
     cancellation.ThrowIfCancelled();
-    CopyAndVerifyFile(file, destination / file.relative_path, cancellation);
+    CopyAndVerifyFile(file, destination / file.relative_path, cancellation, sync_files);
   }
   // Apply directory modes only after all children have been populated.
   for (auto directory = inventory.directories.rbegin(); directory != inventory.directories.rend(); ++directory) {

@@ -110,6 +110,13 @@ class InterruptingEngine : public TransferEngine {
   Callback callback_;
 };
 
+// Return an errno to fail a file sync on this thread, or zero to run it.
+class ScopedFsyncHook {
+ public:
+  explicit ScopedFsyncHook(std::function<int(int)> hook);
+  ~ScopedFsyncHook();
+};
+
 // Overrides queries for one cache path on this thread. Other paths use statvfs.
 class ScopedStatvfsHook {
  public:

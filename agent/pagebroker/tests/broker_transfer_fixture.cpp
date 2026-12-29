@@ -19,6 +19,7 @@ thread_local std::function<void(snapshot::pagebroker::test::CacheIo, const snaps
 thread_local std::function<void(const snapshot::pagebroker::Path&)> remove_staging_hook;
 std::mutex process_remove_mutex;
 std::function<void(const snapshot::pagebroker::Path&)> process_remove_hook;
+thread_local std::function<int(int)> fsync_hook;
 struct StatvfsOverride {
   snapshot::pagebroker::Path path;
   uintmax_t available;
@@ -80,12 +81,18 @@ extern "C" int __wrap_renameat2(int from_fd, const char* from, int to_fd, const 
     cache_io_hook(snapshot::pagebroker::test::CacheIo::Rename, to);
   return __real_renameat2(from_fd, from, to_fd, to, flags);
 }
-extern "C" int __real_syncfs(int);
-extern "C" int __wrap_syncfs(int fd)
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_fsync(int fd)
 {
   if (cache_io_hook)
     cache_io_hook(snapshot::pagebroker::test::CacheIo::Sync, {});
-  return __real_syncfs(fd);
+  if (fsync_hook) {
+    if (const int error = fsync_hook(fd)) {
+      errno = error;
+      return -1;
+    }
+  }
+  return __real_fsync(fd);
 }
 extern "C" std::filesystem::file_status __real__ZNSt10filesystem14symlink_statusERKNS_7__cxx114pathE(const snapshot::pagebroker::Path&);
 extern "C" std::filesystem::file_status __wrap__ZNSt10filesystem14symlink_statusERKNS_7__cxx114pathE(const snapshot::pagebroker::Path& path)
@@ -101,6 +108,9 @@ ScopedCacheIoHook::ScopedCacheIoHook(std::function<void(CacheIo, const Path&)> h
   cache_io_hook = std::move(hook);
 }
 ScopedCacheIoHook::~ScopedCacheIoHook() { cache_io_hook = {}; }
+
+ScopedFsyncHook::ScopedFsyncHook(std::function<int(int)> hook) { fsync_hook = std::move(hook); }
+ScopedFsyncHook::~ScopedFsyncHook() { fsync_hook = {}; }
 
 ScopedStatvfsHook::ScopedStatvfsHook(Path path, uintmax_t available, int error, unsigned long flags)
 {

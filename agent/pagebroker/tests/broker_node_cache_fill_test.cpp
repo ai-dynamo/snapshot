@@ -6,6 +6,8 @@
 #include "transfer/engine/model_streamer/model_streamer_transfer_engine.hpp"
 #include "transfer/filesystem/filesystem_storage.hpp"
 
+#include <algorithm>
+#include <cerrno>
 #include <condition_variable>
 #include <exception>
 #include <sys/stat.h>
@@ -63,6 +65,7 @@ class NodeCacheS3Engine : public TransferEngine {
   RestoreAccess StageRestore(PreparedRestore prepared, const Path& destination, Cancellation cancellation) const override
   {
     EXPECT_EQ(prepared.mode, TransferMode::Staged);
+    EXPECT_EQ(prepared.sync_files, scopes.back() == InventoryScope::FullPublication);
     if (before_copy)
       before_copy(cancellation);
     cancellation.ThrowIfCancelled();
@@ -364,6 +367,27 @@ TEST_F(BrokerNodeCacheFillTest, DiskFullWhileCopyingRemovesTheStagedFiles)
 
   const auto filled = broker_.HandleRequest(request);
   EXPECT_EQ(filled.failure().code(), Failure::INSUFFICIENT_STORAGE) << filled.DebugString();
+  EXPECT_TRUE(fs::is_empty(fills_));
+  EXPECT_FALSE(fs::exists(published_));
+}
+
+TEST_F(BrokerNodeCacheFillTest, FileSyncFailureAbortsOnlyTheFill)
+{
+  const auto request = Fill({{"main", Publish("main", true)}});
+  std::vector<off_t> sizes;
+  test::ScopedFsyncHook hook([&](int fd) {
+    struct stat status {};
+    EXPECT_EQ(fstat(fd, &status), 0);
+    sizes.push_back(status.st_size);
+    return sizes.size() == 3 ? ENOSPC : 0;
+  });
+
+  ASSERT_TRUE(broker_.HandleRequest(Restore()).has_staged_restore_directory());
+  EXPECT_TRUE(sizes.empty());
+  const auto response = broker_.HandleRequest(request);
+  EXPECT_EQ(response.failure().code(), Failure::INSUFFICIENT_STORAGE) << response.DebugString();
+  std::sort(sizes.begin(), sizes.end());
+  EXPECT_EQ(sizes, (std::vector<off_t>{4, 8, 9}));
   EXPECT_TRUE(fs::is_empty(fills_));
   EXPECT_FALSE(fs::exists(published_));
 }

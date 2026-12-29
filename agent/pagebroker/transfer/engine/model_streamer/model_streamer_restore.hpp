@@ -148,7 +148,8 @@ class ModelStreamerRestore {
   // Creates the destination tree and blocks until all planned data is restored.
   // Requires validated, unique relative paths, parent-first directories and S3 sources.
   // Production inventories come from S3StorageBackend::PrepareRestore().
-  void Stage(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation = {});
+  void Stage(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation = {},
+      bool sync_files = false);
 
  private:
   friend class ModelStreamerRestoreTestPeer;
@@ -239,7 +240,8 @@ class ModelStreamerRestore {
   // Restores files in batches using a byte budget; an oversized file forms its
   // own batch. Retains the configured number of batches, preparing ahead here.
   // Drains all native access before returning or unwinding to the inventory owner.
-  void RestoreFiles(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation);
+  void RestoreFiles(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation,
+      bool sync_files);
   // Observe retained outcomes in FIFO order before checking child cancellation.
   static void CheckRestoreProgress(RestoreProgress& progress);
   // Own and prepare one batch. Report whether a nonempty back record was added.

@@ -116,6 +116,7 @@ NodeCache::StageFill(PreparedFill prepared, const TransferEngine& engine,
   fs::create_directory(container_root);
   for (auto& source : prepared.sources) {
     cancellation.ThrowIfCancelled();
+    source.publication.sync_files = true;
     engine.StageRestore(std::move(source.publication), container_root / source.container_name, cancellation);
     source.reader.reset();
   }
@@ -126,7 +127,6 @@ NodeCache::StageFill(PreparedFill prepared, const TransferEngine& engine,
       O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, S_IRUSR));
   if (marker.get() < 0)
     throw std::system_error(errno, std::generic_category(), "mark managed node cache copy");
-  filesystem_storage::SyncFilesystem(fill_directory);
   cancellation.ThrowIfCancelled();
 }
 

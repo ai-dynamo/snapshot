@@ -103,6 +103,8 @@ struct PreparedRestore {
   FileDescriptor source{-1};
   // Connection of the S3 store that holds the files. Unset for a local source.
   std::shared_ptr<const S3Connection> s3_connection;
+  // Surface delayed write errors before staging files for publication.
+  bool sync_files = false;
 };
 
 // Only staging_directory is owned by the transaction and eligible for cleanup.

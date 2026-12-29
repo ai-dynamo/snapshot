@@ -169,7 +169,7 @@ ModelStreamerTransferEngine::StageRestore(PreparedRestore preparation, const Pat
     if (!preparation.s3_connection)
       throw std::invalid_argument("S3 restore requires a prepared S3 store");
     const RunningRestore restore(*this, *preparation.s3_connection);
-    restore->Stage(preparation.inventory, destination, cancellation);
+    restore->Stage(preparation.inventory, destination, cancellation, preparation.sync_files);
     cancellation.ThrowIfCancelled();
     return {destination, destination, filesystem_storage::OpenDirectory(destination)};
   }
