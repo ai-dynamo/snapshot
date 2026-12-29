@@ -1,0 +1,6 @@
+kind: Fixed
+body: |-
+  A workload with a dedicated memory-backed `emptyDir` directly under
+  `/dev/shm` can restore the files it mapped there before capture.
+  See [Pod Requirements](docs/reference/workload-contract.md#pod-requirements).
+time: 2026-12-28T00:24:27Z

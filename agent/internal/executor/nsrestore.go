@@ -167,7 +167,7 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 		return nil, failStep(StepPrepareCRIURestore, err)
 	}
 
-	executeTimings, restoredPID, cleanupErr, err := executeRestore(ctx, criuOpts, m, opts, cudaJobFile, log)
+	executeTimings, restoredPID, cleanupErr, err := executeRestore(ctx, criuOpts, m, opts, cudaJobFile, os.Stdout, log)
 	if err != nil {
 		return nil, err
 	}
@@ -202,11 +202,18 @@ func executeRestore(
 	m *types.CheckpointManifest,
 	opts RestoreOptions,
 	cudaJobFile string,
+	progress io.Writer,
 	log logr.Logger,
 ) (timings *nsrestorePhaseTimings, restoredPID int, cleanupErr error, retErr error) {
 	timings = &nsrestorePhaseTimings{}
 
-	if err := json.NewEncoder(os.Stdout).Encode(RestoreInNamespaceProgress{ChangingContainer: true}); err != nil {
+	// Reject incompatible volumes while the destination is still safe to retry.
+	tmpfs, err := snapshotruntime.PrepareNativeTmpfs(m.CRIUDump)
+	if err != nil {
+		return nil, 0, nil, failStep(StepPrepareCRIURestore, err)
+	}
+
+	if err := json.NewEncoder(progress).Encode(RestoreInNamespaceProgress{ChangingContainer: true}); err != nil {
 		return nil, 0, nil, failStep(StepApplyRootfsDiff, fmt.Errorf("report restore progress: %w", err))
 	}
 	overlayStart := time.Now()
@@ -240,6 +247,10 @@ func executeRestore(
 		}
 	}()
 
+	// Free child mounts first. A mounted child keeps /dev/shm busy.
+	if err := tmpfs.Unmount(realShmUnmountOps.unmount); err != nil {
+		return nil, 0, nil, failStep(StepRestoreCRIU, err)
+	}
 	// Unmount placeholder's /dev/shm so CRIU can recreate tmpfs with checkpointed content
 	if err := unmountShmForCRIU(realShmUnmountOps); err != nil {
 		return nil, 0, nil, failStep(StepRestoreCRIU, err)

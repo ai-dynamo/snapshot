@@ -88,7 +88,7 @@ func prepareRestoreImageDirForRestoreIDWithMount(
 		return checkpointPath, func() error { return nil }, nil
 	}
 
-	replacementFilesImagePath, err := encodeReplacementFilesImage(image, scratchDir)
+	replacementFilesImagePath, err := encodeReplacementImage(image, scratchDir, filesImageFilename)
 	if err != nil {
 		closeFDs(reservationFDs)
 		return "", nil, err
@@ -353,20 +353,20 @@ func rewriteSocketMetadata(image *crit.CriuImage, restoreID uint64, keep KeepPla
 	return reservationFDs, rewritten, nil
 }
 
-func encodeReplacementFilesImage(image *crit.CriuImage, scratchDir string) (string, error) {
-	filesImage, err := os.CreateTemp(scratchDir, ".dynamo-criu-files-*.img")
+func encodeReplacementImage(image *crit.CriuImage, scratchDir, filename string) (string, error) {
+	file, err := os.CreateTemp(scratchDir, ".dynamo-criu-"+strings.TrimSuffix(filename, ".img")+"-*.img")
 	if err != nil {
-		return "", fmt.Errorf("failed to create private %s: %w", filesImageFilename, err)
+		return "", fmt.Errorf("failed to create private %s: %w", filename, err)
 	}
-	path := filesImage.Name()
-	if err := crit.New(nil, filesImage, "", false, false).Encode(image); err != nil {
-		_ = filesImage.Close()
+	path := file.Name()
+	if err := crit.New(nil, file, "", false, false).Encode(image); err != nil {
+		_ = file.Close()
 		_ = os.Remove(path)
-		return "", fmt.Errorf("failed to encode private %s: %w", filesImageFilename, err)
+		return "", fmt.Errorf("failed to encode private %s: %w", filename, err)
 	}
-	if err := filesImage.Close(); err != nil {
+	if err := file.Close(); err != nil {
 		_ = os.Remove(path)
-		return "", fmt.Errorf("failed to close private %s: %w", filesImageFilename, err)
+		return "", fmt.Errorf("failed to close private %s: %w", filename, err)
 	}
 	return path, nil
 }

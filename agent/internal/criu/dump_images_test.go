@@ -11,7 +11,9 @@ import (
 	"testing"
 
 	"github.com/checkpoint-restore/go-criu/v8/crit/images/fdinfo"
+	"github.com/checkpoint-restore/go-criu/v8/crit/images/mnt"
 	tcp_stream "github.com/checkpoint-restore/go-criu/v8/crit/images/tcp-stream"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -174,4 +176,55 @@ func TestValidateDumpedConnectionsPreservesImageEncoding(t *testing.T) {
 	if !bytes.Equal(got, want) {
 		t.Error("the rewritten image differs from an image dumped with keepalive on")
 	}
+}
+
+func TestRecordNativeTmpfsSizes(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, RecordNativeTmpfsSizes(dir, nil))
+	const size = "size=4194304k"
+	mounts := []*mnt.MntEntry{
+		newMountEntry(1, 0, "/dev/shm"),
+		newMountEntry(2, 1, "/dev/shm/prom"),
+		newMountEntry(3, 1, "/dev/shm/data"),
+		newMountEntry(4, 1, "/dev/shm/cache"),
+	}
+	for _, m := range mounts {
+		m.Fstype = proto.Uint32(uint32(mnt.Fstype_TMPFS))
+	}
+	mounts[1].Options = proto.String("mode=700,inode64")
+	mounts[2].Options = proto.String("size=1024k,inode64")
+	writeTestDump(t, dir, mounts)
+	sizes := map[string]string{"/dev/shm/prom": size, "/dev/shm/data": "size=1024k", "/dev/shm/cache": size}
+	require.NoError(t, RecordNativeTmpfsSizes(dir, sizes))
+	image, err := decodeImage(dir, "mountpoints-13.img", &mnt.MntEntry{})
+	require.NoError(t, err)
+	mounts[1].Options = proto.String("mode=700,inode64," + size)
+	mounts[3].Options = proto.String(size)
+	require.Len(t, image.Entries, len(mounts))
+	for i, m := range mounts {
+		require.True(t, proto.Equal(m, image.Entries[i].Message), "mount %s", m.GetMountpoint())
+	}
+	path := filepath.Join(dir, "mountpoints-13.img")
+	before, err := os.Stat(path)
+	require.NoError(t, err)
+	require.NoError(t, RecordNativeTmpfsSizes(dir, sizes))
+	after, err := os.Stat(path)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(before, after))
+}
+
+func TestRecordNativeTmpfsSizesRefusesInvalidDump(t *testing.T) {
+	const path = "/dev/shm/prom"
+	m := newMountEntry(1, 0, path)
+	m.Fstype = proto.Uint32(uint32(mnt.Fstype_TMPFS))
+	dir := t.TempDir()
+	writeTestDump(t, dir, []*mnt.MntEntry{m})
+	sizes := map[string]string{path: "size=1024k"}
+	require.ErrorContains(t, RecordNativeTmpfsSizes(dir, map[string]string{path: "size=1024k", "/dev/shm/other": "size=1024k"}), "missing native tmpfs")
+	m.Options = proto.String("size=512k")
+	writeTestDump(t, dir, []*mnt.MntEntry{m})
+	require.ErrorContains(t, RecordNativeTmpfsSizes(dir, sizes), "size=512k")
+	m.ExtMount = proto.Bool(true)
+	writeTestDump(t, dir, []*mnt.MntEntry{m})
+	require.ErrorContains(t, RecordNativeTmpfsSizes(dir, sizes), "expected a single native tmpfs")
 }

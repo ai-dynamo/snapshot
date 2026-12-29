@@ -655,7 +655,11 @@ func configureCheckpoint(
 	checkpointDir string,
 	customStorage bool,
 ) (*criurpc.CriuOpts, *types.CheckpointManifest, error) {
-	criuOpts, err := criu.BuildDumpOptions(state, &cfg.CRIU, checkpointDir, log)
+	native, err := snapshotruntime.NativeTmpfs(state)
+	if err != nil {
+		return nil, nil, err
+	}
+	criuOpts, err := criu.BuildDumpOptions(state, &cfg.CRIU, checkpointDir, log, native)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -689,6 +693,7 @@ func configureCheckpoint(
 			m.CUDA.NVIDIAVisibleDevices = cuda.VisibleDevicesValue(state.OCISpec.Process.Env)
 		}
 	}
+	m.CRIUDump.NativeTmpfs = native
 	m.CuInterpose = state.CuInterpose
 
 	if err := types.WriteManifest(checkpointDir, m); err != nil {
@@ -986,6 +991,10 @@ func dumpCheckpoint(
 	}
 	timings.CRIUDumpDuration = criuDumpDuration
 	timings.SourceEnded = true
+
+	if err := criu.RecordNativeTmpfsSizes(checkpointDir, data.CRIUDump.NativeTmpfs); err != nil {
+		return failStep(StepDumpCRIU, fmt.Errorf("record tmpfs sizes: %w", err))
+	}
 
 	// Recorded from the images CRIU wrote, so the manifest states what the
 	// dump did rather than what the node was expected to allow.

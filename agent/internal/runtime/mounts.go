@@ -21,8 +21,11 @@ import (
 
 // ReadMountInfo reads and parses mountinfo for a container process via /host/proc.
 func ReadMountInfo(pid int) ([]types.MountInfo, error) {
-	mountinfoPath := fmt.Sprintf("%s/%d/mountinfo", HostProcPath, pid)
-	f, err := os.Open(mountinfoPath)
+	return readMountInfo(fmt.Sprintf("%s/%d/mountinfo", HostProcPath, pid))
+}
+
+func readMountInfo(path string) ([]types.MountInfo, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open mountinfo: %w", err)
 	}
@@ -40,6 +43,7 @@ func parseMountInfo(r io.Reader) ([]types.MountInfo, error) {
 	for _, info := range infos {
 		mounts = append(mounts, types.MountInfo{
 			MountPoint: info.Mountpoint,
+			Root:       info.Root,
 			FSType:     info.FSType,
 			VFSOptions: info.VFSOptions,
 			ReadOnly:   slices.Contains(strings.Split(info.Options, ","), "ro"),

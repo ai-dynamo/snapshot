@@ -767,6 +767,9 @@ func inspectRestore(
 
 	targetRoot := fmt.Sprintf("%s/%d/root", snapshotruntime.HostProcPath, placeholderPID)
 	lsmProfile := lsmProfileFromSpec(ociSpec)
+	if err := snapshotruntime.ValidateNativeTmpfs(ociSpec, manifest.CRIUDump); err != nil {
+		return nil, 0, err
+	}
 	if err := refuseUnlabeledRestore(manifest, lsmProfile); err != nil {
 		return nil, 0, err
 	}

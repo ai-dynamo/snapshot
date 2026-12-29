@@ -76,9 +76,7 @@ func ReadReferencedPaths(checkpointDir string) ([]string, error) {
 	return slices.Compact(paths), nil
 }
 
-// readRootMountID returns the ID of the mount visible at "/" in the root
-// task's mount namespace, which is the container's root filesystem.
-func readRootMountID(checkpointDir string) (uint32, error) {
+func rootMountNamespaceID(checkpointDir string) (uint32, error) {
 	tree, err := decodeImage(checkpointDir, pstreeImageFilename, &pstree.PstreeEntry{})
 	if err != nil {
 		return 0, err
@@ -102,7 +100,17 @@ func readRootMountID(checkpointDir string) (uint32, error) {
 	if !ok || rootIDs.MntNsId == nil {
 		return 0, fmt.Errorf("%s records no mount namespace", idsFilename)
 	}
-	mountsFilename := fmt.Sprintf("mountpoints-%d.img", rootIDs.GetMntNsId())
+	return rootIDs.GetMntNsId(), nil
+}
+
+// readRootMountID returns the ID of the mount visible at "/" in the root
+// task's mount namespace, which is the container's root filesystem.
+func readRootMountID(checkpointDir string) (uint32, error) {
+	ns, err := rootMountNamespaceID(checkpointDir)
+	if err != nil {
+		return 0, err
+	}
+	mountsFilename := fmt.Sprintf("mountpoints-%d.img", ns)
 	mounts, err := decodeImage(checkpointDir, mountsFilename, &mnt.MntEntry{})
 	if err != nil {
 		return 0, err

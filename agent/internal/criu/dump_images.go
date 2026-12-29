@@ -8,6 +8,10 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"github.com/checkpoint-restore/go-criu/v8/crit"
+	"github.com/checkpoint-restore/go-criu/v8/crit/images/mnt"
 
 	"google.golang.org/protobuf/proto"
 )
@@ -71,22 +75,87 @@ func ValidateDumpedConnections(checkpointDir string, frozen FrozenConnections) e
 		return nil
 	}
 
-	path := filepath.Join(checkpointDir, filesImageFilename)
+	return replaceDumpImage(checkpointDir, filesImageFilename, image)
+}
+
+// RecordNativeTmpfsSizes makes CRIU replay the source capacity even when
+// Linux omitted a default size and the destination has a different default.
+func RecordNativeTmpfsSizes(checkpointDir string, sizes map[string]string) error {
+	if len(sizes) == 0 {
+		return nil
+	}
+	ns, err := rootMountNamespaceID(checkpointDir)
+	if err != nil {
+		return err
+	}
+	name := fmt.Sprintf("mountpoints-%d.img", ns)
+	image, err := decodeImage(checkpointDir, name, &mnt.MntEntry{})
+	if err != nil {
+		return err
+	}
+
+	seen := make(map[string]bool, len(sizes))
+	changed := false
+	for i, entry := range image.Entries {
+		m, ok := entry.Message.(*mnt.MntEntry)
+		if !ok {
+			return fmt.Errorf("unexpected %s entry %d type %T", name, i, entry.Message)
+		}
+		path := m.GetMountpoint()
+		size, selected := sizes[path]
+		if !selected {
+			continue
+		}
+		if seen[path] || m.GetFstype() != uint32(mnt.Fstype_TMPFS) || m.GetRoot() != "/" || m.GetExtMount() || m.GetExtKey() != "" {
+			return fmt.Errorf("%s: expected a single native tmpfs at %s", name, path)
+		}
+		seen[path] = true
+		opts := m.GetOptions()
+		found := false
+		for opt := range strings.SplitSeq(opts, ",") {
+			if strings.HasPrefix(opt, "size=") {
+				if opt != size {
+					return fmt.Errorf("%s: tmpfs at %s has %s, expected %s", name, path, opt, size)
+				}
+				found = true
+			}
+		}
+		if !found {
+			if opts != "" && !strings.HasSuffix(opts, ",") {
+				opts += ","
+			}
+			m.Options = proto.String(opts + size)
+			changed = true
+		}
+	}
+	for path := range sizes {
+		if !seen[path] {
+			return fmt.Errorf("%s: missing native tmpfs at %s", name, path)
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return replaceDumpImage(checkpointDir, name, image)
+}
+
+func replaceDumpImage(checkpointDir, filename string, image *crit.CriuImage) error {
+	path := filepath.Join(checkpointDir, filename)
 	dumped, err := os.Stat(path)
 	if err != nil {
-		return fmt.Errorf("failed to stat %s: %w", filesImageFilename, err)
+		return fmt.Errorf("failed to stat %s: %w", filename, err)
 	}
-	replacement, err := encodeReplacementFilesImage(image, checkpointDir)
+	replacement, err := encodeReplacementImage(image, checkpointDir, filename)
 	if err != nil {
 		return err
 	}
 	if err := os.Chmod(replacement, dumped.Mode().Perm()); err != nil {
 		_ = os.Remove(replacement)
-		return fmt.Errorf("failed to set the mode of the rewritten %s: %w", filesImageFilename, err)
+		return fmt.Errorf("failed to set the mode of the rewritten %s: %w", filename, err)
 	}
 	if err := os.Rename(replacement, path); err != nil {
 		_ = os.Remove(replacement)
-		return fmt.Errorf("failed to replace %s: %w", filesImageFilename, err)
+		return fmt.Errorf("failed to replace %s: %w", filename, err)
 	}
 	return nil
 }

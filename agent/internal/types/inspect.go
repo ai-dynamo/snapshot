@@ -12,6 +12,7 @@ import (
 // MountInfo holds parsed mount information from /proc/pid/mountinfo.
 type MountInfo struct {
 	MountPoint string
+	Root       string // filesystem root exposed by this mount
 	FSType     string
 	VFSOptions string // superblock options (e.g. "upperdir=...")
 	ReadOnly   bool   // per-mount "ro" option, which CRIU reapplies on restore
