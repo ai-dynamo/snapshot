@@ -109,11 +109,28 @@ Both require Docker.
 
 ## Conventions that will fail CI if you miss them
 
-1. **Every commit must be signed off (DCO).** Use `git commit -s`. Unsigned
-   commits fail the DCO check and cannot be merged. See
+1. **Every commit must be signed off (DCO).** Use `git commit -s`. A commit with
+   no `Signed-off-by` trailer fails the DCO check and cannot be merged. See
    [CONTRIBUTING.md](CONTRIBUTING.md#developer-certificate-of-origin-dco).
 
-2. **Every pull request must link an approved issue.** The
+2. **Every commit must also be cryptographically signed.** This is a *separate*
+   requirement from the sign-off above, and `git commit -s` does not satisfy it.
+   `main` requires verified signatures with no bypass list, so a branch holding
+   one `Unverified` commit cannot be merged by anyone — the DCO check still
+   passes and CI still goes green, and the pull request simply never merges.
+   Confirm `git config commit.gpgsign` is `true` and that the signing key is
+   registered with GitHub **as a signing key** before you commit. Check a commit
+   with `git cat-file commit HEAD | grep '^gpgsig'`, not
+   `git log --show-signature`, which reports a signed commit as unsigned unless
+   `gpg.ssh.allowedSignersFile` is set. To re-sign a branch:
+
+   ```sh
+   git rebase --exec 'git commit --amend --no-edit -n -S' origin/main
+   ```
+
+   See [CONTRIBUTING.md](CONTRIBUTING.md#signing-your-commits-cryptographically).
+
+3. **Every pull request must link an approved issue.** The
    `Validate Issue Reference` check fails when a pull request references no
    issue, or only issues that are closed or not yet labeled `approved`. Wait
    for a maintainer to apply the label. It covers only the scope of the issue.
@@ -128,16 +145,16 @@ Both require Docker.
    to take over or start a competing implementation. If a pull request exists,
    comment on it to direct discussion of scope and ownership to the issue.
 
-3. **SPDX license headers are required on new files.** `make add-license-headers`
+4. **SPDX license headers are required on new files.** `make add-license-headers`
    adds them from `hack/boilerplate.addlicense.txt`; `verify-license-headers`
    checks them in CI. Generated CRDs are exempt.
 
-4. **CRDs are generated, not hand-edited.** Edit the types under `api/v1alpha1`,
+5. **CRDs are generated, not hand-edited.** Edit the types under `api/v1alpha1`,
    then run `make generate`. The chart copy in `charts/snapshot/crds` must stay
    in sync with `api/v1alpha1/crds` — `verify-crds` fails on drift and tells you
    to run `make generate` and commit the result.
 
-5. **The agent base image is pinned in one place.** `AGENT_BASE_IMAGE` is read
+6. **The agent base image is pinned in one place.** `AGENT_BASE_IMAGE` is read
    out of `agent/Dockerfile`. If you change it, re-run
    `make capture-base-packages` so the committed package baseline matches;
    `verify-base-packages` enforces this.
