@@ -25,9 +25,9 @@ func TestContainerdResolveContainerIDByPodRequiresRunningTask(t *testing.T) {
 				{ID: "ctr-running"},
 			},
 			map[string]*tasktypes.Process{
-				"ctr-stopped": {ContainerID: "ctr-stopped", Pid: 100, Status: tasktypes.Status_STOPPED},
-				"ctr-created": {ContainerID: "ctr-created", Pid: 101, Status: tasktypes.Status_CREATED},
-				"ctr-running": {ContainerID: "ctr-running", Pid: 102, Status: tasktypes.Status_RUNNING},
+				"ctr-stopped": {ContainerID: "ctr-stopped", ID: "ctr-stopped", Pid: 100, Status: tasktypes.Status_STOPPED},
+				"ctr-created": {ContainerID: "ctr-created", ID: "ctr-created", Pid: 101, Status: tasktypes.Status_CREATED},
+				"ctr-running": {ContainerID: "ctr-running", ID: "ctr-running", Pid: 102, Status: tasktypes.Status_RUNNING},
 			},
 		)
 
@@ -40,7 +40,7 @@ func TestContainerdResolveContainerIDByPodRequiresRunningTask(t *testing.T) {
 		rt := newFakeContainerdRuntime(t,
 			[]containers.Container{{ID: "ctr-created"}},
 			map[string]*tasktypes.Process{
-				"ctr-created": {ContainerID: "ctr-created", Pid: 101, Status: tasktypes.Status_CREATED},
+				"ctr-created": {ContainerID: "ctr-created", ID: "ctr-created", Pid: 101, Status: tasktypes.Status_CREATED},
 			},
 		)
 
