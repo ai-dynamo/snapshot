@@ -321,6 +321,15 @@ maintainers decide.
 
 ## Developer Certificate of Origin (DCO)
 
+Every commit must meet **two separate requirements**:
+
+| Requirement | What it adds | Enforced by | Set up with |
+| --- | --- | --- | --- |
+| **Sign-off** (this section) | A `Signed-off-by` trailer | The `DCO` check | `git commit -s` |
+| **Signature** ([next section](#signing-your-commits-cryptographically)) | A cryptographic signature | The `main` ruleset | `git config commit.gpgsign true` |
+
+One does not give you the other. Below, "sign off" always means the trailer.
+
 Snapshot requires all contributions to be signed off with the
 [Developer Certificate of Origin (DCO)](https://developercertificate.org/).
 The sign-off certifies that you wrote the patch, or otherwise have the right to
@@ -350,8 +359,8 @@ git config user.name "Jane Developer"
 git config user.email "jane@example.com"
 ```
 
-**Unsigned commits fail the DCO check**, and the pull request cannot be merged
-until every commit carries a valid `Signed-off-by` trailer.
+**A commit with no sign-off fails the `DCO` check**, and the pull request cannot
+be merged until every commit carries a valid `Signed-off-by` trailer.
 
 ### Fixing a missing sign-off
 
@@ -368,6 +377,76 @@ To sign off multiple commits at once, rebase over the range and sign each one:
 git rebase --signoff origin/main
 git push --force-with-lease
 ```
+
+## Signing your commits cryptographically
+
+`main` requires a verified cryptographic signature on every commit, and the rule
+has no bypass list: a pull request with one `Unverified` commit does not merge,
+and no one can override it. Nothing tells you earlier — the `DCO` check passes,
+CI goes green, and a code owner approves. Set signing up before your first pull
+request.
+
+### Set it up
+
+Git signs with a key, and you register that same key with GitHub **as a signing
+key**. An authentication key does not count; GitHub lists the two separately.
+
+For SSH, give the path to your own public key:
+
+```bash
+git config --global gpg.format ssh
+git config --global user.signingkey ~/.ssh/<your-key>.pub
+git config --global commit.gpgsign true
+```
+
+Add that public key at [github.com/settings/keys](https://github.com/settings/keys)
+under **New SSH key**, with *Key type* set to **Signing Key**.
+
+For GPG, set the format as well, or Git keeps signing with SSH:
+
+```bash
+git config --global gpg.format openpgp
+git config --global user.signingkey <your-key-id>
+git config --global commit.gpgsign true
+```
+
+Upload the public key in the same place, under *GPG keys*. GitHub's
+[commit signature verification](https://docs.github.com/authentication/managing-commit-signature-verification)
+covers key generation and agent setup.
+
+### Check it
+
+Read the commit headers:
+
+```bash
+git cat-file commit HEAD | sed '/^$/q' | grep -q '^gpgsig ' && echo signed || echo UNSIGNED
+```
+
+`git log --show-signature` verifies instead, so with SSH it calls a correctly
+signed commit `N` until you give it an allowed-signers file:
+
+```bash
+printf '%s %s\n' "$(git config user.email)" "$(cat ~/.ssh/<your-key>.pub)" >> ~/.ssh/allowed_signers
+git config --global gpg.ssh.allowedSignersFile ~/.ssh/allowed_signers
+```
+
+GitHub decides the merge, not your terminal. After you push, the commit shows
+**Verified**; any other state blocks the merge, and the badge gives the reason.
+GitHub also matches the committer email against your account, so a registered key
+alone is not enough.
+
+### Sign commits you already pushed
+
+Signing is not retroactive, so re-sign the whole branch:
+
+```bash
+git rebase --exec 'git commit --amend --no-edit -n -S' origin/main
+git push --force-with-lease
+```
+
+Add `--signoff` if the branch also needs sign-offs. A rebase rewrites merge
+commits, so check the result if the branch has any. A force push dismisses
+approvals, so re-sign before you ask for review.
 
 ## Developer Certificate of Origin 1.1
 
