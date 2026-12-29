@@ -7,7 +7,7 @@
 
 #include "transfer/engine/transfer_engine.hpp"
 #include "file_descriptor.hpp"
-#include "node_cache.hpp"
+#include "node_cache_access.hpp"
 
 namespace snapshot::pagebroker {
 class RestoreTransactionDescriptor {
@@ -16,6 +16,12 @@ class RestoreTransactionDescriptor {
       std::unique_ptr<NodeCacheCopyAccess> node_cache_reader = {});
 
   const Path& staging_directory() const;
+  void ReleaseReader()
+  {
+    source_ = FileDescriptor(-1);
+    node_cache_reader_.reset();
+  }
+
   int source_fd() const
   {
     return source_.get();

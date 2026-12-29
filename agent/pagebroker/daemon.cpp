@@ -57,7 +57,6 @@ constexpr char kModelStreamerConfigOption[] = "--model-streamer-config";
 constexpr char kOptionOn[] = "on";
 constexpr char kOptionOff[] = "off";
 constexpr char kCustomStorageEngineOption[] = "--custom-storage-engine";
-constexpr char kManageNodeCacheOption[] = "--manage-node-cache";
 constexpr char kNodeCacheRootOption[] = "--node-cache-root";
 constexpr char kFilesystemStoreRootOption[] = "--filesystem-store-root";
 // Bounds the serialized request that follows the 4-byte length header.
@@ -314,7 +313,8 @@ RequestFailed(const Request& request, Failure::Code code, const std::string& mes
 {
   Response response;
   response.set_request_id(request.request_id());
-  response.set_transaction_id(request.transaction_id());
+  if (request.has_transaction_id())
+    response.set_transaction_id(request.transaction_id());
   response.mutable_failure()->set_code(code);
   response.mutable_failure()->set_message(message);
   return response;
@@ -346,12 +346,14 @@ CommandName(Request::CommandCase command)
       return "get_artifact_metadata";
     case Request::kFillNodeCache:
       return "fill_node_cache";
+    case Request::kProbeNodeCacheCopy:
+      return "probe_node_cache_copy";
     case Request::kInspectNodeCacheCopy:
       return "inspect_node_cache_copy";
     case Request::kDeleteNodeCacheCopy:
       return "delete_node_cache_copy";
-    case Request::kCleanNodeCacheFills:
-      return "clean_node_cache_fills";
+    case Request::kAbortTrackedNodeCacheFills:
+      return "abort_tracked_node_cache_fills";
     default:
       return "invalid";
   }
@@ -383,12 +385,14 @@ ResultName(const Response& response)
       return "artifact_metadata";
     case Response::kNodeCacheFillStaged:
       return "node_cache_fill_staged";
+    case Response::kProbeNodeCacheCopyComplete:
+      return "node_cache_copy_probed";
     case Response::kInspectNodeCacheCopyComplete:
       return "node_cache_copy_inspected";
     case Response::kDeleteNodeCacheCopyComplete:
       return "node_cache_copy_deleted";
-    case Response::kCleanNodeCacheFillsComplete:
-      return "node_cache_fills_cleaned";
+    case Response::kAbortTrackedNodeCacheFillsComplete:
+      return "tracked_node_cache_fills_aborted";
     case Response::kFailure:
       return "failed";
     default:
@@ -404,8 +408,11 @@ LogOutcome(const Request& request, const Response& response,
            std::optional<std::chrono::milliseconds> duration = std::nullopt)
 {
   std::osyncstream log(std::cerr);
-  log << "transaction=" << request.transaction_id()
-      << " command=" << CommandName(request.command_case())
+  if (request.has_transaction_id())
+    log << "transaction=" << request.transaction_id();
+  else
+    log << "request=" << request.request_id();
+  log << " command=" << CommandName(request.command_case())
       << " result=" << ResultName(response);
   if (duration) {
     log << " duration_ms=" << duration->count();
@@ -600,22 +607,15 @@ HandleConnection(int connection, Broker& broker, GpuConnections& gpu_connections
         return;
       }
       const auto request_start = std::chrono::steady_clock::now();
-      if (request.has_inspect_node_cache_copy()) {
-        // Inspect polls between file operations. No extra watcher thread per request.
-        FileDescriptor manifests(-1);
-        response = broker.HandleRequest(request, &manifests, [connection] {
-          pollfd socket{connection, POLLRDHUP, 0};
-          const int ready = poll(&socket, 1, 0);
-          if (shutting_down.load(std::memory_order_relaxed) || ready > 0 || (ready < 0 && errno != EINTR))
-            throw snapshot::pagebroker::TransferError(Failure::UNAVAILABLE, "inspection cancelled");
-        });
-        if (response.ByteSizeLong() > kMaxMessageSize)
-          response = RequestFailed(request, Failure::STORAGE_ERROR, "inspection response is too large");
-        LogOutcome(request, response);
-        SendResponse(connection, response, response.has_failure() ? -1 : manifests.get());
-        return;
-      }
-      response = broker.HandleRequest(request);
+      response = broker.HandleRequest(request, [connection] {
+        // Inspection checks disconnects between filesystem operations.
+        pollfd socket{connection, POLLRDHUP, 0};
+        const int ready = poll(&socket, 1, 0);
+        if (shutting_down.load(std::memory_order_relaxed) || ready > 0 || (ready < 0 && errno != EINTR))
+          throw snapshot::pagebroker::TransferError(Failure::UNAVAILABLE, "inspection cancelled");
+      });
+      if (response.ByteSizeLong() > kMaxMessageSize)
+        response = RequestFailed(request, Failure::STORAGE_ERROR, "response is too large");
       const auto duration =
           std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - request_start);
       LogOutcome(request, response, duration);
@@ -793,8 +793,6 @@ ParseDaemonOptions(std::span<const std::string_view> arguments)
       options.storage_config = input;
     } else if (option == kModelStreamerConfigOption) {
       options.model_streamer_config = input;
-    } else if (option == kManageNodeCacheOption) {
-      options.manage_node_cache = ParseOnOff(option, input);
     } else if (option == kNodeCacheRootOption || option == kFilesystemStoreRootOption) {
       // Paths are compared lexically against these roots, so a root must be
       // absolute and normalized for that comparison to mean containment.
@@ -806,8 +804,6 @@ ParseDaemonOptions(std::span<const std::string_view> arguments)
       throw std::invalid_argument("unknown option: " + std::string(option));
     }
   }
-  if (options.manage_node_cache && options.node_cache_root.empty())
-    throw std::invalid_argument("managed node cache requires --node-cache-root");
   return options;
 }
 
@@ -886,7 +882,7 @@ RunDaemon(const DaemonOptions& options)
   try {
     Broker broker(options.staging_directory, options.storage_root, std::move(gpu_engine), std::move(config),
         kDefaultTransactionLifetime, std::move(model_streamer), options.node_cache_root,
-        options.filesystem_store_root, request_store_transactions, options.manage_node_cache);
+        options.filesystem_store_root, request_store_transactions);
     Serve(listener, broker, options.max_concurrent_requests);
   } catch (const std::exception& failure) {
     std::cerr << "PageBroker: " << failure.what() << '\n';

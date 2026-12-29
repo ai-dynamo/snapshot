@@ -31,7 +31,7 @@ ConfigureCacheFill(Request& request, const Path& storage_root)
     std::ofstream(store / handle / "image") << "image";
   }
   auto* fill = request.mutable_fill_node_cache();
-  fill->set_content_uid("fill-uid");
+  fill->set_artifact_uid("fill-uid");
   fill->set_free_bytes(4096);
   auto* source = fill->add_sources();
   source->set_container_name("main");
@@ -41,11 +41,12 @@ ConfigureCacheFill(Request& request, const Path& storage_root)
   artifact->mutable_storage()->mutable_filesystem()->set_directory(store.string());
 }
 
-enum class Boundary { PrepareRestore, StageRestore, ValidateCheckpoint, InspectCheckpoint, PublishCheckpoint };
+enum class Boundary { ValidateArtifact, PrepareRestore, StageRestore, ValidateCheckpoint, InspectCheckpoint, PublishCheckpoint };
 
 inline const char* BoundaryName(Boundary boundary)
 {
   switch (boundary) {
+    case Boundary::ValidateArtifact: return "ValidateArtifact";
     case Boundary::PrepareRestore: return "PrepareRestore";
     case Boundary::StageRestore: return "StageRestore";
     case Boundary::ValidateCheckpoint: return "ValidateCheckpoint";
@@ -63,6 +64,7 @@ class InterruptingEngine : public TransferEngine {
   IoEngine type() const override { return IoEngine::POSIX_COPY; }
   void ValidateArtifact(const PublishedArtifact& artifact, const StorageBackend& storage) const override
   {
+    callback_(Boundary::ValidateArtifact, {});
     posix_.ValidateArtifact(artifact, storage);
   }
   PreparedRestore PrepareRestore(const StorageBackend& source, Cancellation cancellation,
@@ -111,7 +113,7 @@ class InterruptingEngine : public TransferEngine {
 // Overrides queries for one cache path on this thread. Other paths use statvfs.
 class ScopedStatvfsHook {
  public:
-  ScopedStatvfsHook(Path path, uintmax_t available, int error = 0);
+  ScopedStatvfsHook(Path path, uintmax_t available, int error = 0, unsigned long flags = 0);
   ~ScopedStatvfsHook();
 };
 
@@ -122,12 +124,11 @@ class ScopedRemoveStagingHook {
   ~ScopedRemoveStagingHook();
 };
 
-// Intercepts cleanup across daemon and recovery threads. Join those workers
+// Intercepts cleanup across daemon threads. Join those workers
 // before destroying the hook or the objects captured by its callback.
 class ScopedProcessRemoveStagingHook {
  public:
-  explicit ScopedProcessRemoveStagingHook(std::function<void(const Path&)> hook,
-      std::function<void(const Path&)> completed = {});
+  explicit ScopedProcessRemoveStagingHook(std::function<void(const Path&)> hook);
   ~ScopedProcessRemoveStagingHook();
 };
 

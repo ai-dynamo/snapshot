@@ -124,7 +124,7 @@ class BrokerNodeCacheFillTest : public BrokerTransferTest {
   {
     auto request = RequestFor("fill");
     auto* fill = request.mutable_fill_node_cache();
-    fill->set_content_uid("content-uid");
+    fill->set_artifact_uid("content-uid");
     fill->set_free_bytes(4096);
     for (const auto& [container, artifact] : sources) {
       auto* source = fill->add_sources();
@@ -457,7 +457,7 @@ TEST_F(BrokerNodeCacheFillTest, CommitPublishesTheS3Download)
 
   auto next = Fill({{"main", S3Publication()}});
   next.set_transaction_id("next-fill");
-  next.mutable_fill_node_cache()->set_content_uid("next-content");
+  next.mutable_fill_node_cache()->set_artifact_uid("next-content");
   EXPECT_EQ(broker.HandleRequest(next).failure().code(), Failure::UNAVAILABLE);
 
   request.mutable_commit();
@@ -763,6 +763,29 @@ TEST_F(BrokerNodeCacheFillTest, S3FillAndRestoreShareSlotsInBothStartupModes)
     ASSERT_TRUE(broker.HandleRequest(restore).has_abort_complete());
     fs::remove_all(published_);
   }
+}
+
+TEST_F(BrokerNodeCacheFillTest, ReplayedCommitCannotReleaseAnotherFillsSlot)
+{
+  Broker broker(staging_, storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, cache_, storage_, 1);
+  UseEngine(broker, std::make_unique<NodeCacheS3Engine>());
+  auto first = Fill({{"main", S3Publication()}});
+  ASSERT_TRUE(broker.HandleRequest(first).has_node_cache_fill_staged());
+  first.mutable_commit();
+  ASSERT_TRUE(broker.HandleRequest(first).has_commit_complete());
+
+  auto second = Fill({{"main", S3Publication()}});
+  second.set_transaction_id("second");
+  second.mutable_fill_node_cache()->set_artifact_uid("second-uid");
+  ASSERT_TRUE(broker.HandleRequest(second).has_node_cache_fill_staged());
+  EXPECT_TRUE(broker.HandleRequest(first).has_commit_complete());
+  auto third = Fill({{"main", S3Publication()}});
+  third.set_transaction_id("third");
+  third.mutable_fill_node_cache()->set_artifact_uid("third-uid");
+  EXPECT_EQ(broker.HandleRequest(third).failure().code(), Failure::UNAVAILABLE);
+  second.mutable_abort();
+  ASSERT_TRUE(broker.HandleRequest(second).has_abort_complete());
+  EXPECT_TRUE(broker.HandleRequest(third).has_node_cache_fill_staged());
 }
 
 TEST_F(BrokerNodeCacheFillTest, S3FillDoesNotChargeFilesAgainstAFullStagingBudget)
