@@ -167,15 +167,17 @@ def test_configs_say_which_version_each_component_runs_after_the_upgrade(
     [
         ("v0.1.0", False),
         ("v0.1.0-rc2", False),
-        ("v0.2.0-rc.1", True),
-        ("v0.2.0", True),
+        ("v0.2.0-rc.1", False),
+        ("v0.2.0", False),
+        ("v0.2.3", False),
+        ("v0.3.0", True),
         ("v0.10.3", True),
         ("v1.0.0", True),
         ("v0.0.0-g1a2b3c4d", True),
         ("v0.0.0-feat-restore-proxy-on-g1a2b3c4d", True),
     ],
 )
-def test_restore_proxy_starts_with_0_2(tag: str, proxy: bool) -> None:
+def test_restore_proxy_by_release(tag: str, proxy: bool) -> None:
     assert scenarios.has_restore_proxy(tag) is proxy
 
 
@@ -636,6 +638,7 @@ def snapshot_with(*conditions: tuple[str, str, str], message: str = "") -> dict:
     "message",
     [
         "PageBroker STORE_MISMATCH: target belongs to another store",
+        "PageBroker INVALID_REQUEST: configured I/O engine not found",
         "PageBroker INVALID_REQUEST: transfer engine does not support artifacts",
     ],
 )
