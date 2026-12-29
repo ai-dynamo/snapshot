@@ -63,15 +63,21 @@ template into the `PodSnapshot` it creates.
 
 ## A Pod Group Member Fails Without Reaching a Step
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:377dcaa0f02c62ff5e215ff452f51d17daab85402733150f6172a6e044ba67c6 -->
+
 A member of a `PodGroupSnapshot` can fail before its checkpoint reaches a step.
 The reason is on the member's `PodSnapshot` and in the group's status:
 
 | Reason | Cause | What to do |
 | --- | --- | --- |
-| `InvalidPodGroupMember` | The content's `podGroup` membership is invalid, or the agent's group support is disabled | Let `PodGroupSnapshot` create member snapshots and enable pod groups on their agents. See [Pod Group Membership](../reference/api.md#pod-group-membership) |
+| `InvalidPodGroupMember` | The content's `podGroup` membership is invalid, or the agent's group support is disabled | Check [Pod Group Membership](../reference/api.md#pod-group-membership). Leave pod groups disabled; see [Pod Groups](../reference/helm-values.md#pod-groups). |
 | `CoordinatorUnreachable` | The agent could not join its coordinator session. The join returned an error while time remained | Check the group resource and the agent log for the member's join error |
 | `DeadlineExceeded` | The attempt ran out of time | If the agent was waiting to join, check coordinator connectivity and that the coordinator Pod on the rank-0 member's node is Ready |
 | `CheckpointInterrupted` | The agent found a checkpoint that had already started. It tries to stop the recorded container. If it cannot stop it, the source may still be suspended | Check the member's message, then take a new `PodGroupSnapshot` |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 A member that fails before it starts is left as Snapshot found it. The
 `Started` condition on its `PodSnapshotContent` shows that it started. After an

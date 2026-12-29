@@ -90,8 +90,15 @@ node. This version reports the unicast and multicast cliques separately.
 See “Changes between nvidia-smi v615 Update and v610” in the
 [NVIDIA System Management Interface release notes](https://docs.nvidia.com/deploy/nvidia-smi/index.html).
 
-On a node with `nvidia-smi` 580, CUDA compatibility libraries from driver 620
-can enable FABRIC restore. The node tool still reports only the legacy unicast
-clique. The agent logs that it could check only the legacy clique and proceeds
-if the other placement checks pass. Restore can then fail if the destination
-GPUs lack a common multicast clique.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b8a28fe41118b9229eb553b1c8ad1de456563b2b2a4c1e57743c8dacefebc90c -->
+
+A node with `nvidia-smi` 580 can restore FABRIC state if its CUDA compatibility
+libraries meet the [Prerequisites by Feature](../get-started/prerequisites.md#prerequisites-by-feature).
+The node tool still reports only the legacy unicast clique. The agent logs that
+it could check only the legacy clique and proceeds if the other placement
+checks pass. Restore can then fail if the destination GPUs lack a common
+multicast clique.
+
+<!-- /coderabbit-ai-generated:v1 -->

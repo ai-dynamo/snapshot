@@ -19,7 +19,18 @@ This page lists every page in the Snapshot documentation, grouped by section.
 - [Limitations and Known Issues](overview/limitations.md) - Current limitations and what is on the roadmap.
 - [Roadmap](roadmap.md) - Where Snapshot is heading, one quarter at a time.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a8aa6e4aa501ce6bc5532d1b7e6777919580e4fa30deb0e81ad38ddef8673e78 -->
+
+## Release Notes
+
+- [Snapshot v0.4.0 - Release Notes](release-notes/v0.4.0.md) - Changes and upgrade
+  guidance for v0.4.0.
+
 ## Get Started
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 - [Prerequisites](get-started/prerequisites.md) - Minimum GPU driver and other dependency versions, per feature.
 - [Installation](get-started/installation.md) - Helm install and uninstall.
