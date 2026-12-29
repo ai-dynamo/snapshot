@@ -53,6 +53,17 @@ Fail(const Request& request, Failure::Code code, const std::string& message)
   return response;
 }
 
+// A cache fill reports a full cache disk as INSUFFICIENT_STORAGE, so that
+// the agent can tell it from a storage failure. Restores keep STORAGE_ERROR.
+Failure::Code
+NodeCacheFillFailureCode(const std::exception& error)
+{
+  const auto* system_error = dynamic_cast<const std::system_error*>(&error);
+  if (system_error && system_error->code() == std::errc::no_space_on_device)
+    return Failure::INSUFFICIENT_STORAGE;
+  return TransferFailureCode(error);
+}
+
 // Builds the descriptor of a reply, without the S3 store and its credentials.
 PublishedArtifact
 ReplyDescriptor(const PublishedArtifact& artifact)
@@ -681,13 +692,13 @@ Broker::FillNodeCache(const Request& request)
     const auto size_bytes = node_cache_.StageFill(fill, engine, *transaction, fill_directory);
 
     auto response = Reply(request);
-    response.mutable_fill_node_cache_complete()->set_size_bytes(size_bytes);
+    response.mutable_node_cache_fill_staged()->set_size_bytes(size_bytes);
     transaction->set_descriptor(NodeCacheFillDescriptor{fill_directory, final_directory});
     transaction->set_state(Transaction::State::STAGED);
     return response;
   }
   catch (const std::exception& error) {
-    const auto code = NodeCache::FailureCode(error);
+    const auto code = NodeCacheFillFailureCode(error);
     if (!transaction->OwnsDirectory(fill_directory)) {
       const auto failure = dynamic_cast<const std::invalid_argument*>(&error) ? Failure::INVALID_REQUEST : code;
       return RejectBeforeOwnership(request, transaction, failure, error.what());
@@ -907,8 +918,11 @@ Broker::Commit(const Request& request)
       node_cache_.PublishFill(*transaction, *fill);
     }
     catch (const std::exception& error) {
-      return Fail(request, NodeCache::FailureCode(error), error.what());
+      return Fail(request, NodeCacheFillFailureCode(error), error.what());
     }
+    // After the rename, cleanup only releases the S3 slot, if any.
+    std::error_code cleanup_error;
+    transaction->CleanupTransfer(cleanup_error);
     (void)transaction->TryClearDescriptor();
     transaction->set_state(Transaction::State::COMMITTED);
     return CommitSucceeded(request);

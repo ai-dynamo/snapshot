@@ -28,30 +28,41 @@ constexpr char kManagedCopyMarker[] = ".snapshot-managed";
 // Leave 1 GiB free at admission. Other writers may still use it during the copy.
 constexpr uintmax_t kCacheHeadroomBytes = 1ULL << 30;
 
-// Prepares every source and returns their total size. Fails with the size
-// limit when the total exceeds the room that the request allows.
-uintmax_t
-PrepareNodeCacheSources(const v1::FillNodeCacheRequest& fill, const TransferEngine& engine,
-    const Cancellation& cancellation, std::vector<PreparedRestore>& publications)
-{
+// One source of a fill: where it goes and what to copy.
+struct PreparedFillSource {
+  std::string container_name;
+  PreparedRestore publication;
+};
+
+struct PreparedFill {
   uintmax_t size_bytes = 0;
-  publications.reserve(fill.sources_size());
+  std::vector<PreparedFillSource> sources;
+};
+
+// Validates each source and lists all its files. Refuses with the policy
+// limit when the total exceeds the room that the request allows.
+PreparedFill
+PrepareNodeCacheSources(const v1::FillNodeCacheRequest& fill, const TransferEngine& engine,
+    const Cancellation& cancellation)
+{
+  PreparedFill prepared;
+  prepared.sources.reserve(fill.sources_size());
   for (const auto& source : fill.sources()) {
     cancellation.ThrowIfCancelled();
     const auto& artifact = source.artifact();
     engine.ValidateArtifact(artifact, artifact.storage());
     // An S3 engine reads the store of the artifact; a filesystem engine reads its directory.
     const auto& storage = artifact.storage();
-    auto prepared = engine.PrepareRestore(storage.has_s3() ? storage : filesystem_storage::ArtifactDirectory(artifact),
+    auto publication = engine.PrepareRestore(storage.has_s3() ? storage : filesystem_storage::ArtifactDirectory(artifact),
         cancellation, &artifact, InventoryScope::FullPublication, TransferMode::Staged);
     cancellation.ThrowIfCancelled();
-    const auto publication_bytes = prepared.inventory.size_bytes();
-    if (publication_bytes > fill.free_bytes() - size_bytes)
+    const auto publication_bytes = publication.inventory.size_bytes();
+    if (publication_bytes > fill.free_bytes() - prepared.size_bytes)
       throw TransferError(Failure::NODE_CACHE_SIZE_LIMIT, "node cache size limit exceeded");
-    size_bytes += publication_bytes;
-    publications.push_back(std::move(prepared));
+    prepared.size_bytes += publication_bytes;
+    prepared.sources.push_back({source.container_name(), std::move(publication)});
   }
-  return size_bytes;
+  return prepared;
 }
 
 }  // namespace
@@ -97,15 +108,6 @@ NodeCache::ValidateFill(const v1::FillNodeCacheRequest& fill)
   return store_kind;
 }
 
-Failure::Code
-NodeCache::FailureCode(const std::exception& error)
-{
-  const auto* system_error = dynamic_cast<const std::system_error*>(&error);
-  if (system_error && system_error->code() == std::errc::no_space_on_device)
-    return Failure::INSUFFICIENT_STORAGE;
-  return TransferFailureCode(error);
-}
-
 bool
 NodeCache::CopyExists(const std::string& content_uid) const
 {
@@ -122,11 +124,10 @@ NodeCache::StageFill(const v1::FillNodeCacheRequest& fill, const TransferEngine&
 {
   const auto cancellation = transaction.cancellation();
 
-  std::vector<PreparedRestore> publications;
-  const auto size_bytes = PrepareNodeCacheSources(fill, engine, cancellation, publications);
+  auto prepared = PrepareNodeCacheSources(fill, engine, cancellation);
   const auto free = filesystem_storage::AvailableBytes(root_);
   const auto usable = free > kCacheHeadroomBytes ? free - kCacheHeadroomBytes : 0;
-  if (size_bytes > usable)
+  if (prepared.size_bytes > usable)
     throw TransferError(Failure::INSUFFICIENT_STORAGE, "insufficient node cache disk space");
 
   cancellation.ThrowIfCancelled();
@@ -141,9 +142,9 @@ NodeCache::StageFill(const v1::FillNodeCacheRequest& fill, const TransferEngine&
   cancellation.ThrowIfCancelled();
   const Path container_root = fill_directory / kContainersDirectory;
   fs::create_directory(container_root);
-  for (int i = 0; i < fill.sources_size(); ++i) {
+  for (auto& source : prepared.sources) {
     cancellation.ThrowIfCancelled();
-    engine.StageRestore(std::move(publications[i]), container_root / fill.sources(i).container_name(), cancellation);
+    engine.StageRestore(std::move(source.publication), container_root / source.container_name, cancellation);
   }
   cancellation.ThrowIfCancelled();
   // Publish the marker with the copy. After a lost Commit reply or a cache
@@ -155,7 +156,7 @@ NodeCache::StageFill(const v1::FillNodeCacheRequest& fill, const TransferEngine&
   filesystem_storage::SyncFilesystem(fill_directory);
   cancellation.ThrowIfCancelled();
 
-  return size_bytes;
+  return prepared.size_bytes;
 }
 
 void
@@ -164,8 +165,5 @@ NodeCache::PublishFill(Transaction& transaction, const NodeCacheFillDescriptor& 
   filesystem_storage::EnsureDirectory(fill.final_directory.parent_path(), fs::perms::owner_all);
   transaction.cancellation().ThrowIfCancelled();
   transaction.RenameStaging(fill.fill_directory, fill.final_directory);
-  // The path is no longer ours. Cleanup only releases the S3 slot, if any.
-  std::error_code ignored;
-  transaction.CleanupTransfer(ignored);
 }
 }  // namespace snapshot::pagebroker

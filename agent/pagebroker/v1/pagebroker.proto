@@ -168,7 +168,7 @@ message NodeCacheSource
 // A full slot pool returns UNAVAILABLE before any store I/O.
 message FillNodeCacheRequest
 {
-  // UID naming the copy directory; for imported content, the UID in its artifact handle.
+  // The copy lives at artifacts/<content_uid>/. Imports use the original artifact UID.
   string content_uid = 1;
   repeated NodeCacheSource sources = 2;
   uint64 free_bytes = 3;        // Room left under the node cache size limit.
@@ -176,7 +176,8 @@ message FillNodeCacheRequest
   // The published copy remains until removed.
   uint32 transaction_timeout_seconds = 4;
 }
-message FillNodeCacheComplete { uint64 size_bytes = 1; }
+// The copy is staged. Commit publishes it and Abort removes it.
+message NodeCacheFillStaged { uint64 size_bytes = 1; }
 
 // Captures into a temporary directory beside the destination, which Commit renames into place.
 message PrepareDirectCheckpointRequest
@@ -332,7 +333,7 @@ message Response
     GpuComplete gpu_restore_complete = 11;
     Capabilities capabilities = 12;
     GetArtifactMetadataComplete get_artifact_metadata_complete = 20;
-    FillNodeCacheComplete fill_node_cache_complete = 21;
+    NodeCacheFillStaged node_cache_fill_staged = 21;
   }
 }
 

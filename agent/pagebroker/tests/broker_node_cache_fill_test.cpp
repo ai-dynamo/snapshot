@@ -212,7 +212,7 @@ TEST_F(BrokerNodeCacheFillTest, ChecksTheCompleteStagingFilenameBeforeS3Io)
   EXPECT_FALSE(fs::exists(published_));
   request.set_transaction_id(std::string(limit - uid.size() - 1, 'x'));
   const auto response = broker.HandleRequest(request);
-  ASSERT_TRUE(response.has_fill_node_cache_complete()) << response.DebugString();
+  ASSERT_TRUE(response.has_node_cache_fill_staged()) << response.DebugString();
   const auto staged = fills_ / (uid + "." + request.transaction_id());
   EXPECT_TRUE(fs::is_directory(staged));
   request.mutable_abort();
@@ -227,8 +227,8 @@ TEST_F(BrokerNodeCacheFillTest, CommitPublishesAllContainersTogether)
   auto request = Fill({{"main", main}, {"sidecar", sidecar}});
 
   const auto filled = broker_.HandleRequest(request);
-  ASSERT_TRUE(filled.has_fill_node_cache_complete()) << filled.DebugString();
-  EXPECT_EQ(filled.fill_node_cache_complete().size_bytes(), 36u);
+  ASSERT_TRUE(filled.has_node_cache_fill_staged()) << filled.DebugString();
+  EXPECT_EQ(filled.node_cache_fill_staged().size_bytes(), 36u);
   EXPECT_FALSE(fs::exists(published_));
   EXPECT_TRUE(fs::is_regular_file(fills_ / "content-uid.fill/.snapshot-managed"));
   EXPECT_EQ(Contents(fills_ / "content-uid.fill/containers/main/gpu/memory"), "gpu bytes");
@@ -256,7 +256,7 @@ TEST_F(BrokerNodeCacheFillTest, FillAndRestoreShareTheResolvedCacheRoot)
   fs::remove(alias);
 
   auto fill = Fill({{"main", Publish("main")}});
-  ASSERT_TRUE(broker.HandleRequest(fill).has_fill_node_cache_complete());
+  ASSERT_TRUE(broker.HandleRequest(fill).has_node_cache_fill_staged());
   fill.mutable_commit();
   ASSERT_TRUE(broker.HandleRequest(fill).has_commit_complete());
 
@@ -280,7 +280,7 @@ TEST_F(BrokerNodeCacheFillTest, SizeLimitRejectsTheCombinedSizeBeforeCreatingAFi
 TEST_F(BrokerNodeCacheFillTest, AbortRemovesTheStagedCopy)
 {
   auto request = Fill({{"main", Publish("main")}});
-  ASSERT_TRUE(broker_.HandleRequest(request).has_fill_node_cache_complete());
+  ASSERT_TRUE(broker_.HandleRequest(request).has_node_cache_fill_staged());
   request.mutable_abort();
 
   EXPECT_TRUE(broker_.HandleRequest(request).has_abort_complete());
@@ -291,7 +291,7 @@ TEST_F(BrokerNodeCacheFillTest, AbortRemovesTheStagedCopy)
 TEST_F(BrokerNodeCacheFillTest, ExpiryAfterTheFillRemovesTheStagedCopy)
 {
   auto request = Fill({{"main", Publish("main")}});
-  ASSERT_TRUE(broker_.HandleRequest(request).has_fill_node_cache_complete());
+  ASSERT_TRUE(broker_.HandleRequest(request).has_node_cache_fill_staged());
 
   broker_.ReapExpiredTransactions(Cancellation::Clock::now() + kDefaultTransactionLifetime);
   EXPECT_TRUE(fs::is_empty(fills_));
@@ -382,7 +382,7 @@ TEST_F(BrokerNodeCacheFillTest, FillRefusesAnExistingCopy)
 TEST_F(BrokerNodeCacheFillTest, CommitCanRetryWhenACopyAppearsAfterFill)
 {
   auto request = Fill({{"main", Publish("main")}});
-  ASSERT_TRUE(broker_.HandleRequest(request).has_fill_node_cache_complete());
+  ASSERT_TRUE(broker_.HandleRequest(request).has_node_cache_fill_staged());
   fs::create_directories(published_);
   request.mutable_commit();
 
@@ -445,19 +445,30 @@ TEST_F(BrokerNodeCacheFillTest, S3FillAndRestoreMapTheSameTransferCauses)
 
 TEST_F(BrokerNodeCacheFillTest, CommitPublishesTheS3Download)
 {
-  UseEngine(broker_, std::make_unique<NodeCacheS3Engine>());
+  Broker broker(staging_, storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, cache_, storage_, 1);
+  UseEngine(broker, std::make_unique<NodeCacheS3Engine>());
   auto request = Fill({{"main", S3Publication()}});
 
-  const auto filled = broker_.HandleRequest(request);
-  ASSERT_TRUE(filled.has_fill_node_cache_complete()) << filled.DebugString();
-  EXPECT_EQ(filled.fill_node_cache_complete().size_bytes(), 17u);
+  const auto filled = broker.HandleRequest(request);
+  ASSERT_TRUE(filled.has_node_cache_fill_staged()) << filled.DebugString();
+  EXPECT_EQ(filled.node_cache_fill_staged().size_bytes(), 17u);
   EXPECT_FALSE(fs::exists(published_));
 
+  auto next = Fill({{"main", S3Publication()}});
+  next.set_transaction_id("next-fill");
+  next.mutable_fill_node_cache()->set_content_uid("next-content");
+  EXPECT_EQ(broker.HandleRequest(next).failure().code(), Failure::UNAVAILABLE);
+
   request.mutable_commit();
-  ASSERT_TRUE(broker_.HandleRequest(request).has_commit_complete());
+  ASSERT_TRUE(broker.HandleRequest(request).has_commit_complete());
   EXPECT_EQ(Contents(published_ / "containers/main/manifest.yaml"), "manifest");
   EXPECT_EQ(Contents(published_ / "containers/main/gpu/memory"), "gpu bytes");
   EXPECT_TRUE(fs::is_empty(fills_));
+
+  // Commit frees the only S3 slot for another fill.
+  ASSERT_TRUE(broker.HandleRequest(next).has_node_cache_fill_staged());
+  next.mutable_abort();
+  EXPECT_TRUE(broker.HandleRequest(next).has_abort_complete());
 }
 
 TEST_F(BrokerNodeCacheFillTest, FailedS3DownloadRemovesThePartialCopy)
@@ -528,8 +539,8 @@ TEST_F(BrokerNodeCacheFillTest, ExactBudgetFitsIncludingAnEmptyFile)
   auto request = Fill({{"main", publication}});
   request.mutable_fill_node_cache()->set_free_bytes(12);
   const auto response = broker_.HandleRequest(request);
-  ASSERT_TRUE(response.has_fill_node_cache_complete()) << response.DebugString();
-  EXPECT_EQ(response.fill_node_cache_complete().size_bytes(), 12u);
+  ASSERT_TRUE(response.has_node_cache_fill_staged()) << response.DebugString();
+  EXPECT_EQ(response.node_cache_fill_staged().size_bytes(), 12u);
   request.mutable_commit();
   ASSERT_TRUE(broker_.HandleRequest(request).has_commit_complete());
   EXPECT_EQ(fs::file_size(published_ / "containers/main/empty"), 0u);
@@ -557,8 +568,8 @@ TEST_F(BrokerNodeCacheFillTest, DiskHeadroomAndPolicyBudgetAreIndependent)
       EXPECT_FALSE(fs::exists(published_));
       continue;
     }
-    ASSERT_TRUE(response.has_fill_node_cache_complete()) << response.DebugString();
-    EXPECT_EQ(response.fill_node_cache_complete().size_bytes(), size);
+    ASSERT_TRUE(response.has_node_cache_fill_staged()) << response.DebugString();
+    EXPECT_EQ(response.node_cache_fill_staged().size_bytes(), size);
     request.mutable_commit();
     ASSERT_TRUE(broker_.HandleRequest(request).has_commit_complete());
     EXPECT_EQ(Contents(published_ / "containers/main/gpu/memory"), "gpu bytes");
@@ -663,7 +674,7 @@ TEST_F(BrokerNodeCacheFillTest, LegacyCheckpointDescriptorSurvivesMetadataCleanu
 
   auto fill = Fill({{"main", artifact}});
   const auto staged = broker_.HandleRequest(fill);
-  ASSERT_TRUE(staged.has_fill_node_cache_complete()) << staged.DebugString();
+  ASSERT_TRUE(staged.has_node_cache_fill_staged()) << staged.DebugString();
   fill.mutable_commit();
   ASSERT_TRUE(broker_.HandleRequest(fill).has_commit_complete());
   EXPECT_EQ(Contents(published_ / "containers/main/manifest.yaml"), manifest);
@@ -680,7 +691,7 @@ TEST_F(BrokerNodeCacheFillTest, BoundHandleCanNameADifferentUIDFromTheLocalCopy)
   artifact.set_artifact_handle("artifacts/source-uid/containers/main");
   auto fill = Fill({{"main", artifact}});
   const auto staged = broker_.HandleRequest(fill);
-  ASSERT_TRUE(staged.has_fill_node_cache_complete()) << staged.DebugString();
+  ASSERT_TRUE(staged.has_node_cache_fill_staged()) << staged.DebugString();
   fill.mutable_commit();
   ASSERT_TRUE(broker_.HandleRequest(fill).has_commit_complete());
   EXPECT_TRUE(fs::is_regular_file(published_ / "containers/main/manifest.yaml"));
@@ -707,7 +718,7 @@ TEST_F(BrokerNodeCacheFillTest, S3FillAndRestoreShareSlotsInBothStartupModes)
     EXPECT_EQ(broker.HandleRequest(fill).failure().code(), Failure::UNAVAILABLE);
     restore.mutable_abort();
     ASSERT_TRUE(broker.HandleRequest(restore).has_abort_complete());
-    ASSERT_TRUE(broker.HandleRequest(fill).has_fill_node_cache_complete());
+    ASSERT_TRUE(broker.HandleRequest(fill).has_node_cache_fill_staged());
     restore.set_transaction_id("blocked-restore");
     *restore.mutable_staged_restore()->mutable_artifact() = S3Publication();
     EXPECT_EQ(broker.HandleRequest(restore).failure().code(), Failure::INSUFFICIENT_STORAGE);
@@ -734,8 +745,8 @@ TEST_F(BrokerNodeCacheFillTest, S3FillDoesNotChargeFilesAgainstAFullStagingBudge
   ASSERT_TRUE(broker.HandleRequest(restore).has_staged_restore_directory());
   auto fill = Fill({{"main", S3Publication()}, {"sidecar", S3Publication()}});
   const auto result = broker.HandleRequest(fill);
-  ASSERT_TRUE(result.has_fill_node_cache_complete()) << result.DebugString();
-  EXPECT_EQ(result.fill_node_cache_complete().size_bytes(), 34u);
+  ASSERT_TRUE(result.has_node_cache_fill_staged()) << result.DebugString();
+  EXPECT_EQ(result.node_cache_fill_staged().size_bytes(), 34u);
   EXPECT_EQ(observed->scopes, (std::vector<InventoryScope>{InventoryScope::Restore,
       InventoryScope::FullPublication, InventoryScope::FullPublication}));
   fill.mutable_abort();
@@ -753,12 +764,12 @@ TEST_F(BrokerNodeCacheFillTest, S3FailureAndPreMkdirRejectionReleaseTheirSlot)
   fs::create_directories(fills_ / "content-uid.after-failure");
   EXPECT_EQ(broker.HandleRequest(fill).failure().code(), Failure::TRANSACTION_CONFLICT);
   fs::remove_all(fills_ / "content-uid.after-failure");
-  ASSERT_TRUE(broker.HandleRequest(fill).has_fill_node_cache_complete());
+  ASSERT_TRUE(broker.HandleRequest(fill).has_node_cache_fill_staged());
   fill.mutable_abort();
   ASSERT_TRUE(broker.HandleRequest(fill).has_abort_complete());
   fill.set_transaction_id("after-abort");
   *fill.mutable_fill_node_cache() = Fill({{"main", S3Publication()}}).fill_node_cache();
-  ASSERT_TRUE(broker.HandleRequest(fill).has_fill_node_cache_complete());
+  ASSERT_TRUE(broker.HandleRequest(fill).has_node_cache_fill_staged());
 }
 
 TEST_F(BrokerNodeCacheFillTest, FilesystemFillNeedsNoSlotWithAStartupS3Store)
@@ -769,7 +780,7 @@ TEST_F(BrokerNodeCacheFillTest, FilesystemFillNeedsNoSlotWithAStartupS3Store)
   config.bucket = "test-bucket";
   config.active_transactions = 0;
   Broker broker(staging_, storage_, nullptr, config, kDefaultTransactionLifetime, {}, cache_, storage_, 0);
-  ASSERT_TRUE(broker.HandleRequest(Fill({{"main", artifact}})).has_fill_node_cache_complete());
+  ASSERT_TRUE(broker.HandleRequest(Fill({{"main", artifact}})).has_node_cache_fill_staged());
 }
 
 TEST_F(BrokerNodeCacheFillTest, AbortUnderS3LoadCancelsTheFillAndReleasesItsSlot)
@@ -807,6 +818,6 @@ TEST_F(BrokerNodeCacheFillTest, AbortUnderS3LoadCancelsTheFillAndReleasesItsSlot
   UseEngine(broker, std::make_unique<NodeCacheS3Engine>());
   auto next = fill;
   next.set_transaction_id("after-cancellation");
-  EXPECT_TRUE(broker.HandleRequest(next).has_fill_node_cache_complete());
+  EXPECT_TRUE(broker.HandleRequest(next).has_node_cache_fill_staged());
 }
 }  // namespace snapshot::pagebroker

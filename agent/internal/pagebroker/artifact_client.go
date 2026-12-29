@@ -240,7 +240,7 @@ func (c Client) artifactMetadata(ctx context.Context, transactionID string, requ
 	return result, nil
 }
 
-// FillNodeCache copies the publications into the node cache and returns their
+// FillNodeCache stages the publications in the node cache and returns their
 // total size. Commit publishes the copy and Abort discards it.
 func (c Client) FillNodeCache(ctx context.Context, transactionID, contentUID string, sources []*NodeCacheSource, freeBytes uint64, timeout time.Duration) (uint64, error) {
 	if contentUID == "" || len(sources) == 0 {
@@ -268,7 +268,7 @@ func (c Client) FillNodeCache(ctx context.Context, transactionID, contentUID str
 	if err != nil {
 		return 0, err
 	}
-	result := response.GetFillNodeCacheComplete()
+	result := response.GetNodeCacheFillStaged()
 	if result == nil {
 		return 0, fmt.Errorf("unexpected PageBroker node cache fill response")
 	}

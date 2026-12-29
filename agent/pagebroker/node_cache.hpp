@@ -4,7 +4,6 @@
 #pragma once
 
 #include <cstdint>
-#include <exception>
 #include <string>
 
 #include "transaction.hpp"
@@ -26,8 +25,6 @@ class NodeCache {
 
   // Checks the request alone, before a transaction exists.
   static StorageBackend::KindCase ValidateFill(const v1::FillNodeCacheRequest& fill);
-  // The failure code of an error from a fill or its publication.
-  static Failure::Code FailureCode(const std::exception& error);
 
   bool CopyExists(const std::string& content_uid) const;
   // Copies every source into fill_directory and returns their total size.

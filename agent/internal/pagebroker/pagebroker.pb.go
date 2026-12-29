@@ -1442,7 +1442,7 @@ func (x *NodeCacheSource) GetArtifact() *PublishedArtifact {
 // A full slot pool returns UNAVAILABLE before any store I/O.
 type FillNodeCacheRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// UID naming the copy directory; for imported content, the UID in its artifact handle.
+	// The copy lives at artifacts/<content_uid>/. Imports use the original artifact UID.
 	ContentUid string             `protobuf:"bytes,1,opt,name=content_uid,json=contentUid,proto3" json:"content_uid,omitempty"`
 	Sources    []*NodeCacheSource `protobuf:"bytes,2,rep,name=sources,proto3" json:"sources,omitempty"`
 	FreeBytes  uint64             `protobuf:"varint,3,opt,name=free_bytes,json=freeBytes,proto3" json:"free_bytes,omitempty"` // Room left under the node cache size limit.
@@ -1511,27 +1511,28 @@ func (x *FillNodeCacheRequest) GetTransactionTimeoutSeconds() uint32 {
 	return 0
 }
 
-type FillNodeCacheComplete struct {
+// The copy is staged. Commit publishes it and Abort removes it.
+type NodeCacheFillStaged struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SizeBytes     uint64                 `protobuf:"varint,1,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *FillNodeCacheComplete) Reset() {
-	*x = FillNodeCacheComplete{}
+func (x *NodeCacheFillStaged) Reset() {
+	*x = NodeCacheFillStaged{}
 	mi := &file_v1_pagebroker_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *FillNodeCacheComplete) String() string {
+func (x *NodeCacheFillStaged) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*FillNodeCacheComplete) ProtoMessage() {}
+func (*NodeCacheFillStaged) ProtoMessage() {}
 
-func (x *FillNodeCacheComplete) ProtoReflect() protoreflect.Message {
+func (x *NodeCacheFillStaged) ProtoReflect() protoreflect.Message {
 	mi := &file_v1_pagebroker_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -1543,12 +1544,12 @@ func (x *FillNodeCacheComplete) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use FillNodeCacheComplete.ProtoReflect.Descriptor instead.
-func (*FillNodeCacheComplete) Descriptor() ([]byte, []int) {
+// Deprecated: Use NodeCacheFillStaged.ProtoReflect.Descriptor instead.
+func (*NodeCacheFillStaged) Descriptor() ([]byte, []int) {
 	return file_v1_pagebroker_proto_rawDescGZIP(), []int{20}
 }
 
-func (x *FillNodeCacheComplete) GetSizeBytes() uint64 {
+func (x *NodeCacheFillStaged) GetSizeBytes() uint64 {
 	if x != nil {
 		return x.SizeBytes
 	}
@@ -2517,7 +2518,7 @@ type Response struct {
 	//	*Response_GpuRestoreComplete
 	//	*Response_Capabilities
 	//	*Response_GetArtifactMetadataComplete
-	//	*Response_FillNodeCacheComplete
+	//	*Response_NodeCacheFillStaged
 	Result        isResponse_Result `protobuf_oneof:"result"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -2673,10 +2674,10 @@ func (x *Response) GetGetArtifactMetadataComplete() *GetArtifactMetadataComplete
 	return nil
 }
 
-func (x *Response) GetFillNodeCacheComplete() *FillNodeCacheComplete {
+func (x *Response) GetNodeCacheFillStaged() *NodeCacheFillStaged {
 	if x != nil {
-		if x, ok := x.Result.(*Response_FillNodeCacheComplete); ok {
-			return x.FillNodeCacheComplete
+		if x, ok := x.Result.(*Response_NodeCacheFillStaged); ok {
+			return x.NodeCacheFillStaged
 		}
 	}
 	return nil
@@ -2730,8 +2731,8 @@ type Response_GetArtifactMetadataComplete struct {
 	GetArtifactMetadataComplete *GetArtifactMetadataComplete `protobuf:"bytes,20,opt,name=get_artifact_metadata_complete,json=getArtifactMetadataComplete,proto3,oneof"`
 }
 
-type Response_FillNodeCacheComplete struct {
-	FillNodeCacheComplete *FillNodeCacheComplete `protobuf:"bytes,21,opt,name=fill_node_cache_complete,json=fillNodeCacheComplete,proto3,oneof"`
+type Response_NodeCacheFillStaged struct {
+	NodeCacheFillStaged *NodeCacheFillStaged `protobuf:"bytes,21,opt,name=node_cache_fill_staged,json=nodeCacheFillStaged,proto3,oneof"`
 }
 
 func (*Response_StagedRestoreDirectory) isResponse_Result() {}
@@ -2756,7 +2757,7 @@ func (*Response_Capabilities) isResponse_Result() {}
 
 func (*Response_GetArtifactMetadataComplete) isResponse_Result() {}
 
-func (*Response_FillNodeCacheComplete) isResponse_Result() {}
+func (*Response_NodeCacheFillStaged) isResponse_Result() {}
 
 // Registered-buffer transfers. Directory staging is not implemented for NIXL.
 type NixlIOEngine struct {
@@ -2932,8 +2933,8 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	"\asources\x18\x02 \x03(\v2'.snapshot.pagebroker.v1.NodeCacheSourceR\asources\x12\x1d\n" +
 	"\n" +
 	"free_bytes\x18\x03 \x01(\x04R\tfreeBytes\x12>\n" +
-	"\x1btransaction_timeout_seconds\x18\x04 \x01(\rR\x19transactionTimeoutSeconds\"6\n" +
-	"\x15FillNodeCacheComplete\x12\x1d\n" +
+	"\x1btransaction_timeout_seconds\x18\x04 \x01(\rR\x19transactionTimeoutSeconds\"4\n" +
+	"\x13NodeCacheFillStaged\x12\x1d\n" +
 	"\n" +
 	"size_bytes\x18\x01 \x01(\x04R\tsizeBytes\"\xf9\x01\n" +
 	"\x1ePrepareDirectCheckpointRequest\x12J\n" +
@@ -3012,7 +3013,7 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	"\x16NODE_CACHE_COPY_EXISTS\x10\x1eB\a\n" +
 	"\x05_codeB\n" +
 	"\n" +
-	"\b_message\"\x86\n" +
+	"\b_message\"\x80\n" +
 	"\n" +
 	"\bResponse\x12\"\n" +
 	"\n" +
@@ -3029,8 +3030,8 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	" \x01(\v2#.snapshot.pagebroker.v1.GpuCompleteH\x00R\x15gpuCheckpointComplete\x12W\n" +
 	"\x14gpu_restore_complete\x18\v \x01(\v2#.snapshot.pagebroker.v1.GpuCompleteH\x00R\x12gpuRestoreComplete\x12J\n" +
 	"\fcapabilities\x18\f \x01(\v2$.snapshot.pagebroker.v1.CapabilitiesH\x00R\fcapabilities\x12z\n" +
-	"\x1eget_artifact_metadata_complete\x18\x14 \x01(\v23.snapshot.pagebroker.v1.GetArtifactMetadataCompleteH\x00R\x1bgetArtifactMetadataComplete\x12h\n" +
-	"\x18fill_node_cache_complete\x18\x15 \x01(\v2-.snapshot.pagebroker.v1.FillNodeCacheCompleteH\x00R\x15fillNodeCacheCompleteB\b\n" +
+	"\x1eget_artifact_metadata_complete\x18\x14 \x01(\v23.snapshot.pagebroker.v1.GetArtifactMetadataCompleteH\x00R\x1bgetArtifactMetadataComplete\x12b\n" +
+	"\x16node_cache_fill_staged\x18\x15 \x01(\v2+.snapshot.pagebroker.v1.NodeCacheFillStagedH\x00R\x13nodeCacheFillStagedB\b\n" +
 	"\x06resultB\r\n" +
 	"\v_request_idB\x11\n" +
 	"\x0f_transaction_id\"\x0e\n" +
@@ -3073,7 +3074,7 @@ var file_v1_pagebroker_proto_goTypes = []any{
 	(*GetArtifactMetadataRequest)(nil),     // 18: snapshot.pagebroker.v1.GetArtifactMetadataRequest
 	(*NodeCacheSource)(nil),                // 19: snapshot.pagebroker.v1.NodeCacheSource
 	(*FillNodeCacheRequest)(nil),           // 20: snapshot.pagebroker.v1.FillNodeCacheRequest
-	(*FillNodeCacheComplete)(nil),          // 21: snapshot.pagebroker.v1.FillNodeCacheComplete
+	(*NodeCacheFillStaged)(nil),            // 21: snapshot.pagebroker.v1.NodeCacheFillStaged
 	(*PrepareDirectCheckpointRequest)(nil), // 22: snapshot.pagebroker.v1.PrepareDirectCheckpointRequest
 	(*CommitRequest)(nil),                  // 23: snapshot.pagebroker.v1.CommitRequest
 	(*AbortRequest)(nil),                   // 24: snapshot.pagebroker.v1.AbortRequest
@@ -3149,7 +3150,7 @@ var file_v1_pagebroker_proto_depIdxs = []int32{
 	31, // 52: snapshot.pagebroker.v1.Response.gpu_restore_complete:type_name -> snapshot.pagebroker.v1.GpuComplete
 	29, // 53: snapshot.pagebroker.v1.Response.capabilities:type_name -> snapshot.pagebroker.v1.Capabilities
 	34, // 54: snapshot.pagebroker.v1.Response.get_artifact_metadata_complete:type_name -> snapshot.pagebroker.v1.GetArtifactMetadataComplete
-	21, // 55: snapshot.pagebroker.v1.Response.fill_node_cache_complete:type_name -> snapshot.pagebroker.v1.FillNodeCacheComplete
+	21, // 55: snapshot.pagebroker.v1.Response.node_cache_fill_staged:type_name -> snapshot.pagebroker.v1.NodeCacheFillStaged
 	56, // [56:56] is the sub-list for method output_type
 	56, // [56:56] is the sub-list for method input_type
 	56, // [56:56] is the sub-list for extension type_name
@@ -3221,7 +3222,7 @@ func file_v1_pagebroker_proto_init() {
 		(*Response_GpuRestoreComplete)(nil),
 		(*Response_Capabilities)(nil),
 		(*Response_GetArtifactMetadataComplete)(nil),
-		(*Response_FillNodeCacheComplete)(nil),
+		(*Response_NodeCacheFillStaged)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

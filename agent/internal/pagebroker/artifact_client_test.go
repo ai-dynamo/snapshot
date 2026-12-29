@@ -169,8 +169,8 @@ func TestFillNodeCacheReturnsSize(t *testing.T) {
 				if request.GetTransactionId() != "fill" || !proto.Equal(request.GetFillNodeCache(), want) {
 					return fmt.Errorf("unexpected fill request: %v", request)
 				}
-				return sendResponse(connection, replyFor(request, &Response_FillNodeCacheComplete{
-					FillNodeCacheComplete: &FillNodeCacheComplete{SizeBytes: 32},
+				return sendResponse(connection, replyFor(request, &Response_NodeCacheFillStaged{
+					NodeCacheFillStaged: &NodeCacheFillStaged{SizeBytes: 32},
 				}))
 			})
 			size, err := client.FillNodeCache(t.Context(), "fill", "content-1", sources, 64, tc.timeout)

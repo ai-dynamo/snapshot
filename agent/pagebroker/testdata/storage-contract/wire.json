@@ -163,9 +163,9 @@
       "wire_hex": "0a09726571756573742d31120474782d31aa01640a09636f6e74656e742d3112510a046d61696e12490a0a746573742d73746f726512236172746966616374732f636f6e74656e742d312f636f6e7461696e6572732f6d61696e1a160a140a122f636865636b706f696e74732f73746f726518808004205a"
     },
     {
-      "name": "fill-node-cache-complete",
+      "name": "node-cache-fill-staged",
       "type": "Response",
-      "text": "request_id: \"request-1\" transaction_id: \"tx-1\" fill_node_cache_complete { size_bytes: 4096 }",
+      "text": "request_id: \"request-1\" transaction_id: \"tx-1\" node_cache_fill_staged { size_bytes: 4096 }",
       "wire_hex": "0a09726571756573742d31120474782d31aa0103088020"
     }
   ]
