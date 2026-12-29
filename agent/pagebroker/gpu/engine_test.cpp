@@ -20,6 +20,9 @@
 #include <thread>
 #include <system_error>
 #include <vector>
+#include <map>
+
+#include "transfer/engine/transfer_engine.hpp"
 
 namespace snapshot::pagebroker::gpu {
 namespace {
@@ -141,6 +144,52 @@ TEST(EngineValidation, OrdersRestoreSetupWithDataFirst)
   const std::array<size_t, 2> no_data{0, 0};
   EXPECT_EQ(RestoreSetupOrder(no_data), (std::vector<size_t>{0, 1}));
   EXPECT_TRUE(RestoreSetupOrder({}).empty());
+}
+
+class IndexedGpuSource final : public GpuExtentSource {
+ public:
+  std::map<fs::path, size_t> sizes;
+  std::optional<size_t> Size(const fs::path& path) const override {
+    const auto found = sizes.find(path);
+    return found == sizes.end() ? std::nullopt : std::optional<size_t>(found->second);
+  }
+  std::unique_ptr<ChunkReader> Open(const fs::path&) override {
+    throw std::runtime_error("validation must not submit a GPU read");
+  }
+};
+
+TEST_F(ArtifactTest, IndexedValidationUsesFullPidPathAndDoesNotRequireLocalPayloads)
+{
+  auto source = std::make_shared<IndexedGpuSource>();
+  for (uint32_t pid : {1u, 2u}) {
+    const auto directory = root_ / "gpu" / std::to_string(pid);
+    fs::create_directories(directory);
+    std::string error;
+    ASSERT_TRUE(storage::WriteManifest(directory, {{kDevice, pid * 4096u, "device-0000.bin"}}, &error)) << error;
+    source->sizes[fs::path("gpu") / std::to_string(pid) / "device-0000.bin"] = pid * 4096u;
+  }
+  EXPECT_NO_THROW(Artifact(directory_.get(), Direction::Restore, {1, 2}, {kDevice}, {}, source));
+  auto expect_corrupt = [&](const char* detail) {
+    try {
+      Artifact(directory_.get(), Direction::Restore, {1, 2}, {kDevice}, {}, source);
+      FAIL() << "accepted inconsistent GPU index";
+    } catch (const TransferError& error) {
+      EXPECT_EQ(error.code, Failure::ARTIFACT_CORRUPT);
+      EXPECT_NE(std::string(error.what()).find(detail), std::string::npos) << error.what();
+    }
+  };
+  source->sizes["gpu/2/device-0000.bin"] = 4096;
+  expect_corrupt("captured PID 2 device-0000.bin expected 8192 bytes, found 4096");
+  source->sizes.erase("gpu/2/device-0000.bin");
+  expect_corrupt("captured PID 2 device-0000.bin is missing or invalid");
+  EXPECT_FALSE(fs::exists(root_ / "gpu/1/device-0000.bin"));
+}
+
+TEST_F(ArtifactTest, CheckpointRejectsIndexedSourceBeforeCreatingDirectories)
+{
+  auto source = std::make_shared<IndexedGpuSource>();
+  EXPECT_THROW(Artifact(directory_.get(), Direction::Checkpoint, {1}, {kDevice}, {}, source), std::invalid_argument);
+  EXPECT_FALSE(fs::exists(root_ / "gpu"));
 }
 
 TEST_F(ArtifactTest, RollsBackCreatedDirectoriesWithoutRemovingExistingData)

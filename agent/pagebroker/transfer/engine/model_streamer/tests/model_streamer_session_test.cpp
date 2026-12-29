@@ -12,6 +12,9 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <array>
+#include <cstring>
+#include <limits>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -255,6 +258,9 @@ struct FakeState {
   std::size_t max_active_submissions = 0;
   uintmax_t max_active_bytes = 0;
   std::vector<std::string> sources;
+  std::map<std::string, std::vector<char>> range_objects;
+  std::vector<std::pair<std::size_t, std::size_t>> observed_ranges;
+  bool reverse_responses = false;
   std::vector<std::vector<std::string>> submission_sources;
   std::vector<uintmax_t> submission_bytes;
   std::thread::id native_thread;
@@ -365,6 +371,9 @@ class ModelStreamerSessionTest : public ::testing::Test {
     state.reject_request = 0;
     state.response_polls = 0;
     state.sources.clear();
+    state.range_objects.clear();
+    state.observed_ranges.clear();
+    state.reverse_responses = false;
     state.submission_sources.clear();
     state.submission_bytes.clear();
     state.fault = Fault::NONE;
@@ -403,6 +412,14 @@ class ModelStreamerSessionTest : public ::testing::Test {
   {
     std::unique_lock lock(state.mutex);
     return state.changed.wait_for(lock, 5s, [count] { return state.submitted >= count; });
+  }
+  // The first poll may follow an admission pass that preceded the enqueue.
+  // Two polls prove the worker had a chance to submit the queued request.
+  bool WaitForAdmissionPass()
+  {
+    std::unique_lock lock(state.mutex);
+    const auto target = state.response_polls + 2;
+    return state.changed.wait_for(lock, 5s, [target] { return state.response_polls >= target; });
   }
   void ExpectCancellation(std::future<void>& result, CancellationError::Reason reason)
   {
@@ -612,10 +629,21 @@ extern "C" int runai_file_streamer_request(
     state.submission_sources.back().emplace_back(paths[file]);
     state.submission_bytes.back() += sizes[file];
     EXPECT_EQ(ranges[file], 1U);
-    EXPECT_EQ(offsets[file], 0U);
     EXPECT_GT(sizes[file], 0U);
     auto* destination = static_cast<char*>(destinations[file]);
-    *destination = 'd';
+    const auto object = state.range_objects.find(paths[file]);
+    if (object == state.range_objects.end()) {
+      EXPECT_EQ(offsets[file], 0U);  // Ordinary staged files still start at zero.
+      *destination = 'd';
+    } else {
+      state.observed_ranges.emplace_back(offsets[file], sizes[file]);
+      const auto& bytes = object->second;
+      if (offsets[file] > bytes.size() || sizes[file] > bytes.size() - offsets[file]) {
+        ADD_FAILURE() << "invalid range reached native API";
+        return RUNAI_FILE_STREAMER_RESPONSE_FILE_ACCESS_ERROR;
+      }
+      std::copy_n(bytes.data() + offsets[file], sizes[file], destination);
+    }
     session.entries[native_id].destinations.push_back(destination);
     session.entries[native_id].paths.push_back(&paths[file]);
     session.entries[native_id].sizes.push_back(&sizes[file]);
@@ -644,12 +672,14 @@ extern "C" int runai_file_streamer_response(
   std::unique_lock lock(state.mutex);
   EXPECT_EQ(state.native_thread, std::this_thread::get_id());
   ++state.response_polls;
+  state.changed.notify_all();
   state.changed.wait_for(lock, 1ms, [] { return state.allow_responses; });
   if (!state.allow_responses || state.fault == Fault::TIMEOUT)
     return RUNAI_FILE_STREAMER_RESPONSE_TIMED_OUT;
   if (session.next == session.responses.size())
     return RUNAI_FILE_STREAMER_RESPONSE_TIMED_OUT;
-  const auto response = session.responses[session.next++];
+  const auto response = state.reverse_responses ? session.responses.back() : session.responses[session.next++];
+  if (state.reverse_responses) session.responses.pop_back();
   *id = response.id;
   *file = state.fault == Fault::INVALID_INDEX ? 999 : response.file;
   *range = 0;
@@ -683,6 +713,324 @@ extern "C" int runai_file_streamer_response(
 }
 
 extern "C" const char* runai_file_streamer_response_str(int) { return "injected native status"; }
+
+TEST_F(ModelStreamerSessionTest, RangesReadOffsetsAndTailOutOfOrderInOneSession)
+{
+  state.range_objects["s3://test-bucket/ranges"] = {'a', 'b', 'c', 'd', 'e', 'f', 'g'};
+  state.allow_responses = false;
+  state.reverse_responses = true;
+  ModelStreamerRestore restore({}, 5s, RestoreSettings(32));
+  auto reader = restore.OpenRanges("s3://test-bucket/ranges", 7);
+  std::array<char, 5> first{'!', '!', '!', '!', '!'};
+  std::array<char, 4> tail{'?', '?', '?', '?'};
+  Cancellation stop;
+  auto a = reader->Read(first.data() + 1, 1, 3, stop);
+  auto b = reader->Read(tail.data() + 1, 5, 2, stop);
+  const bool submitted = WaitForSubmissions(2);
+  {
+    std::lock_guard lock(state.mutex);
+    state.allow_responses = true;
+    state.changed.notify_all();
+  }
+  EXPECT_TRUE(submitted);
+  EXPECT_NO_THROW(b->Wait());
+  EXPECT_NO_THROW(a->Wait());
+  EXPECT_EQ(first, (std::array<char, 5>{'!', 'b', 'c', 'd', '!'}));
+  EXPECT_EQ(tail, (std::array<char, 4>{'?', 'f', 'g', '?'}));
+  EXPECT_EQ(state.starts, 1u);
+  EXPECT_EQ(state.observed_ranges, (std::vector<std::pair<size_t, size_t>>{{1, 3}, {5, 2}}));
+  EXPECT_EQ(state.allocations, 0u);
+}
+
+TEST_F(ModelStreamerSessionTest, InvalidRangesNeverReachNative)
+{
+  ModelStreamerRestore restore;
+  auto reader = restore.OpenRanges("s3://test-bucket/ranges", 7);
+  char byte = '!';
+  Cancellation stop;
+  EXPECT_THROW(reader->Read(nullptr, 0, 1, stop), std::invalid_argument);
+  EXPECT_THROW(reader->Read(&byte, 0, 0, stop), std::invalid_argument);
+  EXPECT_THROW(reader->Read(&byte, 8, 1, stop), std::invalid_argument);
+  EXPECT_THROW(reader->Read(&byte, 6, 2, stop), std::invalid_argument);
+  EXPECT_THROW(reader->Read(&byte, 1, std::numeric_limits<size_t>::max(), stop), std::invalid_argument);
+  stop.Cancel();
+  EXPECT_THROW(reader->Read(&byte, 0, 1, stop), CancellationError);
+  EXPECT_EQ(state.starts, 0u);
+  EXPECT_EQ(state.requests_entered, 0u);
+  EXPECT_EQ(byte, '!');
+}
+
+TEST_F(ModelStreamerSessionTest, DestroyedRangeDoesNotUnmapBorrowedPages)
+{
+  ModelStreamerRestore restore;
+  auto reader = restore.OpenRanges("s3://test-bucket/ranges", 4096);
+  void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(page, MAP_FAILED);
+  {
+    auto read = reader->Read(page, 0, 4096, {});
+    EXPECT_NO_THROW(read->Wait());
+  }
+  unsigned char residency = 0;
+  const int mapped = mincore(page, 4096, &residency);
+  EXPECT_EQ(mapped, 0);
+  if (mapped == 0) {
+    std::memset(page, 'r', 4096);
+    EXPECT_EQ(static_cast<char*>(page)[4095], 'r');
+    EXPECT_EQ(munmap(page, 4096), 0);
+  }
+}
+
+TEST_F(ModelStreamerSessionTest, DestroyingActiveRangeDrainsBeforeBufferReuse)
+{
+  state.range_objects["s3://test-bucket/ranges"] = {'a', 'b'};
+  state.allow_responses = false;
+  char destination = '!';
+  ModelStreamerRestore restore({}, 5s, RestoreSettings(2));
+  auto reader = restore.OpenRanges("s3://test-bucket/ranges", 2);
+  auto read = reader->Read(&destination, 0, 1, {});
+  const bool submitted = WaitForSubmissions(1);
+
+  // Abandon an admitted read without Wait() while the worker still polls it.
+  std::promise<void> started;
+  auto destroyed = std::async(std::launch::async, [&] {
+    started.set_value();
+    read.reset();
+  });
+  started.get_future().wait();
+  const bool polled = WaitForAdmissionPass();
+  const auto held = destroyed.wait_for(0ms);
+  {
+    std::lock_guard lock(state.mutex);
+    state.allow_responses = true;
+    state.changed.notify_all();
+  }
+  EXPECT_TRUE(submitted);
+  EXPECT_TRUE(polled);
+  EXPECT_EQ(held, std::future_status::timeout);
+  destroyed.get();
+  EXPECT_EQ(destination, 'a');
+  reader->Read(&destination, 1, 1, {})->Wait();
+  EXPECT_EQ(destination, 'b');
+}
+
+TEST_F(ModelStreamerSessionTest, WithdrawnRangeDoesNotInterruptAdmittedStagedPeer)
+{
+  state.allow_responses = false;
+  ModelStreamerRestore restore({}, 5s, RestoreSettings(1));
+  auto staged = std::async(std::launch::async, [&] { restore.Stage(Inventory(), root_); });
+  const bool submitted = WaitForSubmissions(1);
+  auto reader = restore.OpenRanges("s3://test-bucket/ranges", 1);
+  char destination = '!';
+  auto read = reader->Read(&destination, 0, 1, {});
+  read->Withdraw();
+  EXPECT_THROW(read->Wait(), CancellationError);
+  read.reset();
+  {
+    std::lock_guard lock(state.mutex);
+    state.allow_responses = true;
+    state.changed.notify_all();
+  }
+  EXPECT_TRUE(submitted);
+  EXPECT_NO_THROW(staged.get());
+  EXPECT_EQ(destination, '!');
+  EXPECT_EQ(state.submitted, 1u);
+  EXPECT_EQ(state.ends, 0u);
+}
+
+class RangeFailureTest : public ModelStreamerSessionTest,
+                         public ::testing::WithParamInterface<Fault> {};
+TEST_P(RangeFailureTest, WaitDrainsNativeTeardownBeforeReportingFailure)
+{
+  state.fault = GetParam();
+  state.hold_end = true;
+  ModelStreamerRestore restore({}, 100ms);
+  auto reader = restore.OpenRanges("s3://test-bucket/ranges", 1);
+  char destination = '!';
+  auto read = reader->Read(&destination, 0, 1, {});
+  auto result = std::async(std::launch::async, [&] { read->Wait(); });
+  const bool ending = WaitForEnd();
+  const auto held = result.wait_for(0ms);
+  ReleaseEnd();
+  EXPECT_TRUE(ending);
+  EXPECT_EQ(held, std::future_status::timeout);
+  EXPECT_THROW(result.get(), std::runtime_error);
+  EXPECT_EQ(destination, 'e');
+  read.reset();
+  EXPECT_EQ(restore.Failed(), GetParam() != Fault::STORAGE);
+  state.fault = Fault::NONE;
+  ModelStreamerRestore fresh;
+  auto recovered = fresh.OpenRanges("s3://test-bucket/ranges", 1);
+  auto successful = recovered->Read(&destination, 0, 1, {});
+  EXPECT_NO_THROW(successful->Wait());
+}
+INSTANTIATE_TEST_SUITE_P(NativeFailures, RangeFailureTest,
+                        ::testing::Values(Fault::STORAGE, Fault::UNKNOWN, Fault::TIMEOUT));
+
+class RangeBudgetTest : public ModelStreamerSessionTest,
+                        public ::testing::WithParamInterface<bool> {};
+TEST_P(RangeBudgetTest, RangesAndStagedFilesShareByteAdmission)
+{
+  state.allow_responses = false;
+  ModelStreamerRestore restore({}, 5s, RestoreSettings(1, 2));
+  auto reader = restore.OpenRanges("s3://test-bucket/ranges", 2);
+  std::array<char, 2> destination{};
+  std::unique_ptr<ChunkRead> read;
+  std::future<void> stage;
+  const bool range_first = GetParam();
+  if (range_first) {
+    state.hold_allocation = 2;
+    read = reader->Read(destination.data(), 0, 2, {}); // Oversized runs alone.
+  } else {
+    stage = std::async(std::launch::async, [&] { restore.Stage(Inventory(), root_); });
+  }
+  const bool first = WaitForSubmissions(1);
+  bool queued = true;
+  if (range_first) {
+    // Preparing the second batch proves Stage queued the first one.
+    stage = std::async(std::launch::async, [&] { restore.Stage(Inventory(2), root_); });
+    std::unique_lock lock(state.mutex);
+    queued = state.changed.wait_for(lock, 5s, [] { return state.allocation_entered == 2; });
+  } else {
+    read = reader->Read(destination.data(), 0, 2, {});
+  }
+  const bool polled = WaitForAdmissionPass();
+  unsigned admitted;
+  {
+    std::lock_guard lock(state.mutex);
+    admitted = state.submitted;
+    state.hold_allocation = 0;
+    state.allow_responses = true;
+    state.changed.notify_all();
+  }
+  EXPECT_TRUE(first);
+  EXPECT_TRUE(queued);
+  EXPECT_TRUE(polled);
+  EXPECT_EQ(admitted, 1u);
+  EXPECT_NO_THROW(read->Wait());
+  EXPECT_NO_THROW(stage.get());
+  EXPECT_EQ(destination.front(), 'd');
+  EXPECT_EQ(std::ifstream(root_ / "0").get(), 'd');
+  EXPECT_EQ(state.submitted, range_first ? 3u : 2u);
+  EXPECT_EQ(state.max_active_submissions, 1u);
+}
+INSTANTIATE_TEST_SUITE_P(BothAdmissionOrders, RangeBudgetTest, ::testing::Bool());
+
+TEST_F(ModelStreamerSessionTest, ActiveRangeCancellationDrainsBeforeWaitAndPreservesPeerReason)
+{
+  state.range_objects["s3://test-bucket/ranges"] = {'a', 'b'};
+  state.allow_responses = false;
+  state.hold_end = true;
+  ModelStreamerRestore restore({}, 5s, RestoreSettings(4));
+  auto reader = restore.OpenRanges("s3://test-bucket/ranges", 2);
+  char first = '!', second = '?';
+  Cancellation cancelled, peer;
+  auto a = reader->Read(&first, 0, 1, cancelled);
+  auto b = reader->Read(&second, 1, 1, peer);
+  const bool submitted = WaitForSubmissions(2);
+  auto result = std::async(std::launch::async, [&] { a->Wait(); });
+  cancelled.Cancel();
+  const bool ending = WaitForEnd();
+  const auto held = result.wait_for(0ms);
+  ReleaseEnd();
+  EXPECT_TRUE(submitted);
+  EXPECT_TRUE(ending);
+  EXPECT_EQ(held, std::future_status::timeout);
+  ExpectCancellation(result, CancellationError::Reason::CANCELLED);
+  try {
+    b->Wait();
+    ADD_FAILURE() << "peer succeeded after active session cancellation";
+  } catch (const CancellationError&) {
+    ADD_FAILURE() << "peer inherited unrelated cancellation reason";
+  } catch (const std::runtime_error&) {}
+  EXPECT_FALSE(peer.IsCancelled());
+  EXPECT_EQ(first, 'e');
+  EXPECT_EQ(second, 'e');
+}
+
+TEST_F(ModelStreamerSessionTest, RangeRegistrationAllocationFailureDrainsAcceptedBuffer)
+{
+  state.fail_registration = true;
+  state.hold_end = true;
+  ModelStreamerRestore restore;
+  auto reader = restore.OpenRanges("s3://test-bucket/ranges", 1);
+  char destination = '!';
+  auto read = reader->Read(&destination, 0, 1, {});
+  auto result = std::async(std::launch::async, [&] { read->Wait(); });
+  const bool ending = WaitForEnd();
+  const auto held = result.wait_for(0ms);
+  ReleaseEnd();
+  EXPECT_TRUE(ending);
+  EXPECT_EQ(held, std::future_status::timeout);
+  EXPECT_THROW(result.get(), std::bad_alloc);
+  EXPECT_EQ(destination, 'e');
+}
+
+TEST_F(ModelStreamerSessionTest, UnknownRangeSubmissionOutcomeRetainsBufferThroughTeardown)
+{
+  state.request_status = RUNAI_FILE_STREAMER_RESPONSE_UNKNOWN_ERROR;
+  state.hold_end = true;
+  ModelStreamerRestore restore;
+  auto reader = restore.OpenRanges("s3://test-bucket/ranges", 1);
+  char destination = '!';
+  auto read = reader->Read(&destination, 0, 1, {});
+  auto result = std::async(std::launch::async, [&] { read->Wait(); });
+  const bool ending = WaitForEnd();
+  const auto held = result.wait_for(0ms);
+  ReleaseEnd();
+  EXPECT_TRUE(ending);
+  EXPECT_EQ(held, std::future_status::timeout);
+  EXPECT_THROW(result.get(), std::runtime_error);
+  EXPECT_EQ(destination, 'e');
+}
+
+TEST_F(ModelStreamerSessionTest, FailedRangeRejectsQueuedSiblingAndCoordinatorCanServeNewReader)
+{
+  state.allow_responses = false;
+  state.fault = Fault::STORAGE;
+  ModelStreamerRestore restore({}, 5s, RestoreSettings(1));
+  auto reader = restore.OpenRanges("s3://test-bucket/ranges", 1);
+  char first = '!', second = '?';
+  auto a = reader->Read(&first, 0, 1, {});
+  const bool admitted = WaitForSubmissions(1);
+  auto b = reader->Read(&second, 0, 1, {});
+  const bool polled = WaitForAdmissionPass();
+  {
+    std::lock_guard lock(state.mutex);
+    state.allow_responses = true;
+    state.changed.notify_all();
+  }
+  EXPECT_TRUE(admitted);
+  EXPECT_TRUE(polled);
+  EXPECT_THROW(a->Wait(), std::runtime_error);
+  EXPECT_THROW(b->Wait(), std::runtime_error);
+  EXPECT_EQ(second, '?');
+  EXPECT_EQ(state.submitted, 1u);
+  EXPECT_FALSE(restore.Failed());
+  {
+    std::lock_guard lock(state.mutex);
+    state.fault = Fault::NONE;
+  }
+  auto fresh = restore.OpenRanges("s3://test-bucket/ranges", 1);
+  auto retry = fresh->Read(&second, 0, 1, {});
+  EXPECT_NO_THROW(retry->Wait());
+  EXPECT_EQ(second, 'd');
+  EXPECT_EQ(state.starts, 2u);
+}
+
+TEST_F(ModelStreamerSessionTest, RangeAllocationFailureBeforePublicationDoesNotTouchBuffer)
+{
+  ModelStreamerRestore restore;
+  auto reader = restore.OpenRanges("s3://test-bucket/ranges", 1);
+  char destination = '!';
+  Cancellation cancellation;
+  fail_next_allocation = true;
+  EXPECT_THROW(reader->Read(&destination, 0, 1, cancellation), std::bad_alloc);
+  fail_next_allocation = false;
+  EXPECT_EQ(state.starts, 0u);
+  EXPECT_EQ(destination, '!');
+  auto retry = reader->Read(&destination, 0, 1, cancellation);
+  EXPECT_NO_THROW(retry->Wait());
+}
 
 TEST_F(ModelStreamerSessionTest, UnusedCoordinatorDoesNotStartWorker)
 {
@@ -1846,6 +2194,61 @@ TEST_P(QueuedTeardownCancellationTest, ReturnsBeforeTeardownAndNeverSubmitsCance
   EXPECT_NO_THROW(restore.Stage(Inventory(), root_ / "recovered"));
   EXPECT_EQ(state.submitted, 2U);
   EXPECT_FALSE(restore.Failed());
+}
+
+TEST_P(QueuedTeardownCancellationTest, QueuedRangeReturnsBeforeTeardownWithoutTouchingItsBuffer)
+{
+  const bool deadline = GetParam();
+  state.hold_end = true;
+  state.fault = Fault::STORAGE;
+  ModelStreamerRestore restore;
+  auto active = std::async(std::launch::async, [&] { restore.Stage(Inventory(), root_ / "active"); });
+  EXPECT_TRUE(WaitForEnd());
+
+  Cancellation cancellation;
+  if (deadline)
+    cancellation = cancellation.WithDeadline(Cancellation::Clock::now() + 2s);
+  char destination = 's';
+  auto reader = restore.OpenRanges("s3://bucket/queued", 1);
+  auto handle = reader->Read(&destination, 0, 1, cancellation);
+  std::promise<void> waiting;
+  auto queued = std::async(std::launch::async, [&] {
+    waiting.set_value();
+    handle->Wait();
+  });
+  waiting.get_future().wait();
+  if (!deadline)
+    cancellation.Cancel();
+  const bool returned = queued.wait_for(3s) == std::future_status::ready;
+  unsigned submissions;
+  {
+    std::lock_guard lock(state.mutex);
+    submissions = state.submitted;
+  }
+  const char before_release = destination;
+  // Always unblock teardown before assertions or destructors can wait for it.
+  ReleaseEnd();
+  EXPECT_TRUE(returned);
+  EXPECT_EQ(before_release, 's');
+  EXPECT_EQ(submissions, 1U);
+  try {
+    active.get();
+    ADD_FAILURE() << "peer completed without its storage failure";
+  } catch (const std::runtime_error& error) {
+    EXPECT_EQ(std::string(error.what()), "Model Streamer restore range: injected native status");
+  }
+  ExpectCancellation(queued, deadline ? CancellationError::Reason::DEADLINE_EXCEEDED :
+                                       CancellationError::Reason::CANCELLED);
+  EXPECT_EQ(destination, 's');
+  handle.reset();
+  {
+    std::lock_guard lock(state.mutex);
+    EXPECT_EQ(state.submitted, 1U);
+    state.fault = Fault::NONE;
+  }
+  EXPECT_NO_THROW(restore.Stage(Inventory(), root_ / "recovered"));
+  EXPECT_EQ(destination, 's');
+  EXPECT_EQ(state.submitted, 2U);
 }
 
 INSTANTIATE_TEST_SUITE_P(CancellationCauses, QueuedTeardownCancellationTest, ::testing::Bool());

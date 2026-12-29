@@ -53,6 +53,7 @@ TEST_F(BrokerTransferTest, GpuExecutionPreservesCancellationAndOtherFailureCodes
       {nullptr, Failure::TRANSACTION_EXPIRED},
       {nullptr, Failure::INTERNAL_ERROR},
       {std::make_exception_ptr(std::runtime_error("GPU failure")), Failure::INTERNAL_ERROR},
+      {std::make_exception_ptr(TransferError(Failure::STORAGE_ERROR, "storage failure")), Failure::STORAGE_ERROR},
       {std::make_exception_ptr(gpu::TargetConflict("target busy")), Failure::TRANSACTION_CONFLICT},
   };
   for (auto direction : {gpu::Direction::Checkpoint, gpu::Direction::Restore}) {

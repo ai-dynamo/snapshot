@@ -30,6 +30,7 @@ import pytest
 
 from snapshot_e2e import framework_workloads as fw
 from snapshot_e2e import frameworks
+from snapshot_e2e import gpu_staging
 from snapshot_e2e import k8s
 from snapshot_e2e import workloads
 
@@ -470,3 +471,109 @@ def test_multi_gpu_recipe_preserves_capture_restore_contract(
     restore_command = restore_main["command"]
     assert fw.main_container(source)["command"][-len(restore_command):] == restore_command
     assert restore["metadata"]["annotations"][fw.RESTORE_FROM_ANNOTATION] == run.snapshot_name
+
+
+def test_gpu_staging_capacity_counts_manifests_and_lookalikes() -> None:
+    files = [
+        {"path": "manifest.yaml", "size": 1},
+        {"path": "pages-1.img", "size": 2},
+        {"path": "gpu/42/manifest.txt", "size": 3},
+        {"path": "gpu/042/device-0000.bin", "size": 4},
+        {"path": "gpu/2147483648/device-0000.bin", "size": 5},
+        {"path": "gpu/4294967295/device-0000.bin", "size": 7},
+        {"path": "gpu/42/device-1024.bin", "size": 6},
+        {"path": "gpu/2147483647/device-0000.bin", "size": 2**31},
+    ]
+    sizes = gpu_staging.capacity(files)
+    assert sizes.local == 28
+    assert sizes.full == 28 + 2**31
+    assert sizes.local + 2**30 < sizes.limit < sizes.full
+    assert sizes.limit % 2**20 == 0
+    files[-1]["size"] = 100
+    with pytest.raises(AssertionError, match="larger GPU payload"):
+        gpu_staging.capacity(files)
+
+
+@pytest.mark.parametrize("failure", [None, "upgrade", "restore", "stale budget"])
+def test_gpu_staging_rolls_back(monkeypatch: pytest.MonkeyPatch, failure: str | None) -> None:
+    from contextlib import nullcontext
+    from subprocess import CompletedProcess
+    from unittest.mock import Mock
+
+    limit = 2**30
+    original = 2 * limit
+    rollback = ["helm", "rollback", CONFIG.release, "17", "--namespace", CONFIG.namespace]
+    calls = []
+
+    def helm(command, **kwargs):
+        calls.append(command)
+        return CompletedProcess(command, 0, stdout='{"version": 17}')
+
+    upgrade = Mock(side_effect=RuntimeError("upgrade") if failure == "upgrade" else None)
+
+    # The broker starts with the old budget. A restart should pick up the
+    # new value, and rollback should return to the old one.
+    restart = Mock()
+
+    def observe(config, node):
+        stale = not restart.called or failure == "stale budget"
+        loaded = original if stale or rollback in calls else limit
+        return gpu_staging.Broker(Mock(), f"S3 staging_bytes={loaded}")
+
+    def budget(config, pod, requested):
+        assert requested == (None if rollback in calls else limit)
+        return original if rollback in calls else limit
+
+    monkeypatch.setattr(gpu_staging.setup, "run", helm)
+    monkeypatch.setattr(gpu_staging.stores, "helm_set_values", upgrade)
+    monkeypatch.setattr(gpu_staging.stores, "wait_for_operator_rollout", Mock())
+    ready = Mock()
+    monkeypatch.setattr(gpu_staging.setup, "wait_for_snapshot_readiness", ready)
+    monkeypatch.setattr(gpu_staging.lifecycle, "restart_agent", restart)
+    monkeypatch.setattr(gpu_staging, "observe", observe)
+    monkeypatch.setattr(gpu_staging, "_staging_budget", budget)
+
+    expected = nullcontext()
+    if failure == "stale budget":
+        expected = pytest.raises(AssertionError, match="expected 1073741824")
+    elif failure:
+        expected = pytest.raises(RuntimeError, match=failure)
+    with expected:
+        with gpu_staging.reduced_staging(CONFIG, "gpu-node-0", limit):
+            if failure == "restore":
+                raise RuntimeError("restore")
+    upgrade.assert_called_once_with(CONFIG, [
+        "pageBroker.staging.sizeLimit=1024Mi",
+        "pageBroker.s3.limits.stagingBytes=1073741824",
+    ])
+    assert calls[1:] == [rollback]
+    assert ready.call_count == (1 if failure == "upgrade" else 2)
+    assert restart.call_count == (0 if failure == "upgrade" else 1)
+
+
+def test_gpu_staging_uses_only_fresh_evidence_from_the_same_broker(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    def pod(uid="original", restarts=0):
+        status = SimpleNamespace(name="pagebroker", restart_count=restarts)
+        return SimpleNamespace(
+            metadata=SimpleNamespace(name="agent", uid=uid), status=SimpleNamespace(container_statuses=[status])
+        )
+
+    prior = "GPU restore streamed 4096 bytes for captured PID 10\n"
+    logs = prior
+    current = pod()
+    monkeypatch.setattr(gpu_staging.lifecycle, "checkpoint_agent_pod", lambda *args: "agent")
+    monkeypatch.setattr(k8s, "read_pod", lambda *args: current)
+    monkeypatch.setattr(k8s, "pod_logs", lambda *args, **kwargs: logs)
+    broker = gpu_staging.observe(CONFIG, "gpu-node-0")
+    with pytest.raises(AssertionError, match="no successful streamed"):
+        broker.streamed_bytes(CONFIG)
+    logs = "GPU restore streamed 8192 bytes for captured PID 20\n"
+    with pytest.raises(AssertionError, match="log evidence was lost"):
+        broker.streamed_bytes(CONFIG)
+    logs = prior + logs
+    assert broker.streamed_bytes(CONFIG) == 8192
+    for current in (pod(restarts=1), pod(uid="replacement")):
+        with pytest.raises(AssertionError, match="broker restarted"):
+            broker.streamed_bytes(CONFIG)

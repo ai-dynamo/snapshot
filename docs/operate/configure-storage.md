@@ -202,6 +202,22 @@ staging volume cap, so PageBroker refuses a staged restore the volume cannot
 hold instead of filling it. An explicit `stagingBytes` is not checked against
 the volume.
 
+### Stream GPU Data During S3 Restore
+
+For S3 CustomStorage restores, PageBroker automatically reads GPU data into
+reusable pinned buffers and copies it to the GPU without staging the GPU
+files. CPU images, manifests, and other files still need staging space.
+`pageBroker.s3.limits.stagingBytes` and the staging volume must fit those files
+with filesystem headroom. Container memory must also fit pinned buffers, the SDK,
+and runtime overhead. Checkpoint creation still needs full staging capacity.
+
+Keep S3 accessible until GPU restore completes. A failed read can stop the
+restore after CRIU has restored the processes.
+Active cancellation can also fail restores sharing that connection. The failed
+workload remains unready. A new restore uses a new transaction after cleanup.
+See [Streamed GPU Restore](../../agent/pagebroker/S3.md#streamed-gpu-restore)
+for failure and cleanup behavior.
+
 ### Use Workload Identity for S3
 
 Leave `storage.s3.credentialsSecretRef` empty to reach the bucket without static
@@ -622,8 +638,9 @@ the sidecar:
   staging. Setting `pageBroker.restoreMode: staged` has PageBroker copy the
   artifact into staging first, and CRIU restores from memory instead.
 
-A copy in the [node cache](#node-cache) is always read in place. For every
-other restore, `pageBroker.restoreMode` selects the restore source:
+A copy in the [node cache](#node-cache) is always read in place. S3 restores
+stage files locally except for [streamed GPU data](#stream-gpu-data-during-s3-restore).
+For other PVC restores, `pageBroker.restoreMode` selects the restore source:
 
 - `direct` (default) prepares a PageBroker transaction and mounts the original
   snapshot directory read-only for CRIU. It does not copy CPU images into staging.
@@ -778,8 +795,8 @@ them.
 Before you set it to `false`, check that:
 
 - The staging volume has room for every restore and checkpoint that can run on
-  the node at the same time. PageBroker admits a restore by checking its files'
-  total logical size against `stagingBytes` and the volume's free space, but the
+  the node at the same time. PageBroker checks the total logical size of
+  the files it stages against `stagingBytes` and the volume's free space, but the
   filesystem allocates each file in whole pages. A checkpoint reserves one byte
   until Commit, when the agent has PageBroker upload it to the snapshot store,
   so its files are not counted while they are written.

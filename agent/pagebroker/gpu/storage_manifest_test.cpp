@@ -37,6 +37,36 @@ bool Check(bool condition, const std::string &message) {
   return condition;
 }
 
+bool TestCanonicalGpuPaths() {
+  for (const char* path : {"gpu/1/device-0000.bin", "gpu/2147483647/device-1023.bin"}) {
+    if (!Check(storage::IsGpuDataPath(path), std::string("valid GPU path rejected: ") + path)) return false;
+  }
+  for (const char* path : {"gpu/0/device-0000.bin", "gpu/01/device-0000.bin", "gpu/+1/device-0000.bin",
+      "gpu/-1/device-0000.bin", "gpu/1x/device-0000.bin", "gpu/2147483648/device-0000.bin",
+      "gpu/4294967295/device-0000.bin", "gpu/4294967296/device-0000.bin", "gpu/1/device-0.bin",
+      "gpu/1/device-1024.bin", "gpu/1/device-0000.bin.sidecar", "gpu/1/manifest.txt",
+      "gpu/1/device-00000.bin", "gpu/device-0000.bin", "gpu//1/device-0000.bin",
+      "manifest.yaml", "/gpu/1/device-0000.bin", "gpu/1/nested/device-0000.bin",
+      "gpu/../1/device-0000.bin", "gpu/1/./device-0000.bin", "gpu/1/device-.bin"}) {
+    if (!Check(!storage::IsGpuDataPath(path), std::string("invalid GPU path accepted: ") + path)) return false;
+  }
+  return Check(!storage::IsGpuDataPath(std::string("gpu/1/device-0000.bin\0suffix", 27)), "embedded NUL accepted");
+}
+
+bool TestIndexedExtentSizes() {
+  const std::vector<storage::GpuDataFile> extents{{kSourceA, 4096, "device-0000.bin"}};
+  std::string error;
+  auto size = [](const std::string& name) -> std::optional<size_t> {
+    return name == "device-0000.bin" ? std::optional<size_t>{4096} : std::nullopt;
+  };
+  auto wrong = [](const std::string&) { return std::optional<size_t>{8192}; };
+  auto missing = [](const std::string&) { return std::optional<size_t>{}; };
+  return Check(storage::ValidateExtentSizes(extents, size, &error), error) &&
+      Check(!storage::ValidateExtentSizes(extents, wrong, &error), "wrong indexed size accepted") &&
+      Check(!storage::ValidateExtentSizes(extents, missing, &error), "missing indexed extent accepted") &&
+      Check(storage::ValidateExtentSizes({}, missing, &error), "zero extents rejected");
+}
+
 bool TestGPUUUIDParsing() {
   std::array<unsigned char, 16> parsed{};
   std::string canonical;
@@ -381,7 +411,7 @@ bool TestValidateExtentFiles() {
 } // namespace
 
 int main() {
-  if (!TestGPUUUIDParsing() || !TestEqualSizeNonOrderPreservingMap() ||
+  if (!TestCanonicalGpuPaths() || !TestIndexedExtentSizes() || !TestGPUUUIDParsing() || !TestEqualSizeNonOrderPreservingMap() ||
       !TestEmptyV4Manifest() ||
       !TestNonemptyV4ManifestRoundTrip() || !TestV1Rejected() ||
       !TestV3Rejected() || !TestInvalidUnsignedFieldsRejected() ||

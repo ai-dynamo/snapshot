@@ -17,7 +17,7 @@ class PosixCopyEngine final : public TransferEngine {
 
   // Validates the source and prepares direct access or a CPU staging inventory.
   PreparedRestore PrepareRestore(const StorageBackend& source, Cancellation cancellation = {},
-      const PublishedArtifact* artifact = nullptr, bool metadata_only = false,
+      const PublishedArtifact* artifact = nullptr, InventoryScope scope = InventoryScope::Restore,
       TransferMode mode = TransferMode::Staged) const override;
 
   // Returns direct access or copies CPU files into owned staging.

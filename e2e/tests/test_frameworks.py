@@ -49,6 +49,7 @@ import pytest
 from snapshot_e2e import benchmark as benchmark_result
 from snapshot_e2e import framework_workloads as fw
 from snapshot_e2e import frameworks
+from snapshot_e2e import gpu_staging
 from snapshot_e2e import inference
 from snapshot_e2e import k8s
 from snapshot_e2e import lifecycle as snap
@@ -120,9 +121,14 @@ def test_framework_checkpoint_restore_serves_inference(
     framework: frameworks.FrameworkSpec,
     benchmark: benchmark_result.BenchmarkSession,
 ) -> None:
+    reduced_capacity = k8s.bool_env("SNAPSHOT_E2E_REDUCED_STAGING")
+    assert not reduced_capacity or (over_s3() and framework.case_name == "vllm"), (
+        "reduced staging requires the isolated vLLM S3 case"
+    )
+    case = f"{framework.case_name}-s3" if over_s3() else framework.case_name
     result = benchmark.start(
         suite="framework-checkpoint-restore",
-        case=f"{framework.case_name}-s3" if over_s3() else framework.case_name,
+        case=case,
         environment={
             "namespace": config.namespace,
             "model": framework.model,
@@ -233,20 +239,21 @@ def test_framework_checkpoint_restore_serves_inference(
             config.namespace, run.source_pod, timeout=frameworks.POD_DELETE_TIMEOUT_SECONDS
         )
 
+        broker = gpu_staging.observe(config, source_node) if reduced_capacity else None
+
         result.start_duration(
             RESTORE_POD_TO_TRAFFIC_DURATION,
             event="restore.pod_create.requested",
         )
-        restore_pod = k8s.create_pod(
-            fw.restore_pod(
-                config=config,
-                run=run,
-                spec=framework,
-                source_node=source_node,
-                image=framework_image,
-                model_cache=model_cache,
-            )
+        restore_manifest = fw.restore_pod(
+            config=config,
+            run=run,
+            spec=framework,
+            source_node=source_node,
+            image=framework_image,
+            model_cache=model_cache,
         )
+        restore_pod = k8s.create_pod(restore_manifest)
         result.mark_event("restore.pod_created")
         restore_requested = snap.wait_for_pod_event(
             config.namespace,
@@ -282,24 +289,17 @@ def test_framework_checkpoint_restore_serves_inference(
                 "restored guide libraries differ from the captured bundle"
             )
 
-        _verify_restored_inference(config, run, framework, inference_check, restored_text)
-
-        # The container's own command must not have run: the restore proxy
-        # replaces it. Had it started the workload, its log would show the
-        # cold-start line and the "restore" would be an ordinary cold start
-        # wearing a Restored condition.
-        restore_logs = k8s.pod_logs(
-            config.namespace, run.restore_pod, tail_lines=2000, container=frameworks.CONTAINER
-        )
-        assert framework.cold_start_log not in restore_logs, (
-            "the restore container started the workload itself instead of being restored"
-        )
+        _check_serving(config, run, framework, inference_check, restored_text)
         result.mark_event("inference.verified")
         result.finish_test()
         # Restore-side metadata collection runs after finish_test so these
         # exec/log calls do not inflate test.total.duration. The source-side
         # storage, digest, and GPU collection above is inside the window: the
         # source pod is deleted before restore, so it cannot be deferred.
+        if broker is not None:
+            result.record_measurement(
+                "restore.gpu_streamed_bytes", "GPU payload streamed", "bytes", broker.streamed_bytes(config)
+            )
         restore_gpu_ids = _record_gpu_environment(
             result,
             config.namespace,
@@ -331,6 +331,11 @@ def test_framework_checkpoint_restore_serves_inference(
             content_name=content["metadata"]["name"],
             content_uid=content["metadata"]["uid"],
         )
+        # Keep the second restore out of benchmark timings.
+        if reduced_capacity:
+            _check_reduced_staging(
+                config, run, framework, source_node, content, restore_manifest, inference_check
+            )
     except Exception:
         # End the functional-test timer before diagnostics, which can take
         # minutes and are not part of the benchmark definition.
@@ -342,6 +347,66 @@ def test_framework_checkpoint_restore_serves_inference(
         except Exception as debug_exc:  # noqa: BLE001 - must not mask the original failure
             print(f"framework debug dump failed: {type(debug_exc).__name__}: {debug_exc}")
         raise
+
+
+def _check_serving(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+    framework: frameworks.FrameworkSpec,
+    inference_check: dict[str, str] | dict[str, list[float]],
+    restored_text: str,
+) -> None:
+    _verify_restored_inference(config, run, framework, inference_check, restored_text)
+
+    # The container's own command must not have run: the restore proxy
+    # replaces it. Had it started the workload, its log would show the
+    # cold-start line and the "restore" would be an ordinary cold start
+    # wearing a Restored condition.
+    restore_logs = k8s.pod_logs(
+        config.namespace, run.restore_pod, tail_lines=2000, container=frameworks.CONTAINER
+    )
+    assert framework.cold_start_log not in restore_logs, (
+        "the restore container started the workload itself instead of being restored"
+    )
+
+
+def _check_reduced_staging(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+    framework: frameworks.FrameworkSpec,
+    node: str,
+    content: dict,
+    restore_manifest: dict,
+    inference_check: dict[str, str] | dict[str, list[float]],
+) -> None:
+    def remove_destination() -> None:
+        k8s.delete_pod(config.namespace, run.restore_pod)
+        snap.wait_for_pod_deleted(
+            config.namespace, run.restore_pod, timeout=frameworks.POD_DELETE_TIMEOUT_SECONDS
+        )
+
+    handle = content["status"]["storage"]["artifacts"][0]["artifactHandle"]
+    sizes = gpu_staging.publication_capacity(config, handle)
+    remove_destination()
+    with gpu_staging.reduced_staging(config, node, sizes.limit) as broker:
+        _, current = snap.wait_for_snapshot_ready(config.namespace, run.snapshot_name)
+        assert current["metadata"]["uid"] == content["metadata"]["uid"]
+        assert current["status"]["storage"]["artifacts"] == content["status"]["storage"]["artifacts"]
+        try:
+            created = k8s.create_pod(restore_manifest)
+            pod, text = snap.wait_for_restore_traffic_ready(
+                config.namespace, run.restore_pod,
+                ready_file=framework.restore_ready_file,
+                error_file=framework.restore_error_file,
+                timeout=framework.restore_timeout_seconds,
+            )
+            assert pod.metadata.uid == created.metadata.uid and pod.spec.node_name == node
+            _check_serving(config, run, framework, inference_check, text)
+            measured = broker.streamed_bytes(config)
+            assert measured == sizes.full - sizes.local, (measured, sizes)
+            print(f"Reduced staging restored inference with {measured} streamed GPU bytes")
+        finally:
+            remove_destination()
 
 
 def _prepare_workload(

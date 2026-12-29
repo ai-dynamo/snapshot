@@ -797,6 +797,7 @@ RunDaemon(const DaemonOptions& options)
   }
   model_streamer::settings::ConfigureEnvironment(model_streamer, startup_store ? &*config : nullptr);
   if (startup_store) {
+    std::cerr << "S3 staging_bytes=" << config->staging_bytes << '\n';
     std::cerr << "S3 credentials: "
               << (config->transfer.connection.UsesDefaultCredentialChain() ? "default credential chain"
                                                                            : "credentials file")

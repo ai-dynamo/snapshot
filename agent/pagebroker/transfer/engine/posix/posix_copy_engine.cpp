@@ -49,10 +49,10 @@ PosixCopyEngine::type() const
 
 PreparedRestore
 PosixCopyEngine::PrepareRestore(const StorageBackend& source, Cancellation cancellation,
-    const PublishedArtifact*, bool metadata_only, TransferMode mode) const
+    const PublishedArtifact*, InventoryScope scope, TransferMode mode) const
 {
   // A publication in a filesystem store arrives as its directory in source.
-  return filesystem_storage::PrepareRestore(source, RestoreRoot(source), mode, cancellation, metadata_only);
+  return filesystem_storage::PrepareRestore(source, RestoreRoot(source), mode, cancellation, scope == InventoryScope::Manifest);
 }
 
 RestoreAccess

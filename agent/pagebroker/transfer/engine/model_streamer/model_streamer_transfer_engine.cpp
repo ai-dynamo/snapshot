@@ -8,7 +8,11 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <limits>
+#include <map>
 
+#include "gpu/storage_manifest.hpp"
+#include "transfer/gpu_extent_source.hpp"
 #include "transfer/filesystem/filesystem_storage.hpp"
 
 namespace snapshot::pagebroker {
@@ -150,6 +154,84 @@ class ModelStreamerTransferEngine::RunningRestore {
   std::shared_ptr<ModelStreamerRestore> restore_;
 };
 
+namespace {
+// Only S3 submission/wait errors pass through this boundary. CUDA errors are
+// handled by the GPU consumer after these methods return.
+class S3ChunkRead final : public ChunkRead {
+ public:
+  S3ChunkRead(std::unique_ptr<ChunkRead> read, Cancellation cancellation)
+      : read_(std::move(read)), cancellation_(std::move(cancellation)) {}
+  void Withdraw() noexcept override { read_->Withdraw(); }
+  void Wait() override {
+    try { read_->Wait(); }
+    catch (...) { RethrowS3TransferError(std::current_exception(), cancellation_); }
+  }
+ private:
+  std::unique_ptr<ChunkRead> read_;
+  Cancellation cancellation_;
+};
+}  // namespace
+
+class ModelStreamerTransferEngine::ExtentSource final : public GpuExtentSource {
+ public:
+  ExtentSource(const ModelStreamerTransferEngine& engine, std::shared_ptr<const S3Connection> connection,
+               std::vector<CheckpointFile> files, const Cancellation& cancellation)
+      : engine_(engine), connection_(std::move(connection)), restore_(engine_, *connection_) {
+    for (auto& file : files) {
+      cancellation.ThrowIfCancelled();
+      if (!IsSafeRelativePath(file.relative_path) ||
+          file.size_bytes > std::numeric_limits<size_t>::max() ||
+          !files_.emplace(file.relative_path, std::move(file)).second)
+        throw TransferError(Failure::ARTIFACT_CORRUPT, "invalid GPU extent index");
+    }
+    cancellation.ThrowIfCancelled();
+  }
+  std::optional<size_t> Size(const Path& path) const override {
+    const auto found = files_.find(path);
+    if (found == files_.end()) return std::nullopt;
+    return static_cast<size_t>(found->second.size_bytes);
+  }
+  std::unique_ptr<ChunkReader> Open(const Path& path) override {
+    const auto found = files_.find(path);
+    if (found == files_.end())
+      throw TransferError(Failure::ARTIFACT_CORRUPT, "GPU extent is absent from checkpoint index");
+    try {
+      // A peer may have stopped the staging coordinator while CRIU ran.
+      // Acquire the current coordinator once per file, before the first read.
+      return std::make_unique<S3ChunkReader>(engine_, *connection_, found->second);
+    } catch (...) { RethrowS3TransferError(std::current_exception(), {}); }
+  }
+  void Stage(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation) {
+    restore_->Stage(inventory, destination, std::move(cancellation));
+  }
+ private:
+  class S3ChunkReader final : public ChunkReader {
+   public:
+    S3ChunkReader(const ModelStreamerTransferEngine& engine, const S3Connection& connection,
+                  const CheckpointFile& file)
+        : restore_(engine, connection),
+          reader_(restore_->OpenRanges(file.source_locator, static_cast<size_t>(file.size_bytes))) {}
+    std::unique_ptr<ChunkRead> Read(void* destination, size_t offset, size_t bytes,
+                                   const Cancellation& cancellation) override {
+      try {
+        // The local handle drains during unwinding if wrapper allocation fails;
+        // a published read always retains its drain owner.
+        auto read = reader_->Read(destination, offset, bytes, cancellation);
+        return std::make_unique<S3ChunkRead>(std::move(read), cancellation);
+      } catch (...) { RethrowS3TransferError(std::current_exception(), cancellation); }
+    }
+   private:
+    RunningRestore restore_;
+    std::unique_ptr<ChunkReader> reader_;
+  };
+
+  const ModelStreamerTransferEngine& engine_;
+  const std::shared_ptr<const S3Connection> connection_;
+  // Keep healthy sessions available between staging and subsequent opens.
+  RunningRestore restore_;
+  std::map<Path, CheckpointFile> files_;
+};
+
 IoEngine
 ModelStreamerTransferEngine::type() const
 {
@@ -163,10 +245,17 @@ ModelStreamerTransferEngine::StageRestore(PreparedRestore preparation, const Pat
     cancellation.ThrowIfCancelled();
     if (!preparation.s3_connection)
       throw std::invalid_argument("S3 restore requires a prepared S3 store");
-    const RunningRestore restore(*this, *preparation.s3_connection);
-    restore->Stage(preparation.inventory, destination, cancellation);
+    std::shared_ptr<ExtentSource> source;
+    if (!preparation.gpu_extents.empty()) {
+      source = std::make_shared<ExtentSource>(*this, std::move(preparation.s3_connection),
+          std::move(preparation.gpu_extents), cancellation);
+      source->Stage(preparation.inventory, destination, cancellation);
+    } else {
+      const RunningRestore restore(*this, *preparation.s3_connection);
+      restore->Stage(preparation.inventory, destination, cancellation);
+    }
     cancellation.ThrowIfCancelled();
-    return {destination, destination, filesystem_storage::OpenDirectory(destination)};
+    return {destination, destination, filesystem_storage::OpenDirectory(destination), std::move(source)};
   }
   catch (...) {
     RethrowS3TransferError(std::current_exception(), cancellation);
@@ -187,14 +276,27 @@ ModelStreamerTransferEngine::ValidateArtifact(const PublishedArtifact& artifact,
 
 PreparedRestore
 ModelStreamerTransferEngine::PrepareRestore(const StorageBackend& source, Cancellation cancellation,
-    const PublishedArtifact* artifact, bool metadata_only, TransferMode mode) const
+    const PublishedArtifact* artifact, InventoryScope scope, TransferMode mode) const
 {
   if (!artifact || source.has_filesystem())
     throw std::invalid_argument("S3 restore requires an artifact source");
   try {
     const auto backend = BackendFor(artifact->store_id(), StorageOf(source));
-    auto prepared = backend->PrepareRestore(*artifact, metadata_only, mode, cancellation);
+    auto prepared = backend->PrepareRestore(*artifact, scope == InventoryScope::Manifest, mode, cancellation);
     prepared.s3_connection = std::make_shared<const S3Connection>(backend->config().transfer.connection);
+    if (scope == InventoryScope::GpuRestore) {
+      std::vector<CheckpointFile> staged;
+      staged.reserve(prepared.inventory.files.size());
+      for (auto& file : prepared.inventory.files) {
+        cancellation.ThrowIfCancelled();
+        if (gpu::storage::IsGpuDataPath(file.relative_path))
+          prepared.gpu_extents.push_back(std::move(file));
+        else
+          staged.push_back(std::move(file));
+      }
+      prepared.inventory.files = std::move(staged);
+      cancellation.ThrowIfCancelled();
+    }
     return prepared;
   }
   catch (...) {

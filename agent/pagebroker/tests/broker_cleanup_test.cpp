@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "tests/broker_transfer_fixture.hpp"
+#include "transfer/gpu_extent_source.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -15,6 +16,54 @@
 
 namespace snapshot::pagebroker {
 using test::Boundary;
+
+namespace {
+class RetainedGpuSource final : public GpuExtentSource {
+ public:
+  std::optional<size_t> Size(const Path&) const override { return std::nullopt; }
+  std::unique_ptr<ChunkReader> Open(const Path&) override {
+    throw std::runtime_error("unexecuted transaction must not read GPU data");
+  }
+};
+}  // namespace
+
+TEST_F(BrokerTransferTest, SourceReleasesBeforeRetryableDirectoryCleanupOnCommitAbortAndExpiry)
+{
+  for (const std::string action : {"commit", "abort", "expiry"}) {
+    SCOPED_TRACE(action);
+    Broker broker(staging_, storage_);
+    SetLifetime(broker, std::chrono::minutes(1));
+    const auto resources = Limit(broker);
+    const auto transaction = SeedRestore(broker, Transaction::State::STAGED);
+    auto source = std::make_shared<RetainedGpuSource>();
+    std::weak_ptr<GpuExtentSource> retained = source;
+    transaction->set_descriptor(RestoreTransactionDescriptor(staging_ / "restore/seed", FileDescriptor(-1), source));
+    source.reset();
+    ASSERT_FALSE(retained.expired());
+    BlockCleanup();
+    const auto sweep = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+    if (action == "expiry") {
+      broker.ReapExpiredTransactions(sweep);
+    } else {
+      auto request = RequestFor("seed");
+      if (action == "commit") request.mutable_commit();
+      else request.mutable_abort();
+      const auto response = broker.HandleRequest(request);
+      EXPECT_EQ(response.has_commit_complete(), action == "commit");
+      if (action == "abort") {
+        EXPECT_EQ(response.failure().code(), Failure::STORAGE_ERROR);
+      }
+    }
+    EXPECT_TRUE(retained.expired());
+    EXPECT_TRUE(std::holds_alternative<RestoreTransactionDescriptor>(transaction->descriptor()));
+    EXPECT_EQ(resources->reserved, 4u);
+    EXPECT_EQ(resources->active, 1u);
+    UnblockCleanup();
+    broker.ReapExpiredTransactions(sweep);
+    EXPECT_EQ(resources->reserved, 0u);
+    EXPECT_EQ(resources->active, 0u);
+  }
+}
 
 TEST_F(BrokerTransferTest, RestoreCommitSucceedsWhileCleanupIsPending)
 {

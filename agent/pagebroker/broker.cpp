@@ -157,6 +157,7 @@ TryAbortTransactionLocked(Transaction& transaction, std::unique_lock<std::mutex>
     }
     operation->artifact.reset();
   }
+  transaction.ReleaseRestoreSource();
   transaction.CleanupTransfer(cleanup_error);
   if (cleanup_error)
     return false;
@@ -234,7 +235,7 @@ CreateGpuArtifact(const Transaction& transaction, const GpuRequest& request)
       throw std::invalid_argument("GPU restore requires a restore transaction");
     }
     return std::make_unique<gpu::Artifact>(restore->source_fd(), request.direction,
-        request.captured_pids, request.visible_devices, request.device_map);
+        request.captured_pids, request.visible_devices, request.device_map, restore->gpu_source());
   }
   const auto* checkpoint = std::get_if<CheckpointTransactionDescriptor>(&transaction.descriptor());
   if (!checkpoint) {
@@ -290,6 +291,12 @@ class GpuCompletion {
   GpuState outcome_ = GpuState::Finished;
 };
 
+bool
+IsStagedGpuArtifactRestore(const Request& request)
+{
+  // CustomStorage requests a pidfd to run the GPU step on this broker.
+  return request.has_staged_restore() && request.staged_restore().has_artifact() && request.request_broker_pidfd();
+}
 }  // namespace
 
 Broker::Broker(Path staging_root, Path storage_root, gpu::GpuEnginePtr gpu_engine,
@@ -664,11 +671,13 @@ Broker::StageRestore(const Request& request, const StorageBackend& source, const
   try {
     if (fs::exists(staging_directory) || (artifact && fs::is_symlink(staging_directory)))
       throw TransferError(Failure::TRANSACTION_CONFLICT, "restore transaction conflicts");
-    const bool metadata_only = request.has_get_artifact_metadata();
     transaction->PrepareTransfer(ResourcesFor(source, direct), 0, nullptr, lifetime_);
     transaction->set_state(Transaction::State::PREPARING);
     // Preparation can scan storage; it shares the transfer's deadline and cancellation.
-    auto prepared = engine.PrepareRestore(source, transaction->cancellation(), artifact, metadata_only, mode);
+    const auto scope = request.has_get_artifact_metadata() ? InventoryScope::Manifest :
+        IsStagedGpuArtifactRestore(request) && gpu_engine_ && gpu_engine_->Available()
+            ? InventoryScope::GpuRestore : InventoryScope::Restore;
+    auto prepared = engine.PrepareRestore(source, transaction->cancellation(), artifact, scope, mode);
     transaction->cancellation().ThrowIfCancelled();
     source_prepared = true;
     bytes = prepared.inventory.size_bytes();
@@ -692,7 +701,7 @@ Broker::StageRestore(const Request& request, const StorageBackend& source, const
     if (staging_reserved)
       ReleaseStaging(bytes);
     staging_reserved = false;
-    transaction->set_descriptor(RestoreTransactionDescriptor(access.staging_directory, std::move(access.source)));
+    transaction->set_descriptor(RestoreTransactionDescriptor(access.staging_directory, std::move(access.source), std::move(access.gpu_source)));
     transaction->set_state(Transaction::State::STAGED);
   }
   catch (const std::exception& error) {
@@ -846,6 +855,9 @@ Broker::Commit(const Request& request)
   }
 
   if (const auto* restore = std::get_if<RestoreTransactionDescriptor>(&transaction->descriptor())) {
+    // GPU work has drained and the artifact is gone. Cleanup retries must
+    // not keep an idle native session or borrowed S3 source alive.
+    transaction->ReleaseRestoreSource();
     return CleanupRestore(request, *transaction, *restore);
   }
 
@@ -1002,6 +1014,8 @@ Broker::HandleGpuRequest(const Request& request, CancellationPtr cancellation,
         Cancellation::Join(transaction->cancellation(), *cancellation));
     transaction->gpu_operation = operation;
     return ExecuteGpu(request, operation, std::move(lock));
+  } catch (const TransferError& error) {
+    return Fail(request, error.code, error.what());
   } catch (const std::invalid_argument& error) {
     return Fail(request, Failure::INVALID_REQUEST, error.what());
   } catch (const std::exception& error) {
@@ -1032,6 +1046,8 @@ Broker::ExecuteGpu(const Request& request, const Transaction::GpuOperationPtr& o
     // No CUDA work started. Keep the artifact available for this request's retry.
     completion.MarkRetryable();
     response = Fail(request, Failure::TRANSACTION_CONFLICT, error.what());
+  } catch (const TransferError& error) {
+    response = Fail(request, error.code, error.what());
   } catch (const CancellationError& error) {
     response = Fail(request, TransferFailureCode(error), error.what());
   } catch (const std::exception& error) {

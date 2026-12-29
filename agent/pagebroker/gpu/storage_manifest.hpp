@@ -8,6 +8,8 @@
 #include <array>
 #include <cstddef>
 #include <filesystem>
+#include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,6 +42,14 @@ struct TransferJob {
   size_t device_index = 0;
   size_t extent_index = 0;
 };
+
+// Only the canonical publication path gpu/<captured PID>/device-NNNN.bin.
+bool IsGpuDataPath(const std::filesystem::path& path);
+
+// Shared normalization/size checks for local files and indexed remote extents.
+bool ValidateExtentSizes(const std::vector<GpuDataFile>& extents,
+                         const std::function<std::optional<size_t>(const std::string&)>& size_of,
+                         std::string* error);
 
 bool ParseGPUUUID(std::string_view value,
                   std::array<unsigned char, 16> *bytes_out);

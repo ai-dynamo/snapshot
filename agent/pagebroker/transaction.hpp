@@ -75,6 +75,8 @@ class Transaction {
   void set_descriptor(Descriptor descriptor);
   // Returns false while cleanup is pending; otherwise leaves the descriptor empty.
   bool TryClearDescriptor();
+  // GPU work must have drained; directory cleanup can still be pending.
+  void ReleaseRestoreSource();
   bool retain_terminal();
   bool expired(std::chrono::steady_clock::time_point now) const;
 

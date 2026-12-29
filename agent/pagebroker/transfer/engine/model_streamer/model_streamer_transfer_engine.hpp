@@ -33,7 +33,7 @@ class ModelStreamerTransferEngine final : public TransferEngine {
 
   // Loads and validates the published index and payload keys for staging.
   PreparedRestore PrepareRestore(const StorageBackend& source, Cancellation cancellation = {},
-      const PublishedArtifact* artifact = nullptr, bool metadata_only = false,
+      const PublishedArtifact* artifact = nullptr, InventoryScope scope = InventoryScope::Restore,
       TransferMode mode = TransferMode::Staged) const override;
 
   // Streams prepared S3 objects into owned local staging.
@@ -89,6 +89,7 @@ class ModelStreamerTransferEngine final : public TransferEngine {
 
   // Holds the coordinator of one restore from AcquireRestore() to ReleaseRestore().
   class RunningRestore;
+  class ExtentSource;
   const S3TransferOptions defaults_;
   const model_streamer::settings::Options model_streamer_;
   // Counts the S3 operations of every store, so that uploadActiveFiles and the

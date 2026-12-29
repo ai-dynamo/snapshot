@@ -17,6 +17,10 @@ using Path = std::filesystem::path;
 
 enum class IoEngine { POSIX_COPY, NIXL, MODEL_STREAMER };
 
+// Selects the inventory before staging space is reserved. Backends that cannot
+// stream GPU data use their ordinary restore inventory.
+enum class InventoryScope { Restore, Manifest, GpuRestore };
+
 namespace io {
 enum class Operation { Read, Write };
 }
@@ -63,7 +67,7 @@ class TransferEngine {
 
   // Resolves the source and retains local access before staging begins.
   virtual PreparedRestore PrepareRestore(const StorageBackend& source, Cancellation cancellation = {},
-      const PublishedArtifact* artifact = nullptr, bool metadata_only = false,
+      const PublishedArtifact* artifact = nullptr, InventoryScope scope = InventoryScope::Restore,
       TransferMode mode = TransferMode::Staged) const;
 
   // Makes the prepared restore accessible and identifies transaction-owned staging.

@@ -11,6 +11,7 @@
 
 #include <cerrno>
 #include <charconv>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -21,11 +22,14 @@
 #include <utility>
 
 #include "utils/file_io.hpp"
+#include "transfer/checkpoint_inventory.hpp"
 
 namespace snapshot::pagebroker::gpu::storage {
 namespace {
 
 constexpr size_t kMaximumDeviceCount = 1024;
+constexpr char kDeviceFilenamePrefix[] = "device-";
+constexpr char kDeviceFilenameSuffix[] = ".bin";
 constexpr size_t kMaximumManifestSize = 256 * 1024;
 
 class FileDescriptor {
@@ -265,8 +269,26 @@ bool CanonicalizeGPUUUID(std::string_view value, std::string *canonical_out) {
 
 std::string DeviceFilename(size_t index) {
   char filename[32];
-  std::snprintf(filename, sizeof(filename), "device-%04zu.bin", index);
+  std::snprintf(filename, sizeof(filename), "%s%04zu%s", kDeviceFilenamePrefix, index, kDeviceFilenameSuffix);
   return filename;
+}
+
+bool IsGpuDataPath(const std::filesystem::path& path) {
+  if (!IsSafeRelativePath(path)) return false;
+  const auto parent = path.parent_path();
+  if (parent.parent_path() != kDataDirectory) return false;
+
+  const auto pid_text = parent.filename().string();
+  int pid = 0;
+  if (!ParseUnsigned(pid_text, &pid) || pid <= 0 || pid_text.front() == '0') return false;
+
+  const auto filename = path.filename().string();
+  std::string_view digits(filename);
+  if (!digits.starts_with(kDeviceFilenamePrefix) || !digits.ends_with(kDeviceFilenameSuffix)) return false;
+  digits.remove_prefix(sizeof(kDeviceFilenamePrefix) - 1);
+  digits.remove_suffix(sizeof(kDeviceFilenameSuffix) - 1);
+  size_t index = 0;
+  return ParseUnsigned(digits, &index) && index < kMaximumDeviceCount && filename == DeviceFilename(index);
 }
 
 bool BuildCheckpointManifest(const std::vector<GpuDataRegion> &devices,
@@ -498,27 +520,37 @@ bool ReadManifest(const std::filesystem::path &directory,
   return true;
 }
 
-bool ValidateExtentFiles(const std::filesystem::path &directory,
-                         const std::vector<GpuDataFile> &extents,
-                         std::string *error) {
-  if (error == nullptr) {
-    return false;
-  }
+bool ValidateExtentSizes(const std::vector<GpuDataFile>& extents,
+                         const std::function<std::optional<size_t>(const std::string&)>& size_of,
+                         std::string* error) {
+  if (!error) return false;
   std::vector<GpuDataFile> normalized;
-  if (!NormalizeManifest(extents, &normalized, error)) {
-    return false;
-  }
-  for (const auto &extent : normalized) {
-    struct stat extent_stat{};
-    const auto path = directory / extent.filename;
-    if (lstat(path.c_str(), &extent_stat) != 0 ||
-        !S_ISREG(extent_stat.st_mode) || extent_stat.st_size < 0 ||
-        static_cast<size_t>(extent_stat.st_size) != extent.size) {
-      *error = "extent file is missing, invalid, or has the wrong size";
+  if (!NormalizeManifest(extents, &normalized, error)) return false;
+  for (const auto& extent : normalized) {
+    const auto bytes = size_of(extent.filename);
+    if (!bytes) {
+      *error = extent.filename + " is missing or invalid";
+      return false;
+    }
+    if (*bytes != extent.size) {
+      *error = extent.filename + " expected " + std::to_string(extent.size) +
+               " bytes, found " + std::to_string(*bytes);
       return false;
     }
   }
   return true;
+}
+
+bool ValidateExtentFiles(const std::filesystem::path &directory,
+                         const std::vector<GpuDataFile> &extents,
+                         std::string *error) {
+  return ValidateExtentSizes(extents, [&](const std::string& filename) -> std::optional<size_t> {
+    struct stat info{};
+    if (lstat((directory / filename).c_str(), &info) != 0 ||
+        !S_ISREG(info.st_mode) || info.st_size < 0 ||
+        static_cast<uintmax_t>(info.st_size) > std::numeric_limits<size_t>::max()) return std::nullopt;
+    return static_cast<size_t>(info.st_size);
+  }, error);
 }
 
 } // namespace snapshot::pagebroker::gpu::storage

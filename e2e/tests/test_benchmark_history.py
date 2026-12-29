@@ -201,6 +201,7 @@ def test_framework_workflow_requires_pass_before_upload_without_hiding_failures(
         "triton",
         "vllm-s3",
     }
+    assert "matrix.case == 'vllm-s3'" in job["env"]["SNAPSHOT_E2E_REDUCED_STAGING"]
     steps = job["steps"]
     index = next(i for i, step in enumerate(steps) if step["name"].startswith("Require passing"))
     gate = steps[index]

@@ -163,14 +163,14 @@ restore time into:
    plugin also reports the container's ID to the restore queue the moment it
    starts, so the restore does not wait for kubelet to publish the container in
    the pod status.
-2. **CRIU restore.** The agent execs `nsrestore` inside the destination's
-   namespaces. It applies the rootfs diff, prepares the GPU device mounts, and
-   runs the CRIU restore that reads the CRIU images and rebuilds the
-   process tree. This is a bulk read from the snapshot store and is the
-   largest stage for every model measured.
+2. **CRIU restore.** The agent runs `nsrestore` inside the destination
+   container's namespaces. It applies the rootfs diff, prepares the GPU device
+   mounts, and starts CRIU. CRIU reads the CPU images and rebuilds the process
+   tree.
 3. **CUDA restore.** Checkpoint-time PIDs are remapped onto the restored ones,
    then GPU memory is restored and the processes unlocked, through PageBroker's
    GPU engine or `cuda-checkpoint` depending on how the snapshot was taken.
+   For S3 restores, PageBroker's GPU engine [streams GPU data][gpu-restore].
 4. **Wake / remap.** Temporary mounts are released, the PageBroker transaction
    is committed, and the restored process is validated. The agent then writes
    `restore-complete` into the container's `/tmp/snapshot-status`, which is
@@ -181,6 +181,8 @@ restore time into:
    [Lifecycle hooks](../design/lifecycle-hooks/README.md).
    The agent sets `nvidia.com/Restored=True`, and the proxy follows the restored
    process from there, forwarding signals and exiting with its code.
+
+[gpu-restore]: ../operate/configure-storage.md#stream-gpu-data-during-s3-restore
 
 With `config.restore.preserveLogs.enabled`, the agent copies the CRIU log of each
 attempt to a directory on the node. See
@@ -258,9 +260,10 @@ changing how callers address a snapshot. See
 PageBroker adds a memory-backed staging volume shared with the agent. By default
 CRIU dumps into staging and PageBroker publishes to the snapshot store on
 success. With a PVC, restore reads the artifact directly
-(`pageBroker.restoreMode: direct`); with S3, restore always stages the
-artifact from the bucket first. Staging is RAM, so its cap and the agent's memory
-limit have to be sized together. See [Configure Storage](../operate/configure-storage.md).
+(`pageBroker.restoreMode: direct`). With S3, PageBroker stages files from
+the bucket except for GPU payloads that it streams during CustomStorage restore.
+Staging uses RAM, so size its cap and the agent's memory limit together.
+See [Configure Storage](../operate/configure-storage.md).
 
 Artifact lifetime follows the API object. Deleting a `PodSnapshot` cascades to
 its `PodSnapshotContent`, whose cleanup finalizer hands the artifact to the

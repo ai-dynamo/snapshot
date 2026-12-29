@@ -26,7 +26,10 @@
 #include <vector>
 
 #include <streamer/streamer.h>
+#include "broker.hpp"
+#include "tests/request_builder.hpp"
 #include "tests/temporary_directory.hpp"
+#include "transfer/gpu_extent_source.hpp"
 
 namespace fs = std::filesystem;
 using namespace snapshot::pagebroker;
@@ -55,6 +58,9 @@ bool expect_serial_starts = true;
 bool fail_first_session = true;
 bool timeout_first_session = false;
 fs::path fake_s3_root;
+std::optional<std::string> request_index;
+thread_local bool gpu_available = false;
+std::atomic<unsigned> gpu_payload_requests = 0;
 int credential_status = 0;
 unsigned credential_calls = 0;
 std::mutex native_mutex;
@@ -102,6 +108,9 @@ class ModelStreamerTransferEngineTest : public ::testing::Test {
     configured.clear();
     configured_endpoints.clear();
     fake_s3_root.clear();
+    request_index.reset();
+    gpu_available = false;
+    gpu_payload_requests = 0;
     hold_end = end_entered = false;
     options_.connection.region = "test-region";
     options_.connection.endpoint = "http://s3.example.invalid";
@@ -223,6 +232,8 @@ runai_file_streamer_request(
     const std::string prefix = "s3://local-test-bucket/";
     if (!path.starts_with(prefix))
       return 1;
+    if (path.ends_with("/gpu/12/device-0000.bin"))
+      ++gpu_payload_requests;
     std::ifstream source(fake_s3_root / path.substr(prefix.size()), std::ios::binary);
     if (!source)
       return 1;
@@ -482,7 +493,7 @@ TEST_F(ModelStreamerTransferEngineTest, S3DirectModeIsRejectedThroughGenericInte
   target.mutable_artifact()->set_artifact_uid("direct");
   target.mutable_artifact()->set_container_name("main");
   const auto artifact = engine.ResolveArtifactTarget(target);
-  EXPECT_THROW(engine.PrepareRestore({}, {}, &artifact, false, TransferMode::Direct), TransferError);
+  EXPECT_THROW(engine.PrepareRestore({}, {}, &artifact, InventoryScope::Restore, TransferMode::Direct), TransferError);
   EXPECT_THROW(engine.PrepareCheckpoint({}, root_.path() / "unused", "direct", TransferMode::Direct, &artifact), TransferError);
   EXPECT_FALSE(fs::exists(root_.path() / "unused"));
   EXPECT_EQ(starts, 0u);
@@ -929,6 +940,11 @@ TEST_F(ModelStreamerTransferEngineTest, RestoresWithTheConnectionOfThePreparedSt
 
 namespace {
 // The checkpoint index that the store of the request returns.
+constexpr char kGpuIndex[] = R"({"format":"snapshot.s3-checkpoint/v1","rootMode":448,
+    "directories":[{"path":"gpu","mode":448},{"path":"gpu/12","mode":448}],
+    "files":[{"path":"gpu/12/device-0000.bin","mode":384,"size":7},
+             {"path":"gpu/12/manifest.txt","mode":384,"size":8},
+             {"path":"manifest.yaml","mode":384,"size":8}]})";
 constexpr char kRequestIndex[] =
     R"({"format":"snapshot.s3-checkpoint/v1","rootMode":448,"directories":[],)"
     R"("files":[{"path":"data","mode":384,"size":9},{"path":"manifest.yaml","mode":384,"size":8}]})";
@@ -940,7 +956,7 @@ __wrap__ZN8snapshot10pagebroker8S3Client3GetB5cxx11ERKNS0_16S3ObjectLocationEmNS
     S3Client*, const S3ObjectLocation& object, std::size_t, Cancellation)
 {
   EXPECT_EQ(object.key, "artifacts/content-1/containers/main/index.json");
-  return kRequestIndex;
+  return request_index ? *request_index : kRequestIndex;
 }
 
 // The restore that the engine prepares for a request reads with the connection
@@ -957,7 +973,7 @@ TEST_F(ModelStreamerTransferEngineTest, RestoresAPreparedRequestWithTheConnectio
   const auto target = RequestTarget("request-store");
   const auto artifact = engine.ResolveArtifactTarget(target);
 
-  auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, false, TransferMode::Staged);
+  auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, InventoryScope::Restore, TransferMode::Staged);
   EXPECT_NO_THROW(engine.StageRestore(std::move(prepared), root_.path() / "restored"));
   EXPECT_EQ(configured.at("region"), "us-east-1");
   EXPECT_EQ(configured.at("access_key_id"), "request-key");
@@ -972,4 +988,425 @@ TEST_F(ModelStreamerTransferEngineTest, RefusesARestoreThatTheEngineDidNotPrepar
   ModelStreamerTransferEngine engine(Config());
   EXPECT_THROW(engine.StageRestore({}, root_.path() / "restored"), TransferError);
   EXPECT_EQ(starts, 0);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, IndexedGpuSourceKeepsMetadataLocalAndReusesStagingSession)
+{
+  fail_first_session = false;
+  fake_s3_root = root_.path() / "store";
+  fs::create_directory(fake_s3_root);
+  std::ofstream(fake_s3_root / "data") << "123456789";
+  std::ofstream(fake_s3_root / "manifest") << "manifest";
+  std::ofstream(fake_s3_root / "opaque-payload") << "0123456";
+  ModelStreamerTransferEngine engine(options_);
+  auto prepared = Prepared();
+  prepared.inventory.directories = {{"gpu"}, {"gpu/12"}};
+  prepared.inventory.files.push_back({"s3://local-test-bucket/manifest", "manifest.yaml", 8});
+  prepared.inventory.files.push_back({"s3://local-test-bucket/manifest", "gpu/12/manifest.txt", 8});
+  prepared.gpu_extents.push_back({"s3://local-test-bucket/opaque-payload", "gpu/12/device-0000.bin", 7});
+  const auto destination = root_.path() / "staged";
+  auto access = engine.StageRestore(std::move(prepared), destination);
+  ASSERT_NE(access.gpu_source, nullptr);
+  EXPECT_TRUE(fs::exists(destination / "data"));
+  EXPECT_TRUE(fs::exists(destination / "manifest.yaml"));
+  EXPECT_TRUE(fs::exists(destination / "gpu/12/manifest.txt"));
+  EXPECT_FALSE(fs::exists(destination / "gpu/12/device-0000.bin"));
+  EXPECT_EQ(access.gpu_source->Size("gpu/12/device-0000.bin"), std::optional<size_t>{7});
+  EXPECT_EQ(access.gpu_source->Size("gpu/13/device-0000.bin"), std::nullopt);
+  EXPECT_THROW(access.gpu_source->Open("gpu/13/device-0000.bin"), TransferError);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    auto reader = access.gpu_source->Open("gpu/12/device-0000.bin");
+    char bytes[] = "!!!!!";
+    auto read = reader->Read(bytes + 1, 2, 3, {});
+    EXPECT_NO_THROW(read->Wait());
+    EXPECT_EQ(std::string(bytes, 5), "!234!");
+    EXPECT_EQ(starts, 1u);
+    EXPECT_EQ(ends, 0u);
+  }
+  access.gpu_source.reset();
+  EXPECT_EQ(ends, 1u);
+  EXPECT_TRUE(fs::exists(destination / "data")); // Session release does not wait for directory cleanup.
+}
+
+TEST_F(ModelStreamerTransferEngineTest, IndexedSourceRejectsDuplicateGpuEntries)
+{
+  ModelStreamerTransferEngine engine(options_);
+  auto prepared = Prepared();
+  prepared.gpu_extents = {{"s3://local-test-bucket/data", "gpu/12/device-0000.bin", 9},
+                         {"s3://local-test-bucket/data", "gpu/12/device-0000.bin", 9}};
+  EXPECT_THROW(engine.StageRestore(std::move(prepared), root_.path() / "duplicate"), TransferError);
+  EXPECT_EQ(starts, 0u);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, IndexedSourceMapsMissingAndShortObjectsWithoutLeakingLocator)
+{
+  fail_first_session = false;
+  fake_s3_root = root_.path();
+  std::ofstream(fake_s3_root / "data") << "123456789";
+  for (const bool truncated : {false, true}) {
+    SCOPED_TRACE(truncated ? "short object" : "missing object");
+    if (truncated) std::ofstream(fake_s3_root / "missing-secret-object") << "ab";
+    ModelStreamerTransferEngine engine(options_);
+    auto prepared = Prepared();
+    prepared.gpu_extents = {{"s3://local-test-bucket/missing-secret-object", "gpu/12/device-0000.bin", 9}};
+    auto access = engine.StageRestore(std::move(prepared), root_.path() / (truncated ? "staged-short" : "staged-missing"));
+    auto reader = access.gpu_source->Open("gpu/12/device-0000.bin");
+    char bytes[4]{};
+    try {
+      auto read = reader->Read(bytes, 0, sizeof(bytes), {});
+      read->Wait();
+      FAIL() << "missing or short S3 object succeeded";
+    } catch (const TransferError& error) {
+      EXPECT_EQ(error.code, Failure::STORAGE_ERROR);
+      EXPECT_EQ(std::string(error.what()).find("missing-secret-object"), std::string::npos);
+    }
+    std::ofstream(fake_s3_root / "missing-secret-object") << "recovered";
+    auto next = access.gpu_source->Open("gpu/12/device-0000.bin");
+    next->Read(bytes, 1, sizeof(bytes), {})->Wait();
+    EXPECT_EQ(std::string(bytes, sizeof(bytes)), "ecov");
+  }
+}
+
+TEST_F(ModelStreamerTransferEngineTest, GenericPreparationKeepsGpuPayload)
+{
+  request_index = kGpuIndex;
+  ModelStreamerTransferEngine engine(options_);
+  const auto target = RequestTarget("request-store");
+  const auto artifact = engine.ResolveArtifactTarget(target);
+  auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact);
+  EXPECT_EQ(prepared.inventory.files.size(), 3u);
+  EXPECT_EQ(prepared.inventory.size_bytes(), 23u);
+  EXPECT_TRUE(prepared.gpu_extents.empty());
+  EXPECT_TRUE(std::any_of(prepared.inventory.files.begin(), prepared.inventory.files.end(), [](const auto& file) {
+    return file.relative_path == "gpu/12/device-0000.bin" && file.size_bytes == 7;
+  }));
+}
+
+TEST_F(ModelStreamerTransferEngineTest, SeparatesOnlyIndexedGpuPayloadsForFullRestores)
+{
+  request_index = kGpuIndex;
+  ModelStreamerTransferEngine engine(options_);
+  const auto target = RequestTarget("request-store");
+  const auto artifact = engine.ResolveArtifactTarget(target);
+  auto prepare = [&](InventoryScope scope = InventoryScope::GpuRestore) {
+    return engine.PrepareRestore(target.storage(), {}, &artifact, scope);
+  };
+  auto prepared = prepare();
+  EXPECT_EQ(prepared.inventory.size_bytes(), 16u);
+  ASSERT_EQ(prepared.inventory.files.size(), 2u);
+  EXPECT_EQ(prepared.inventory.files[0].relative_path, "gpu/12/manifest.txt");
+  EXPECT_EQ(prepared.inventory.files[1].relative_path, "manifest.yaml");
+  EXPECT_EQ(prepared.inventory.directories.size(), 2u);
+  ASSERT_EQ(prepared.gpu_extents.size(), 1u);
+  const auto& extent = prepared.gpu_extents.front();
+  EXPECT_EQ(extent.size_bytes, 7u);
+  EXPECT_EQ(extent.relative_path, "gpu/12/device-0000.bin");
+  EXPECT_EQ(extent.source_locator, "s3://local-test-bucket/artifacts/content-1/containers/main/data/gpu/12/device-0000.bin");
+
+  auto metadata = prepare(InventoryScope::Manifest);
+  EXPECT_TRUE(metadata.gpu_extents.empty());
+  ASSERT_EQ(metadata.inventory.files.size(), 1u);
+  EXPECT_EQ(metadata.inventory.files.front().relative_path, "manifest.yaml");
+
+  EXPECT_THROW(engine.PrepareRestore(target.storage(), {}, &artifact,
+      InventoryScope::GpuRestore, TransferMode::Direct), TransferError);
+
+  // The GPU consumer accepts signed positive PIDs. Lookalikes above INT_MAX
+  // must remain local and count against staging even when streaming is allowed.
+  request_index = R"({"format":"snapshot.s3-checkpoint/v1","rootMode":448,
+      "directories":[{"path":"gpu","mode":448},{"path":"gpu/12","mode":448},
+                     {"path":"gpu/2147483648","mode":448},{"path":"gpu/4294967295","mode":448}],
+      "files":[{"path":"gpu/12/device-0000.bin","mode":384,"size":7},
+               {"path":"gpu/2147483648/device-0000.bin","mode":384,"size":5},
+               {"path":"gpu/4294967295/device-0000.bin","mode":384,"size":6},
+               {"path":"manifest.yaml","mode":384,"size":8}]})";
+  auto lookalikes = prepare();
+  EXPECT_EQ(lookalikes.inventory.size_bytes(), 19u);
+  ASSERT_EQ(lookalikes.inventory.files.size(), 3u);
+  EXPECT_EQ(lookalikes.inventory.files[0].relative_path, "gpu/2147483648/device-0000.bin");
+  EXPECT_EQ(lookalikes.inventory.files[1].relative_path, "gpu/4294967295/device-0000.bin");
+  ASSERT_EQ(lookalikes.gpu_extents.size(), 1u);
+  EXPECT_EQ(lookalikes.gpu_extents.front().relative_path, "gpu/12/device-0000.bin");
+
+  // The payload alone reaches the index limit. Keeping just the
+  // manifest must not hide that the complete publication is oversized.
+  request_index = R"({"format":"snapshot.s3-checkpoint/v1","rootMode":448,
+      "directories":[{"path":"gpu","mode":448},{"path":"gpu/12","mode":448}],
+      "files":[{"path":"gpu/12/device-0000.bin","mode":384,"size":1099511627776},
+               {"path":"manifest.yaml","mode":384,"size":8}]})";
+  try {
+    (void)prepare();
+    FAIL() << "oversized publication accepted despite a small local subset";
+  } catch (const TransferError& error) {
+    EXPECT_EQ(error.code, Failure::ARTIFACT_CORRUPT);
+  }
+
+  request_index = kRequestIndex;
+  auto cpu = prepare();
+  EXPECT_TRUE(cpu.gpu_extents.empty());
+  EXPECT_EQ(cpu.inventory.size_bytes(), 17u);
+}
+
+extern "C" bool __wrap__ZNK8snapshot10pagebroker3gpu9GpuEngine9AvailableEv(const gpu::GpuEngine*)
+{
+  return gpu_available;
+}
+
+namespace {
+class GpuStagingTest : public ModelStreamerTransferEngineTest {
+ protected:
+  void SetUp() override
+  {
+    ModelStreamerTransferEngineTest::SetUp();
+    fail_first_session = false;
+    gpu_available = true;
+    options_.restore_timeout = std::chrono::seconds(5);
+    fake_s3_root = root_.path() / "store";
+    const auto payload = fake_s3_root / "artifacts/content-1/containers/main/data";
+    fs::create_directories(payload / "gpu/12");
+    std::ofstream(payload / "data") << "requested";
+    std::ofstream(payload / "manifest.yaml") << "manifest";
+    std::ofstream(payload / "gpu/12/manifest.txt") << "metadata";
+    std::ofstream(payload / "gpu/12/device-0000.bin") << "payload";
+    request_index = R"({"format":"snapshot.s3-checkpoint/v1","rootMode":448,
+      "directories":[{"path":"gpu","mode":448},{"path":"gpu/12","mode":448}],
+      "files":[{"path":"data","mode":384,"size":9},
+               {"path":"gpu/12/device-0000.bin","mode":384,"size":7},
+               {"path":"gpu/12/manifest.txt","mode":384,"size":8},
+               {"path":"manifest.yaml","mode":384,"size":8}]})";
+  }
+
+  void TearDown() override { gpu_available = false; }
+
+  Request Restore(const std::string& id, bool named = false)
+  {
+    Request request;
+    request.set_request_id("stage-" + id);
+    request.set_transaction_id(id);
+    request.set_request_broker_pidfd(true);
+    auto* stage = request.mutable_staged_restore();
+    auto* artifact = stage->mutable_artifact();
+    artifact->set_store_id("test-store");
+    artifact->set_artifact_handle("artifacts/content-1/containers/main");
+    if (named)
+      *artifact->mutable_storage() = RequestTarget("test-store").storage();
+    return request;
+  }
+
+  void Abort(Broker& broker, const std::string& id)
+  {
+    Request request;
+    request.set_request_id("abort-" + id);
+    request.set_transaction_id(id);
+    request.mutable_abort();
+    EXPECT_TRUE(broker.HandleRequest(request).has_abort_complete());
+  }
+};
+}  // namespace
+
+TEST_F(GpuStagingTest, StreamsStagedGpuArtifactsByDefault)
+{
+  struct Case {
+    const char* name;
+    bool pidfd, available, streamed;
+  };
+  for (const auto& test : {
+      Case{"cpu", false, true, false},
+      Case{"unavailable", true, false, false},
+      Case{"stream", true, true, true}}) {
+    SCOPED_TRACE(test.name);
+    gpu_available = test.available;
+    Broker broker(root_.path() / "stage", {}, std::make_shared<gpu::GpuEngine>(), Config());
+    auto request = Restore(test.name);
+    request.set_request_broker_pidfd(test.pidfd);
+    const auto before = gpu_payload_requests.load();
+    const auto response = broker.HandleRequest(request);
+    ASSERT_TRUE(response.has_staged_restore_directory()) << response.DebugString();
+    const Path directory = response.staged_restore_directory().image_directory();
+    EXPECT_EQ(std::ifstream(directory / "data").get(), 'r');
+    EXPECT_EQ(std::ifstream(directory / "manifest.yaml").get(), 'm');
+    EXPECT_EQ(std::ifstream(directory / "gpu/12/manifest.txt").get(), 'm');
+    EXPECT_EQ(fs::exists(directory / "gpu/12/device-0000.bin"), !test.streamed);
+    EXPECT_EQ(gpu_payload_requests - before, test.streamed ? 0u : 1u);
+    Abort(broker, test.name);
+    EXPECT_FALSE(fs::exists(directory));
+  }
+}
+
+TEST_F(GpuStagingTest, CpuOnlyPublicationStagesWithoutRetainingAGpuSource)
+{
+  request_index = kRequestIndex;
+  ModelStreamerTransferEngine engine(options_);
+  const auto target = RequestTarget("request-store");
+  const auto artifact = engine.ResolveArtifactTarget(target);
+  auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, InventoryScope::GpuRestore);
+  EXPECT_EQ(prepared.inventory.size_bytes(), 17u);
+  EXPECT_TRUE(prepared.gpu_extents.empty());
+  const auto access = engine.StageRestore(std::move(prepared), root_.path() / "cpu");
+  EXPECT_FALSE(access.gpu_source);
+  EXPECT_EQ(std::ifstream(access.image_directory / "data").get(), 'r');
+  EXPECT_EQ(ends, 1u);
+}
+
+TEST_F(GpuStagingTest, ReservesOnlyLocalBytesForDefaultAndNamedStores)
+{
+  // The CPU file and both manifests occupy 25 bytes. The full index describes 32.
+  for (bool named : {false, true}) {
+    for (unsigned limit : {24, 25, 31}) {
+      SCOPED_TRACE(::testing::Message() << "named=" << named << " limit=" << limit);
+      auto config = Config();
+      if (named)
+        config.store_id.clear();
+      config.staging_bytes = limit;
+      config.active_transactions = 2;
+      Broker broker(root_.path() / "stage", root_.path(), std::make_shared<gpu::GpuEngine>(),
+                    config, kDefaultTransactionLifetime, {}, {}, {}, 2);
+      auto full = Restore("full", named);
+      full.set_request_broker_pidfd(false);
+      EXPECT_EQ(broker.HandleRequest(full).failure().code(), Failure::INSUFFICIENT_STORAGE);
+      const auto result = broker.HandleRequest(Restore("first", named));
+      if (limit < 25) {
+        EXPECT_EQ(result.failure().code(), Failure::INSUFFICIENT_STORAGE);
+        continue;
+      }
+      ASSERT_TRUE(result.has_staged_restore_directory()) << result.DebugString();
+      EXPECT_EQ(broker.HandleRequest(Restore("second", named)).failure().code(), Failure::INSUFFICIENT_STORAGE);
+      Abort(broker, "first");
+      EXPECT_TRUE(broker.HandleRequest(Restore("retry", named)).has_staged_restore_directory());
+      Abort(broker, "retry");
+    }
+  }
+}
+
+TEST_F(GpuStagingTest, FilesystemRestoresKeepLocalGpuPayloads)
+{
+  const Path store = root_.path() / "filesystem";
+  const Path publication = store / "artifacts/content-1/containers/main";
+  fs::create_directories(publication / "gpu/12");
+  std::ofstream(publication / "manifest.yaml") << "manifest";
+  std::ofstream(publication / "gpu/12/device-0000.bin") << "payload";
+  Broker broker(root_.path() / "stage", store, std::make_shared<gpu::GpuEngine>());
+  for (bool legacy : {false, true}) {
+    const std::string id = legacy ? "legacy" : "artifact";
+    auto request = Restore(id);
+    auto* stage = request.mutable_staged_restore();
+    if (legacy) {
+      test::Configure(stage->mutable_source(), stage->mutable_io_engine(), publication);
+    } else {
+      stage->mutable_artifact()->mutable_storage()->mutable_filesystem()->set_directory(store.string());
+    }
+    const auto result = broker.HandleRequest(request);
+    ASSERT_TRUE(result.has_staged_restore_directory()) << result.DebugString();
+    const Path directory = result.staged_restore_directory().image_directory();
+    // POSIX stages CPU data and borrows the publication for GPU reads.
+    EXPECT_EQ(std::ifstream(directory / "manifest.yaml").get(), 'm');
+    EXPECT_FALSE(fs::exists(directory / "gpu/12/device-0000.bin"));
+    EXPECT_EQ(std::ifstream(publication / "gpu/12/device-0000.bin").get(), 'p');
+    Abort(broker, id);
+  }
+  auto direct = Restore("direct");
+  auto* input = direct.mutable_direct_restore();
+  test::Configure(input->mutable_source(), input->mutable_io_engine(), publication);
+  EXPECT_TRUE(broker.HandleRequest(direct).has_direct_restore_ready());
+  Abort(broker, "direct");
+  EXPECT_TRUE(fs::exists(publication / "gpu/12/device-0000.bin"));
+  EXPECT_EQ(starts, 0u);
+}
+
+TEST_F(GpuStagingTest, ReleasesSessionOnFailedStageExpiryAndAbort)
+{
+  Broker broker(root_.path() / "stage", {}, std::make_shared<gpu::GpuEngine>(), Config());
+  fail_first_session = true;
+  EXPECT_TRUE(broker.HandleRequest(Restore("broken")).has_failure());
+  EXPECT_EQ(starts, 1u);
+  EXPECT_EQ(ends, 1u);
+  const auto staged = broker.HandleRequest(Restore("expired"));
+  ASSERT_TRUE(staged.has_staged_restore_directory()) << staged.DebugString();
+  EXPECT_EQ(ends, 1u);
+  broker.ReapExpiredTransactions(std::chrono::steady_clock::now() + std::chrono::hours(3));
+  EXPECT_FALSE(fs::exists(staged.staged_restore_directory().image_directory()));
+  EXPECT_EQ(ends, 2u);
+  ASSERT_TRUE(broker.HandleRequest(Restore("aborted")).has_staged_restore_directory());
+  Abort(broker, "aborted");
+  EXPECT_EQ(ends, 3u);
+}
+
+TEST_F(GpuStagingTest, NoGpuEngineStagesAllPayloadsAndMetadataOnlyReadsTheManifest)
+{
+  Broker broker(root_.path() / "stage", {}, nullptr, Config());
+  const auto result = broker.HandleRequest(Restore("all"));
+  ASSERT_TRUE(result.has_staged_restore_directory()) << result.DebugString();
+  EXPECT_EQ(gpu_payload_requests, 1u);
+  Abort(broker, "all");
+
+  auto metadata = Restore("meta");
+  auto artifact = metadata.staged_restore().artifact();
+  metadata.mutable_get_artifact_metadata()->mutable_artifact()->Swap(&artifact);
+  const auto response = broker.HandleRequest(metadata);
+  ASSERT_TRUE(response.has_get_artifact_metadata_complete()) << response.DebugString();
+  const Path directory = response.get_artifact_metadata_complete().manifest_directory();
+  EXPECT_TRUE(fs::exists(directory / "manifest.yaml"));
+  EXPECT_FALSE(fs::exists(directory / "data"));
+  EXPECT_FALSE(fs::exists(directory / "gpu/12/device-0000.bin"));
+  EXPECT_EQ(gpu_payload_requests, 1u);
+  Abort(broker, "meta");
+}
+
+TEST_F(ModelStreamerTransferEngineTest, StagedGpuReadersReplaceCoordinatorAfterPeerCancellation)
+{
+  using namespace std::chrono_literals;
+  fail_first_session = false;
+  fake_s3_root = root_.path() / "store";
+  fs::create_directory(fake_s3_root);
+  std::ofstream(fake_s3_root / "data") << "123456789";
+  options_.restore_timeout = 10s;
+  ModelStreamerTransferEngine engine(options_);
+  auto prepared = Prepared();
+  prepared.gpu_extents.push_back({"s3://local-test-bucket/data", "gpu/12/device-0000.bin", 9});
+  auto access = engine.StageRestore(std::move(prepared), root_.path() / "staged");
+  ASSERT_NE(access.gpu_source, nullptr);
+  auto old_reader = access.gpu_source->Open("gpu/12/device-0000.bin");
+  hold_responses = true;
+  char old_destination = '!';
+  Cancellation active;
+  auto pending = old_reader->Read(&old_destination, 0, 1, active);
+  auto wait = std::async(std::launch::async, [&] { pending->Wait(); });
+  Cancellation peer;
+  {
+    std::lock_guard lock(native_mutex);
+    hold_end = true;
+  }
+  auto other = std::async(std::launch::async, [&] {
+    engine.StageRestore(Prepared(), root_.path() / "peer", peer);
+  });
+  {
+    std::unique_lock lock(native_mutex);
+    EXPECT_TRUE(native_changed.wait_for(lock, 5s, [] { return next_submission_id == 3; }));
+    peer.Cancel();
+    EXPECT_TRUE(native_changed.wait_for(lock, 5s, [] { return end_entered; }));
+    EXPECT_EQ(wait.wait_for(0ms), std::future_status::timeout);
+    hold_end = false;
+    native_changed.notify_all();
+  }
+  EXPECT_THROW(other.get(), TransferError);
+  EXPECT_THROW(wait.get(), TransferError);
+  EXPECT_FALSE(active.IsCancelled());
+  EXPECT_EQ(ends, 1u);
+  hold_responses = false;
+
+  // Retain the old reader while two new readers share the replacement.
+  auto read = [&] {
+    auto reader = access.gpu_source->Open("gpu/12/device-0000.bin");
+    char data[] = "!!!!!";
+    reader->Read(data + 1, 2, 3, {})->Wait();
+    return std::string(data);
+  };
+  auto concurrent = std::async(std::launch::async, read);
+  EXPECT_EQ(read(), "!345!");
+  EXPECT_EQ(concurrent.get(), "!345!");
+  EXPECT_EQ(starts, 2u);
+  pending.reset();
+  old_reader.reset();
+  access.gpu_source.reset();
+  EXPECT_EQ(ends, 2u);
 }
