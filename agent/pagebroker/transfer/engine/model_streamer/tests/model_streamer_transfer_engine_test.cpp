@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 #include <string_view>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -27,6 +28,7 @@
 #include <vector>
 
 #include <streamer/streamer.h>
+#include "tests/file_contents.hpp"
 #include "tests/temporary_directory.hpp"
 
 namespace fs = std::filesystem;
@@ -56,6 +58,8 @@ bool expect_serial_starts = true;
 bool fail_first_session = true;
 bool timeout_first_session = false;
 bool disk_full = false;
+thread_local unsigned sync_calls = 0;
+thread_local unsigned fail_sync_at = 0;
 bool cancel_index_with_s3_error = false;
 fs::path fake_s3_root;
 int credential_status = 0;
@@ -102,6 +106,7 @@ class ModelStreamerTransferEngineTest : public ::testing::Test {
     fail_first_session = true;
     timeout_first_session = false;
     disk_full = false;
+    sync_calls = fail_sync_at = 0;
     cancel_index_with_s3_error = false;
     credential_status = credential_calls = 0;
     configured.clear();
@@ -983,6 +988,41 @@ extern "C" int __wrap_posix_fallocate(int descriptor, off_t offset, off_t length
   if (disk_full)
     return ENOSPC;
   return __real_posix_fallocate(descriptor, offset, length);
+}
+
+extern "C" int __real_msync(void*, size_t, int);
+extern "C" int __wrap_msync(void* address, size_t length, int flags)
+{
+  EXPECT_EQ(flags, MS_SYNC);
+  if (++sync_calls == fail_sync_at) {
+    errno = ENOSPC;
+    return -1;
+  }
+  return __real_msync(address, length, flags);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, MappingSyncFailurePreservesDiskFullAndAllowsTheNextRestore)
+{
+  fail_first_session = false;
+  fake_s3_root = root_.path();
+  std::ofstream(fake_s3_root / "data") << "requested";
+  std::ofstream(fake_s3_root / "manifest.yaml") << "manifest";
+  ModelStreamerTransferEngine engine(Config());
+  auto prepared = Prepared();
+  prepared.inventory.files.push_back({"s3://local-test-bucket/manifest.yaml", "manifest.yaml", 8});
+  prepared.sync_files = true;
+  fail_sync_at = 2;
+  try {
+    engine.StageRestore(std::move(prepared), root_.path() / "cache");
+    FAIL() << "staged a copy despite a failed mapping sync";
+  }
+  catch (const std::system_error& error) {
+    EXPECT_EQ(error.code(), std::errc::no_space_on_device);
+  }
+  EXPECT_EQ(sync_calls, 2u);
+  ASSERT_NO_THROW(engine.StageRestore(Prepared(), root_.path() / "restored"));
+  EXPECT_EQ(sync_calls, 2u);
+  EXPECT_EQ(test::Contents(root_.path() / "restored/data"), "requested");
 }
 
 TEST_F(ModelStreamerTransferEngineTest, NodeCacheFillReportsDiskFullBeforeStartingNativeWrites)
