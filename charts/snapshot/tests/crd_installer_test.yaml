@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: CRD installer security context
+templates:
+  - templates/operator-deployment.yaml
+tests:
+  - it: runs the CRD installer as non-root with RuntimeDefault seccomp
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name == "crd-installer")].securityContext
+          value:
+            runAsUser: 65532
+            runAsGroup: 65532
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+
+  - it: runs the CRD installer as non-root under the OpenShift anyuid SCC
+    set:
+      openshift.enabled: true
+      storage.type: s3
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: region-1
+      storage.s3.bucket: snapshots
+      operator.bindNewContents: true
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name == "crd-installer")].securityContext
+          value:
+            runAsUser: 65532
+            runAsGroup: 65532
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL

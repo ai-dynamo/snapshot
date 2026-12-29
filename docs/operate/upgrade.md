@@ -132,6 +132,11 @@ gap, the operator runs a `crd-installer` init container before it starts. It
 applies the CRDs that match the running operator, so every upgrade brings the
 CRDs up to date. Nothing is written when nothing changed.
 
+The `crd-installer` init container runs as UID and GID `65532` and requires a
+non-root user. It disallows privilege escalation and drops all Linux
+capabilities. It uses the `RuntimeDefault` seccomp profile on Kubernetes
+and omits the profile when `openshift.enabled=true`.
+
 To check what it did:
 
 ```bash
