@@ -15,6 +15,13 @@
 #include <vector>
 #include <future>
 #include <array>
+#include <atomic>
+#include <condition_variable>
+#include <chrono>
+#include <memory>
+#include <utility>
+#include <mutex>
+#include <optional>
 
 namespace {
 namespace transfer = snapshot::pagebroker::posix;
@@ -111,6 +118,152 @@ class CudaTransfer : public testing::Test {
   GpuAllocation gpu_;
   std::vector<unsigned char> source_;
 };
+
+// Producers run asynchronously, including while a different read fails. A
+// held producer intentionally ignores withdrawal until Release: the pool must
+// still retain its buffer and borrowed reader through that drain.
+class PatternReader : public snapshot::pagebroker::ChunkReader {
+ public:
+  struct State {
+    std::mutex mutex;
+    std::condition_variable changed;
+    size_t started = 0;
+    size_t retired = 0;
+    bool released = false;
+    std::optional<size_t> hold;
+    std::optional<size_t> fail;
+    std::optional<size_t> submit_failure;
+  };
+  std::shared_ptr<State> state = std::make_shared<State>();
+
+  class ReadHandle : public snapshot::pagebroker::ChunkRead {
+   public:
+    ReadHandle(std::shared_ptr<State> state, void* destination, size_t offset,
+               size_t size, Cancellation cancellation)
+        : state_(std::move(state)), withdrawn_(std::make_shared<std::atomic<bool>>(false))
+    {
+      future_ = std::async(std::launch::async,
+          [state = state_, withdrawn = withdrawn_, destination, offset, size, cancellation] {
+        {
+          std::unique_lock lock(state->mutex);
+          ++state->started;
+          state->changed.notify_all();
+          if (state->hold == offset) state->changed.wait(lock, [&] { return state->released; });
+        }
+        cancellation.ThrowIfCancelled();
+        if (*withdrawn) throw std::runtime_error("read withdrawn");
+        if (state->fail == offset) throw std::runtime_error("test storage failure");
+        auto* bytes = static_cast<unsigned char*>(destination);
+        for (size_t i = 0; i < size; ++i) bytes[i] = ((offset + i) * 7 + (offset + i) / 4096) % 251;
+      });
+    }
+    ~ReadHandle() override
+    {
+      Withdraw();
+      if (future_.valid()) future_.wait();
+      std::lock_guard lock(state_->mutex);
+      ++state_->retired;
+      state_->changed.notify_all();
+    }
+    void Withdraw() noexcept override { *withdrawn_ = true; }
+    void Wait() override { future_.get(); }
+   private:
+    std::shared_ptr<State> state_;
+    std::shared_ptr<std::atomic<bool>> withdrawn_;
+    std::future<void> future_;
+  };
+
+  std::unique_ptr<snapshot::pagebroker::ChunkRead> Read(
+      void* destination, size_t offset, size_t size, const Cancellation& cancellation) override
+  {
+    if (state->submit_failure == offset) throw std::runtime_error("test submission failure");
+    return std::make_unique<ReadHandle>(state, destination, offset, size, cancellation);
+  }
+  bool WaitStarted(size_t count)
+  {
+    std::unique_lock lock(state->mutex);
+    return state->changed.wait_for(lock, std::chrono::seconds(10), [&] { return state->started >= count; });
+  }
+  void Release()
+  {
+    std::lock_guard lock(state->mutex);
+    state->released = true;
+    state->changed.notify_all();
+  }
+};
+
+TEST_F(CudaTransfer, ReaderOffsetsAndShortTailReachDevice)
+{
+  const std::array contexts{gpu_.context};
+  auto pool = MakePool(contexts, {4, chunk_bytes});
+  PatternReader reader;
+  Cancellation cancellation;
+  ASSERT_NO_THROW(pool->Restore(reader, gpu_.context, gpu_.memory, data_bytes, gpu_.stream, cancellation));
+  std::vector<unsigned char> restored(data_bytes);
+  ASSERT_EQ(cuMemcpyDtoH(restored.data(), gpu_.memory, data_bytes), CUDA_SUCCESS);
+  EXPECT_EQ(restored, source_);
+  EXPECT_EQ(reader.state->retired, 18u);
+  ASSERT_NO_FATAL_FAILURE(RoundTrip(*pool));
+}
+
+TEST_F(CudaTransfer, ReaderFailureDrainsAnotherReadBeforeReturning)
+{
+  const std::array contexts{gpu_.context};
+  auto pool = MakePool(contexts, {2, chunk_bytes});
+  PatternReader reader;
+  reader.state->fail = 0;
+  reader.state->hold = chunk_bytes;
+  Cancellation cancellation;
+  auto transfer = std::async(std::launch::async, [&] {
+    pool->Restore(reader, gpu_.context, gpu_.memory, data_bytes, gpu_.stream, cancellation);
+  });
+  const bool started = reader.WaitStarted(2);
+  const auto held = transfer.wait_for(std::chrono::seconds(0));
+  // Release before any fatal assertion or future destruction can wait for it.
+  reader.Release();
+  EXPECT_TRUE(started);
+  EXPECT_EQ(held, std::future_status::timeout);
+  EXPECT_THROW(transfer.get(), std::runtime_error);
+  EXPECT_EQ(reader.state->retired, 2u);
+  ASSERT_NO_FATAL_FAILURE(RoundTrip(*pool));
+}
+
+TEST_F(CudaTransfer, ReaderCancellationDrainsHeldReadWithoutCopying)
+{
+  const std::array contexts{gpu_.context};
+  auto pool = MakePool(contexts, {2, chunk_bytes});
+  PatternReader reader;
+  reader.state->hold = 0;
+  Cancellation cancellation;
+  ASSERT_EQ(cuMemsetD8(gpu_.memory, 93, data_bytes), CUDA_SUCCESS);
+  auto transfer = std::async(std::launch::async, [&] {
+    pool->Restore(reader, gpu_.context, gpu_.memory, data_bytes, gpu_.stream, cancellation);
+  });
+  const bool started = reader.WaitStarted(2);
+  cancellation.Cancel();
+  const auto held = transfer.wait_for(std::chrono::seconds(0));
+  reader.Release();
+  EXPECT_TRUE(started);
+  EXPECT_EQ(held, std::future_status::timeout);
+  EXPECT_THROW(transfer.get(), snapshot::pagebroker::CancellationError);
+  std::vector<unsigned char> restored(data_bytes);
+  ASSERT_EQ(cuMemcpyDtoH(restored.data(), gpu_.memory, data_bytes), CUDA_SUCCESS);
+  EXPECT_EQ(restored, std::vector<unsigned char>(data_bytes, 93));
+  EXPECT_EQ(reader.state->retired, 2u);
+  ASSERT_NO_FATAL_FAILURE(RoundTrip(*pool));
+}
+
+TEST_F(CudaTransfer, ReaderSubmissionFailureAllowsLaterTransfer)
+{
+  const std::array contexts{gpu_.context};
+  auto pool = MakePool(contexts, {2, chunk_bytes});
+  PatternReader reader;
+  reader.state->submit_failure = chunk_bytes;
+  Cancellation cancellation;
+  EXPECT_THROW(pool->Restore(reader, gpu_.context, gpu_.memory, data_bytes, gpu_.stream, cancellation), std::runtime_error);
+  EXPECT_EQ(reader.state->started, reader.state->retired);
+  ASSERT_NO_FATAL_FAILURE(RoundTrip(*pool));
+}
 
 TEST_F(CudaTransfer, ReusesSlotsAcrossFilesAndPartialFinalChunks)
 {

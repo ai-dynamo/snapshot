@@ -135,6 +135,18 @@ ModelStreamerRestore::StreamerEntry::~StreamerEntry() noexcept
   ReleaseMappings();
 }
 
+void
+ModelStreamerRestore::StreamerEntry::AddRange(const char* path, size_t offset, size_t size, void* destination)
+{
+  request.paths.push_back(path);
+  request.range_counts.push_back(1);
+  request.offsets.push_back(offset);
+  request.sizes.push_back(size);
+  request.destinations.push_back(destination);
+  completed.push_back(false);
+  bytes += size;
+}
+
 bool
 ModelStreamerRestore::StreamerEntry::TryAddFile(const CheckpointFile& file, const Path& destination, uintmax_t batch_bytes,
                                                 bool preallocate)
@@ -146,12 +158,6 @@ ModelStreamerRestore::StreamerEntry::TryAddFile(const CheckpointFile& file, cons
     throw std::runtime_error("too many files in one Model Streamer submission");
 
   const size_t file_bytes = CheckedRestoreFileSize(file.size_bytes);
-  request.paths.push_back(file.source_locator.c_str());
-  request.range_counts.push_back(1);
-  request.offsets.push_back(0);
-  request.sizes.push_back(file_bytes);
-  request.destinations.push_back(MAP_FAILED);
-  completed.push_back(false);
 
   FileDescriptor descriptor(open(destination.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600));
   if (descriptor.get() < 0)
@@ -169,27 +175,27 @@ ModelStreamerRestore::StreamerEntry::TryAddFile(const CheckpointFile& file, cons
     throw SystemError("size restore staging file");
   }
   cancellation.ThrowIfCancelled();
-  void* address = mmap(nullptr, file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor.get(), 0);
-  if (address == MAP_FAILED)
+  // Allocate the record first so no allocation can lose a successful mapping.
+  auto& mapping = owned_mappings.emplace_back(MAP_FAILED, file_bytes);
+  mapping.address = mmap(nullptr, file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor.get(), 0);
+  if (mapping.address == MAP_FAILED)
     throw SystemError("map restore staging file");
-  request.destinations.back() = address;
+  AddRange(file.source_locator.c_str(), 0, file_bytes, mapping.address);
   // Native reads write through this mapping, so final file permissions can be
   // applied before submission. Record the mapping first for failure cleanup.
   ApplyPermissions(destination, file.permissions, cancellation);
   cancellation.ThrowIfCancelled();
-  bytes += file_bytes;
   return true;
 }
 
 void
 ModelStreamerRestore::StreamerEntry::ReleaseMappings() noexcept
 {
-  for (size_t i = 0; i < request.destinations.size(); ++i) {
-    if (request.destinations[i] != MAP_FAILED) {
-      munmap(request.destinations[i], request.sizes[i]);
-      request.destinations[i] = MAP_FAILED;
-    }
+  for (const auto& mapping : owned_mappings) {
+    if (mapping.address != MAP_FAILED)
+      munmap(mapping.address, mapping.size);
   }
+  owned_mappings.clear();
   if (batch_slots != nullptr) {
     batch_slots->Release();
     batch_slots = nullptr;
@@ -821,6 +827,83 @@ ModelStreamerRestore::StreamerEntry::Wait() noexcept
   completion_state = CompletionState::Settled;
 }
 
+// Readers borrow the coordinator; each handle retains its own ABI arrays and
+// locator until native access ends. No ownership cycle reaches the worker.
+class ModelStreamerRestore::RangeReader final : public ChunkReader {
+ public:
+  RangeReader(ModelStreamerRestore& owner, std::string locator, std::size_t bytes)
+      : owner_(owner), locator_(std::move(locator)), bytes_(bytes),
+        state_(std::make_shared<RestoreState>()) {}
+
+  class ReadHandle final : public ChunkRead {
+   public:
+    explicit ReadHandle(std::shared_ptr<StreamerEntry> entry) : entry_(std::move(entry)) {}
+    ~ReadHandle() override
+    {
+      entry_->Withdraw();
+      entry_->Wait();
+    }
+    void Withdraw() noexcept override { entry_->Withdraw(); }
+    void Wait() override
+    {
+      while (entry_->completion_state == StreamerEntry::CompletionState::Published &&
+             entry_->completion_future.wait_for(std::chrono::milliseconds::zero()) != std::future_status::ready) {
+        if (entry_->cancellation.IsCancelled()) {
+          // Withdrawal fences a queued destination even while the worker drains
+          // another request. A claimed read must still drain unconditionally.
+          entry_->Withdraw();
+          break;
+        }
+        if (entry_->admission.load() != Admission::Pending)
+          break;
+        entry_->completion_future.wait_until(std::min(
+            entry_->cancellation.Deadline(), Cancellation::Clock::now() + kCancellationPollInterval));
+      }
+      entry_->Wait();
+      if (entry_->completion_error) std::rethrow_exception(entry_->completion_error);
+      entry_->cancellation.ThrowIfCancelled();
+      if (entry_->completion_state == StreamerEntry::CompletionState::Withdrawn)
+        throw CancellationError(CancellationError::Reason::CANCELLED);
+    }
+   private:
+    std::shared_ptr<StreamerEntry> entry_;
+  };
+
+  std::unique_ptr<ChunkRead> Read(void* destination, std::size_t offset, std::size_t size,
+                                 const Cancellation& cancellation) override
+  {
+    cancellation.ThrowIfCancelled();
+    if (!destination || !size || offset > bytes_ || size > bytes_ - offset)
+      throw std::invalid_argument("invalid Model Streamer object range");
+    auto entry = std::make_shared<StreamerEntry>();
+    entry->source_locator = locator_;
+    entry->restore_state = state_;
+    entry->cancellation = cancellation;
+    entry->AddRange(entry->source_locator.c_str(), offset, size, destination);
+    entry->completion_future = entry->completion.get_future();
+    auto handle = std::make_unique<ReadHandle>(entry);
+    owner_.StartWorker();
+    // All potentially throwing ownership and array allocations precede this
+    // no-throw queue boundary. The handle already owns the drain obligation.
+    entry->completion_state = StreamerEntry::CompletionState::Published;
+    owner_.QueueSubmission(entry);
+    return handle;
+  }
+ private:
+  ModelStreamerRestore& owner_;
+  const std::string locator_;
+  const std::size_t bytes_;
+  const std::shared_ptr<RestoreState> state_;
+};
+
+std::unique_ptr<ChunkReader>
+ModelStreamerRestore::OpenRanges(std::string source_locator, std::size_t object_bytes)
+{
+  if (source_locator.empty() || source_locator.find('\0') != std::string::npos)
+    throw std::invalid_argument("invalid Model Streamer source locator");
+  return std::make_unique<RangeReader>(*this, std::move(source_locator), object_bytes);
+}
+
 // Per-call ownership stays on the caller; only published entries cross threads.
 struct ModelStreamerRestore::RestoreProgress {
   const CheckpointInventory& inventory;
@@ -956,11 +1039,17 @@ ModelStreamerRestore::RestoreFiles(const CheckpointInventory& inventory, const P
 }
 
 void
+ModelStreamerRestore::StartWorker()
+{
+  std::call_once(start_once_, [this] { worker_ = std::thread([this] { Run(); }); });
+}
+
+void
 ModelStreamerRestore::Stage(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation)
 {
   cancellation.ThrowIfCancelled();
   CreateDirectoryTree(inventory, destination, cancellation);
-  std::call_once(start_once_, [this] { worker_ = std::thread([this] { Run(); }); });
+  StartWorker();
   RestoreFiles(inventory, destination, cancellation);
   ApplyTreePermissions(inventory, destination, cancellation);
 }

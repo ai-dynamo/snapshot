@@ -110,19 +110,16 @@ Reader tuning does not change SDK upload limits.
 `restoreBatchBytes` controls the target download batch size (default: 10 GB).
 Files larger than this value are downloaded whole.
 
-`restorePreparationSlots` controls how many batches each restore can prepare
-ahead, including the active batch (default: 3). Higher values may improve
-throughput but can increase memory use and contention.
+PageBroker shares `restorePreparationSlots` (default 3) across all restores
+and S3 stores. Each staged batch holds a slot from file preparation until
+PageBroker releases its mappings. A range read into a caller-owned buffer
+uses no preparation slot. The caller must keep the buffer until the read
+drains.
 
-Neither limit is per restore:
-
-- Each S3 connection downloads at most `restoreBatchBytes` at once. Restores
-  of the same connection share this amount. Raise it to download more in
-  parallel.
-- PageBroker holds at most `restorePreparationSlots` batches at once,
-  prepared or being downloaded, whatever the number of restores and S3
-  stores. A restore that finds no free slot waits for a batch to finish. A
-  file larger than a batch is one batch.
+Each connection admits up to eight active submissions. Staged files and
+range reads share the connection's `restoreBatchBytes` budget. An oversized
+submission runs alone. This limit bounds active downloads on a connection.
+It does not cap total process memory.
 
 `restorePreallocate` controls how a restore creates each staging file. With
 `true` (default), PageBroker reserves the whole file with `posix_fallocate`

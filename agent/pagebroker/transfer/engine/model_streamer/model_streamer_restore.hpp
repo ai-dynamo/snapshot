@@ -21,6 +21,7 @@
 
 #include "transfer/checkpoint_inventory.hpp"
 #include "cancellation.hpp"
+#include "transfer/chunk_reader.hpp"
 #include "model_streamer_config.hpp"
 
 namespace snapshot::pagebroker {
@@ -150,7 +151,13 @@ class ModelStreamerRestore {
   // Production inventories come from S3StorageBackend::PrepareRestore().
   void Stage(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation = {});
 
+  // Binds one immutable indexed S3 object. The caller must retain this
+  // coordinator until the reader and all its handles have drained. Different
+  // offsets may be submitted concurrently; they share staged-work admission.
+  std::unique_ptr<ChunkReader> OpenRanges(std::string source_locator, std::size_t object_bytes);
+
  private:
+  class RangeReader;
   friend class ModelStreamerRestoreTestPeer;
   enum class Admission { Pending, Claimed, Cancelled };
 
@@ -172,8 +179,9 @@ class ModelStreamerRestore {
     // Also returns the batch slot of the entry. Repeated calls are harmless;
     // destruction also releases remaining mappings.
     void ReleaseMappings() noexcept;
+    // Discard the entry on exception. The SDK arrays may be partially populated.
+    void AddRange(const char* path, std::size_t offset, std::size_t size, void* destination);
     // Adds a nonempty file, or returns false when it belongs in the next batch.
-    // On exception, discard the entry; its arrays may be partially populated.
     bool TryAddFile(const CheckpointFile& file, const Path& destination, uintmax_t batch_bytes, bool preallocate);
 
     // Caller-only: fence pending native admission before releasing mappings.
@@ -190,6 +198,13 @@ class ModelStreamerRestore {
       std::vector<void*> destinations;
     } request;
 
+    // The SDK borrows every destination. Only staging files have mappings to release.
+    struct OwnedMapping {
+      void* address;
+      std::size_t size;
+    };
+    std::vector<OwnedMapping> owned_mappings;
+    std::string source_locator;
     std::shared_ptr<RestoreState> restore_state;
     uintmax_t bytes = 0;
     // Set while the entry holds a batch slot. The slots outlive the entry: the
@@ -223,6 +238,8 @@ class ModelStreamerRestore {
 
   struct RestoreProgress;
 
+  // Starts the worker once, before any submission can be published.
+  void StartWorker();
   // Processes work until shutdown or failure, then drains native access before
   // completing retained entries. Owns all native API calls and active state.
   void Run() noexcept;
