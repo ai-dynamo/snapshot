@@ -704,6 +704,123 @@ func TestInspectRestoreRequiresTheRestoreProxy(t *testing.T) {
 	}
 }
 
+func TestWaitForRestoreProxy(t *testing.T) {
+	proxySpec := &specs.Spec{
+		Process: &specs.Process{Args: []string{podcontract.RestoreProxyPath, "--", "sleep", "infinity"}},
+	}
+	nonProxySpec := &specs.Spec{
+		Process: &specs.Process{Args: []string{"sleep", "infinity"}},
+	}
+
+	overrideTimers := func(t *testing.T) {
+		t.Helper()
+		origTimeout, origInterval := restoreProxyStartupTimeout, restoreProxyPollInterval
+		restoreProxyStartupTimeout = 80 * time.Millisecond
+		restoreProxyPollInterval = 5 * time.Millisecond
+		t.Cleanup(func() {
+			restoreProxyStartupTimeout, restoreProxyPollInterval = origTimeout, origInterval
+		})
+	}
+
+	t.Run("waits while runc init transitions to the restore proxy", func(t *testing.T) {
+		overrideTimers(t)
+		calls := 0
+		orig := readInitCmdline
+		readInitCmdline = func(int) (string, error) {
+			calls++
+			if calls < 3 {
+				return "runc init", nil
+			}
+			return podcontract.RestoreProxyPath + " -- sleep infinity", nil
+		}
+		t.Cleanup(func() { readInitCmdline = orig })
+
+		if err := WaitForRestoreProxy(context.Background(), 123, proxySpec); err != nil {
+			t.Fatalf("WaitForRestoreProxy: %v", err)
+		}
+		if calls != 3 {
+			t.Fatalf("readInitCmdline calls = %d, want 3", calls)
+		}
+	})
+
+	t.Run("fails immediately when the OCI spec does not configure the proxy", func(t *testing.T) {
+		overrideTimers(t)
+		calls := 0
+		orig := readInitCmdline
+		readInitCmdline = func(int) (string, error) {
+			calls++
+			return "sleep infinity", nil
+		}
+		t.Cleanup(func() { readInitCmdline = orig })
+
+		err := WaitForRestoreProxy(context.Background(), 123, nonProxySpec)
+		if err == nil || !strings.Contains(err.Error(), "NRI plugin did not set up this container") {
+			t.Fatalf("error = %v, want NRI error", err)
+		}
+		if calls != 1 {
+			t.Fatalf("readInitCmdline calls = %d, want 1", calls)
+		}
+	})
+
+	t.Run("stops immediately when PID 1 exits", func(t *testing.T) {
+		overrideTimers(t)
+		calls := 0
+		orig := readInitCmdline
+		readInitCmdline = func(int) (string, error) {
+			calls++
+			if calls == 1 {
+				return "runc init", nil
+			}
+			return "", fmt.Errorf("failed to read /proc/123/status: %w", os.ErrNotExist)
+		}
+		t.Cleanup(func() { readInitCmdline = orig })
+
+		err := WaitForRestoreProxy(context.Background(), 123, proxySpec)
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("error = %v, want os.ErrNotExist", err)
+		}
+		if calls != 2 {
+			t.Fatalf("readInitCmdline calls = %d, want 2", calls)
+		}
+	})
+
+	t.Run("returns the non-proxy error when startup times out", func(t *testing.T) {
+		overrideTimers(t)
+		orig := readInitCmdline
+		readInitCmdline = func(int) (string, error) {
+			return "runc init", nil
+		}
+		t.Cleanup(func() { readInitCmdline = orig })
+
+		err := WaitForRestoreProxy(context.Background(), 123, proxySpec)
+		if err == nil || !strings.Contains(err.Error(), `"runc init"`) {
+			t.Fatalf("error = %v, want error naming runc init", err)
+		}
+	})
+
+	t.Run("honors context cancellation without waiting", func(t *testing.T) {
+		overrideTimers(t)
+		calls := 0
+		orig := readInitCmdline
+		readInitCmdline = func(int) (string, error) {
+			calls++
+			return "runc init", nil
+		}
+		t.Cleanup(func() { readInitCmdline = orig })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		err := WaitForRestoreProxy(ctx, 123, proxySpec)
+		if err == nil || !strings.Contains(err.Error(), `"runc init"`) {
+			t.Fatalf("error = %v, want error naming runc init", err)
+		}
+		if calls != 1 {
+			t.Fatalf("readInitCmdline calls = %d, want 1", calls)
+		}
+	})
+}
+
 func TestInspectRestoreUsesDestinationNameForPodLookup(t *testing.T) {
 	manifest := types.NewCheckpointManifest(
 		"content-uid-123",

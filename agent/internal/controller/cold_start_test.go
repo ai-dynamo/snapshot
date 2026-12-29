@@ -156,13 +156,23 @@ func TestColdStartTargetNeedsARunningRestoreProxy(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var checkedPID int
+			var checkedSpec *specs.Spec
 			checked := false
-			original := checkRestoreProxyFn
-			checkRestoreProxyFn = func(pid int) error {
-				checked, checkedPID = true, pid
+			original := waitForRestoreProxyFn
+			waitForRestoreProxyFn = func(_ context.Context, pid int, spec *specs.Spec) error {
+				checked, checkedPID, checkedSpec = true, pid, spec
 				return tc.checkErr
 			}
-			t.Cleanup(func() { checkRestoreProxyFn = original })
+			t.Cleanup(func() { waitForRestoreProxyFn = original })
+
+			wantSpec := &specs.Spec{Process: &specs.Process{Args: []string{podcontract.RestoreProxyPath}}}
+			if tc.runtime.resolveContainerPID > 0 {
+				pid := tc.runtime.resolveContainerPID
+				tc.runtime.resolveContainerFn = func(_ context.Context, id string) (int, *specs.Spec, error) {
+					tc.runtime.resolvedContainerIDs = append(tc.runtime.resolvedContainerIDs, id)
+					return pid, wantSpec, nil
+				}
+			}
 
 			w := makeTestController(t, nil)
 			w.runtime = tc.runtime
@@ -180,6 +190,7 @@ func TestColdStartTargetNeedsARunningRestoreProxy(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantPID, pid)
 			assert.Equal(t, tc.wantPID, checkedPID, "it checks the PID it returns")
+			assert.Same(t, wantSpec, checkedSpec, "it passes the container OCI spec to the proxy wait")
 			assert.Equal(t, []string{"c1"}, tc.runtime.resolvedContainerIDs)
 		})
 	}
@@ -201,17 +212,25 @@ func TestColdStartableAgreesWithWhatTheFailureChanged(t *testing.T) {
 	}
 }
 
-// replaceRestoreProxyCheck replaces the PID 1 check for one test. The returned
+// replaceRestoreProxyCheck replaces the PID 1 checks for one test. The returned
 // pointer counts the calls.
 func replaceRestoreProxyCheck(t *testing.T, check func(int) error) *int {
 	t.Helper()
 	calls := 0
-	original := checkRestoreProxyFn
+	originalCheck := checkRestoreProxyFn
+	originalWait := waitForRestoreProxyFn
 	checkRestoreProxyFn = func(pid int) error {
 		calls++
 		return check(pid)
 	}
-	t.Cleanup(func() { checkRestoreProxyFn = original })
+	waitForRestoreProxyFn = func(_ context.Context, pid int, _ *specs.Spec) error {
+		calls++
+		return check(pid)
+	}
+	t.Cleanup(func() {
+		checkRestoreProxyFn = originalCheck
+		waitForRestoreProxyFn = originalWait
+	})
 	return &calls
 }
 

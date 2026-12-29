@@ -143,9 +143,15 @@ func (r *ContainerdRuntime) findRunningContainerByPod(ctx context.Context, podNa
 	}
 
 	// During container restarts, both the old and new container may be listed;
-	// pick the first with a live task.
+	// pick the first whose task is running (skipping Created tasks still in
+	// runc init and Stopped tasks waiting for removal).
 	for _, c := range containers {
-		if _, err := c.Task(ctx, nil); err == nil {
+		task, err := c.Task(ctx, nil)
+		if err != nil {
+			continue
+		}
+		status, err := task.Status(ctx)
+		if err == nil && status.Status == containerd.Running {
 			return c, nil
 		}
 	}
