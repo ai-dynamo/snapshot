@@ -113,22 +113,20 @@ Both require Docker.
    no `Signed-off-by` trailer fails the DCO check and cannot be merged. See
    [CONTRIBUTING.md](CONTRIBUTING.md#developer-certificate-of-origin-dco).
 
-2. **Every commit must also be cryptographically signed.** This is a *separate*
-   requirement from the sign-off above, and `git commit -s` does not satisfy it.
-   `main` requires verified signatures with no bypass list, so a branch holding
-   one `Unverified` commit cannot be merged by anyone — the DCO check still
-   passes and CI still goes green, and the pull request simply never merges.
-   Confirm `git config commit.gpgsign` is `true` and that the signing key is
-   registered with GitHub **as a signing key** before you commit. Check a commit
-   with `git cat-file commit HEAD | grep '^gpgsig'`, not
-   `git log --show-signature`, which reports a signed commit as unsigned unless
-   `gpg.ssh.allowedSignersFile` is set. To re-sign a branch:
+2. **Every commit must also be cryptographically signed.** This is separate from
+   the sign-off, and `git commit -s` does not give you it. `main` requires
+   verified signatures and has no bypass list, so a branch with one `Unverified`
+   commit never merges, while the DCO check passes and CI stays green. Set
+   `commit.gpgsign` to `true`, and register the key with GitHub **as a signing
+   key**. Check a commit by its headers, because `git log --show-signature`
+   reports a signed commit as unsigned until `gpg.ssh.allowedSignersFile` is set:
 
    ```sh
-   git rebase --exec 'git commit --amend --no-edit -n -S' origin/main
+   git cat-file commit HEAD | sed '/^$/q' | grep -q '^gpgsig ' && echo signed
    ```
 
-   See [CONTRIBUTING.md](CONTRIBUTING.md#signing-your-commits-cryptographically).
+   [CONTRIBUTING.md](CONTRIBUTING.md#signing-your-commits-cryptographically) has
+   the setup and how to re-sign a branch you already pushed.
 
 3. **Every pull request must link an approved issue.** The
    `Validate Issue Reference` check fails when a pull request references no

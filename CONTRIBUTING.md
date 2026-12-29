@@ -321,16 +321,14 @@ maintainers decide.
 
 ## Developer Certificate of Origin (DCO)
 
-Every commit must satisfy **two independent requirements**, and passing one says
-nothing about the other:
+Every commit must meet **two separate requirements**:
 
 | Requirement | What it adds | Enforced by | Set up with |
 | --- | --- | --- | --- |
-| **Sign-off** (this section) | A `Signed-off-by` trailer in the message | The `DCO` check | `git commit -s` |
-| **Signature** ([next section](#signing-your-commits-cryptographically)) | A cryptographic signature over the commit | The `main` ruleset | `git config commit.gpgsign true` |
+| **Sign-off** (this section) | A `Signed-off-by` trailer | The `DCO` check | `git commit -s` |
+| **Signature** ([next section](#signing-your-commits-cryptographically)) | A cryptographic signature | The `main` ruleset | `git config commit.gpgsign true` |
 
-A commit can carry a sign-off and no signature, or the reverse. "Unsigned" below
-always means a missing sign-off.
+One does not give you the other. Below, "sign off" always means the trailer.
 
 Snapshot requires all contributions to be signed off with the
 [Developer Certificate of Origin (DCO)](https://developercertificate.org/).
@@ -382,87 +380,73 @@ git push --force-with-lease
 
 ## Signing your commits cryptographically
 
-Separately from the sign-off, **`main` requires every commit to carry a verified
-cryptographic signature.** A pull request containing even one commit GitHub shows
-as `Unverified` cannot be merged, and no one can override it — the rule has no
-bypass list, so maintainers and admins are as stuck as anyone else.
+`main` requires a verified cryptographic signature on every commit, and the rule
+has no bypass list: a pull request with one `Unverified` commit does not merge,
+and no one can override it. Nothing tells you earlier — the `DCO` check passes,
+CI goes green, and a code owner approves. Set signing up before your first pull
+request.
 
-Nothing warns you before a reviewer tries to merge. The `DCO` check passes, CI
-goes green, a code owner approves, and the pull request still will not merge. So
-set signing up once, before you open your first pull request.
+### Set it up
 
-### Setting it up
+Git signs with a key, and you register that same key with GitHub **as a signing
+key**. An authentication key does not count; GitHub lists the two separately.
 
-Signing needs a key Git signs with locally **and** the same key registered with
-GitHub as a *signing* key. A key registered only for authentication does not
-count, and GitHub lists the two separately.
-
-SSH is the shorter path if you already push over SSH:
+For SSH, give the path to your own public key:
 
 ```bash
 git config --global gpg.format ssh
-git config --global user.signingkey ~/.ssh/id_ed25519.pub
+git config --global user.signingkey ~/.ssh/<your-key>.pub
 git config --global commit.gpgsign true
 ```
 
-Then add the **public** key at
-[github.com/settings/keys](https://github.com/settings/keys) under *SSH and GPG
-keys* → **New SSH key**, with *Key type* set to **Signing Key**.
+Add that public key at [github.com/settings/keys](https://github.com/settings/keys)
+under **New SSH key**, with *Key type* set to **Signing Key**.
 
-For GPG, use your key ID and upload the public key in the same place under *GPG
-keys*:
+For GPG, set the format as well, or Git keeps signing with SSH:
 
 ```bash
+git config --global gpg.format openpgp
 git config --global user.signingkey <your-key-id>
 git config --global commit.gpgsign true
 ```
 
-See GitHub's [commit signature verification](https://docs.github.com/authentication/managing-commit-signature-verification)
-for key generation and the per-platform agent setup.
+Upload the public key in the same place, under *GPG keys*. GitHub's
+[commit signature verification](https://docs.github.com/authentication/managing-commit-signature-verification)
+covers key generation and agent setup.
 
-### Checking it works
+### Check it
 
-Check that the commit carries a signature at all:
+Read the commit headers:
 
 ```bash
-git cat-file commit HEAD | grep -q '^gpgsig' && echo signed || echo UNSIGNED
+git cat-file commit HEAD | sed '/^$/q' | grep -q '^gpgsig ' && echo signed || echo UNSIGNED
 ```
 
-Prefer that over `git log --show-signature`, which *verifies* rather than
-reports: with SSH signing it fails with `gpg.ssh.allowedSignersFile needs to be
-configured` and labels a perfectly well-signed commit `N`. Verifying your own SSH
-signatures locally means maintaining an allowed-signers file, which GitHub does
-not need:
+`git log --show-signature` verifies instead, so with SSH it calls a correctly
+signed commit `N` until you give it an allowed-signers file:
 
 ```bash
-echo "$(git config user.email) $(cat ~/.ssh/id_ed25519.pub)" > ~/.ssh/allowed_signers
+printf '%s %s\n' "$(git config user.email)" "$(cat ~/.ssh/<your-key>.pub)" >> ~/.ssh/allowed_signers
 git config --global gpg.ssh.allowedSignersFile ~/.ssh/allowed_signers
 ```
 
-What actually gates the merge is GitHub's view. After pushing, the commit should
-show a **Verified** badge; `Unverified` or no badge means the key is not
-registered as a signing key, and the pull request will not merge.
+GitHub decides the merge, not your terminal. After you push, the commit shows
+**Verified**; any other state blocks the merge, and the badge gives the reason.
+GitHub also matches the committer email against your account, so a registered key
+alone is not enough.
 
-### Signing commits you already pushed
+### Sign commits you already pushed
 
-Signing is not retroactive — turning it on does not touch existing commits.
-Re-sign the whole branch:
+Signing is not retroactive, so re-sign the whole branch:
 
 ```bash
-git config commit.gpgsign true
 git rebase --exec 'git commit --amend --no-edit -n -S' origin/main
 git push --force-with-lease
 ```
 
-Both requirements at once, if the branch is also missing sign-offs:
-
-```bash
-git rebase --signoff --exec 'git commit --amend --no-edit -n -S' origin/main
-git push --force-with-lease
-```
-
-Force-pushing dismisses existing approvals, so re-sign before asking for review
-rather than after.
+Add `--signoff` if the branch also needs sign-offs. A rebase rewrites merge
+commits, so check the result if the branch has any. A force push dismisses
+approvals, so re-sign before you ask for review.
 
 ## Developer Certificate of Origin 1.1
 
