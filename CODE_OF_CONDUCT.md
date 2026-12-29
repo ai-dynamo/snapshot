@@ -21,6 +21,20 @@ With these considerations in mind, we agree to behave mindfully toward each othe
 6. Committing to **repairing harm** when it occurs.
 7. Behaving in other ways that promote and sustain the **well-being of our community**.
 
+### Working on an Issue
+
+Comment on the issue to ask a maintainer for permission to work on it. Wait
+for explicit approval before you implement the change or open a pull request.
+Silence does not mean approval.
+
+The `approved` label covers only the scope of the issue. It does not give you
+permission to take over another contributor's work. If someone else is
+assigned, say whether you want to take over or start a competing implementation.
+Wait for a maintainer to approve that specific request in the issue.
+
+If there is a pull request, add a comment that links to the issue. Ask
+contributors to discuss scope and ownership in the issue.
+
 
 ## Restricted Behaviors
 
