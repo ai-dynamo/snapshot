@@ -15,6 +15,7 @@ namespace {
 // Interrupt transaction directory creation without changing production code. Each
 // worker owns its hook; unrelated filesystem operations remain unchanged.
 thread_local std::function<void(const char*)> mkdir_hook;
+thread_local std::function<int(int)> fsync_hook;
 struct StatvfsOverride {
   snapshot::pagebroker::Path path;
   uintmax_t available;
@@ -30,6 +31,18 @@ extern "C" int __wrap_mkdir(const char* path, mode_t mode)
   if (result == 0 && mkdir_hook)
     mkdir_hook(path);
   return result;
+}
+
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_fsync(int fd)
+{
+  if (fsync_hook) {
+    if (const int error = fsync_hook(fd)) {
+      errno = error;
+      return -1;
+    }
+  }
+  return __real_fsync(fd);
 }
 
 extern "C" int __real_statvfs(const char*, struct statvfs*);
@@ -48,6 +61,9 @@ extern "C" int __wrap_statvfs(const char* path, struct statvfs* result)
 }
 
 namespace snapshot::pagebroker::test {
+ScopedFsyncHook::ScopedFsyncHook(std::function<int(int)> hook) { fsync_hook = std::move(hook); }
+ScopedFsyncHook::~ScopedFsyncHook() { fsync_hook = {}; }
+
 ScopedStatvfsHook::ScopedStatvfsHook(Path path, uintmax_t available, int error)
 {
   statvfs_override = StatvfsOverride{std::move(path), available, error};

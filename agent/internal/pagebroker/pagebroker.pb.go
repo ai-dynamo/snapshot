@@ -1442,7 +1442,7 @@ func (x *NodeCacheSource) GetArtifact() *PublishedArtifact {
 // A full slot pool returns UNAVAILABLE before any store I/O.
 type FillNodeCacheRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The copy lives at artifacts/<content_uid>/. Imports use the original artifact UID.
+	// Local PodSnapshotContent UID under artifacts/. An import keeps its original UID in the source.
 	ContentUid string             `protobuf:"bytes,1,opt,name=content_uid,json=contentUid,proto3" json:"content_uid,omitempty"`
 	Sources    []*NodeCacheSource `protobuf:"bytes,2,rep,name=sources,proto3" json:"sources,omitempty"`
 	FreeBytes  uint64             `protobuf:"varint,3,opt,name=free_bytes,json=freeBytes,proto3" json:"free_bytes,omitempty"` // Room left under the node cache size limit.

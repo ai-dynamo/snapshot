@@ -168,7 +168,7 @@ message NodeCacheSource
 // A full slot pool returns UNAVAILABLE before any store I/O.
 message FillNodeCacheRequest
 {
-  // The copy lives at artifacts/<content_uid>/. Imports use the original artifact UID.
+  // Local PodSnapshotContent UID under artifacts/. An import keeps its original UID in the source.
   string content_uid = 1;
   repeated NodeCacheSource sources = 2;
   uint64 free_bytes = 3;        // Room left under the node cache size limit.

@@ -50,7 +50,7 @@ PosixCopyEngine::StageRestore(PreparedRestore preparation, const Path& destinati
 {
   switch (preparation.mode) {
     case TransferMode::Staged:
-      filesystem_storage::StageRestore(preparation.inventory, destination, cancellation);
+      filesystem_storage::StageRestore(preparation.inventory, destination, cancellation, preparation.sync_files);
       break;
     case TransferMode::Direct:
       cancellation.ThrowIfCancelled();

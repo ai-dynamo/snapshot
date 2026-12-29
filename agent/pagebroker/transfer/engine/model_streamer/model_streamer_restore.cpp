@@ -825,6 +825,7 @@ ModelStreamerRestore::StreamerEntry::Wait() noexcept
 struct ModelStreamerRestore::RestoreProgress {
   const CheckpointInventory& inventory;
   const Path& destination;
+  bool sync_files;
   std::vector<CheckpointFile>::const_iterator next_file;
   Cancellation stage_stop;
   std::shared_ptr<RestoreState> restore_state;
@@ -893,6 +894,15 @@ ModelStreamerRestore::WaitAndRetireFrontBatch(RestoreProgress& progress)
         progress.stage_stop.Deadline(), Cancellation::Clock::now() + kCancellationPollInterval));
     CheckRestoreProgress(progress);
   }
+  // Only a successful batch has complete data. Leave failure cleanup to CancelAndDrain.
+  if (progress.sync_files) {
+    const auto& request = front->request;
+    for (size_t i = 0; i < request.destinations.size(); ++i) {
+      if (msync(request.destinations[i], request.sizes[i], MS_SYNC) != 0)
+        throw SystemError("sync publication mapping");
+      progress.stage_stop.ThrowIfCancelled();
+    }
+  }
   front->ReleaseMappings();
   progress.submissions.pop_front();
 }
@@ -928,9 +938,10 @@ ModelStreamerRestore::CancelAndDrain(RestoreProgress& progress) noexcept
 }
 
 void
-ModelStreamerRestore::RestoreFiles(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation)
+ModelStreamerRestore::RestoreFiles(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation,
+    bool sync_files)
 {
-  RestoreProgress progress{inventory, destination, inventory.files.begin(),
+  RestoreProgress progress{inventory, destination, sync_files, inventory.files.begin(),
                            Cancellation::ChildOf(cancellation), std::make_shared<RestoreState>(), {}};
   try {
     while (progress.next_file != inventory.files.end()) {
@@ -956,12 +967,13 @@ ModelStreamerRestore::RestoreFiles(const CheckpointInventory& inventory, const P
 }
 
 void
-ModelStreamerRestore::Stage(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation)
+ModelStreamerRestore::Stage(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation,
+    bool sync_files)
 {
   cancellation.ThrowIfCancelled();
   CreateDirectoryTree(inventory, destination, cancellation);
   std::call_once(start_once_, [this] { worker_ = std::thread([this] { Run(); }); });
-  RestoreFiles(inventory, destination, cancellation);
+  RestoreFiles(inventory, destination, cancellation, sync_files);
   ApplyTreePermissions(inventory, destination, cancellation);
 }
 }  // namespace snapshot::pagebroker

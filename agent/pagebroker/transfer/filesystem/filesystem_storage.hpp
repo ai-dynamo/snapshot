@@ -60,12 +60,8 @@ void CreateDirectoryExclusive(const Path& directory, std::filesystem::perms perm
 void RemoveStaging(const Path& directory);
 
 // Copies the planned files into staging and applies saved permissions.
-void StageRestore(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation = {});
-
-// Makes a finished copy survive a node crash: flushes the files and directory
-// entries of the filesystem that contains directory. The call also waits for
-// other writes on that filesystem and does not stop on cancellation.
-void SyncFilesystem(const Path& directory);
+void StageRestore(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation = {},
+    bool sync_files = false);
 
 // Renames an entry, reporting a transaction conflict if the destination exists.
 void RenameWithoutOverwrite(const Path& from, const Path& to);
