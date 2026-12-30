@@ -1,0 +1,6 @@
+kind: Fixed
+body: |-
+  The node agent now waits for a newly started restore destination container to
+  reach the running state and finish `execve` into `snapshot-restore-proxy`
+  instead of failing or skipping cold start when PID 1 is still `runc init`.
+time: 2026-12-29T08:25:00Z
