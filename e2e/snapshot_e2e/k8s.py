@@ -118,13 +118,15 @@ def configure(config: E2EConfig) -> None:
     # not at once. urllib3 counts only errors raised before the request is
     # sent as connect errors, so these retries never send a create twice.
     # Read and other errors keep the 3 retries of the urllib3 default, which
-    # this replaces. Error statuses are not retried, as before.
+    # this replaces. A 429 or 503 response with a Retry-After header is
+    # retried up to 3 times, as before: status=0 would fail it at once.
+    # Other error statuses are not retried.
     default = client.Configuration.get_default_copy()
     default.retries = Retry(
         total=12,
         connect=6,
         read=3,
-        status=0,
+        status=3,
         other=3,
         backoff_factor=1,
         backoff_max=8,
