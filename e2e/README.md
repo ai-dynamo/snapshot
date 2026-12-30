@@ -68,11 +68,14 @@ cleanup. A suite that waits for a slot asks GitHub about the jobs that own the
 host namespaces ahead of it. It deletes a namespace when its job is completed,
 which takes a few minutes after GitHub marks the job as failed. If GitHub
 cannot be asked, the namespace keeps its slot until a later suite deletes host
-namespaces older than 12 hours.
+namespaces older than 6 hours.
 
 Each suite's vCluster control plane requests 500m CPU and 1 GiB of memory. The
 scheduler puts it on a node with no other suite's control plane when it can.
 The slot count uses only the room on the GPU nodes.
+
+The GPU suites install PageBroker with a CPU request of 2, not the chart's 8,
+so more suites fit on a node. The chart's CPU limit does not change.
 
 ### Pull requests
 
