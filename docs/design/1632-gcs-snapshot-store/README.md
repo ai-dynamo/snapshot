@@ -285,9 +285,13 @@ every request names its GCS store. The transports differ in these ways:
   each file in flight, the Google client in rclone holds a 16 MiB chunk,
   outside the buffers that `--max-buffer-memory` limits. PageBroker therefore
   sets the number of files in flight so that their chunks fit the share of
-  `uploadBufferBytes` that each rclone process gets, as for S3. A checkpoint is
-  limited to 1 TiB (`kMaxCheckpointBytes`), as for S3, although GCS accepts
-  objects of up to 5 TiB.
+  `uploadBufferBytes` that each rclone process gets, as for S3. Today, the
+  share must hold one padded S3 part: at least 9 MiB, for the smallest part of
+  8 MiB. One GCS chunk needs 16 MiB, so with the GCS identity set, PageBroker
+  refuses to start unless each rclone process gets at least 16 MiB.
+  Installations without GCS keep the 9 MiB minimum. A checkpoint is limited to
+  1 TiB (`kMaxCheckpointBytes`), as for S3, although GCS accepts objects of up
+  to 5 TiB.
 - **Restores.** The GCS reader of Model Streamer stages the
   `gs://<bucket>/<key>` objects. The native session gets no credentials and
   uses the identity of PageBroker. GCS stores get their own reader defaults:
