@@ -58,6 +58,7 @@ class NodeCache {
   v1::InspectNodeCacheCopyComplete InspectCopy(const std::string& uid, const std::function<void()>& check);
 
   // Caller holds the removal lease for the entire operation.
+  void CleanDetachedCopy(const std::string& uid);
   void DeleteCopy(const std::string& artifact_uid);
 
  private:

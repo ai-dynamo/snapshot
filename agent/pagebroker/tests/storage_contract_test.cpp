@@ -50,7 +50,7 @@ TEST(StorageContract, SharedWireFixtures)
   ASSERT_TRUE(status.ok()) << status.ToString();
   ASSERT_TRUE(fixtures.fields().contains("cases"));
   const auto& cases = fixtures.fields().at("cases").list_value().values();
-  ASSERT_EQ(cases.size(), 36);
+  ASSERT_EQ(cases.size(), 38);
 
   for (const auto& fixture : cases) {
     const auto& fields = fixture.struct_value().fields();

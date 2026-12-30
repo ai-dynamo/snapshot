@@ -181,6 +181,18 @@
       "wire_hex": "0a09726571756573742d31b20100"
     },
     {
+      "name": "clean-detached-node-cache-copy",
+      "type": "Request",
+      "text": "request_id: \"request-1\" clean_detached_node_cache_copy { artifact_uid: \"content-1\" }",
+      "wire_hex": "0a09726571756573742d31d2010b0a09636f6e74656e742d31"
+    },
+    {
+      "name": "clean-detached-node-cache-copy-complete",
+      "type": "Response",
+      "text": "request_id: \"request-1\" clean_detached_node_cache_copy_complete {}",
+      "wire_hex": "0a09726571756573742d31d20100"
+    },
+    {
       "name": "abort-tracked-node-cache-fills",
       "type": "Request",
       "text": "request_id: \"request-1\" abort_tracked_node_cache_fills {}",

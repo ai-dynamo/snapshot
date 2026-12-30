@@ -190,6 +190,13 @@ message DeleteNodeCacheCopyRequest
 }
 message DeleteNodeCacheCopyComplete {}
 
+// Retry cleanup of an already detached copy. Never detach a publication.
+message CleanDetachedNodeCacheCopyRequest
+{
+  string artifact_uid = 1;
+}
+message CleanDetachedNodeCacheCopyComplete {}
+
 enum NodeCacheCopyState {
   NODE_CACHE_COPY_STATE_UNSPECIFIED = 0;
   ABSENT = 1;
@@ -291,6 +298,7 @@ message Request
     AbortTrackedNodeCacheFillsRequest abort_tracked_node_cache_fills = 23;
     InspectNodeCacheCopyRequest inspect_node_cache_copy = 24;
     ProbeNodeCacheCopyRequest probe_node_cache_copy = 25;
+    CleanDetachedNodeCacheCopyRequest clean_detached_node_cache_copy = 26;
   }
 }
 
@@ -394,6 +402,7 @@ message Response
     AbortTrackedNodeCacheFillsComplete abort_tracked_node_cache_fills_complete = 23;
     InspectNodeCacheCopyComplete inspect_node_cache_copy_complete = 24;
     ProbeNodeCacheCopyComplete probe_node_cache_copy_complete = 25;
+    CleanDetachedNodeCacheCopyComplete clean_detached_node_cache_copy_complete = 26;
   }
 }
 

@@ -219,6 +219,12 @@ func TestNodeCacheMaintenanceRequests(t *testing.T) {
 			call:  func(c Client, ctx context.Context) error { return c.DeleteNodeCacheCopy(ctx, "content-1") },
 		},
 		{
+			name:  "clean detached",
+			want:  &Request_CleanDetachedNodeCacheCopy{CleanDetachedNodeCacheCopy: &CleanDetachedNodeCacheCopyRequest{ArtifactUid: "content-1"}},
+			reply: &Response_CleanDetachedNodeCacheCopyComplete{CleanDetachedNodeCacheCopyComplete: &CleanDetachedNodeCacheCopyComplete{}},
+			call:  func(c Client, ctx context.Context) error { return c.CleanDetachedNodeCacheCopy(ctx, "content-1") },
+		},
+		{
 			name:  "clean",
 			want:  &Request_AbortTrackedNodeCacheFills{AbortTrackedNodeCacheFills: &AbortTrackedNodeCacheFillsRequest{}},
 			reply: &Response_AbortTrackedNodeCacheFillsComplete{AbortTrackedNodeCacheFillsComplete: &AbortTrackedNodeCacheFillsComplete{}},

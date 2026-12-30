@@ -347,6 +347,8 @@ CommandName(Request::CommandCase command)
       return "probe_node_cache_copy";
     case Request::kInspectNodeCacheCopy:
       return "inspect_node_cache_copy";
+    case Request::kCleanDetachedNodeCacheCopy:
+      return "clean_detached_node_cache_copy";
     case Request::kDeleteNodeCacheCopy:
       return "delete_node_cache_copy";
     case Request::kAbortTrackedNodeCacheFills:
@@ -386,6 +388,8 @@ ResultName(const Response& response)
       return "node_cache_copy_probed";
     case Response::kInspectNodeCacheCopyComplete:
       return "node_cache_copy_inspected";
+    case Response::kCleanDetachedNodeCacheCopyComplete:
+      return "clean_detached_node_cache_copy_complete";
     case Response::kDeleteNodeCacheCopyComplete:
       return "node_cache_copy_deleted";
     case Response::kAbortTrackedNodeCacheFillsComplete:

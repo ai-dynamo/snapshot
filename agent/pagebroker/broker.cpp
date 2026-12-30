@@ -551,7 +551,8 @@ Broker::HandleRequest(const Request& request, const std::function<void()>& check
     return response;
   }
   const bool request_only = request.has_probe_node_cache_copy() || request.has_inspect_node_cache_copy() ||
-      request.has_delete_node_cache_copy() || request.has_abort_tracked_node_cache_fills();
+      request.has_delete_node_cache_copy() || request.has_abort_tracked_node_cache_fills() ||
+      request.has_clean_detached_node_cache_copy();
   if (request_only && request.request_broker_pidfd())
     return Fail(request, Failure::INVALID_REQUEST, "cache request does not return a broker pidfd");
   if (!request_only && !IsSafePathComponent(request.transaction_id()))
@@ -594,6 +595,16 @@ Broker::HandleRequest(const Request& request, const std::function<void()>& check
       case Request::kDeleteNodeCacheCopy:
         response = DeleteNodeCacheCopy(request);
         break;
+      case Request::kCleanDetachedNodeCacheCopy: {
+        const auto& uid = request.clean_detached_node_cache_copy().artifact_uid();
+        if (request.has_transaction_id())
+          throw std::invalid_argument("detached node cache cleanup does not use a transaction");
+        auto removal = cache_access_.AcquireRemove(uid);
+        node_cache_.CleanDetachedCopy(uid);
+        response = Reply(request);
+        response.mutable_clean_detached_node_cache_copy_complete();
+        break;
+      }
       case Request::kAbortTrackedNodeCacheFills:
         response = AbortTrackedNodeCacheFills(request);
         break;

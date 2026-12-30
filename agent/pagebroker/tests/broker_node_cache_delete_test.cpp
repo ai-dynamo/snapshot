@@ -64,6 +64,14 @@ class BrokerNodeCacheDeleteTest : public BrokerTransferTest {
     return request;
   }
 
+  Request CleanDetached(const std::string& uid = "content-uid")
+  {
+    auto request = RequestFor("clean-detached");
+    request.clear_transaction_id();
+    request.mutable_clean_detached_node_cache_copy()->set_artifact_uid(uid);
+    return request;
+  }
+
   Request Probe(const std::string& uid = "content-uid")
   {
     auto request = RequestFor("probe");
@@ -481,6 +489,36 @@ TEST_F(BrokerNodeCacheDeleteTest, RestartCanFinishPartialRemovalAndRetryALostRep
   EXPECT_TRUE(restarted.HandleRequest(repeated).has_delete_node_cache_copy_complete());
 }
 
+TEST_F(BrokerNodeCacheDeleteTest, DetachedCleanupRetriesPartialRemovalAndPreservesReplacement)
+{
+  CreateCopy();
+  const auto detached = cache_ / ".delete/content-uid";
+  {
+    test::ScopedRemoveStagingHook hook([&](const Path& path) {
+      if (path != detached)
+        return;
+      fs::remove(path / "containers/main/image");
+      throw fs::filesystem_error("injected partial removal", path, std::make_error_code(std::errc::io_error));
+    });
+    ASSERT_EQ(broker_.HandleRequest(Delete()).failure().code(), Failure::STORAGE_ERROR);
+    EXPECT_EQ(broker_.HandleRequest(CleanDetached()).failure().code(), Failure::STORAGE_ERROR);
+    EXPECT_EQ(broker_.HandleRequest(Probe()).probe_node_cache_copy_complete().state(), v1::DELETION_PENDING);
+  }
+  ASSERT_TRUE(broker_.HandleRequest(CleanDetached()).has_clean_detached_node_cache_copy_complete());
+  EXPECT_FALSE(fs::exists(detached));
+  CreateCopy();
+  const auto reader = OpenCopy("replacement-reader");
+  ASSERT_TRUE(broker_.HandleRequest(reader).has_direct_restore_ready());
+  EXPECT_EQ(broker_.HandleRequest(CleanDetached()).failure().code(), Failure::NODE_CACHE_COPY_IN_USE);
+  auto abort = reader;
+  abort.mutable_abort();
+  ASSERT_TRUE(broker_.HandleRequest(abort).has_abort_complete());
+  auto retry = CleanDetached();
+  retry.set_request_id("retry-after-lost-reply");
+  EXPECT_TRUE(broker_.HandleRequest(retry).has_clean_detached_node_cache_copy_complete());
+  EXPECT_TRUE(fs::exists(container_ / "image"));
+}
+
 TEST_F(BrokerNodeCacheDeleteTest, FailedRemovalBlocksPublicationEvenAfterClean)
 {
   auto fill = Fill("replacement-after-failure");
@@ -523,6 +561,7 @@ TEST_F(BrokerNodeCacheDeleteTest, DetachedPathBlocksAdmissionAndSurvivesAConflic
   CreateCopy();
   EXPECT_EQ(broker_.HandleRequest(Delete()).failure().code(), Failure::STORAGE_ERROR);
   EXPECT_TRUE(fs::exists(container_ / "image"));
+  EXPECT_EQ(broker_.HandleRequest(CleanDetached()).failure().code(), Failure::STORAGE_ERROR);
   EXPECT_TRUE(fs::exists(detached / "remaining"));
 
   fs::remove_all(detached);
@@ -545,6 +584,7 @@ TEST_F(BrokerNodeCacheDeleteTest, RejectsSymlinkedRemovalParentsAndCopies)
   fs::create_directory_symlink(outside, cache_ / ".delete");
   EXPECT_EQ(broker_.HandleRequest(Delete()).failure().code(), Failure::STORAGE_ERROR);
   EXPECT_TRUE(fs::exists(container_ / "image"));
+  EXPECT_EQ(broker_.HandleRequest(CleanDetached()).failure().code(), Failure::STORAGE_ERROR);
   EXPECT_TRUE(fs::exists(outside / "keep"));
 }
 

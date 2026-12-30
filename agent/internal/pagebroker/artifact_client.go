@@ -276,6 +276,23 @@ func (c Client) FillNodeCache(ctx context.Context, transactionID, artifactUID st
 	return result.GetSizeBytes(), nil
 }
 
+// CleanDetachedNodeCacheCopy retries cleanup without detaching a published copy.
+func (c Client) CleanDetachedNodeCacheCopy(ctx context.Context, uid string) error {
+	if uid == "" {
+		return fmt.Errorf("PageBroker detached node cache cleanup requires an artifact UID")
+	}
+	response, err := c.request(ctx, "", &Request_CleanDetachedNodeCacheCopy{
+		CleanDetachedNodeCacheCopy: &CleanDetachedNodeCacheCopyRequest{ArtifactUid: uid},
+	})
+	if err != nil {
+		return err
+	}
+	if response.GetCleanDetachedNodeCacheCopyComplete() == nil {
+		return fmt.Errorf("unexpected detached node cache cleanup response: %T", response.GetResult())
+	}
+	return nil
+}
+
 // DeleteNodeCacheCopy removes a published node cache copy. A copy in use by a
 // restore or fill returns NODE_CACHE_COPY_IN_USE.
 func (c Client) DeleteNodeCacheCopy(ctx context.Context, artifactUID string) error {

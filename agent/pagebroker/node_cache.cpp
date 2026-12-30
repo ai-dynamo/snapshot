@@ -405,6 +405,19 @@ NodeCache::DeleteCopy(const std::string& artifact_uid)
 }
 
 void
+NodeCache::CleanDetachedCopy(const std::string& uid)
+{
+  if (!enabled() || !IsSafePathComponent(uid))
+    throw std::invalid_argument("invalid detached node cache cleanup");
+  if (!HasDetachedCopy(uid))
+    return;
+  const auto copy = CopyDirectory(uid);
+  if (NodeCacheDirectoryExists(copy.parent_path()) && fs::exists(fs::symlink_status(copy)))
+    throw TransferError(Failure::STORAGE_ERROR, "published and detached node cache copies conflict");
+  filesystem_storage::RemoveStaging(DetachedCopyPath(uid));
+}
+
+void
 NodeCache::CleanupOnStartup() const
 {
   if (!enabled())
