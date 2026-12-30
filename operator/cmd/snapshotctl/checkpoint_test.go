@@ -50,18 +50,21 @@ func TestPodSnapshotNameUIDPinned(t *testing.T) {
 	podUID := types.UID("pod-uid-abc")
 
 	tests := []struct {
-		name     string
-		snapName string
+		name      string
+		snapName  string
+		storeName string
 	}{
 		{name: "short name", snapName: "my-snap"},
+		{name: "named store", snapName: "my-snap", storeName: "shared-s3"},
 		{name: "long PodSnapshot name", snapName: strings.Repeat("x", 80)},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			crClient := crfake.NewClientBuilder().WithScheme(s).Build()
-			snap, err := createPodSnapshot(context.Background(), crClient, "default", tt.snapName, "my-pod", podUID, []string{"main"})
+			snap, err := createPodSnapshot(context.Background(), crClient, "default", tt.snapName, "my-pod", podUID, []string{"main"}, tt.storeName)
 			require.NoError(t, err)
+			assert.Equal(t, tt.storeName, snap.Spec.SnapshotStoreName)
 			assert.Equal(t, podUID, snap.Spec.Source.PodRef.UID, "source pod UID must be pinned")
 			assert.Equal(t, "my-pod", snap.Spec.Source.PodRef.Name)
 			assert.Equal(t, []string{"main"}, snap.Spec.Source.PodRef.Containers, "target container must be set on the PodSnapshot")
@@ -83,7 +86,7 @@ func TestPodSnapshotAlreadyExists(t *testing.T) {
 	}
 	crClient := crfake.NewClientBuilder().WithScheme(s).WithObjects(existing).Build()
 
-	_, err := createPodSnapshot(context.Background(), crClient, "default", "my-snap", "my-pod", "uid-1", []string{"main"})
+	_, err := createPodSnapshot(context.Background(), crClient, "default", "my-snap", "my-pod", "uid-1", []string{"main"}, "")
 	require.Error(t, err)
 	assert.True(t, apierrors.IsAlreadyExists(err) || strings.Contains(err.Error(), "already exists"),
 		"error should report AlreadyExists: %v", err)

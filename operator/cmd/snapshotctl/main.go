@@ -50,6 +50,7 @@ func runCheckpoint(args []string) error {
 	namespace := flags.String("namespace", "", "Namespace override; defaults to the manifest namespace or current kube context namespace")
 	kubeContext := flags.String("kube-context", "", "Kubernetes context override")
 	snapshotName := flags.String("snapshot", "", "Required. Name of the PodSnapshot to create")
+	snapshotStore := flags.String("snapshot-store", "", "Name of the SnapshotStore to use for this checkpoint (defaults to the cluster default store)")
 	container := flags.String("container", "", "Required. Name of the workload container inside the manifest to checkpoint")
 	cudaCheckpointWrap := flags.Bool("cuda-checkpoint-wrap", false, "Wrap the container command with cuda-checkpoint --launch-job (required for multi-GPU checkpoints; the placeholder image must have cuda-checkpoint at the same path as the source container)")
 	timeout := flags.Duration("timeout", 45*time.Minute, "Maximum time to wait for checkpoint completion")
@@ -74,6 +75,7 @@ func runCheckpoint(args []string) error {
 		Namespace:          *namespace,
 		KubeContext:        *kubeContext,
 		SnapshotName:       *snapshotName,
+		SnapshotStoreName:  *snapshotStore,
 		Container:          *container,
 		CudaCheckpointWrap: *cudaCheckpointWrap,
 		SeccompProfile:     seccompProfile(*applySeccompProfile),
