@@ -2239,6 +2239,10 @@ FALLBACK_SENTENCE = "Falling back to the container command"
 RESTORE_FAILED_FILE = f"{snap.SENTINEL_DIR}/restore-failed"
 # What RESTORE_COMMAND runs once the restore proxy has replaced itself with it.
 COLD_STARTED_COMMAND = "sleep infinity"
+# While the proxy is PID 1, its command line ends with the container command
+# ("... snapshot-restore-proxy -- /bin/bash -lc exec sleep infinity"), so the
+# command alone cannot tell a waiting proxy from a command that runs.
+RESTORE_PROXY_BINARY = "snapshot-restore-proxy"
 
 
 def asking_for_cold_start(pod: dict[str, Any]) -> dict[str, Any]:
@@ -2262,6 +2266,10 @@ def pid_1_command(config: k8s.E2EConfig, pod: str, container: str | None = None)
     return match.group(1).strip()
 
 
+def cold_started_pid_1(cmdline: str) -> bool:
+    return COLD_STARTED_COMMAND in cmdline and RESTORE_PROXY_BINARY not in cmdline
+
+
 def wait_for_cold_start(
     config: k8s.E2EConfig, pod: str, container: str = snap.CONTAINER
 ) -> None:
@@ -2269,7 +2277,7 @@ def wait_for_cold_start(
     snap.wait_for(
         f"{COLD_STARTED_COMMAND!r} to be PID 1 of {container} in {pod}",
         lambda: True
-        if COLD_STARTED_COMMAND in pid_1_command(config, pod, container)
+        if cold_started_pid_1(pid_1_command(config, pod, container))
         else None,
         timeout=90,
         poll_interval=2,
@@ -2615,10 +2623,12 @@ def test_cold_started_pod_keeps_its_command_through_a_skip_request_and_an_agent_
                 )
             )
         )
-        snap.wait_for_restored_condition(
+        pod = snap.wait_for_restored_condition(
             config.namespace, run.restore_pod, "False", "RestoreIncompatible"
         )
+        assert restored_message(pod).endswith(f"{FALLBACK_SENTENCE}."), restored_message(pod)
         wait_for_cold_start(config, run.restore_pod)
+        assert_cold_start_recorded(config, run.restore_pod, [snap.CONTAINER], refused=True)
 
         annotate_pod(config, run.restore_pod, {SKIP_COMPAT_CHECK_ANNOTATION: "true"})
         # A resync is the longest it can take to look at the Pod again.
@@ -2653,10 +2663,6 @@ PAUSE_AGENT_KEY = "snapshot-e2e.nvidia.com/pause-agent"
 AGENT_RESTARTED = "the agent restarted before the cold start was requested"
 RESULT_LOST = "The agent restarted before it wrote the restore result."
 RESTORE_COMPLETE_FILE = f"{snap.SENTINEL_DIR}/restore-complete"
-# While the proxy is PID 1, its command line ends with the container command
-# ("... snapshot-restore-proxy -- /bin/bash -lc exec sleep infinity"), so the
-# command alone cannot tell a waiting proxy from a command that runs.
-RESTORE_PROXY_BINARY = "snapshot-restore-proxy"
 
 
 def proxy_is_pid_1(config: k8s.E2EConfig, pod: str, container: str) -> bool:
@@ -2911,7 +2917,7 @@ def test_agent_restart_leaves_a_cold_start_that_already_started(
             refused=False,
             states=("started",),
         )
-        assert COLD_STARTED_COMMAND in pid_1_command(config, run.restore_pod)
+        assert cold_started_pid_1(pid_1_command(config, run.restore_pod))
         assert after.restart_count == 0, "the restarted agent restarted the container"
         assert after.container_id == before.container_id
         assert not snap.file_present(
