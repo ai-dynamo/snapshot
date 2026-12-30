@@ -126,10 +126,9 @@ of them. The client libraries exchange the token at the Security Token Service
 (STS). This path does not use the metadata server, so it also works for
 PageBroker on the host network.
 
-**What differs from S3.** The agent sends PageBroker the bucket and the prefix
-in each request, as it sends the location of an S3 store. The artifact layout
-and the index format are the same as for S3. Only the credentials and the
-tools differ:
+**What differs from S3.** The agent sends PageBroker the bucket and the prefix,
+as it sends the location of an S3 store. The artifact layout and the index
+format are the same as for S3. Only the credentials and the tools differ:
 
 | Operation | `s3` store | `gcs` store |
 | --- | --- | --- |
@@ -144,7 +143,7 @@ tools differ:
 | Risk | What goes wrong | How the design handles it |
 | --- | --- | --- |
 | Node identity on the host network | PageBroker runs on the host network, which the GKE metadata server does not serve. Through the metadata server, a client gets the service account of the node, which all host-network Pods share. | PageBroker exchanges its projected token at STS, without the metadata server. Without the GCS identity, GCS stores are refused. The service account of the node is never used. |
-| No create-only write through rclone | rclone cannot send `ifGenerationMatch=0` for `index.json` and `.origin`. | For alpha, PageBroker reads before and after the write; see [Create-Only Writes](#create-only-writes). Beta uses a real precondition, after a small change to rclone. |
+| Create-only writes need an rclone change | rclone 1.76.1 cannot send `ifGenerationMatch=0` for `index.json` and `.origin`. | A small change to the GCS backend of rclone adds it, as its S3 backend already sends `If-None-Match`. Alpha waits for an rclone release with the change; see [Create-Only Writes](#create-only-writes). |
 | One stream for each file | rclone uploads each file as one stream, at 70 to 110 MB/s. A 71 GB file took 17 minutes, but the operator fails a checkpoint 5 minutes after the source Pod ends. | PageBroker uploads several files at once: a 6 GB snapshot at sleep level 2 published in 56 seconds. Issue [#748](https://github.com/ai-dynamo/snapshot/issues/748) would make the window configurable for every store. |
 | Bucket settings keep or lock data | Soft delete and versioning keep deleted data, and bill for it. A retention policy blocks deletion. A bucket with hierarchical namespace keeps empty folders. | Document the settings: soft delete off or short, a lifecycle rule for old versions, no retention policy, and a flat bucket. A blocked deletion retries, as on S3. |
 | Rollback | After a downgrade to a release without GCS support, snapshots in GCS stores cannot be captured or restored. The earlier release cannot reach GCS, so the data in the bucket stays. | Before a downgrade, switch the default store and workloads off GCS stores. After upgrading again, recreate the store with the same bucket and prefix. It gets the same store ID, so the existing snapshots are found again. |
@@ -230,20 +229,26 @@ that directory loses its snapshots. For example, take an `s3` store on bucket
 deleting that content of the `s3` store deletes every snapshot of the `gcs`
 store.
 
-For the nesting check, an `s3` store with the endpoint
-`https://storage.googleapis.com` therefore gets the location key of a `gcs`
-store on the same bucket. A store inside the `artifacts/` directory of an older
-store is then `InvalidLocation`, whichever kind each store is. Store IDs do not
-change. Two such stores at the same prefix are both accepted. As SNEP-248
-explains for two hostnames of one bucket, that is harmless, because a sweep
-keeps every directory whose content exists in the cluster.
+For the nesting check, an `s3` store whose endpoint is a host under
+`googleapis.com` therefore gets the location key of a `gcs` store on the same
+bucket. That covers the global endpoint `https://storage.googleapis.com`,
+regional endpoints such as `https://storage.us-central1.rep.googleapis.com`,
+locational endpoints such as `https://us-central1-storage.googleapis.com`, and
+Private Service Connect endpoints. A store inside the `artifacts/` directory of
+an older store is then `InvalidLocation`, whichever kind each store is. Store
+IDs do not change. Other names for the bucket, such as a custom DNS alias, are
+not detected, as SNEP-248 notes for two hostnames of one bucket. Two such
+stores at the same prefix are both accepted. As SNEP-248 explains for two
+hostnames, that is harmless, because a sweep keeps every directory whose
+content exists in the cluster.
 
 #### PageBroker Protocol
 
 The agent resolves a GCS store and sends its location in the `StorageBackend`
-selector of each request. It reads no Secret or ConfigMap for a GCS store, and
-its Role does not change. The message carries no credential, because PageBroker
-uses its own identity:
+selector, as for S3: with a target or an existing artifact. `Commit` and
+`Abort` name the transaction. The agent reads no Secret or ConfigMap for a GCS
+store, and its Role does not change. The message carries no credential,
+because PageBroker uses its own identity:
 
 ```protobuf
 message GcsStorage
@@ -262,6 +267,10 @@ message StorageBackend
 }
 ```
 
+As for S3, a reply carries only the store ID and the artifact handle. The
+agent's `samePublication()` compares a GCS publication by those two fields, as
+it does for S3.
+
 Most of the S3 backend of PageBroker does not depend on S3: the fixed index
 key, the index format, the idempotent `Commit`, `.origin`, and
 `GetArtifactMetadata`. A first change, with no change in behavior, moves this
@@ -270,14 +279,24 @@ becomes a second transport. PageBroker needs no startup GCS store, because
 every request names its GCS store. The transports differ in these ways:
 
 - **Uploads.** rclone runs its GCS backend with the identity of PageBroker,
-  uniform bucket-level access, and literal object names. One payload batch
-  uploads several files at the same time, 4 in the prototype. Each file is one
-  resumable upload, so the size limit of a file is the 5 TiB object limit.
+  uniform bucket-level access, and literal object names. GCS uploads take the
+  same `uploadActiveFiles` permits as S3 uploads. Each file is one resumable
+  upload, so PageBroker uploads several files of a batch at the same time. For
+  each file in flight, the Google client in rclone holds a 16 MiB chunk,
+  outside the buffers that `--max-buffer-memory` limits. PageBroker therefore
+  sets the number of files in flight so that their chunks fit the share of
+  `uploadBufferBytes` that each rclone process gets, as for S3. A checkpoint is
+  limited to 1 TiB (`kMaxCheckpointBytes`), as for S3, although GCS accepts
+  objects of up to 5 TiB.
 - **Restores.** The GCS reader of Model Streamer stages the
   `gs://<bucket>/<key>` objects. The native session gets no credentials and
   uses the identity of PageBroker. GCS stores get their own reader defaults:
   16 readers with 8 requests each. With them, the download of an 80 GB
-  snapshot took 18.8 seconds. With the S3 defaults, it took 48 seconds.
+  snapshot took 18.8 seconds. With the S3 defaults, it took 48 seconds. In
+  the S3 plugin of Model Streamer, ending one session stops the S3 clients of
+  every session, so PageBroker ends sessions together, once none of them is
+  reading. Until tests show that the GCS plugin does not need this, GCS
+  sessions follow the same rule.
 
 An earlier PageBroker ignores the unknown `gcs` field, finds no storage kind,
 and refuses the request before any I/O.
@@ -291,15 +310,16 @@ the precondition `ifGenerationMatch=0`:
 
 - The Go client of the operator sets the precondition on `.origin` and
   `.retained`. A `412 Precondition Failed` means that the marker exists.
-- rclone 1.76.1, which PageBroker pins, cannot send the precondition. For alpha,
-  PageBroker reads before it writes, and reads the object back after the write.
-  A body that differs from the expected body fails closed with
-  `OUTCOME_UNKNOWN`. One transaction owns one index key, and every `.origin`
-  writer writes the same bytes. The read therefore confirms the outcome.
-- Before beta, PageBroker writes `index.json` and `.origin` with the
-  precondition. This needs a small change to the GCS backend of rclone, the
-  same mapping of an upload header that its S3 backend has for
-  `If-None-Match`, and a pinned rclone release that includes it.
+- PageBroker writes `index.json` and `.origin` with the precondition, through
+  rclone, as it sends `If-None-Match: *` for S3. rclone 1.76.1, which
+  PageBroker pins, cannot send it yet. A small change to the GCS backend of
+  rclone maps the upload header `x-goog-if-generation-match` to the
+  precondition, as its S3 backend maps `If-None-Match`. Alpha needs a pinned
+  rclone release with that change.
+- Publication then works as for S3, in the shared object store layer.
+  PageBroker reads the index before the write and after a failed write. The
+  same bytes confirm a retry, different bytes return `TRANSACTION_CONFLICT`,
+  and a write that cannot be confirmed returns `OUTCOME_UNKNOWN`.
 
 #### Maintenance
 
@@ -475,15 +495,14 @@ ended, with 24 GB published.
 These measurements have limits:
 
 - Each store had one capture, and each restore scenario ran once or twice.
-- The prototype ran on v0.3.0. Release v0.4 changed the restore sessions, and
-  added Model Streamer reads for PVC stores. We repeat the measurements on the
-  ported code before alpha is complete.
+- The prototype ran on v0.3.0, and release v0.4 changed the restore sessions.
+  We repeat the measurements on the ported code before alpha is complete.
 
 The design scales as follows:
 
-- **Uploads.** `uploadActiveFiles` bounds the concurrent upload batches of the
-  process, for all stores. One stream limits a large file: one 8 GiB object
-  uploaded at 92 MB/s.
+- **Uploads.** `uploadActiveFiles` and `uploadBufferBytes` bound the uploads of
+  the process, for S3 and GCS stores together. One stream limits a large file:
+  one 8 GiB object uploaded at 92 MB/s.
 - **Restores.** The GCS reader keeps up to 16 × 8 requests in flight on each
   node. Staging memory equals the size of the snapshot, as for S3. Nodes that
   restore one snapshot often can use the node cache of [SNEP-1001: Restore
@@ -515,7 +534,7 @@ This SNEP depends on these components and features:
   [SNEP-237](../237-s3-storage/README.md): the artifact layout, the index, and
   maintenance.
 - rclone, which the PageBroker image already pins (1.76.1 on `main`). Its GCS
-  backend is part of the same binary. Beta needs a release with the
+  backend is part of the same binary. Alpha needs a release with the
   precondition change; see [Create-Only Writes](#create-only-writes).
 - The GCS reader of Model Streamer, `libstreamergcs.so`, from the pinned SDK
   archive (0.18.1 on `main`). The image adds the library and its notices. The
@@ -539,16 +558,17 @@ Unit tests cover each component:
   change of block, bucket, or prefix. The bucket and prefix rules hold. The GCS
   vectors are the same in the Go file and in the PageBroker copy.
 - **Operator:** the store ID and location of a GCS store, `DuplicateStore`, and
-  `InvalidLocation`. For an `s3` store at `https://storage.googleapis.com` and
-  a `gcs` store on the same bucket, a nested store is `InvalidLocation`, and a
-  store at the same prefix is accepted. The access check fails at each step
-  against a fake GCS API, and reports `CredentialsUnavailable` without the GCS
-  identity. A `412` on a marker means that it exists. Deletion, sweeps, and the
-  default store from `storage.type: gcs` work.
+  `InvalidLocation`. For a `gcs` store and an `s3` store on the same bucket,
+  at the global, a regional, or a locational GCS endpoint, a nested store is
+  `InvalidLocation`, and a store at the same prefix is accepted. The access
+  check fails at each step against a fake GCS API, and reports
+  `CredentialsUnavailable` without the GCS identity. A `412` on a marker means
+  that it exists. Deletion, sweeps, and the default store from
+  `storage.type: gcs` work.
 - **Agent:** a `gcs` store becomes `GcsStorage`, without a Secret read.
 - **PageBroker:** request validation, the rclone environment for GCS, `gs://`
-  locators, and the error mapping. Index publication reads the object back,
-  and a different body fails closed.
+  locators, and the error mapping. A `412` with the same index confirms a
+  retry, and a different index returns `TRANSACTION_CONFLICT`.
 - **Chart:** the GCS identity renders the right volumes, environment, and
   ConfigMap. Without GCS, nothing renders. The render fails for missing values.
 
@@ -556,9 +576,12 @@ An end-to-end test runs in CI without a Google account. The GPU suite
 (`e2e.yaml`) runs the S3 store tests against MinIO in the test cluster. It
 runs the same tests for a GCS store against a GCS emulator: a GCS store
 checkpoints and restores, a deletion and a sweep remove the data, and `Retain`
-keeps it. The emulator does not authenticate, so this test covers the data
-path and not the identity. Choosing an emulator that works with rclone, the
-GCS reader of Model Streamer, and the Go client is part of the alpha work.
+keeps it. Another test uses an S3 store and a GCS store at the same time on
+one PageBroker: uploads stay within the shared limits, and cancelling one
+restore lets the other finish. The emulator does not authenticate, so these
+tests cover the data path and not the identity. Choosing an emulator that
+works with rclone, the GCS reader of Model Streamer, and the Go client is part
+of the alpha work.
 
 The initial implementation is validated end to end on a GKE cluster with GPU
 nodes. Its pull requests include the logs of the agent, PageBroker, and the
@@ -587,13 +610,13 @@ opt-in, because a GCS store exists only when an administrator creates one.
 
 - **Alpha:** the `gcs` block, its store ID, and its CEL rules. The default
   store from `storage.type: gcs`. Workload Identity Federation for GKE as the
-  identity. Publication, restore, cleanup, markers, and the access check. Unit
-  and emulator tests run in CI. The initial implementation is validated on
-  GKE, with logs on its pull requests. The documentation covers configuration,
-  permissions, and bucket settings. Like the `s3` block, alpha needs
-  `operator.bindNewContents` and `pageBroker.artifactAddressing`.
-- **Beta:** PageBroker writes with a generation precondition. A publication of
-  large files fits the capture window
+  identity. Publication with a generation precondition, restore, cleanup,
+  markers, and the access check. Unit and emulator tests run in CI. The initial
+  implementation is validated on GKE, with logs on its pull requests. The
+  documentation covers configuration, permissions, and bucket settings. Like
+  the `s3` block, alpha needs `operator.bindNewContents` and
+  `pageBroker.artifactAddressing`.
+- **Beta:** a publication of large files fits the capture window
   ([#748](https://github.com/ai-dynamo/snapshot/issues/748)). A recurring
   end-to-end test on GKE covers GCS stores, in this project or in a downstream
   project such as llm-d.
