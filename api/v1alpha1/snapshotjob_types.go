@@ -142,6 +142,10 @@ type NonTargetArtifactPolicy struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.nonTargetArtifacts) || !has(self.podTemplate.metadata) || !has(self.podTemplate.metadata.annotations) || !('nvidia.com/snapshot-non-target-artifact-containers' in self.podTemplate.metadata.annotations)",message="nonTargetArtifacts and the legacy container annotation cannot both be set"
 // +kubebuilder:validation:XValidation:rule="!has(self.nonTargetArtifacts) || self.nonTargetArtifacts.containers.all(c, !(c in self.podSnapshotTemplate.targetContainers))",message="nonTargetArtifacts.containers must not name target containers"
 type SnapshotJobSpec struct {
+	// The rules on restore annotations below apply on create only. Kubernetes
+	// 1.32 checks an unchanged spec again on a status write, so the controller
+	// could not fail a SnapshotJob that was stored before the rules.
+
 	// PodTemplate defines the workload to run and checkpoint. The controller injects
 	// the snapshot contract (control volume, readiness probe, seccomp, sidecar
 	// opt-outs) before creating the batch/v1 Job. Everything else — image,
@@ -149,6 +153,8 @@ type SnapshotJobSpec struct {
 	// caller's responsibility.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:XValidation:rule="!has(self.metadata) || !has(self.metadata.annotations) || !('nvidia.com/snapshot-multi-gpu' in self.metadata.annotations) || self.metadata.annotations['nvidia.com/snapshot-multi-gpu'].trim() in ['enabled', 'disabled']",message="annotation nvidia.com/snapshot-multi-gpu must be enabled or disabled"
+	// +kubebuilder:validation:XValidation:rule="oldSelf.hasValue() || !has(self.metadata) || !has(self.metadata.annotations) || !('nvidia.com/restore-from' in self.metadata.annotations)",message="metadata.annotations must not set restore annotation nvidia.com/restore-from",optionalOldSelf=true
+	// +kubebuilder:validation:XValidation:rule="oldSelf.hasValue() || !has(self.metadata) || !has(self.metadata.annotations) || !('nvidia.com/restore-container-map' in self.metadata.annotations)",message="metadata.annotations must not set restore annotation nvidia.com/restore-container-map",optionalOldSelf=true
 	PodTemplate corev1.PodTemplateSpec `json:"podTemplate"`
 
 	// ActiveDeadlineSeconds bounds the total time allowed for pod scheduling,

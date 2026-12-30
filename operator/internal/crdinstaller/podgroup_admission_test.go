@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/yaml"
 
+	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/api/v1alpha1/crds"
 )
@@ -380,6 +381,79 @@ func TestSnapshotJobTemplateReservesOwnershipLabels(t *testing.T) {
 			requireAdmission(t, cl.Create(t.Context(), job), refusal)
 		})
 	}
+}
+
+// TestSnapshotJobTemplateRejectsRestoreAnnotations checks that a SnapshotJob
+// pod template cannot ask for a restore: a SnapshotJob checkpoints a workload.
+func TestSnapshotJobTemplateRejectsRestoreAnnotations(t *testing.T) {
+	cl := startPodGroupEnv(t)
+	for _, tc := range []struct {
+		name, annotation string
+		refused          bool
+	}{
+		{"restore-from", podcontract.RestoreFromAnnotation, true},
+		{"restore-container-map", podcontract.RestoreContainerMapAnnotation, true},
+		{"another", "example.com/team", false},
+	} {
+		t.Run("snapshotjob-"+tc.name, func(t *testing.T) {
+			job := newSettingsJob("annotation-"+tc.name, snapshotv1.ContainerSnapshotConfig{Name: "main"})
+			job.Namespace = podGroupNamespace
+			job.Spec.PodTemplate.Annotations = map[string]string{tc.annotation: "x"}
+			refusal := ""
+			if tc.refused {
+				refusal = "metadata.annotations must not set restore annotation " + tc.annotation
+			}
+			requireAdmission(t, cl.Create(t.Context(), job), refusal)
+		})
+	}
+}
+
+// TestSnapshotJobStoredWithRestoreAnnotationsTakesStatus checks that the
+// controller can still fail a SnapshotJob that was stored before the API server
+// refused restore annotations. Kubernetes 1.32 checks an unchanged spec again on
+// a status write.
+func TestSnapshotJobStoredWithRestoreAnnotationsTakesStatus(t *testing.T) {
+	cl := startPodGroupEnv(t)
+	require.NoError(t, apiextensionsv1.AddToScheme(cl.Scheme()))
+	newJob := func(name string) *snapshotv1.SnapshotJob {
+		job := newSettingsJob(name, snapshotv1.ContainerSnapshotConfig{Name: "main"})
+		job.Namespace = podGroupNamespace
+		job.Spec.PodTemplate.Annotations = map[string]string{
+			podcontract.RestoreFromAnnotation:         "x",
+			podcontract.RestoreContainerMapAnnotation: "x",
+		}
+		return job
+	}
+	setRules := func(change func(rules apiextensionsv1.ValidationRules) apiextensionsv1.ValidationRules) {
+		crd := &apiextensionsv1.CustomResourceDefinition{}
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKey{Name: "snapshotjobs.nvidia.com"}, crd))
+		spec := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"]
+		template := spec.Properties["podTemplate"]
+		template.XValidations = change(template.XValidations)
+		spec.Properties["podTemplate"] = template
+		require.NoError(t, cl.Update(t.Context(), crd))
+	}
+
+	t.Log("Store a SnapshotJob while the CRD has no rules on the pod template")
+	var current apiextensionsv1.ValidationRules
+	setRules(func(rules apiextensionsv1.ValidationRules) apiextensionsv1.ValidationRules {
+		current = rules
+		return nil
+	})
+	job := newJob("stored")
+	require.Eventually(t, func() bool { return cl.Create(t.Context(), job) == nil }, 30*time.Second, 100*time.Millisecond)
+
+	t.Log("Bring the rules back, and wait until the API server applies them")
+	setRules(func(apiextensionsv1.ValidationRules) apiextensionsv1.ValidationRules { return current })
+	require.Eventually(t, func() bool {
+		return apierrors.IsInvalid(cl.Create(t.Context(), newJob("probe"), client.DryRunAll))
+	}, 30*time.Second, 100*time.Millisecond)
+
+	before := job.DeepCopy()
+	job.Status.Conditions = []metav1.Condition{{
+		Type: "Failed", Status: metav1.ConditionTrue, Reason: "InvalidSpec", LastTransitionTime: metav1.Now(),
+	}}
+	require.NoError(t, cl.Status().Patch(t.Context(), job, client.MergeFrom(before)))
 }
 
 func TestPodGroupRestoreAdmission(t *testing.T) {
