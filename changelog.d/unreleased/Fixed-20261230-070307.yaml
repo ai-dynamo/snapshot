@@ -1,0 +1,5 @@
+kind: Fixed
+body: |-
+  If a shared snapshot binding is interrupted, the operator can now retry
+  deletion of the `PodSnapshotContent` after its last user is removed.
+time: 2026-12-30T07:03:07Z

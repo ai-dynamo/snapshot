@@ -766,9 +766,15 @@ func (sr *PodSnapshotReconciler) handleDelete(ctx context.Context, snap *snapsho
 		if contentName, err = sr.contentOfUnboundSharedPodSnapshot(ctx, snap); err != nil {
 			return ctrl.Result{}, err
 		}
-	}
-	if contentName == "" {
-		return ctrl.Result{}, sr.removeSnapshotFinalizer(ctx, snap)
+		if contentName == "" {
+			return ctrl.Result{}, sr.removeSnapshotFinalizer(ctx, snap)
+		}
+		// Save the name before removing the only record of the binding.
+		// A retry must still find the content if the user check or delete fails.
+		snap.Status.BoundPodSnapshotContentName = ptr.To(contentName)
+		if err := sr.Status().Update(ctx, snap); err != nil {
+			return ctrl.Result{}, fmt.Errorf("record bound PodSnapshotContent %q before deletion: %w", contentName, err)
+		}
 	}
 
 	// The content is read from the API server, not from the cache. The cache of the content can
