@@ -214,8 +214,29 @@ endpoint reaches the same bucket.
 
 `api/storage` gets a `GCS` type with `StoreID()`. The shared vectors in
 `api/storage/testdata/identity.json`, and the PageBroker copy of that file, get
-GCS cases. Store uniqueness works as for S3, with the bucket as the location
-key. `PodSnapshot`, `SnapshotJob`, and `PodSnapshotContent` do not change.
+GCS cases. `PodSnapshot`, `SnapshotJob`, and `PodSnapshotContent` do not
+change.
+
+**Store uniqueness.** The duplicate and nesting checks of SNEP-248 work as for
+S3, with the bucket as the location key. One case needs an addition. A GCS
+bucket can also be registered as an `s3` store, through the XML API of GCS.
+The two stores then reach the same objects, but they have different location
+keys, so the operator never compares them. The nesting check needs that
+comparison. Each store keeps its snapshots in its own `artifacts/` directory,
+and deleting a snapshot removes its directory there. A store that lies inside
+that directory loses its snapshots. For example, take an `s3` store on bucket
+`ckpt` with prefix `team`, and a `gcs` store on `ckpt` with prefix
+`team/artifacts/<content UID>`. Without an addition, both are accepted, and
+deleting that content of the `s3` store deletes every snapshot of the `gcs`
+store.
+
+For the nesting check, an `s3` store with the endpoint
+`https://storage.googleapis.com` therefore gets the location key of a `gcs`
+store on the same bucket. A store inside the `artifacts/` directory of an older
+store is then `InvalidLocation`, whichever kind each store is. Store IDs do not
+change. Two such stores at the same prefix are both accepted. As SNEP-248
+explains for two hostnames of one bucket, that is harmless, because a sweep
+keeps every directory whose content exists in the cluster.
 
 #### PageBroker Protocol
 
@@ -518,10 +539,12 @@ Unit tests cover each component:
   change of block, bucket, or prefix. The bucket and prefix rules hold. The GCS
   vectors are the same in the Go file and in the PageBroker copy.
 - **Operator:** the store ID and location of a GCS store, `DuplicateStore`, and
-  `InvalidLocation`. The access check fails at each step against a fake GCS API,
-  and reports `CredentialsUnavailable` without the GCS identity. A `412` on a
-  marker means that it exists. Deletion, sweeps, and the default store from
-  `storage.type: gcs` work.
+  `InvalidLocation`. For an `s3` store at `https://storage.googleapis.com` and
+  a `gcs` store on the same bucket, a nested store is `InvalidLocation`, and a
+  store at the same prefix is accepted. The access check fails at each step
+  against a fake GCS API, and reports `CredentialsUnavailable` without the GCS
+  identity. A `412` on a marker means that it exists. Deletion, sweeps, and the
+  default store from `storage.type: gcs` work.
 - **Agent:** a `gcs` store becomes `GcsStorage`, without a Secret read.
 - **PageBroker:** request validation, the rclone environment for GCS, `gs://`
   locators, and the error mapping. Index publication reads the object back,
