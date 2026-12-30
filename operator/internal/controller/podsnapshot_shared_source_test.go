@@ -317,6 +317,44 @@ func TestSharedPodSnapshotIsNotReadyWhenItsContentIsGoneOrNotReady(t *testing.T)
 	})
 }
 
+func TestSharedPodSnapshotDeleteRetriesAfterInterruptedBinding(t *testing.T) {
+	for _, operation := range []string{"list", "delete"} {
+		t.Run(operation, func(t *testing.T) {
+			// The content lists its last user, but the operator stopped before
+			// it recorded the content name on the PodSnapshot.
+			snap := deleting(sharedUser())
+			content := sharedContent(snap)
+			content.Status.SharedSnapshots = nil
+			failure := errors.New("temporary API error")
+			firstPass := true
+			r := makeSnapshotReconcilerWithInterceptor(snapshotReconcilerScheme(), interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*snapshotv1alpha1.SharedSnapshotList); ok && firstPass && operation == "list" {
+						return failure
+					}
+					return c.List(ctx, list, opts...)
+				},
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*snapshotv1alpha1.PodSnapshotContent); ok && firstPass && operation == "delete" {
+						return failure
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			}, snap, content)
+
+			_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(snap)})
+			require.ErrorIs(t, err, failure)
+			assertNotReleased(t, r, snap)
+			require.Empty(t, storedContent(t, r).Status.BoundPodSnapshots)
+
+			firstPass = false
+			reconcileDelete(t, r, snap)
+			assertReleased(t, r, snap)
+			assert.Nil(t, storedContent(t, r))
+		})
+	}
+}
+
 func TestSharedPodSnapshotDeleteReleasesTheContent(t *testing.T) {
 	t.Run("the SharedSnapshot keeps the content", func(t *testing.T) {
 		snap := deleting(boundTo(sharedUser(), sharedContentName))
