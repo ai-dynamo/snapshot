@@ -404,6 +404,8 @@ jobs:
       snapshot_tag: ${{ needs.candidate.outputs.tag }}
       image_digests: ${{ needs.candidate.outputs.digests }}
     permissions:
+      # Its suite slot wait reads the job states of the runs ahead of it.
+      actions: read
       contents: read
       packages: read
 
@@ -415,7 +417,8 @@ jobs:
       snapshot_tag: ${{ needs.candidate.outputs.tag }}
       image_digests: ${{ needs.candidate.outputs.digests }}
     permissions:
-      # Its benchmark comparison reads the result artifacts of this run.
+      # Its benchmark comparison reads the result artifacts of this run, and
+      # its suite slot wait reads the job states of the runs ahead of it.
       actions: read
       contents: read
       packages: read

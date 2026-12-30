@@ -58,6 +58,9 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
+  # The suite slot wait asks GitHub whether the jobs that own the suite
+  # namespaces ahead of it are completed.
+  actions: read
   contents: read
   packages: read
 
@@ -247,6 +250,7 @@ jobs:
         timeout-minutes: 180
         env:
           KUBECONFIG: ${{ steps.host.outputs.kubeconfig }}
+          GH_TOKEN: ${{ github.token }}
         run: uv run --locked --project e2e python -m snapshot_e2e.infra.suite_slot
 
       - name: Create vCluster target

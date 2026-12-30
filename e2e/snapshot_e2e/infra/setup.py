@@ -55,6 +55,9 @@ PROGRESS_INTERVAL_SECONDS = 30
 SNAPSHOT_LABEL = "app.kubernetes.io/name=snapshot"
 AKS_USER_NODE_LABEL = "kubernetes.azure.com/mode"
 AKS_USER_NODE_VALUE = "user"
+RUN_ID_LABEL = "snapshot.github/run-id"
+RUN_ATTEMPT_LABEL = "snapshot.github/run-attempt"
+RUNNER_NAME_ANNOTATION = "snapshot.github/runner-name"
 
 
 class SetupError(RuntimeError):
@@ -777,16 +780,26 @@ def run_host_preflight() -> None:
 def create_host_namespace(namespace: str) -> None:
     labels = {
         "snapshot-e2e": "true",
-        "snapshot.github/run-id": os.environ.get("GITHUB_RUN_ID", "manual"),
-        "snapshot.github/run-attempt": os.environ.get("GITHUB_RUN_ATTEMPT", "1"),
+        RUN_ID_LABEL: os.environ.get("GITHUB_RUN_ID", "manual"),
+        RUN_ATTEMPT_LABEL: os.environ.get("GITHUB_RUN_ATTEMPT", "1"),
     }
-    ensure_namespace(namespace, labels=labels)
+    # With the run labels, the runner name identifies the GitHub job that owns
+    # the namespace. suite_slot uses it to find namespaces whose job is over.
+    runner = os.environ.get("RUNNER_NAME")
+    annotations = {RUNNER_NAME_ANNOTATION: runner} if runner else None
+    ensure_namespace(namespace, labels=labels, annotations=annotations)
 
 
-def ensure_namespace(namespace: str, labels: dict[str, str] | None = None) -> None:
+def ensure_namespace(
+    namespace: str,
+    labels: dict[str, str] | None = None,
+    annotations: dict[str, str] | None = None,
+) -> None:
     api = client.CoreV1Api()
     body = client.V1Namespace(
-        metadata=client.V1ObjectMeta(name=namespace, labels=labels or {})
+        metadata=client.V1ObjectMeta(
+            name=namespace, labels=labels or {}, annotations=annotations or {}
+        )
     )
     try:
         api.create_namespace(body)
@@ -796,9 +809,12 @@ def ensure_namespace(namespace: str, labels: dict[str, str] | None = None) -> No
             raise SetupError(f"failed to create namespace {namespace}: {exc}") from exc
         log(f"Namespace {namespace} already exists")
 
-    if labels:
+    metadata = {
+        key: value for key, value in (("labels", labels), ("annotations", annotations)) if value
+    }
+    if metadata:
         try:
-            api.patch_namespace(namespace, {"metadata": {"labels": labels}})
+            api.patch_namespace(namespace, {"metadata": metadata})
         except ApiException as exc:
             raise SetupError(f"failed to label namespace {namespace}: {exc}") from exc
 
