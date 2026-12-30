@@ -42,6 +42,13 @@ Transaction::set_descriptor(Descriptor descriptor)
   descriptor_ = std::move(descriptor);
 }
 
+void
+Transaction::ReleaseRestoreSource()
+{
+  if (auto* restore = std::get_if<RestoreTransactionDescriptor>(&descriptor_))
+    restore->ReleaseGpuSource();
+}
+
 bool
 Transaction::TryClearDescriptor()
 {

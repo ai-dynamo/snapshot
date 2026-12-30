@@ -18,7 +18,7 @@ S3_SOURCES := s3_config.cpp transfer/s3/s3_client.cpp transfer/s3/s3_storage_bac
 RESTORE_SOURCES := file_descriptor.cpp $(STREAMER_SOURCES)
 ENGINE_SOURCES = $(COMMON_SOURCES) $(STREAMER_SOURCES) $(S3_SOURCES) transfer/engine/model_streamer/model_streamer_transfer_engine.cpp transfer/engine/transfer_engine.cpp
 TRANSFER_TEST_SOURCES := tests/model_streamer_config_test.cpp tests/daemon_options_test.cpp tests/transaction_test.cpp transfer/s3/tests/checkpoint_index_test.cpp transfer/s3/tests/s3_storage_backend_test.cpp tests/s3_config_test.cpp transfer/engine/model_streamer/tests/model_streamer_restore_test.cpp transfer/s3/tests/s3_client_test.cpp tests/temporary_directory_test.cpp
-MODEL_STREAMER_RECOVERY_TEST_SOURCES = $(ENGINE_SOURCES) transfer/engine/model_streamer/tests/model_streamer_transfer_engine_test.cpp
+MODEL_STREAMER_RECOVERY_TEST_SOURCES = $(PAGEBROKER_SOURCES) transfer/engine/model_streamer/tests/model_streamer_transfer_engine_test.cpp
 MODEL_STREAMER_SESSION_TEST_SOURCES := $(RESTORE_SOURCES) transfer/engine/model_streamer/tests/model_streamer_session_test.cpp
 MODEL_STREAMER_SESSION_GATE_TEST_SOURCES := $(RESTORE_SOURCES) transfer/engine/model_streamer/tests/model_streamer_session_gate_test.cpp
 # Inject filesystem/queue failures and hold producer progress in the session tests.
@@ -117,10 +117,11 @@ test: $(TEST_BINARIES)
 build/pagebroker-test: $(call objects,$(PAGEBROKER_TEST_SOURCES)) $(PROTO_OBJECT)
 	$(CXX) $(CXXFLAGS) $^ $(BROKER_TEST_WRAP_FLAGS) -lprotobuf $(GTEST_FLAGS) $(NIXL_FLAGS) $(TRANSFER_FLAGS) -ldl -o $@
 
-# The test supplies the checkpoint index; no other test of this binary reads an object.
+# This binary provides the SDK and index, and controls GPU availability without a driver.
 build/model-streamer-recovery-test: $(call objects,$(MODEL_STREAMER_RECOVERY_TEST_SOURCES)) $(PROTO_OBJECT)
 	$(CXX) $(CXXFLAGS) $^ -Wl,--wrap=_ZN8snapshot10pagebroker8S3Client3GetB5cxx11ERKNS0_16S3ObjectLocationEmNS0_12CancellationE \
-		-lprotobuf $(GTEST_FLAGS) -o $@
+		-Wl,--wrap=_ZNK8snapshot10pagebroker3gpu9GpuEngine9AvailableEv \
+		-lprotobuf $(GTEST_FLAGS) $(NIXL_FLAGS) -ldl -o $@
 
 build/model-streamer-session-test: $(call objects,$(MODEL_STREAMER_SESSION_TEST_SOURCES))
 	$(CXX) $(CXXFLAGS) $^ $(GTEST_FLAGS) $(MODEL_STREAMER_SESSION_TEST_WRAP_FLAGS) -o $@

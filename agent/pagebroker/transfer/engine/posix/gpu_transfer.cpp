@@ -326,6 +326,7 @@ class LaneStorage {
 struct TransferPool::Impl {
   struct Job {
     FileDescriptor file;
+    ChunkReader* reader;
     CUcontext context;
     CUdeviceptr device;
     size_t size;
@@ -341,6 +342,7 @@ struct TransferPool::Impl {
     size_t slot;
     size_t offset;
     size_t size;
+    std::unique_ptr<ChunkRead> read;
   };
   struct Lane {
     size_t index;
@@ -449,7 +451,7 @@ struct TransferPool::Impl {
       const size_t size = std::min(options.chunk_bytes, job->size - offset);
       job->next += size;
       ++job->active;
-      return Work{job, slot, offset, size};
+      return Work{job, slot, offset, size, {}};
     }
     return std::nullopt;
   }
@@ -488,9 +490,25 @@ struct TransferPool::Impl {
     }
   }
 
+  // Read failure while holding the same mutex as the caller and other lanes.
+  void CheckWork(const Work& work)
+  {
+    std::exception_ptr failure;
+    {
+      std::lock_guard lock(mutex);
+      failure = work.job->failure;
+    }
+    if (failure) std::rethrow_exception(failure);
+    work.job->cancellation.ThrowIfCancelled();
+  }
+
   void Run(Lane& lane)
   {
-    std::deque<Work> pending;
+    // Allocate queue storage before any assignment or I/O publication. Work
+    // moves without throwing, so a submitted operation always has a drain owner.
+    std::vector<Work> pending;
+    pending.reserve(lane.depth);
+    std::vector<bool> interrupted(lane.depth);
     for (;;) {
       uint64_t observed;
       {
@@ -498,60 +516,75 @@ struct TransferPool::Impl {
         observed = generation;
       }
       while (pending.size() < lane.depth) {
-        auto work = Take();
-        if (!work) {
-          break;
-        }
+        auto assignment = Take();
+        if (!assignment) break;
+        pending.push_back(std::move(*assignment));
+        auto& work = pending.back();
+        const auto& job = *work.job;
         try {
-          const auto& job = *work->job;
-          if (job.operation == io::Operation::Write) {
-            Copy(lane, *work);
+          CheckWork(work);
+          if (job.operation == io::Operation::Write) Copy(lane, work);
+          if (job.reader) {
+            work.read = job.reader->Read(slots[work.slot].buffer->data(),
+                                         work.offset, work.size, job.cancellation);
+            Validate(work.read != nullptr, "chunk reader returned no read handle");
+          } else {
+            lane.storage->Submit(work.slot, job.file.get(), job.size, job.operation, work.offset, work.size);
           }
-          lane.storage->Submit(work->slot, job.file.get(), job.size, job.operation, work->offset, work->size);
-          pending.push_back(*work);
         } catch (...) {
           const auto failure = std::current_exception();
-          // Submit can leave a request behind. Drain it before reusing the
-          // slot or unregistering the file.
-          try { lane.storage->Wait(work->slot); } catch (...) {}
-          Complete(*work, failure);
+          // File Submit may have partially published. A throwing reader must
+          // itself stop destination access before throwing.
+          if (!job.reader) {
+            try { lane.storage->Wait(work.slot); } catch (...) {}
+          }
+          Complete(work, failure);
+          pending.pop_back();
         }
       }
       if (pending.empty()) {
         std::unique_lock lock(mutex);
-        if (stopping) {
-          break;
-        }
-        // Observe changes before checking work so a completion or
-        // newly queued job cannot be lost between Take and this wait.
+        if (stopping) break;
         changed.wait(lock, [&] { return stopping || generation != observed; });
         continue;
       }
-      auto work = pending.front();
-      pending.pop_front();
+      // Withdraw every pending read of a cancelled or failed job before
+      // waiting on the oldest. No reader method runs under the pool mutex.
+      {
+        std::lock_guard lock(mutex);
+        for (size_t i = 0; i < pending.size(); ++i) {
+          const auto& work = pending[i];
+          interrupted[i] = work.read && (work.job->failure || work.job->cancellation.IsCancelled());
+        }
+      }
+      for (size_t i = 0; i < pending.size(); ++i) {
+        if (interrupted[i]) pending[i].read->Withdraw();
+      }
+      auto work = std::move(pending.front());
+      pending.erase(pending.begin());
       std::exception_ptr failure;
       try {
-        lane.storage->Wait(work.slot);
-        work.job->cancellation.ThrowIfCancelled();
-        {
-          std::lock_guard lock(mutex);
-          failure = work.job->failure;
-        }
-        if (!failure && work.job->operation == io::Operation::Read) {
-          Copy(lane, work);
-        }
+        if (work.read) work.read->Wait();
+        else lane.storage->Wait(work.slot);
+        CheckWork(work);
+        if (work.job->operation == io::Operation::Read) Copy(lane, work);
       } catch (...) {
         failure = std::current_exception();
       }
+      // The final completion can wake a caller that immediately destroys its
+      // borrowed reader. Retire its handle before releasing that authority.
+      work.read.reset();
       Complete(work, failure);
     }
   }
 
-  void Transfer(FileDescriptor file, CUcontext context, CUdeviceptr device, size_t size,
+  void Transfer(FileDescriptor file, ChunkReader* reader, CUcontext context, CUdeviceptr device, size_t size,
                 CUstream stream, io::Operation operation, const Cancellation& cancellation)
   {
     cancellation.ThrowIfCancelled();
-    Validate(!options.direct_io || size % kDirectIOAlignment == 0,
+    Validate((reader != nullptr) != (file.get() >= 0), "pooled transfer requires exactly one source");
+    Validate(!reader || operation == io::Operation::Read, "a chunk reader supports restores only");
+    Validate(reader || !options.direct_io || size % kDirectIOAlignment == 0,
              "direct I/O requires a 4 KiB-aligned extent");
     Validate(contexts.contains(context), "unknown pooled transfer context");
     if (!size) {
@@ -562,7 +595,7 @@ struct TransferPool::Impl {
     // returns, so the driver's later completion call cannot outlive our DMA.
     gpu::CheckCuda(cuCtxSetCurrent(context), "select pooled extent context");
     gpu::CheckCuda(cuStreamSynchronize(stream), "wait caller transfer stream");
-    auto job = std::make_shared<Job>(Job{std::move(file), context, device, size, operation, cancellation, 0, 0, {}});
+    auto job = std::make_shared<Job>(Job{std::move(file), reader, context, device, size, operation, cancellation, 0, 0, {}});
     std::unique_lock lock(mutex);
     jobs.push_back(job);
     ++generation;
@@ -597,14 +630,22 @@ void TransferPool::Restore(int fd, CUcontext context, CUdeviceptr device, size_t
                            CUstream stream, const Cancellation& cancellation)
 {
   const nvtx3::scoped_range range{"PageBroker pooled extent transfer"};
-  impl_->Transfer(FileDescriptor::Duplicate(fd), context, device, size, stream, io::Operation::Read, cancellation);
+  impl_->Transfer(FileDescriptor::Duplicate(fd), nullptr, context, device, size, stream, io::Operation::Read, cancellation);
+}
+
+void TransferPool::Restore(ChunkReader& reader, CUcontext context, CUdeviceptr device, size_t size,
+                           CUstream stream, const Cancellation& cancellation)
+{
+  const nvtx3::scoped_range range{"PageBroker pooled extent transfer"};
+  impl_->Transfer(FileDescriptor(-1), &reader, context, device, size, stream,
+                  io::Operation::Read, cancellation);
 }
 
 void TransferPool::Checkpoint(int fd, CUcontext context, CUdeviceptr device, size_t size,
                               CUstream stream, const Cancellation& cancellation)
 {
   const nvtx3::scoped_range range{"PageBroker pooled extent transfer"};
-  impl_->Transfer(FileDescriptor::Duplicate(fd), context, device, size, stream,
+  impl_->Transfer(FileDescriptor::Duplicate(fd), nullptr, context, device, size, stream,
                   io::Operation::Write, cancellation);
   const nvtx3::scoped_range sync{"PageBroker file sync"};
   if (fsync(fd)) {

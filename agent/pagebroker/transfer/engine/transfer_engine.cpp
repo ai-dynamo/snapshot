@@ -30,7 +30,7 @@ void TransferEngine::Open(int, size_t) { UnsupportedOperation(); }
 void TransferEngine::Submit(size_t, io::Operation, size_t, size_t) { UnsupportedOperation(); }
 void TransferEngine::Wait(size_t) { UnsupportedOperation(); }
 void TransferEngine::Close() { UnsupportedOperation(); }
-PreparedRestore TransferEngine::PrepareRestore(const StorageBackend&, Cancellation, const PublishedArtifact*, bool, TransferMode) const { UnsupportedOperation(); }
+PreparedRestore TransferEngine::PrepareRestore(const StorageBackend&, Cancellation, const PublishedArtifact*, InventoryScope, TransferMode) const { UnsupportedOperation(); }
 RestoreAccess TransferEngine::StageRestore(PreparedRestore, const Path&, Cancellation) const { UnsupportedOperation(); }
 Path TransferEngine::PrepareCheckpoint(const StorageBackend&, const Path&, const std::string&, TransferMode, const PublishedArtifact*, Cancellation) const { UnsupportedOperation(); }
 void TransferEngine::ValidateCheckpointDestination(const StorageBackend&, const PublishedArtifact*, Cancellation) const { UnsupportedOperation(); }

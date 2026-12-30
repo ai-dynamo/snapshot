@@ -15,6 +15,7 @@
 
 namespace snapshot::pagebroker {
 struct S3Connection;
+class GpuExtentSource;
 using Path = std::filesystem::path;
 
 // The file whose presence at the root of a publication marks it as complete.
@@ -99,6 +100,8 @@ struct PreparedRestore {
   FileDescriptor source{-1};
   // Connection of the S3 store that holds the files. Unset for a local source.
   std::shared_ptr<const S3Connection> s3_connection;
+  // S3 preparation separates these files from the local staging inventory.
+  std::vector<CheckpointFile> gpu_extents{};
 };
 
 // Only staging_directory is owned by the transaction and eligible for cleanup.
@@ -106,6 +109,7 @@ struct RestoreAccess {
   Path image_directory;
   Path staging_directory;
   FileDescriptor source{-1};
+  std::shared_ptr<GpuExtentSource> gpu_source{};
 };
 
 }  // namespace snapshot::pagebroker

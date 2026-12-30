@@ -12,6 +12,7 @@
 
 #include "cancellation.hpp"
 #include "errors.hpp"
+#include "transfer/gpu_extent_source.hpp"
 
 namespace snapshot::pagebroker::gpu {
 // Serialize transfers for one GPU while honoring cancellation.
@@ -57,7 +58,8 @@ class Artifact {
  public:
   Artifact(int directory_fd, Direction direction,
            std::vector<uint32_t> captured_pids, std::vector<std::string> visible_devices,
-           std::vector<DeviceMapping> device_map = {});
+           std::vector<DeviceMapping> device_map = {},
+           std::shared_ptr<GpuExtentSource> gpu_source = {});
   ~Artifact();
   Artifact(const Artifact&) = delete;
   Artifact& operator=(const Artifact&) = delete;

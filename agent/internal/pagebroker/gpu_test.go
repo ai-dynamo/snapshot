@@ -645,3 +645,26 @@ func TestGPUAbortPreventsSubmissionAfterLateConnect(t *testing.T) {
 		t.Fatalf("late child could submit after Abort: %v", err)
 	}
 }
+
+func TestGPUStagedArtifactRestoreRequestsBrokerPidfd(t *testing.T) {
+	process := openTestPidfd(t)
+	client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
+		if !request.GetRequestBrokerPidfd() || !proto.Equal(request.GetStagedRestore().GetArtifact(), testPublication()) {
+			return fmt.Errorf("unexpected GPU restore request: %v", request)
+		}
+		result := &Response_StagedRestoreDirectory{StagedRestoreDirectory: &StagedRestoreDirectory{ImageDirectory: proto.String("/staging/restore")}}
+		message, err := proto.Marshal(replyFor(request, result))
+		if err != nil {
+			return err
+		}
+		return writeRequest(connection.(*net.UnixConn), message, []*os.File{process})
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), gpuTestTimeout)
+	defer cancel()
+	_, execution, err := client.PrepareGPUStagedArtifactRestore(ctx, "restore", testPublication(), nil, &GpuContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer execution.Close()
+}

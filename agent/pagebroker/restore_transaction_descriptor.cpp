@@ -6,8 +6,9 @@
 #include <utility>
 
 namespace snapshot::pagebroker {
-RestoreTransactionDescriptor::RestoreTransactionDescriptor(Path staging_directory, FileDescriptor source)
-    : staging_directory_(std::move(staging_directory)), source_(std::move(source))
+RestoreTransactionDescriptor::RestoreTransactionDescriptor(Path staging_directory, FileDescriptor source,
+    std::shared_ptr<GpuExtentSource> gpu_source)
+    : staging_directory_(std::move(staging_directory)), source_(std::move(source)), gpu_source_(std::move(gpu_source))
 {
 }
 

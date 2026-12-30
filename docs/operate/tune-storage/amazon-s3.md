@@ -57,11 +57,16 @@ Start with the defaults. If network use is low during S3 reads, increase
 connections and concurrency while watching CPU and memory use. Restart
 PageBroker after changing reader settings; they are read at startup.
 
-Size `pageBroker.staging.sizeLimit` for the staged snapshot. Reader buffers
-are a separate memory cost: `maxInflightMiB` applies per native client and
-does not cap total staging or SDK memory. Account for reader and SDK memory
-in PageBroker's memory budget too. See
-[staging memory](../configure-storage.md#pagebroker-staging) for sizing the staged snapshot.
+Size `pageBroker.staging.sizeLimit` for the files PageBroker stages locally.
+S3 CustomStorage restores stream GPU data through pinned buffers. When you
+checkpoint a pod to S3, allow space for the full snapshot. See
+[Stream GPU Data During S3 Restore][gpu-restore].
+
+Include reader buffers and SDK memory in PageBroker's memory budget.
+`maxInflightMiB` applies per native client and does not cap total staging
+or SDK memory.
+
+[gpu-restore]: ../configure-storage.md#stream-gpu-data-during-s3-restore
 
 ## Verify
 

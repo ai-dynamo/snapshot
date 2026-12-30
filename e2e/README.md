@@ -633,6 +633,28 @@ Model weights come from one of two places:
 `tests/test_framework_manifests.py` pins the guide manifests, and the cache
 rewrite, to the restore-pod contract without a cluster.
 
+### S3 GPU Streaming Qualification
+
+The `vllm-s3` workflow checks resumed inference and counts GPU bytes streamed
+by PageBroker during restore. After the benchmark, it restores the same
+snapshot on the same node with a smaller staging volume.
+
+The test reads the S3 index and adds 1 GiB of headroom to the size of all
+files except GPU device payloads. It rounds up to the next MiB and checks
+that the full snapshot exceeds this limit. It applies the limit to both the
+volume and the S3 staging budget. The second restore must serve inference
+and stream exactly the GPU bytes listed in the index.
+
+The test rolls back the Helm release even on failure. Use a disposable
+vCluster with the framework MinIO store and no other GPU restores on the
+node. To include the second restore in a local run, use the following command
+after installation.
+
+```bash
+export SNAPSHOT_E2E_FRAMEWORK=vllm SNAPSHOT_E2E_STORAGE=s3
+SNAPSHOT_E2E_REDUCED_STAGING=true uv run --locked --project e2e pytest e2e/tests/test_frameworks.py -vv -s
+```
+
 ### Framework benchmark results
 
 Every selected framework test prints a benchmark summary and writes one

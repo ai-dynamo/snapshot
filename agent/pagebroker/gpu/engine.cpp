@@ -29,10 +29,14 @@
 #include "file_descriptor.hpp"
 #include "storage_manifest.hpp"
 #include "transfer/engine/posix/gpu_transfer.hpp"
+#include "transfer/engine/transfer_engine.hpp"
 
 namespace snapshot::pagebroker::gpu {
 namespace {
 namespace transfer = snapshot::pagebroker::posix;
+// The framework e2e test reads this line after a successful GPU transfer.
+constexpr char kStreamedBytesLogFormat[] =
+    "GPU restore streamed %llu bytes for captured PID %u\n";
 constexpr auto kGpuWaitInterval = std::chrono::milliseconds{100};
 
 FileDescriptor
@@ -258,8 +262,16 @@ struct Artifact::ArtifactState {
       PreparedParticipant participant{pid, std::move(directory), {}};
       const auto path = "/proc/self/fd/" + std::to_string(participant.directory.get());
       std::string error;
-      if (!storage::ReadManifest(path, &participant.manifest, &error) ||
-          !storage::ValidateExtentFiles(path, participant.manifest, &error)) {
+      if (!storage::ReadManifest(path, &participant.manifest, &error))
+        throw std::runtime_error(error);
+      if (gpu_source) {
+        const auto relative = Path(kDataDirectory) / std::to_string(pid);
+        if (!storage::ValidateExtentSizes(participant.manifest,
+                [&](const std::string& name) { return gpu_source->Size(relative / name); }, &error)) {
+          const auto message = "GPU manifest for captured PID " + std::to_string(pid) + " " + error;
+          throw TransferError(Failure::ARTIFACT_CORRUPT, message.c_str());
+        }
+      } else if (!storage::ValidateExtentFiles(path, participant.manifest, &error)) {
         throw std::runtime_error(error);
       }
       for (const auto& file : participant.manifest) {
@@ -276,6 +288,7 @@ struct Artifact::ArtifactState {
 
   FileDescriptor root;
   Direction direction;
+  std::shared_ptr<GpuExtentSource> gpu_source;
   std::vector<std::string> visible_devices;
   std::vector<storage::DevicePair> mapping;
   std::vector<CUcheckpointGpuPair> pairs;
@@ -284,10 +297,13 @@ struct Artifact::ArtifactState {
 };
 
 Artifact::Artifact(int directory_fd, Direction direction, std::vector<uint32_t> captured_pids,
-                   std::vector<std::string> visible_devices, std::vector<DeviceMapping> device_map)
+                   std::vector<std::string> visible_devices, std::vector<DeviceMapping> device_map,
+                   std::shared_ptr<GpuExtentSource> gpu_source)
     : state_(std::make_unique<ArtifactState>(directory_fd, direction))
 {
   Validate(direction == Direction::Checkpoint || direction == Direction::Restore, "invalid GPU operation direction");
+  Validate(!gpu_source || direction == Direction::Restore, "checkpoint cannot use a GPU extent source");
+  state_->gpu_source = std::move(gpu_source);
   Validate(!captured_pids.empty() && !visible_devices.empty(), "GPU artifact requires participants and GPUs");
   std::set<uint32_t> pids;
   for (const auto pid : captured_pids) {
@@ -432,8 +448,9 @@ class GpuEngine::Batch {
   class Operation {
   public:
     Operation(GpuEngineState& engine, PreparedParticipant& prepared, const Participant& target,
-              const Cancellation& cancellation, ParticipantResult& result)
-        : engine_(engine), prepared_(prepared), cancellation_(cancellation), result_(result),
+              const Cancellation& cancellation, ParticipantResult& result,
+              const std::shared_ptr<GpuExtentSource>& gpu_source)
+        : engine_(engine), prepared_(prepared), cancellation_(cancellation), result_(result), gpu_source_(gpu_source),
           cuda_(engine.checkpoint, static_cast<int>(target.target_pid), FileDescriptor::Duplicate(target.pidfd))
     {
       result_.captured_pid = prepared.captured_pid;
@@ -502,14 +519,23 @@ class GpuEngine::Batch {
         auto transfer = PrepareTransfer(job);
         const auto& data = transfer.data;
         const auto& name = transfer.name;
-        FileDescriptor file(openat(prepared_.directory.get(), name.c_str(), O_CLOEXEC | O_NOFOLLOW | O_DIRECT | O_RDONLY));
-        if (file.get() < 0) {
-          throw std::system_error(errno, std::generic_category(), "open GPU data file");
+        if (gpu_source_) {
+          const auto path = Path(kDataDirectory) / std::to_string(prepared_.captured_pid) / name;
+          auto reader = gpu_source_->Open(path);
+          engine_.pool->Restore(*reader, transfer.device.context.handle, data.devPtr,
+                                data.size, data.stream, cancellation_);
+        } else {
+          FileDescriptor file(openat(prepared_.directory.get(), name.c_str(), O_CLOEXEC | O_NOFOLLOW | O_DIRECT | O_RDONLY));
+          if (file.get() < 0)
+            throw std::system_error(errno, std::generic_category(), "open GPU data file");
+          engine_.pool->Restore(file.get(), transfer.device.context.handle, data.devPtr,
+                                data.size, data.stream, cancellation_);
         }
-        engine_.pool->Restore(file.get(), transfer.device.context.handle, data.devPtr,
-                              data.size, data.stream, cancellation_);
         result_.bytes += data.size;
       }
+      if (gpu_source_ && result_.bytes)
+        std::fprintf(stderr, kStreamedBytesLogFormat,
+            static_cast<unsigned long long>(result_.bytes), prepared_.captured_pid);
     }
 
     void Complete()
@@ -575,6 +601,7 @@ class GpuEngine::Batch {
     PreparedParticipant& prepared_;
     const Cancellation& cancellation_;
     ParticipantResult& result_;
+    const std::shared_ptr<GpuExtentSource> gpu_source_;
     driver::Operation cuda_;
     const CUcheckpointCustomStorageInfo* view_ = nullptr;
     std::vector<Device*> owners_;
@@ -605,7 +632,7 @@ public:
     for (size_t index = 0; index < artifact.participants.size(); ++index) {
       auto& participant = artifact.participants[index];
       operations_.push_back(std::make_unique<Operation>(engine, participant,
-          targets.at(participant.captured_pid), cancellation_, results_[index]));
+          targets.at(participant.captured_pid), cancellation_, results_[index], artifact.gpu_source));
     }
     cancellation_.ThrowIfCancelled();
     claim_ = std::make_unique<TargetClaim>(engine.targets_mutex, engine.active_targets, std::move(host_pids));

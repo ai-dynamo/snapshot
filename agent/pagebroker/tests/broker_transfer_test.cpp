@@ -68,7 +68,7 @@ TEST_F(BrokerTransferTest, PosixRestoreHonorsCancellationInBothModesBeforeAccess
     for (bool expired : {false, true}) {
       SCOPED_TRACE(static_cast<int>(mode));
       SCOPED_TRACE(expired);
-      auto preparation = engine.PrepareRestore(source, {}, nullptr, false, mode);
+      auto preparation = engine.PrepareRestore(source, {}, nullptr, InventoryScope::Restore, mode);
       Cancellation cancellation;
       if (expired)
         cancellation = cancellation.WithDeadline(Cancellation::Clock::now() - std::chrono::seconds(1));
@@ -742,7 +742,7 @@ class RecordingS3Engine : public TransferEngine {
     if (storage.kind_case() != StorageBackend::KIND_NOT_SET)
       validated_storage = storage;
   }
-  PreparedRestore PrepareRestore(const StorageBackend& source, Cancellation, const PublishedArtifact*, bool,
+  PreparedRestore PrepareRestore(const StorageBackend& source, Cancellation, const PublishedArtifact*, InventoryScope,
       TransferMode) const override
   {
     restore_source = source;

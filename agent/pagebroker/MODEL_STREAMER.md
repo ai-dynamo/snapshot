@@ -107,22 +107,20 @@ Reader tuning does not change SDK upload limits.
 
 ## Restore batching
 
-`restoreBatchBytes` controls the target download batch size (default: 10 GB).
-Files larger than this value are downloaded whole.
+`restoreBatchBytes` sets the target download batch size (10 GB by default).
+PageBroker downloads each oversized staged file in a single batch.
+It reads streamed GPU data in chunks into reusable pinned buffers.
 
-`restorePreparationSlots` controls how many batches each restore can prepare
-ahead, including the active batch (default: 3). Higher values may improve
-throughput but can increase memory use and contention.
+PageBroker shares `restorePreparationSlots` (default 3) across all restores
+and S3 stores. Each staged batch holds a slot from file preparation until
+PageBroker releases its mappings. A range read into a caller-owned buffer
+uses no preparation slot. The caller must keep the buffer until the read
+drains.
 
-Neither limit is per restore:
-
-- Each S3 connection downloads at most `restoreBatchBytes` at once. Restores
-  of the same connection share this amount. Raise it to download more in
-  parallel.
-- PageBroker holds at most `restorePreparationSlots` batches at once,
-  prepared or being downloaded, whatever the number of restores and S3
-  stores. A restore that finds no free slot waits for a batch to finish. A
-  file larger than a batch is one batch.
+Each connection admits up to eight active submissions. Staged files and
+range reads share the connection's `restoreBatchBytes` budget. An oversized
+submission runs alone. This limit bounds active downloads on a connection.
+It does not cap total process memory.
 
 `restorePreallocate` controls how a restore creates each staging file. With
 `true` (default), PageBroker reserves the whole file with `posix_fallocate`
@@ -153,7 +151,7 @@ so set `false` only when the staging volume can hold all of these at once:
 Without that headroom, keep `true`.
 
 `false` shortens restores whose staging files are large. On a tmpfs mounted
-with `huge=always`, a restore of a 338 GB checkpoint with two 158.5 GB files
+with `huge=always`, a fully staged restore of a 338 GB checkpoint with two 158.5 GB files
 took 1m16s with `true` and 49s with `false` at the default batching. With
 `restoreBatchBytes: 400000000000` and `s3Reader.concurrency: 32`, it took 1m25s
 and 38s; repeated tuned restores took 38–48s, the slowest on the first read
@@ -163,9 +161,29 @@ tmpfs without huge pages.
 
 Configure these under `pageBroker.transferEngine.modelStreamer` in Helm values
 or through the tuning JSON above. Changes require a PageBroker restart.
-With any of these settings, the staging volume must hold the entire snapshot.
-With `restorePreallocate: false`, it must hold everything listed above, which
-includes the snapshot.
+Disabling preallocation does not change how many bytes need local space.
+
+## Stream GPU Data During Restore
+
+PageBroker automatically streams recognized GPU payloads for bound S3
+CustomStorage restores when the GPU engine is available.
+CPU requests, metadata inspection, PVC, cache access, and full copies keep their
+existing behavior. The snapshot format and checkpoint path do not change.
+
+PageBroker stages CPU images, `manifest.yaml`, GPU `manifest.txt` files, directories,
+and other files. Model Streamer reads GPU ranges into the existing pinned
+buffers. CUDA copies each range to the device before the buffer is reused.
+The transaction keeps the staging session available for GPU work. Each file
+reader acquires the current coordinator for the same connection. A new open
+can replace a failed coordinator. In-flight reads fail without a retry.
+Range reads share native admission with staged downloads and release buffers only
+after native access and CUDA copying finish. No extra pool or worker is added.
+
+Staging admission counts the remaining local files. Keep space for those files,
+filesystem page overhead, concurrent operations, and container memory overhead.
+Checkpoint creation still needs its existing full staging capacity.
+See [S3 Storage Contract](S3.md#streamed-gpu-restore) for late failures and cleanup.
+Measure peak tmpfs usage, broker memory, and latency separately.
 
 ## Native behavior
 

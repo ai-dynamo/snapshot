@@ -98,6 +98,14 @@ func TestCleanupRestore(t *testing.T) {
 			wantEvents: []string{"abort", "unmount staging", "unmount bundle"},
 		},
 		{
+			name:       "a late S3 GPU read failure aborts and terminates the target before unmount",
+			txn:        customStorage,
+			gpu:        true,
+			restoreErr: pagebroker.NewFailureError(pagebroker.Failure_STORAGE_ERROR, "checkpoint storage operation failed"),
+			replies:    []brokerReply{{command: "abort"}},
+			wantEvents: []string{"abort", "terminate", "unmount staging", "unmount bundle"},
+		},
+		{
 			name:             "a refused CustomStorage abort makes the restore failure non-retryable",
 			txn:              customStorage,
 			restoreErr:       attemptErr,

@@ -1,0 +1,7 @@
+kind: Added
+body: |-
+  S3 CustomStorage restores now stream GPU data automatically through pinned
+  buffers. CPU images and metadata still use staging. Keep S3 accessible
+  until GPU restore completes.
+  See [storage configuration](docs/operate/configure-storage.md#stream-gpu-data-during-s3-restore).
+time: 2026-12-28T12:28:47Z
