@@ -287,11 +287,13 @@ every request names its GCS store. The transports differ in these ways:
   sets the number of files in flight so that their chunks fit the share of
   `uploadBufferBytes` that each rclone process gets, as for S3. Today, the
   share must hold one padded S3 part: at least 9 MiB, for the smallest part of
-  8 MiB. One GCS chunk needs 16 MiB, so with the GCS identity set, PageBroker
-  refuses to start unless each rclone process gets at least 16 MiB.
-  Installations without GCS keep the 9 MiB minimum. A checkpoint is limited to
-  1 TiB (`kMaxCheckpointBytes`), as for S3, although GCS accepts objects of up
-  to 5 TiB.
+  8 MiB. One GCS chunk needs 16 MiB, so with the GCS identity set, each rclone
+  process needs at least 16 MiB. The chart checks this when it renders, before
+  any Pod restarts, so existing stores keep running. PageBroker refuses GCS
+  requests below that share instead of refusing to start. Installations
+  without GCS keep the 9 MiB minimum. A checkpoint is limited to 1 TiB
+  (`kMaxCheckpointBytes`), as for S3, although GCS accepts objects of up to
+  5 TiB.
 - **Restores.** The GCS reader of Model Streamer stages the
   `gs://<bucket>/<key>` objects. The native session gets no credentials and
   uses the identity of PageBroker. GCS stores get their own reader defaults:
@@ -446,7 +448,9 @@ The chart applies these rules:
   PageBroker container and the operator, and sets
   `GOOGLE_APPLICATION_CREDENTIALS`. A change restarts both.
 - The render fails without `bucket` or `identityProvider` for
-  `storage.type: gcs`, and with `tokenExpirationSeconds` below 600.
+  `storage.type: gcs`, with `tokenExpirationSeconds` below 600, and, with the
+  GCS identity set, when each rclone process would get less than 16 MiB of
+  `uploadBufferBytes`.
 - The limits in `pageBroker.s3.limits` on transactions, staging, and
   concurrent uploads also apply to GCS stores.
 
