@@ -84,6 +84,10 @@ spec:
   ...
 ```
 
+To select a [SnapshotStore](api.md#snapshotstore), pass `--snapshot-store <name>`.
+For example, `--snapshot-store shared-s3` sets `spec.snapshotStoreName` on the
+`PodSnapshot` to `shared-s3`. Omit the flag to use the default store.
+
 Checkpoint targets are part of the `PodSnapshot` request, not pod annotations.
 `snapshotctl checkpoint` requires `--container <name>` and records that one
 container in `PodSnapshot.spec.source.podRef.containers`.

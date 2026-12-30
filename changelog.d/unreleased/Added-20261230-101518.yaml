@@ -1,0 +1,5 @@
+kind: Added
+body: |-
+  Use `snapshotctl checkpoint --snapshot-store <name>` to select a snapshot
+  store. If you omit the flag, the operator uses the default store.
+time: 2026-12-30T10:15:18Z

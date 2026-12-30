@@ -24,6 +24,7 @@ type checkpointOptions struct {
 	Namespace          string
 	KubeContext        string
 	SnapshotName       string
+	SnapshotStoreName  string
 	Container          string
 	CudaCheckpointWrap bool
 	SeccompProfile     string
@@ -93,7 +94,7 @@ func runCheckpointFlow(ctx context.Context, opts checkpointOptions) (_ *result, 
 		return nil, err
 	}
 
-	snap, err := createPodSnapshot(waitCtx, crClient, namespace, snapshotName, sourcePod.Name, sourcePod.UID, []string{containerName})
+	snap, err := createPodSnapshot(waitCtx, crClient, namespace, snapshotName, sourcePod.Name, sourcePod.UID, []string{containerName}, opts.SnapshotStoreName)
 	if err != nil {
 		return nil, err
 	}
