@@ -112,6 +112,11 @@ even though the restored process was already released. That failure names
 the step `running the post-restore action`; settings refused in the restore
 preflight name `checking the post-restore action`.
 
+The agent logs failed attempts at debug level. When the first attempt fails, it
+also posts a `PostRestoreActionFailed` Warning event on the restore Pod. The
+event is posted once each time the agent starts the action. It can come again
+after an agent restart, or when a group restore starts the action again.
+
 ### Recovery after an agent restart
 
 The `nvidia.com/Restored` condition becomes `True` only after the action

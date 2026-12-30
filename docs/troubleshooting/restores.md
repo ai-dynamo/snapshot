@@ -722,8 +722,18 @@ Likely causes:
   the agent does not follow.
 - **A NetworkPolicy blocks the agent.**
 
-The message carries the last attempt's error. The agent log shows every attempt
-at debug level.
+When the first attempt fails, the restore Pod gets a `PostRestoreActionFailed`
+warning event with the error of that attempt. If the application was still
+starting, a later attempt can succeed, and the event needs no action. If the
+restore stays in progress, a later attempt can fail for another reason: read
+the agent log at debug level. To see the event, run:
+
+```bash
+kubectl get events -n <ns> --field-selector involvedObject.name=<restore-pod>,reason=PostRestoreActionFailed
+```
+
+The message of the failed restore carries the last attempt's error. The agent
+log shows every attempt at debug level.
 
 A file that already exists before the restore does not fail it: the agent takes
 it as the notification, so the restore succeeds and the application is never
