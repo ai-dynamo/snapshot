@@ -100,6 +100,7 @@ func main() {
 	if err != nil {
 		fatal(agentLog, err, "Failed to create snapshot node controller")
 	}
+	nodeController.QueueEvents()
 	if podGroups.enabled {
 		discovery, err := podGroups.discovery(rootLog.WithName("podgroups"))
 		if err != nil {

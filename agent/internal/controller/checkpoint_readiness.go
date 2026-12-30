@@ -42,6 +42,7 @@ type checkpointGate struct {
 type checkpointReadiness struct {
 	checkpointGates *sync.Map
 	clientset       kubernetes.Interface
+	events          *eventWriter
 	status          contentStatus
 }
 
@@ -69,12 +70,12 @@ func (w checkpointReadiness) getCheckpointGate(
 	logger := logr.FromContextOrDiscard(ctx)
 	if err != nil {
 		err = fmt.Errorf("checkpoint readiness probe of container %q: %w", containerName, err)
-		emitPodEvent(ctx, w.clientset, logger, pod, snapshotEventComponent, corev1.EventTypeWarning,
+		w.events.emit(ctx, logger, pod, corev1.EventTypeWarning,
 			reasonInvalidCheckpointReadinessProbe, err.Error())
 		return nil, w.status.setSnapshotContentFailed(ctx, content, reasonInvalidCheckpointReadinessProbe, err)
 	}
 	if gate.emitEvents {
-		emitPodEvent(ctx, w.clientset, logger, pod, snapshotEventComponent, corev1.EventTypeNormal,
+		w.events.emit(ctx, logger, pod, corev1.EventTypeNormal,
 			waitingForCheckpointReadinessReason,
 			fmt.Sprintf("Waiting for the checkpoint readiness probe of container %q", containerName))
 	}

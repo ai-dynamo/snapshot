@@ -24,8 +24,11 @@ import (
 func recoveryController(reviveErr error) (*NodeController, *int, *[]int) {
 	kills := 0
 	var revived []int
+	clientset := k8sfake.NewClientset()
 	w := &NodeController{
 		log:          logr.Discard(),
+		clientset:    clientset,
+		events:       newEventWriter(clientset),
 		config:       &snapshottypes.AgentConfig{},
 		hostProcPath: "/proc",
 		reviveGPUProcessesFn: func(ctx context.Context, pids []int, _ string, _ logr.Logger) error {
@@ -168,7 +171,6 @@ func TestRecoverSourceDoesNotClaimATerminationThatFailed(t *testing.T) {
 		return errors.New("operation not permitted")
 	}
 	pod := makeSourcePod()
-	w.clientset = k8sfake.NewClientset()
 
 	w.recoverSourceAfterFailedDump(context.Background(), logr.Discard(), pod, os.Getpid(),
 		executor.SuspendedSource{GPUPIDs: []int{4242}}, false)

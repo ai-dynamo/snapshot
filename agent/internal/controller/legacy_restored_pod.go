@@ -78,12 +78,12 @@ func (w *NodeController) failLegacyRestoredPod(ctx context.Context, pod *corev1.
 	case isLostRestoreFence(err):
 		return true
 	case err != nil:
-		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
+		w.events.emit(ctx, w.log, pod, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
 		return true
 	}
 	names := slices.Concat(gated, started)
 	slices.Sort(names)
-	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, podcontract.RestoreReasonFailed,
+	w.events.emit(ctx, w.log, pod, corev1.EventTypeWarning, podcontract.RestoreReasonFailed,
 		fmt.Sprintf("%s (container(s) %s)", legacyRestoredPodMessage, strings.Join(slices.Compact(names), ", ")))
 	return requeue
 }

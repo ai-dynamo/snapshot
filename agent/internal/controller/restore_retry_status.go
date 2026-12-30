@@ -81,7 +81,7 @@ func (w *NodeController) processRetryStatusQueueItem(ctx context.Context) bool {
 			ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, UID: key.UID},
 			Spec:       corev1.PodSpec{NodeName: w.config.NodeName},
 		}
-		emitPodEvent(ctx, w.clientset, log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason,
+		w.events.emit(ctx, log, pod, corev1.EventTypeWarning, restoreStatusUpdateFailedReason,
 			fmt.Sprintf("Failed to record the restore retry status: %v", err))
 	}
 	return true

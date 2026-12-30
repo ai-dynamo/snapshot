@@ -152,7 +152,7 @@ func (op *restoreOperation) announceAttempt(ctx context.Context, record *types.C
 	if record.RetryLimit > 0 {
 		message += fmt.Sprintf(restoreRequestedAttemptSuffix, record.Attempt, record.RetryLimit+1)
 	}
-	emitPodEvent(ctx, op.controller.clientset, op.log, op.pod, snapshotEventComponent, corev1.EventTypeNormal, restoreRequestedReason, message)
+	op.controller.events.emit(ctx, op.log, op.pod, corev1.EventTypeNormal, restoreRequestedReason, message)
 }
 
 // forgetAttempts removes the destination's record after the gates refused

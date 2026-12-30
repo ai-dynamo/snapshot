@@ -57,6 +57,7 @@ type groupRestorer struct {
 	restore          func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error)
 	config           *types.AgentConfig
 	clientset        kubernetes.Interface
+	events           *eventWriter
 	client           client.Reader
 	reader           groupRestoreReader
 	targets          destinationFactory
@@ -80,7 +81,8 @@ type groupRestorer struct {
 func (w *NodeController) newGroupRestorer(attempts cache.Indexer, synced cache.InformerSynced, drain *restoreDrain) *groupRestorer {
 	return &groupRestorer{
 		pending:   &restorePending{},
-		artifacts: w.artifacts, compatibility: w.compatibility, restore: w.restoreFn, config: w.config, clientset: w.clientset,
+		artifacts: w.artifacts, compatibility: w.compatibility, restore: w.restoreFn, config: w.config,
+		clientset: w.clientset, events: w.events,
 		client: w.client, reader: groupRestoreReader{client: w.client},
 		targets: w.destinations(), injector: w.injector, status: w.groupStatus,
 		now: w.nowFn, wait: w.postRestoreWaitFn, hookExec: w.hookExec, hookHTTP: w.hookHTTP, withoutProxy: w.withoutProxy, restoreLogs: w.restoreLogs,
@@ -845,7 +847,7 @@ func (w *groupRestorer) recordMemberStarted(ctx context.Context, d destination, 
 	if err != nil {
 		return fmt.Errorf("record that the member started: %w", err)
 	}
-	warnControlVolumeOnDisk(ctx, w.clientset, log, live)
+	warnControlVolumeOnDisk(ctx, w.events, log, live)
 	written, applied, err := w.status.ReportProgress(ctx, started, pin,
 		fmt.Sprintf("Restoring member %s of PodGroupRestore %s from PodSnapshot %s", m.id, m.restore.Name, snapshotName))
 	if err != nil {
@@ -860,7 +862,7 @@ func (w *groupRestorer) recordMemberStarted(ctx context.Context, d destination, 
 		return nil
 	}
 	if c := findRestoredCondition(written); applied && c != nil && c.Reason == podcontract.RestoreReasonInProgress {
-		emitPodEvent(ctx, w.clientset, log, written, snapshotEventComponent, corev1.EventTypeNormal, restoreRequestedReason,
+		w.events.emit(ctx, log, written, corev1.EventTypeNormal, restoreRequestedReason,
 			fmt.Sprintf("Restore requested from PodSnapshot %s for destination %s, as member %s of PodGroupRestore %s",
 				snapshotName, m.mapping.Destination, m.id, m.restore.Name))
 	}
@@ -1048,7 +1050,7 @@ func (w *groupRestorer) reportMissingRestoreSettings(ctx context.Context, target
 		return err
 	}
 	if written != nil {
-		emitPodEvent(ctx, w.clientset, logr.FromContextOrDiscard(ctx), written, snapshotEventComponent, corev1.EventTypeWarning, podcontract.RestoreReasonInProgress, missingRestoreSettings)
+		w.events.emit(ctx, logr.FromContextOrDiscard(ctx), written, corev1.EventTypeWarning, podcontract.RestoreReasonInProgress, missingRestoreSettings)
 	}
 	return nil
 }
@@ -1266,7 +1268,7 @@ func (w *groupRestorer) emitRestoreOutcomeAndRemoveFinalizer(ctx context.Context
 		reason = outcome.groupReason
 	}
 	if condition := findRestoredCondition(written); applied && condition != nil && condition.Status == outcome.status && condition.Reason == outcome.reason {
-		emitPodEvent(ctx, w.clientset, log, written, snapshotEventComponent, eventType, reason, outcome.message)
+		w.events.emit(ctx, log, written, eventType, reason, outcome.message)
 	}
 	if err := w.removeGroupRestoreFinalizer(ctx, written); err != nil {
 		log.Error(err, "Failed to remove restore protection finalizer")
@@ -1324,7 +1326,7 @@ func (w *groupRestorer) groupPostRestoreAction(ctx context.Context, target desti
 		destination: target,
 		action:      plan.postRestore,
 		target:      lifecyclehooks.PostRestoreTarget{Pod: target.pod, Container: m.mapping.Destination, ContainerID: target.id},
-		warnFn:      postRestoreWarning(w.clientset, target.pod, m.mapping.Destination),
+		warnFn:      postRestoreWarning(w.events, target.pod, m.mapping.Destination),
 	}
 	return retryGroupNotify(ctx, logr.FromContextOrDiscard(ctx), plan.postRestorePeriod, w.wait, notification)
 }

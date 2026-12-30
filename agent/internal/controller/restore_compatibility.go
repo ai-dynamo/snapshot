@@ -27,6 +27,7 @@ type artifactManifestReader struct {
 type restoreCompatibility struct {
 	config    *types.AgentConfig
 	clientset kubernetes.Interface
+	events    *eventWriter
 	log       logr.Logger
 	compare   func(compat.Gate, compat.Environment, compat.Environment) []compat.Mismatch
 	manifests *artifactManifestReader
@@ -68,7 +69,7 @@ func (w restoreCompatibility) preflightCompatibility(
 			"artifact_path", manifestLocation,
 			"error", err.Error(),
 		)
-		emitPodEvent(ctx, w.clientset, log, pod, snapshotEventComponent, corev1.EventTypeWarning,
+		w.events.emit(ctx, log, pod, corev1.EventTypeWarning,
 			restoreCompatUncheckedReason,
 			fmt.Sprintf("Restore compatibility not checked for container %s: checkpoint manifest at %s is unreadable: %v",
 				artifact.SourceContainerName, manifestLocation, err),
