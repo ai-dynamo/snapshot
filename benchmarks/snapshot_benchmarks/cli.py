@@ -20,7 +20,7 @@ import yaml
 
 from snapshot_e2e import k8s
 
-from snapshot_benchmarks import compare, metadata, report, results, servers
+from snapshot_benchmarks import compare, metadata, modelexpress, report, results, servers
 from snapshot_benchmarks.engines import ModelSpec
 from snapshot_benchmarks.engines.vllm import VLLMEngine
 from snapshot_benchmarks.engines.sglang import SGLangEngine
@@ -338,6 +338,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
         source_node=args.node,
         measured_node=args.restore_node,
         runtime_class_name=args.runtime_class_name,
+        modelexpress_server=args.modelexpress_server,
+        rdma_resource=args.rdma_resource,
     )
     server = servers.SERVERS[args.engine]
     if args.model:
@@ -382,10 +384,13 @@ def cmd_compare(args: argparse.Namespace) -> int:
     def write_and_print(result: CompareResult) -> None:
         path = results.write_compare_result(result, out_dir)
         print(f"wrote {path}")
-        if result.recommendation is None:
+        first, later = result.recommendation, result.next_replica_recommendation
+        if first is None and later is None:
             print("No recommendation: fewer than two options were measured.")
-        else:
-            print(f"Recommendation: {result.recommendation.option}. {result.recommendation.reason}")
+        if first is not None:
+            print(f"Recommendation: {first.option}. {first.reason}")
+        if later is not None:
+            print(f"With a running replica: {later.option}. {later.reason}")
 
     try:
         compare.run_compare(
@@ -586,6 +591,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="RuntimeClass of the server pods. Set it to an empty string on a "
         "cluster that has no such class (default: %(default)s)",
     )
+    compare_parser.add_argument(
+        "--modelexpress-server",
+        default=modelexpress.DEFAULT_SERVER,
+        metavar="HOST:PORT",
+        help="ModelExpress server for the weights-from options (default: %(default)s)",
+    )
+    compare_parser.add_argument(
+        "--rdma-resource",
+        default=modelexpress.DEFAULT_RDMA_RESOURCE,
+        help="Resource name of the RDMA devices that the Pods of the "
+        "weights-from options request (default: %(default)s)",
+    )
     compare_parser.add_argument("--tp", type=int, help="Tensor-parallel GPU count")
     compare_parser.add_argument(
         "--ep", type=int, help="Expert parallelism within the TP GPUs"
@@ -604,16 +621,18 @@ def build_parser() -> argparse.ArgumentParser:
     compare_parser.add_argument(
         "--options",
         type=_parse_options,
-        default=compare.OPTIONS,
-        help="Comma-separated start options to measure (default: cold-start,restore)",
+        default=compare.DEFAULT_OPTIONS,
+        help="Comma-separated start options to measure, from: "
+        + ", ".join(compare.OPTIONS)
+        + " (default: cold-start,restore)",
     )
     compare_parser.add_argument(
         "--cold-start-count", type=_positive_int, default=1,
-        help="Cold starts to measure (default: %(default)s)",
+        help="Cold starts to measure for each cold-start option (default: %(default)s)",
     )
     compare_parser.add_argument(
         "--restore-count", type=_positive_int, default=1,
-        help="Restores to measure (default: %(default)s)",
+        help="Restores to measure for each restore option (default: %(default)s)",
     )
     compare_parser.add_argument(
         "--node", help="Source node. The tool chooses one when not set."

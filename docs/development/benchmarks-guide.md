@@ -166,10 +166,10 @@ These options change what `compare` measures and keeps:
 
 | Option | Meaning |
 | --- | --- |
-| `--options` | Comma-separated starts to measure: `cold-start,restore` (default), `cold-start`, or `restore`. Cold starts always run before restores. With one option, the report names no faster option. |
+| `--options` | Comma-separated starts to measure. The default is `cold-start,restore`. For the other options, see [Comparing Restores With ModelExpress](#comparing-restores-with-modelexpress). The tool sets the order. With one option, the report names no faster option. |
 | `--toleration` | Adds `key=value:effect` to every Pod. Repeat it for more tolerations. Use it when the GPU nodes have a taint. |
 | `--runtime-class-name` | Sets the RuntimeClass of the server Pods. The default is `nvidia`. Use an empty string when the cluster has no such class. |
-| `--keep` | Skips the final cleanup. The snapshot, its content, the ConfigMap, and a failed Pod stay. The tool still deletes each Pod after its attempt. |
+| `--keep` | Skips the final cleanup. The snapshot, its content, the ConfigMap, and a failed Pod stay. A running replica that others copy weights from also stays and keeps its GPUs. The tool still deletes each measured Pod after its attempt. |
 | `--timeout` | Seconds to wait for each stage. It does not limit the whole run. The default is 1800. |
 
 ### Choosing the Storage
@@ -210,6 +210,60 @@ uv run --project benchmarks python -m snapshot_benchmarks compare \
 Run the same command without `--dry-run` to measure. The `report` command
 reads the result file and shows the comparison table, the checkpoint time, the
 storage, the nodes, the recommendation, and any warnings.
+
+### Comparing Restores With ModelExpress
+
+A snapshot can leave out the model weights. A restored replica then loads them
+through [ModelExpress](https://github.com/ai-dynamo/modelexpress): from a
+running replica, or from the model files. These options measure that:
+
+| Option | What starts | Weights come from |
+| --- | --- | --- |
+| `restore-weights-from-files` | A restore of a snapshot without weights, as the first replica | The model volume |
+| `cold-start-weights-from-replica` | A cold start next to a running replica | The running replica |
+| `restore-weights-from-replica` | A restore of a snapshot without weights, next to a running replica | The running replica |
+
+These options need RDMA between the GPU nodes. Before you use them:
+
+1. Install the ModelExpress server and build the engine image with the
+   ModelExpress client, as
+   [Prepare a vLLM Workload with ModelExpress](../using-snapshot/supported-frameworks/vllm-modelexpress.md)
+   describes. Pass that image with `--image`.
+2. If the server has another address than `modelexpress.modelexpress:8001`,
+   pass it with `--modelexpress-server`.
+3. If your cluster's RDMA resource has another name than `rdma/shared_ib`,
+   pass it with `--rdma-resource`. The tool stops with an error when a node
+   that needs the resource does not offer it.
+
+```bash
+uv run --project benchmarks python -m snapshot_benchmarks compare \
+  --context "$BENCHMARK_CONTEXT" --namespace "$WORKLOAD_NAMESPACE" \
+  --snapshot-namespace "$SNAPSHOT_NAMESPACE" --release "$SNAPSHOT_RELEASE" \
+  --model-pvc "$MODEL_PVC" \
+  --engine vllm --model /hf-cache/Qwen3-0.6B --model-label Qwen3-0.6B \
+  --image "$VLLM_MODELEXPRESS_IMAGE" \
+  --options cold-start,restore,restore-weights-from-files,restore-weights-from-replica
+```
+
+The options that copy from a replica need two GPU nodes. The running replica
+stays on the source node, and the measured Pods run on the measured node.
+`--cold-start-count` and `--restore-count` apply to each option of their kind.
+
+The result has two recommendations: one for the first replica, and one for a
+replica that starts when another one runs. The report also shows the size, time
+and rate of the copy. The tool reads them from the ModelExpress log. It fails
+when the weights did not come from the place that the option names.
+
+The snapshot without weights uses the `app.py` of the ModelExpress guide,
+because the stock vLLM server has no option to leave out the weights. After a
+restore, `app.py` looks for the restored state once a second and answers one
+prompt before it opens its API. These times are part of the result.
+
+ModelExpress keeps a record of a deleted replica for a while, and a new replica
+can lose time on it. The tool deletes the records of its own replicas. For this,
+the server must use the Kubernetes metadata backend, and your account must be
+able to list and delete `modelmetadatas` objects in the namespace of the server.
+If the tool cannot delete the records, the result has a warning.
 
 ## Workload Options
 

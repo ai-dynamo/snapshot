@@ -86,6 +86,25 @@ def _problem(node, agents, used, gpus, tolerations):
     return None
 
 
+def check_resource(resource: str, names: list[str]) -> None:
+    """Fails when one of the nodes does not offer `resource`. Without this
+    check, a Pod that requests it stays Pending until the timeout."""
+    api = client.CoreV1Api()
+    missing = []
+    for name in names:
+        allocatable = api.read_node(name).status.allocatable or {}
+        offered = sorted(key for key, count in allocatable.items() if count != "0")
+        if resource not in offered:
+            others = [key for key in offered if "rdma" in key.lower()]
+            missing.append(f"{name} (has {', '.join(others) or 'no RDMA resource'})")
+    if missing:
+        raise RuntimeError(
+            f"The ModelExpress options need RDMA. No {resource} on: "
+            + "; ".join(missing)
+            + ". If your cluster uses another name, pass it with --rdma-resource."
+        )
+
+
 def choose_nodes(
     *,
     snapshot_namespace: str,

@@ -13,6 +13,7 @@ which the tool asks for through a port-forward (`endpoint.py`).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime
 import re
@@ -32,6 +33,7 @@ from snapshot_benchmarks import (
     compare_workload,
     measurement,
     metadata,
+    modelexpress,
     nodes,
     results,
     snapshot_storage,
@@ -57,10 +59,24 @@ from snapshot_benchmarks.schema import (
     ModelInfo,
     Recommendation,
 )
-from snapshot_benchmarks.servers import CHECK_EXPECTED, StockServer
+from snapshot_benchmarks.servers import CHECK_EXPECTED, NO_WEIGHTS_SERVERS, StockServer
 
 DEFAULT_TIMEOUT = 1800
-OPTIONS = ("cold-start", "restore")
+DEFAULT_OPTIONS = ("cold-start", "restore")
+COLD_START_FROM_REPLICA = "cold-start-weights-from-replica"
+RESTORE_FROM_FILES = "restore-weights-from-files"
+RESTORE_FROM_REPLICA = "restore-weights-from-replica"
+# In the order they run. The options that copy weights come last, because they
+# need a running replica and the others must not find one.
+OPTIONS = (
+    *DEFAULT_OPTIONS,
+    RESTORE_FROM_FILES,
+    COLD_START_FROM_REPLICA,
+    RESTORE_FROM_REPLICA,
+)
+NO_WEIGHTS_OPTIONS = frozenset({RESTORE_FROM_FILES, RESTORE_FROM_REPLICA})
+FROM_REPLICA_OPTIONS = frozenset({COLD_START_FROM_REPLICA, RESTORE_FROM_REPLICA})
+RESTORE_OPTIONS = frozenset({"restore", RESTORE_FROM_FILES, RESTORE_FROM_REPLICA})
 # The pause between two polls. It is not the resolution of the end point:
 # each poll also opens a new port-forward and waits for its request. The
 # first answer is seen at most one poll interval plus one forward setup after
@@ -81,7 +97,13 @@ RESTORE_FAILURE_REASONS = frozenset(
     }
 )
 CHOSEN_NODE = "<chosen-node>"
-_LABELS = {"cold-start": "Cold start", "restore": "Restore"}
+_LABELS = {
+    "cold-start": "Cold start",
+    "restore": "Restore",
+    RESTORE_FROM_FILES: "Restore with weights from files",
+    COLD_START_FROM_REPLICA: "Cold start with weights from a replica",
+    RESTORE_FROM_REPLICA: "Restore with weights from a replica",
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -98,12 +120,14 @@ class CompareConfig:
     drop_page_cache: bool = True
     cold_start_count: int = 1
     restore_count: int = 1
-    options: tuple[str, ...] = OPTIONS
+    options: tuple[str, ...] = DEFAULT_OPTIONS
     source_node: str | None = None
     measured_node: str | None = None
     runtime_class_name: str = "nvidia"
     # A SnapshotStore name. None selects the default store.
     snapshot_store: str | None = None
+    modelexpress_server: str = modelexpress.DEFAULT_SERVER
+    rdma_resource: str = modelexpress.DEFAULT_RDMA_RESOURCE
 
     def __post_init__(self):
         for name in ("cold_start_count", "restore_count"):
@@ -119,6 +143,10 @@ class CompareConfig:
         if len(set(options)) != len(options):
             raise ValueError("options must not repeat")
         object.__setattr__(self, "options", options)
+
+    @property
+    def uses_modelexpress(self) -> bool:
+        return bool((NO_WEIGHTS_OPTIONS | FROM_REPLICA_OPTIONS) & set(self.options))
 
     def configure(self):
         load_config(self.kubeconfig or str(Path.home() / ".kube/config"), self.context)
@@ -273,6 +301,7 @@ def _agent_image(cfg: CompareConfig, node: str) -> str:
 
 def _podsnapshot_body(namespace, name, pod_name, pod_uid, server, store_name=None) -> dict:
     """The body `lifecycle.create_podsnapshot` sends; for the dry run only."""
+    containers = server.snapshot_containers()
     return {
         "apiVersion": f"{lifecycle.GROUP}/{lifecycle.VERSION}",
         "kind": "PodSnapshot",
@@ -285,7 +314,7 @@ def _podsnapshot_body(namespace, name, pod_name, pod_uid, server, store_name=Non
                     "containers": [server.container_name],
                 }
             },
-            "containers": server.snapshot_containers(),
+            **({"containers": containers} if containers is not None else {}),
             **({"snapshotStoreName": store_name} if store_name else {}),
         },
     }
@@ -296,7 +325,9 @@ def _format_seconds(value: float) -> str:
 
 
 def recommend(
-    options: list[CompareOption], checkpoint: CompareCheckpoint | None
+    options: list[CompareOption],
+    checkpoint: CompareCheckpoint | None,
+    checkpoint_without_weights: CompareCheckpoint | None = None,
 ) -> Recommendation | None:
     """The option with the lowest mean, or None when fewer than two options
     were measured."""
@@ -324,6 +355,12 @@ def recommend(
         < best.stddev_seconds + other.stddev_seconds
     ):
         sentences.append("The difference is within the spread of the runs.")
+    # The checkpoint that the faster restore of the two needs, if one is a restore.
+    restore = next((o.name for o in (best, other) if o.name in RESTORE_OPTIONS), None)
+    if restore is None:
+        checkpoint = None
+    elif restore in NO_WEIGHTS_OPTIONS:
+        checkpoint = checkpoint_without_weights
     if checkpoint is not None:
         seconds = (
             checkpoint.agent_seconds
@@ -333,6 +370,89 @@ def recommend(
         if seconds is not None:
             sentences.append(f"The checkpoint took {_format_seconds(seconds)} once.")
     return Recommendation(option=best.name, reason=" ".join(sentences))
+
+
+def recommend_all(result: CompareResult) -> None:
+    """Sets one recommendation for the first replica and, when an option that
+    copies weights was measured, one for a replica after the first."""
+    checkpoints = (result.checkpoint, result.checkpoint_without_weights)
+    first = [o for o in result.options if o.name not in FROM_REPLICA_OPTIONS]
+    result.recommendation = recommend(first, *checkpoints)
+    if len(first) < len(result.options):
+        # With a running replica, a restore never reads the weights from files.
+        later = [o for o in result.options if o.name != RESTORE_FROM_FILES]
+        result.next_replica_recommendation = recommend(later, *checkpoints)
+
+
+class _Manifests:
+    """Builds the server Pods of one run, for the dry run and the real one."""
+
+    def __init__(self, cfg: CompareConfig, server: StockServer, model: ModelSpec, run_id, common):
+        self.cfg, self.model, self.run_id = cfg, model, run_id
+        self.stock = server
+        self.no_weights = NO_WEIGHTS_SERVERS[server.name] if cfg.uses_modelexpress else None
+        self.common = dict(common, runtime_class_name=cfg.runtime_class_name)
+        self.app_configmap_name = "bench-app-" + run_id
+        if cfg.uses_modelexpress:
+            # Refuse engine arguments that these options cannot use now, not
+            # after the first options were measured.
+            self.stock.replica_load_command(model)
+            self.no_weights.source_command(model)
+
+    def server(self, option: str) -> StockServer:
+        return self.no_weights if option in NO_WEIGHTS_OPTIONS else self.stock
+
+    def _exchange_weights(self, pod, *, rdma: bool):
+        return compare_workload.add_modelexpress(
+            pod,
+            self.stock,
+            self.model,
+            environment=modelexpress.environment(self.cfg.modelexpress_server, self.run_id),
+            rdma_resource=self.cfg.rdma_resource if rdma else None,
+        )
+
+    def cold_start(self, option: str, name: str, node: str) -> dict:
+        if option not in FROM_REPLICA_OPTIONS:
+            return compare_workload.build_cold_start_pod(
+                self.stock, self.model, name=name, node=node, **self.common
+            )
+        return self._exchange_weights(
+            compare_workload.build_cold_start_pod(
+                self.stock,
+                self.model,
+                name=name,
+                node=node,
+                command=self.stock.replica_load_command(self.model),
+                **self.common,
+            ),
+            rdma=True,
+        )
+
+    def source(self, option: str, name: str, node: str, agent_image=None) -> dict:
+        server = self.server(option)
+        pod = compare_workload.build_source_pod(
+            server, self.model, name=name, node=node, agent_image=agent_image, **self.common
+        )
+        if option in NO_WEIGHTS_OPTIONS:
+            compare_workload.use_guide_app(
+                pod, server, self.app_configmap_name, compare_workload.SOURCE_READY_FILE
+            )
+            # No RDMA device: an open one can make the checkpoint fail. The
+            # restore Pod has the device, and the restored process opens it.
+            self._exchange_weights(pod, rdma=False)
+        return pod
+
+    def restore(self, option: str, name: str, node: str, snapshot_name: str) -> dict:
+        server = self.server(option)
+        pod = compare_workload.build_restore_pod(
+            server, self.model, name=name, node=node, snapshot_name=snapshot_name, **self.common
+        )
+        if option in NO_WEIGHTS_OPTIONS:
+            compare_workload.use_guide_app(
+                pod, server, self.app_configmap_name, compare_workload.RESTORE_READY_FILE
+            )
+            self._exchange_weights(pod, rdma=True)
+        return pod
 
 
 def render_dry_run(
@@ -358,7 +478,7 @@ def render_dry_run(
         image_pull_policy=image_pull_policy,
         tolerations=tolerations,
     )
-    server_common = dict(common, runtime_class_name=cfg.runtime_class_name)
+    manifests = _Manifests(cfg, server, model, run_id, common)
     configmap_name = "bench-prepare-" + run_id
     measurement.save(
         folder / "prepare-configmap.json",
@@ -378,39 +498,51 @@ def render_dry_run(
     if "cold-start" in cfg.options:
         measurement.save(
             folder / "cold-start.json",
-            compare_workload.build_cold_start_pod(
-                server, model, name=f"bench-cold-{run_id}-1", node=measured, **server_common
-            ),
+            manifests.cold_start("cold-start", f"bench-cold-{run_id}-1", measured),
         )
-    if "restore" in cfg.options:
-        source_name = "bench-source-" + run_id
-        snapshot_name = "bench-snapshot-" + run_id
+    for option, suffix in (("restore", ""), (RESTORE_FROM_FILES, "-no-weights")):
+        names = {"restore"} if option == "restore" else NO_WEIGHTS_OPTIONS
+        if not names & set(cfg.options):
+            continue
+        source_name = f"bench-source{suffix}-{run_id}"
+        snapshot_name = f"bench-snapshot{suffix}-{run_id}"
         measurement.save(
-            folder / "source.json",
-            compare_workload.build_source_pod(
-                server, model, name=source_name, node=source, **server_common
-            ),
+            folder / f"source{suffix}.json", manifests.source(option, source_name, source)
         )
         measurement.save(
-            folder / "podsnapshot.json",
+            folder / f"podsnapshot{suffix}.json",
             _podsnapshot_body(
                 cfg.workload_namespace,
                 snapshot_name,
                 source_name,
                 "<source-pod-uid>",
-                server,
+                manifests.server(option),
                 cfg.snapshot_store,
             ),
         )
         measurement.save(
-            folder / "restore.json",
-            compare_workload.build_restore_pod(
-                server,
-                model,
-                name=f"bench-restore-{run_id}-1",
-                node=measured,
-                snapshot_name=snapshot_name,
-                **server_common,
+            folder / f"restore{suffix}.json",
+            manifests.restore(
+                option, f"bench-restore{suffix}-{run_id}-1", measured, snapshot_name
+            ),
+        )
+    if NO_WEIGHTS_OPTIONS & set(cfg.options):
+        measurement.save(
+            folder / "app-configmap.json",
+            compare_workload.app_configmap(
+                cfg.workload_namespace, manifests.app_configmap_name
+            ),
+        )
+    if FROM_REPLICA_OPTIONS & set(cfg.options):
+        measurement.save(
+            folder / "replica.json",
+            manifests.cold_start(COLD_START_FROM_REPLICA, "bench-replica-" + run_id, source),
+        )
+    if COLD_START_FROM_REPLICA in cfg.options:
+        measurement.save(
+            folder / f"{COLD_START_FROM_REPLICA}.json",
+            manifests.cold_start(
+                COLD_START_FROM_REPLICA, f"bench-cold-replica-{run_id}-1", measured
             ),
         )
 
@@ -436,7 +568,8 @@ def run_compare(
     """Measures the selected options and returns the `CompareResult`.
 
     Cold starts run first, then the source pod is checkpointed and deleted,
-    then the restores run. Each measured pod runs on the measured node after
+    then the restores run. The options that copy weights run last, next to a
+    replica that stays on the source node. Each measured pod runs on the measured node after
     its own prepare pod, and is deleted before the next one so the GPUs and
     the page cache are free. `keep=True` skips the final cleanup: the
     snapshot, its content, the ConfigMap and a failed pod stay.
@@ -486,14 +619,19 @@ def run_compare(
         image_pull_policy=image_pull_policy,
         tolerations=tolerations,
     )
-    server_common = dict(common, runtime_class_name=cfg.runtime_class_name)
+    manifests = _Manifests(cfg, server, model, run_id, common)
     configmap_name = "bench-prepare-" + run_id
-    configmap_created = False
+    configmaps: list[str] = []
     # Pods this run created and has not deleted yet, oldest first.
     live_pods: list[str] = []
     current: dict | None = None
-    snapshot_name: str | None = None
-    content_name: str | None = None
+    # The snapshots of this run. The content name is None until it is known.
+    snapshots: dict[str, str | None] = {}
+    records_namespace = modelexpress.server_namespace(cfg.modelexpress_server, ns)
+    # The ModelExpress id of this run's replicas, and the records of the
+    # replica that must stay.
+    replica_id: str | None = None
+    kept_records: set[str] = set()
     prepare_count = 0
 
     def delete_pod(name: str) -> None:
@@ -505,14 +643,42 @@ def run_compare(
         k8s.create_pod(manifest)
         live_pods.append(manifest["metadata"]["name"])
 
+    def create_configmap(body: dict, filename: str) -> None:
+        measurement.save(folder / filename, body)
+        # A unique name is create-only: never replace another run's ConfigMap.
+        client.CoreV1Api().create_namespaced_config_map(namespace=ns, body=body)
+        configmaps.append(body["metadata"]["name"])
+
+    def server_log(name: str) -> str:
+        return k8s.pod_logs(
+            ns, name, tail_lines=None, container=server.container_name, strict=True
+        )
+
+    def warn_records_stay(reason: str) -> None:
+        warning = (
+            f"The tool could not remove the ModelExpress records of deleted replicas: "
+            f"{reason}. Later replicas can lose time on them."
+        )
+        if warning not in result.warnings:
+            result.warnings.append(warning)
+
+    def forget_deleted_replicas() -> None:
+        if replica_id is None:
+            return
+        # A measurement stays valid when this fails, so never stop the run.
+        try:
+            if not modelexpress.delete_records(records_namespace, replica_id, kept_records):
+                warn_records_stay("they are not Kubernetes objects")
+        except Exception as exc:  # noqa: BLE001 - reported as a warning
+            warn_records_stay(getattr(exc, "reason", None) or repr(exc))
+
     def prepare(attempt_folder: Path) -> dict:
-        nonlocal configmap_created, prepare_count
-        if not configmap_created:
-            body = compare_workload.prepare_configmap(ns, configmap_name)
-            measurement.save(folder / "prepare-configmap.json", body)
-            # A unique name is create-only: never replace another run's ConfigMap.
-            client.CoreV1Api().create_namespaced_config_map(namespace=ns, body=body)
-            configmap_created = True
+        nonlocal prepare_count
+        if configmap_name not in configmaps:
+            create_configmap(
+                compare_workload.prepare_configmap(ns, configmap_name),
+                "prepare-configmap.json",
+            )
         prepare_count += 1
         name = f"bench-prepare-{run_id}-{prepare_count}"
         manifest = compare_workload.build_prepare_pod(
@@ -560,20 +726,27 @@ def run_compare(
         result.model.reported_weights_bytes = report["weights_bytes"]
         return report
 
-    def measure(option: CompareOption, index: int, manifest: dict, attempt_folder: Path):
-        nonlocal current
+    def measure(
+        option: CompareOption,
+        index: int,
+        manifest: dict,
+        attempt_folder: Path,
+        snapshot_name: str | None = None,
+    ):
+        nonlocal current, replica_id
         name = manifest["metadata"]["name"]
+        restore = snapshot_name is not None
         report = prepare(attempt_folder)
         measurement.save(attempt_folder / "manifest.json", manifest)
-        current = dict(name=name, folder=attempt_folder, restore=option.name == "restore")
+        current = dict(name=name, folder=attempt_folder, restore=restore)
         create_pod(manifest)
         values = time_start(
             ns,
             name,
-            server,
+            manifests.server(option.name),
             model,
             timeout=timeout,
-            require_restore=option.name == "restore",
+            require_restore=restore,
             endpoint_factory=endpoint_factory,
             clock=clock,
             sleep=sleep,
@@ -595,13 +768,164 @@ def run_compare(
             result.environment.restore = metadata.collect_gpu_identity(
                 ns, name, server.container_name, attempt.node
             )
-        if option.name == "restore":
+        if restore:
             attempt.agent_phases = _collect_agent_log_phases(
                 cfg, attempt.node, restore_name=name, snapshot_name=snapshot_name
             )
+        if option.name in NO_WEIGHTS_OPTIONS | FROM_REPLICA_OPTIONS:
+            log_text = server_log(name)
+            (attempt_folder / "server.log").write_text(log_text)
+            replica_id = modelexpress.source_id(log_text) or replica_id
+            attempt.weight_transfer = modelexpress.parse_transfer(log_text)
+            _check_weight_source(option.name, attempt.weight_transfer, model)
         delete_pod(name)
         current = None
         option.attempts.append(attempt)
+        forget_deleted_replicas()
+
+    def checkpoint(option_name: str, suffix: str = "") -> tuple[str, CompareCheckpoint]:
+        """Takes one snapshot on the source node and deletes the source Pod."""
+        nonlocal current, replica_id
+        source_server = manifests.server(option_name)
+        source_name = f"bench-source{suffix}-{run_id}"
+        snapshot_name = f"bench-snapshot{suffix}-{run_id}"
+        evidence = folder / ("checkpoint" + suffix) if suffix else folder
+        manifest = manifests.source(
+            option_name,
+            source_name,
+            choice.source,
+            agent_image=_agent_image(cfg, choice.source) if model.tp > 1 else None,
+        )
+        measurement.save(evidence / "source-manifest.json", manifest)
+        progress(f"[{run_id}] deploying source pod {source_name}")
+        current = dict(name=source_name, folder=evidence, restore=False)
+        create_pod(manifest)
+        source_pod = _wait_for_pod_condition(ns, source_name, "Ready", timeout=timeout)
+        measurement.save(evidence / "source-pod.json", source_pod)
+        if result.environment.capture.gpu_product is None:
+            result.environment.capture = metadata.collect_gpu_identity(
+                ns, source_name, server.container_name, choice.source
+            )
+        if result.engine.version is None:
+            result.engine.version = metadata.engine_version(
+                ns, source_name, server.container_name, server.version_probe_command
+            )
+        if option_name in NO_WEIGHTS_OPTIONS:
+            replica_id = modelexpress.source_id(server_log(source_name)) or replica_id
+
+        progress(f"[{run_id}] checkpointing {source_name} as {snapshot_name}")
+        began = clock()
+        snapshots[snapshot_name] = None
+        lifecycle.create_podsnapshot(
+            ns,
+            snapshot_name,
+            source_name,
+            source_pod.metadata.uid,
+            container=server.container_name,
+            containers=source_server.snapshot_containers(),
+            store_name=cfg.snapshot_store,
+        )
+        snap, content = lifecycle.wait_for_snapshot_ready(ns, snapshot_name, timeout=timeout)
+        wall_seconds = clock() - began
+        content_name = snapshots[snapshot_name] = content["metadata"]["name"]
+        measurement.save(evidence / "snapshot.json", snap)
+        measurement.save(evidence / "content.json", content)
+        storage = snapshot_storage.find(
+            cfg.snapshot_namespace,
+            lifecycle.checkpoint_agent_pod(cfg.snapshot_e2e_config(), choice.source),
+            content,
+        )
+        environment = result.environment
+        environment.snapshot_store = storage.store
+        environment.snapshot_store_type = storage.type
+        if storage.claim:
+            environment.storage_class, environment.storage_provisioner = (
+                metadata.storage_backend(cfg.snapshot_namespace, storage.claim)
+            )
+        content_uid = content["metadata"]["uid"]
+        warnings: list[str] = []
+        snapshot_bytes, agent_seconds = measurement.checkpoint_measurement(
+            cfg,
+            choice.source,
+            content_uid,
+            content_name,
+            evidence,
+            warnings=warnings,
+            root=storage.artifact_path(content_uid),
+            files=storage.directory is not None,
+        )
+        result.warnings.extend(w for w in warnings if w not in result.warnings)
+
+        progress(f"[{run_id}] deleting source pod {source_name} to free the GPU")
+        delete_pod(source_name)
+        current = None
+        forget_deleted_replicas()
+        return snapshot_name, CompareCheckpoint(
+            agent_seconds=agent_seconds,
+            wall_seconds=wall_seconds,
+            snapshot_bytes=snapshot_bytes,
+        )
+
+    def measure_cold_starts(option_name: str, prefix: str) -> None:
+        command = (
+            server.replica_load_command(model)
+            if option_name in FROM_REPLICA_OPTIONS
+            else server.cold_start_command(model)
+        )
+        option = CompareOption(option_name, command)
+        result.options.append(option)
+        for index in range(1, cfg.cold_start_count + 1):
+            name = f"{prefix}-{run_id}-{index}"
+            progress(f"[{run_id}] {option_name} {index}/{cfg.cold_start_count} as {name}")
+            manifest = manifests.cold_start(option_name, name, choice.measured)
+            measure(option, index, manifest, folder / f"{option_name}-{index:02d}")
+
+    def measure_restores(option_name: str, prefix: str, snapshot_name: str) -> None:
+        option = CompareOption(option_name, manifests.server(option_name).source_command(model))
+        result.options.append(option)
+        for index in range(1, cfg.restore_count + 1):
+            name = f"{prefix}-{run_id}-{index}"
+            progress(f"[{run_id}] {option_name} {index}/{cfg.restore_count} as {name}")
+            manifest = manifests.restore(option_name, name, choice.measured, snapshot_name)
+            attempt_folder = folder / f"{option_name}-{index:02d}"
+            measure(option, index, manifest, attempt_folder, snapshot_name)
+
+    def start_replica() -> None:
+        """Starts the replica that the later options copy the weights from, on
+        the source node, and waits until it offers them."""
+        nonlocal current, replica_id, kept_records
+        name = "bench-replica-" + run_id
+        manifest = manifests.cold_start(COLD_START_FROM_REPLICA, name, choice.source)
+        measurement.save(folder / "replica-manifest.json", manifest)
+        progress(f"[{run_id}] starting replica {name} to copy the weights from")
+        current = dict(name=name, folder=folder, restore=False)
+        create_pod(manifest)
+        _wait_for_pod_condition(ns, name, "Ready", timeout=timeout)
+        log_text = lifecycle.wait_for(
+            f"replica {ns}/{name} to offer its weights",
+            lambda: (
+                text
+                if modelexpress.serving_workers(text := server_log(name)) >= model.tp
+                else None
+            ),
+            timeout,
+            poll_interval=1.0,
+        )
+        (folder / "replica.log").write_text(log_text)
+        replica_id = modelexpress.source_id(log_text) or replica_id
+        if replica_id is not None:
+            try:
+                kept_records = (
+                    modelexpress.list_records(records_namespace, replica_id) or set()
+                )
+            except Exception as exc:  # noqa: BLE001 - reported as a warning
+                warn_records_stay(getattr(exc, "reason", None) or repr(exc))
+            else:
+                if not kept_records:
+                    warn_records_stay(
+                        f"namespace {records_namespace} has no record of the running replica"
+                    )
+        current = None
 
     try:
         cfg.configure()
@@ -617,128 +941,59 @@ def run_compare(
             source=choice.source, measured=choice.measured, chosen_by=choice.chosen_by
         )
         result.warnings.extend(choice.warnings)
+        if FROM_REPLICA_OPTIONS & set(cfg.options) and choice.source == choice.measured:
+            raise RuntimeError(
+                "Copying weights from a replica needs two GPU nodes: one for the "
+                "running replica and one for the measured start"
+            )
+        if cfg.uses_modelexpress:
+            rdma_nodes = [choice.measured]
+            if FROM_REPLICA_OPTIONS & set(cfg.options):
+                rdma_nodes.append(choice.source)
+            nodes.check_resource(cfg.rdma_resource, rdma_nodes)
         result.environment = metadata.collect_environment(
             pvc_namespace=cfg.snapshot_namespace,
             pvc_name=None,
-            capture_node=choice.source if "restore" in cfg.options else None,
+            capture_node=choice.source if RESTORE_OPTIONS & set(cfg.options) else None,
             restore_node=choice.measured,
         )
         result.environment.weights_storage_class, _ = metadata.storage_backend(
             ns, cfg.model_pvc
         )
-        if cfg.snapshot_store and "restore" in cfg.options:
+        if cfg.snapshot_store and RESTORE_OPTIONS & set(cfg.options):
             snapshot_storage.check_store(cfg.snapshot_store)
         if "cold-start" in cfg.options:
-            option = CompareOption("cold-start", server.cold_start_command(model))
-            result.options.append(option)
-            for index in range(1, cfg.cold_start_count + 1):
-                name = f"bench-cold-{run_id}-{index}"
-                progress(f"[{run_id}] cold start {index}/{cfg.cold_start_count} as {name}")
-                manifest = compare_workload.build_cold_start_pod(
-                    server, model, name=name, node=choice.measured, **server_common
-                )
-                measure(option, index, manifest, folder / f"cold-start-{index:02d}")
-
+            measure_cold_starts("cold-start", "bench-cold")
         if "restore" in cfg.options:
-            source_name = "bench-source-" + run_id
-            agent_image = _agent_image(cfg, choice.source) if model.tp > 1 else None
-            manifest = compare_workload.build_source_pod(
-                server,
-                model,
-                name=source_name,
-                node=choice.source,
-                agent_image=agent_image,
-                **server_common,
+            snapshot_name, result.checkpoint = checkpoint("restore")
+            result.model.checkpoint_artifact_bytes = result.checkpoint.snapshot_bytes
+            measure_restores("restore", "bench-restore", snapshot_name)
+        if NO_WEIGHTS_OPTIONS & set(cfg.options):
+            create_configmap(
+                compare_workload.app_configmap(ns, manifests.app_configmap_name),
+                "app-configmap.json",
             )
-            measurement.save(folder / "source-manifest.json", manifest)
-            progress(f"[{run_id}] deploying source pod {source_name}")
-            current = dict(name=source_name, folder=folder, restore=False)
-            create_pod(manifest)
-            source_pod = _wait_for_pod_condition(ns, source_name, "Ready", timeout=timeout)
-            measurement.save(folder / "source-pod.json", source_pod)
-            result.environment.capture = metadata.collect_gpu_identity(
-                ns, source_name, server.container_name, choice.source
+            no_weights_snapshot, result.checkpoint_without_weights = checkpoint(
+                RESTORE_FROM_FILES, "-no-weights"
             )
-            if result.engine.version is None:
-                result.engine.version = metadata.engine_version(
-                    ns, source_name, server.container_name, server.version_probe_command
-                )
+        if RESTORE_FROM_FILES in cfg.options:
+            measure_restores(RESTORE_FROM_FILES, "bench-restore-files", no_weights_snapshot)
+        if FROM_REPLICA_OPTIONS & set(cfg.options):
+            start_replica()
+        if COLD_START_FROM_REPLICA in cfg.options:
+            measure_cold_starts(COLD_START_FROM_REPLICA, "bench-cold-replica")
+        if RESTORE_FROM_REPLICA in cfg.options:
+            measure_restores(
+                RESTORE_FROM_REPLICA, "bench-restore-replica", no_weights_snapshot
+            )
 
-            snapshot_name = "bench-snapshot-" + run_id
-            progress(f"[{run_id}] checkpointing {source_name} as {snapshot_name}")
-            began = clock()
-            lifecycle.create_podsnapshot(
-                ns,
-                snapshot_name,
-                source_name,
-                source_pod.metadata.uid,
-                container=server.container_name,
-                containers=server.snapshot_containers(),
-                store_name=cfg.snapshot_store,
-            )
-            snap, content = lifecycle.wait_for_snapshot_ready(
-                ns, snapshot_name, timeout=timeout
-            )
-            wall_seconds = clock() - began
-            content_name = content["metadata"]["name"]
-            content_uid = content["metadata"]["uid"]
-            measurement.save(folder / "snapshot.json", snap)
-            measurement.save(folder / "content.json", content)
-            storage = snapshot_storage.find(
-                cfg.snapshot_namespace,
-                lifecycle.checkpoint_agent_pod(cfg.snapshot_e2e_config(), choice.source),
-                content,
-            )
-            environment = result.environment
-            environment.snapshot_store = storage.store
-            environment.snapshot_store_type = storage.type
-            if storage.claim:
-                environment.storage_class, environment.storage_provisioner = (
-                    metadata.storage_backend(cfg.snapshot_namespace, storage.claim)
-                )
-            snapshot_bytes, agent_seconds = measurement.checkpoint_measurement(
-                cfg,
-                choice.source,
-                content_uid,
-                content_name,
-                folder,
-                warnings=result.warnings,
-                root=storage.artifact_path(content_uid),
-                files=storage.directory is not None,
-            )
-            result.checkpoint = CompareCheckpoint(
-                agent_seconds=agent_seconds,
-                wall_seconds=wall_seconds,
-                snapshot_bytes=snapshot_bytes,
-            )
-            result.model.checkpoint_artifact_bytes = snapshot_bytes
-
-            progress(f"[{run_id}] deleting source pod {source_name} to free the GPU")
-            delete_pod(source_name)
-            current = None
-
-            option = CompareOption("restore", server.source_command(model))
-            result.options.append(option)
-            for index in range(1, cfg.restore_count + 1):
-                name = f"bench-restore-{run_id}-{index}"
-                progress(f"[{run_id}] restore {index}/{cfg.restore_count} as {name}")
-                manifest = compare_workload.build_restore_pod(
-                    server,
-                    model,
-                    name=name,
-                    node=choice.measured,
-                    snapshot_name=snapshot_name,
-                    **server_common,
-                )
-                measure(option, index, manifest, folder / f"restore-{index:02d}")
-
-        if result.checkpoint is not None and result.environment.restore is not None:
+        if RESTORE_OPTIONS & set(cfg.options) and result.environment.restore is not None:
             warning = _heterogeneous_restore_warning(
                 result.environment.capture, result.environment.restore
             )
             if warning:
                 result.warnings.append(warning)
-        result.recommendation = recommend(result.options, result.checkpoint)
+        recommend_all(result)
         measurement.save(folder / "result.json", result.to_json_dict())
         if on_result is not None:
             on_result(result)
@@ -750,6 +1005,10 @@ def run_compare(
         )
         if current is not None and current["name"] in live_pods:
             _save_failure_evidence(cfg, server, choice, current)
+            if cfg.uses_modelexpress and replica_id is None:
+                # The Pod can have a record already; the cleanup needs its id.
+                with contextlib.suppress(Exception):
+                    replica_id = modelexpress.source_id(server_log(current["name"]))
         raise
     finally:
         if not keep:
@@ -759,10 +1018,27 @@ def run_compare(
                 folder,
                 progress,
                 live_pods=list(live_pods),
-                snapshot_name=snapshot_name,
-                content_name=content_name,
-                configmap_name=configmap_name if configmap_created else None,
+                snapshots=snapshots,
+                configmaps=configmaps,
+                delete_records=lambda: (
+                    modelexpress.delete_records(records_namespace, replica_id)
+                    if replica_id is not None
+                    else None
+                ),
             )
+
+
+def _check_weight_source(option: str, transfer, model: ModelSpec) -> None:
+    """A result is valid only when the weights came from where its name says."""
+    if option in FROM_REPLICA_OPTIONS:
+        workers = transfer.workers if transfer else 0
+        if workers != model.tp:
+            raise RuntimeError(
+                f"{option}: {workers} of {model.tp} workers copied the weights from "
+                "the running replica; see server.log"
+            )
+    elif transfer is not None:
+        raise RuntimeError(f"{option}: the weights came from a replica, not from files")
 
 
 def _save_prepare_evidence(ns, name, manifest, target) -> None:
@@ -839,9 +1115,9 @@ def _cleanup(
     progress,
     *,
     live_pods,
-    snapshot_name,
-    content_name,
-    configmap_name,
+    snapshots,
+    configmaps,
+    delete_records,
 ) -> None:
     """Deletes only what this run created and raises `CleanupError` when any
     delete fails. Snapshot deletes the snapshot files on its own schedule. No
@@ -858,35 +1134,35 @@ def _cleanup(
         progress(f"[{run_id}] cleaning up pod {name}")
         cleanup(lambda name=name: k8s.delete_pod(ns, name))
         cleanup(lambda name=name: lifecycle.wait_for_pod_deleted(ns, name))
-    if snapshot_name is not None and content_name is None:
-        # The checkpoint wait failed after the snapshot may have bound a
-        # content. Find it, or deleting the PodSnapshot leaks the content.
-        def find_content() -> None:
-            nonlocal content_name
-            api = client.CustomObjectsApi()
-            try:
-                snap = lifecycle.get_custom_object(
-                    api, ns, snapshot_name, lifecycle.PODSNAPSHOTS
-                )
-            except ApiException as exc:
-                if exc.status == 404:
-                    return
-                raise
-            content_name = (snap.get("status") or {}).get("boundSnapshotContentName")
+    cleanup(delete_records)
+    for snapshot_name, content_name in snapshots.items():
+        if content_name is None:
+            # The checkpoint wait failed after the snapshot may have bound a
+            # content. Find it, or deleting the PodSnapshot leaks the content.
+            def find_content(snapshot_name=snapshot_name) -> None:
+                nonlocal content_name
+                try:
+                    snap = lifecycle.get_custom_object(
+                        client.CustomObjectsApi(), ns, snapshot_name, lifecycle.PODSNAPSHOTS
+                    )
+                except ApiException as exc:
+                    if exc.status == 404:
+                        return
+                    raise
+                content_name = (snap.get("status") or {}).get("boundSnapshotContentName")
 
-        cleanup(find_content)
-    if snapshot_name is not None:
-        cleanup(lambda: lifecycle.delete_podsnapshot(ns, snapshot_name))
-    if content_name is not None:
-        cleanup(lambda: lifecycle.delete_podsnapshotcontent(content_name))
-        cleanup(
-            lambda: lifecycle.wait_for_custom_object_deleted(
-                None, content_name, plural=lifecycle.PODSNAPSHOTCONTENTS
+            cleanup(find_content)
+        cleanup(lambda name=snapshot_name: lifecycle.delete_podsnapshot(ns, name))
+        if content_name:
+            cleanup(lambda name=content_name: lifecycle.delete_podsnapshotcontent(name))
+            cleanup(
+                lambda name=content_name: lifecycle.wait_for_custom_object_deleted(
+                    None, name, plural=lifecycle.PODSNAPSHOTCONTENTS
+                )
             )
-        )
-    if configmap_name is not None:
+    for name in configmaps:
         cleanup(
-            lambda: client.CoreV1Api().delete_namespaced_config_map(configmap_name, ns)
+            lambda name=name: client.CoreV1Api().delete_namespaced_config_map(name, ns)
         )
     if errors:
         primary_exc = sys.exc_info()[1]

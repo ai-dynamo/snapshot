@@ -38,6 +38,8 @@ per model, so they run manually, outside the e2e CI suite.
 - `snapshot_benchmarks/servers.py` — the stock server's commands and routes
 - `snapshot_benchmarks/compare_workload.py` — Pod manifests for `compare`
 - `snapshot_benchmarks/nodes.py` — chooses the nodes for `compare`
+- `snapshot_benchmarks/modelexpress.py` — ModelExpress settings, log lines and
+  records for `compare`
 - `snapshot_benchmarks/snapshot_storage.py` — finds the storage that holds the
   snapshot for `compare`
 - `workloads/vllm/stock/` — Pod templates for the stock vLLM server
@@ -70,7 +72,8 @@ per model, so they run manually, outside the e2e CI suite.
 
 `compare` starts a vLLM replica with the stock `vllm serve` command, then
 restores one from a snapshot, and names the faster one. It needs vLLM 0.35.0 or
-later. See [Comparing Cold Start With
+later. It can also measure starts that load the weights through ModelExpress.
+See [Comparing Cold Start With
 Restore](../docs/development/benchmarks-guide.md#comparing-cold-start-with-restore).
 
 ## Running a benchmark
