@@ -65,7 +65,7 @@ func TestLocalCopyReadAndRestore(t *testing.T) {
 				}
 			}
 			copy, readErr := localcopy.Read(base, "uid", "main")
-			restored, miss := localcopy.ForRestore(logr.Discard(), "pod", base, "uid", "main")
+			restored, miss := localcopy.ForRestore(logr.Discard(), "pod", base, "uid", "uid", "main", nil)
 			assert.Equal(t, wantMiss, miss)
 			if mode == "hit" {
 				require.NoError(t, readErr)
@@ -95,7 +95,7 @@ func TestLocalCopyReadAndRestore(t *testing.T) {
 			}
 		})
 	}
-	copy, miss := localcopy.ForRestore(logr.Discard(), "pod", "", "uid", "main")
+	copy, miss := localcopy.ForRestore(logr.Discard(), "pod", "", "uid", "uid", "main", nil)
 	assert.Nil(t, copy)
 	assert.Empty(t, miss)
 }
@@ -139,5 +139,80 @@ func TestDirectoryAbsentChecksAncestors(t *testing.T) {
 				assert.ErrorIs(t, err, localcopy.ErrInvalidCopy)
 			}
 		})
+	}
+}
+
+type observedAccess struct {
+	decision localcopy.Decision
+	reports  []localcopy.Decision
+	lookups  int
+}
+
+func (a *observedAccess) Lookup(string) localcopy.Decision { a.lookups++; return a.decision }
+func (a *observedAccess) ReportMissing(d localcopy.Decision) {
+	a.reports = append(a.reports, d)
+}
+
+func TestManagedLocalCopyReportsOnlyConfirmedReadyMiss(t *testing.T) {
+	for _, mode := range []string{"missing root", "disabled", "unsynced", "removing", "ready missing", "pending missing", "manifest missing", "identity mismatch", "dangling link"} {
+		t.Run(mode, func(t *testing.T) {
+			base := t.TempDir()
+			access := &observedAccess{decision: localcopy.Decision{CacheUID: "cache", ContentUID: "uid", ArtifactUID: "uid", ContentName: "content", Ready: true}}
+			switch mode {
+			case "missing root":
+				base = filepath.Join(base, "missing", "root")
+			case "disabled":
+				base = ""
+			case "unsynced", "removing":
+				testutil.WriteNodeCacheCopy(t, base, "uid", "uid", "main")
+				if mode == "unsynced" {
+					access.decision = localcopy.Decision{}
+				} else {
+					access.decision = localcopy.Decision{Removing: true}
+				}
+			case "pending missing":
+				access.decision.Ready = false
+			case "manifest missing":
+				testutil.WriteNodeCacheCopy(t, base, "uid", "", "main")
+			case "identity mismatch":
+				testutil.WriteNodeCacheCopy(t, base, "uid", "other", "main")
+			case "dangling link":
+				path, err := nsmount.ResolveArtifactPath(base, "uid", "main")
+				require.NoError(t, err)
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+				require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "absent"), path))
+			}
+			copy, miss := localcopy.ForRestore(logr.Discard(), "pod", base, "uid", "uid", "main", access)
+			assert.Nil(t, copy)
+			if mode == "disabled" {
+				assert.Empty(t, miss)
+				assert.Zero(t, access.lookups)
+			} else {
+				assert.NotEmpty(t, miss)
+				assert.Equal(t, 1, access.lookups)
+			}
+			if mode == "ready missing" {
+				assert.Equal(t, []localcopy.Decision{access.decision}, access.reports)
+			} else {
+				assert.Empty(t, access.reports)
+			}
+		})
+	}
+}
+
+func TestManagedRestoreRejectsUnsafePathsWithoutReportingMissing(t *testing.T) {
+	base := t.TempDir()
+	path, err := nsmount.ResolveArtifactPath(base, "uid", "main")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Dir(path)), 0700))
+	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "absent"), filepath.Dir(path)))
+	for _, tc := range []struct{ base, container string }{
+		{base, "main"}, {base, ""}, {"relative", "main"}, {base + "/../missing", "main"}, {base, "../unsafe"},
+	} {
+		access := &observedAccess{decision: localcopy.Decision{CacheUID: "cache", ContentUID: "uid", ArtifactUID: "uid", Ready: true}}
+		copy, reason := localcopy.ForRestore(logr.Discard(), "pod", tc.base, "uid", "uid", tc.container, access)
+		assert.Nil(t, copy)
+		assert.NotEmpty(t, reason)
+		assert.Empty(t, access.reports)
 	}
 }

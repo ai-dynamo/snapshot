@@ -193,11 +193,14 @@ storage:
   # one is there. See docs/operate/configure-storage.md.
   nodeCache:
     enabled: false
-    # Omit maxSize for manual copies. This chart cannot start managed fills yet.
+    # Omit maxSize for manual copies only. A positive quantity enables policy fills.
     maxSize: null
     maxStoreFills: 2
+    # The default managed fill timeout is 2h.
+    # fillTimeout: 2h
     # Directory on the node, for example on a local NVMe filesystem. The same
-    # path is used on every node that runs the agent.
+    # path is used on every node that runs the agent. Use a dedicated root.
+    # In managed mode each new SnapshotNodeCache clears all copies here.
     path: /var/lib/snapshot/cache
     # Create the directory on a node that does not have it. With false, the
     # agent Pod does not start on such a node.

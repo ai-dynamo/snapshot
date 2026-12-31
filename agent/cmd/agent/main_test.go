@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -14,6 +15,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	"google.golang.org/protobuf/proto"
@@ -139,5 +143,38 @@ func TestWaitForPageBrokerReturnsPermanentError(t *testing.T) {
 	}
 	if ctx.Err() != nil {
 		t.Fatal("permanent error was retried until cancellation")
+	}
+}
+
+func TestUnexpectedControllerExitCancelsSibling(t *testing.T) {
+	for _, name := range []string{"snapshot node controller", "node cache controller"} {
+		for _, exitErr := range []error{nil, errors.New("worker failed")} {
+			t.Run(fmt.Sprintf("%s/%v", name, exitErr), func(t *testing.T) {
+				root, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				group, ctx := errgroup.WithContext(root)
+				entered := make(chan struct{})
+				released := make(chan struct{})
+				group.Go(func() error { close(entered); <-ctx.Done(); close(released); return nil })
+				group.Go(func() error { <-entered; return untilShutdown(root, name, exitErr) })
+				done := make(chan error, 1)
+				go func() { done <- group.Wait() }()
+				select {
+				case err := <-done:
+					if exitErr == nil {
+						require.EqualError(t, err, name+" stopped unexpectedly")
+					} else {
+						require.ErrorIs(t, err, exitErr)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("controller exit did not stop its sibling")
+				}
+				select {
+				case <-released:
+				default:
+					t.Fatal("blocked sibling was not released")
+				}
+			})
+		}
 	}
 }

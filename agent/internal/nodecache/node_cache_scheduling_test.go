@@ -291,9 +291,10 @@ func TestCacheLastStatusEntryGoesToGrantedCopy(t *testing.T) {
 			obj.Status.Snapshots = append(obj.Status.Snapshots, readyRow(*cachePending(entry, nil), uid, 1))
 		}
 		obj.Status.Snapshots = append(obj.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{
-			ContentUID: "removing", State: snapshotv1alpha1.NodeCacheCopyRemoving, Size: resource.NewQuantity(1, resource.BinarySI),
+			ContentUID: "removing", ArtifactUID: "removing", State: snapshotv1alpha1.NodeCacheCopyRemoving, Size: resource.NewQuantity(1, resource.BinarySI),
 		})
 		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		h.broker.delete = func(context.Context, string) error { return errCacheCopyInUse }
 
 		h.start()
 		h.call("clean")
@@ -304,6 +305,117 @@ func TestCacheLastStatusEntryGoesToGrantedCopy(t *testing.T) {
 		require.Nil(t, cacheRow(live, "absent"))
 		require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyReady)(live))
 	})
+}
+
+func TestCacheRemovalUsesConfirmedRow(t *testing.T) {
+	for _, reply := range []string{"confirmed", "gone"} {
+		t.Run(reply, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheFixture(true)
+				old := snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: "old"}
+				obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{readyRow(old, "old", 10)}
+				var proposed atomic.Bool
+				h := newCacheHarness(t, obj, content, interceptor.Funcs{
+					SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, o client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						next := o.(*snapshotv1alpha1.SnapshotNodeCache)
+						row := cacheRow(next, "old")
+						if row != nil && row.State == snapshotv1alpha1.NodeCacheCopyRemoving {
+							proposed.Store(true)
+							// Model the accepted row changing between planning and launch.
+							if reply == "gone" {
+								dropRow(next, "old")
+							} else {
+								stamp := metav1.NewTime(time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC))
+								row.LastTransitionTime = &stamp
+							}
+						}
+						return cl.SubResource(sub).Patch(ctx, o, patch, opts...)
+					},
+				})
+				release := make(chan struct{})
+				h.broker.clean = func(ctx context.Context) error {
+					select {
+					case <-release:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				h.broker.delete = func(context.Context, string) error { return nil }
+				h.start()
+				h.call("clean")
+				synctest.Wait()
+				before := readNodeCache(t, h)
+				close(release)
+				synctest.Wait()
+				require.NotNil(t, cacheRow(before, "old"))
+				require.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, cacheRow(before, "old").State)
+				require.True(t, proposed.Load())
+				final := readNodeCache(t, h)
+				require.Nil(t, cacheRow(final, "old"))
+				require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyReady)(final))
+				want := []string{"clean", "stage", "commit"}
+				if reply == "confirmed" {
+					want = append(want, "delete")
+				}
+				require.ElementsMatch(t, want, cacheOperations(h.broker))
+			})
+		})
+	}
+}
+
+func holdCacheDelete(h *cacheHarness) chan struct{} {
+	release := make(chan struct{})
+	h.broker.delete = func(ctx context.Context, _ string) error {
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return release
+}
+
+func TestCacheFillOverlapsUnrelatedRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		grantAtStart bool
+	}{
+		{"planned removal", true},
+		{"running removal", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheFixture(tc.grantAtStart)
+				obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{
+					ContentUID: "old", ArtifactUID: "other",
+					State: snapshotv1alpha1.NodeCacheCopyRemoving, Size: resource.NewQuantity(10, resource.BinarySI),
+				}}
+				if !tc.grantAtStart {
+					obj.Status.Snapshots = append(obj.Status.Snapshots, *cachePending(obj.Spec.Snapshots[0], nil))
+				}
+				h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+				release := holdCacheDelete(h)
+				h.start()
+				h.call("clean")
+				synctest.Wait()
+				before := cacheOperations(h.broker)
+				if !tc.grantAtStart {
+					h.edit(func(cache *snapshotv1alpha1.SnapshotNodeCache) { grantCacheCopy(cache, 0) })
+					synctest.Wait()
+				}
+				during := cacheOperations(h.broker)
+				close(release)
+				synctest.Wait()
+				if !tc.grantAtStart {
+					require.Equal(t, []string{"clean", "delete"}, before)
+				}
+				require.ElementsMatch(t, []string{"clean", "delete", "stage", "commit"}, during)
+				require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyReady)(readNodeCache(t, h)))
+			})
+		})
+	}
 }
 
 func TestNodeCacheSelectionWaitsForGrant(t *testing.T) {

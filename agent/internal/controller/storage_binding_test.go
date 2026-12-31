@@ -32,7 +32,7 @@ func TestResolveBoundRestoreArtifactFindsPublishedContainer(t *testing.T) {
 		},
 	}
 	artifacts := restoreArtifacts{storage: &storeAccess{resolveStorage: testStoreResolver(nil, nil)}}
-	target := &restoreTarget{SnapshotName: "snap", ContentUID: "content-uid", SourceContainerName: "main"}
+	target := &restoreTarget{SnapshotName: "snap", LocalContentUID: "content-uid", ContentUID: "content-uid", SourceContainerName: "main"}
 
 	artifact, err := artifacts.resolveBoundRestoreArtifact(t.Context(), target, content)
 	require.NoError(t, err)
@@ -60,7 +60,7 @@ func TestResolveBoundRestoreArtifactPendingWhenNotYetPublished(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			artifacts := restoreArtifacts{storage: &storeAccess{resolveStorage: testStoreResolver(nil, nil)}}
-			target := &restoreTarget{SnapshotName: "snap", ContentUID: "content-uid", SourceContainerName: "main"}
+			target := &restoreTarget{SnapshotName: "snap", LocalContentUID: "content-uid", ContentUID: "content-uid", SourceContainerName: "main"}
 
 			_, err := artifacts.resolveBoundRestoreArtifact(t.Context(), target, tc.content)
 			var pending *restorePendingError
@@ -78,7 +78,7 @@ func TestResolveRestoreArtifactRoutesBoundContentToStatusLookup(t *testing.T) {
 		},
 	}
 	w := makeNodeController(t, &fakeCheckpointer{}, content)
-	target := &restoreTarget{SnapshotName: "snap", ContentUID: "content-uid", SourceContainerName: "main"}
+	target := &restoreTarget{SnapshotName: "snap", LocalContentUID: "content-uid", ContentUID: "content-uid", SourceContainerName: "main"}
 
 	artifact, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod-key", target, content)
 	require.NoError(t, err)

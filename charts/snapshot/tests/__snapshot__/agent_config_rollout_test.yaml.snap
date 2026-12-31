@@ -1,0 +1,56 @@
+keeps both pod templates when the disabled cache timeout changes:
+  1: |
+    checksum/agent-config: 30332640a3960e4d3d5539a8d944ddb7f1662f07ac8b3cc297949e85e2461ee3
+    checksum/config: 79b0435dacbb8576f73e61ff7075b579efc08d9f562d6c8eac6439a0c85c9914
+    kubectl.kubernetes.io/default-container: agent
+  2: |
+    79b0435dacbb8576f73e61ff7075b579efc08d9f562d6c8eac6439a0c85c9914
+keeps both pod templates when the manual cache timeout changes:
+  1: |
+    checksum/agent-config: 30332640a3960e4d3d5539a8d944ddb7f1662f07ac8b3cc297949e85e2461ee3
+    checksum/config: 325963d61a5c240c5c358869bddaefe58053d139b42fc3cb2349b3b2b396a9d1
+    kubectl.kubernetes.io/default-container: agent
+  2: |
+    325963d61a5c240c5c358869bddaefe58053d139b42fc3cb2349b3b2b396a9d1
+keeps the agent configuration when only the global fill limit changes:
+  1: |
+    checksum/agent-config: 577d4a7241377f37d53ab9146fe26440714b3c7bfbb6469751a17eb7ca3df738
+    checksum/config: 0097132a4ec60c55a32a672cea1ae5ec3124c7bc21a4521443ff64fbf4fcb3a5
+    kubectl.kubernetes.io/default-container: agent
+  2: |
+    0097132a4ec60c55a32a672cea1ae5ec3124c7bc21a4521443ff64fbf4fcb3a5
+records the default disabled configuration:
+  1: |
+    checksum/agent-config: 30332640a3960e4d3d5539a8d944ddb7f1662f07ac8b3cc297949e85e2461ee3
+    checksum/config: 79b0435dacbb8576f73e61ff7075b579efc08d9f562d6c8eac6439a0c85c9914
+    kubectl.kubernetes.io/default-container: agent
+  2: |
+    79b0435dacbb8576f73e61ff7075b579efc08d9f562d6c8eac6439a0c85c9914
+records the default manual configuration:
+  1: |
+    checksum/agent-config: 30332640a3960e4d3d5539a8d944ddb7f1662f07ac8b3cc297949e85e2461ee3
+    checksum/config: 325963d61a5c240c5c358869bddaefe58053d139b42fc3cb2349b3b2b396a9d1
+    kubectl.kubernetes.io/default-container: agent
+  2: |
+    325963d61a5c240c5c358869bddaefe58053d139b42fc3cb2349b3b2b396a9d1
+records the effective managed cache configuration:
+  1: |
+    checksum/agent-config: 577d4a7241377f37d53ab9146fe26440714b3c7bfbb6469751a17eb7ca3df738
+    checksum/config: 0097132a4ec60c55a32a672cea1ae5ec3124c7bc21a4521443ff64fbf4fcb3a5
+    kubectl.kubernetes.io/default-container: agent
+  2: |
+    0097132a4ec60c55a32a672cea1ae5ec3124c7bc21a4521443ff64fbf4fcb3a5
+rolls only the agent when the managed fill timeout changes:
+  1: |
+    checksum/agent-config: 7898655900805a2bf230249524e6c83667af8e6402f06fb0a885ae6d3d97c9b1
+    checksum/config: 0097132a4ec60c55a32a672cea1ae5ec3124c7bc21a4521443ff64fbf4fcb3a5
+    kubectl.kubernetes.io/default-container: agent
+  2: |
+    0097132a4ec60c55a32a672cea1ae5ec3124c7bc21a4521443ff64fbf4fcb3a5
+rolls the agent when the cache size changes:
+  1: |
+    checksum/agent-config: f23fa50559ff48c52b37f0eb760f776f3f99bd19daac401c354cc14dd8a777b5
+    checksum/config: 7463d1fa735db9c40c8e209e4a91d90d6d4c738fb160e475ddb38f1962e1c66a
+    kubectl.kubernetes.io/default-container: agent
+  2: |
+    7463d1fa735db9c40c8e209e4a91d90d6d4c738fb160e475ddb38f1962e1c66a

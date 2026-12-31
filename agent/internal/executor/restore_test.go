@@ -45,6 +45,19 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func TestRestoreManagedImportValidatesSourceInLocalDirectory(t *testing.T) {
+	base := t.TempDir()
+	manifest := emptyRestoreManifest()
+	manifest.Artifact.ContentUID = "original"
+	writeRestoreArtifact(t, base, manifest)
+	log := testr.New(t)
+	_, err := Restore(t.Context(), checkpointPathRuntime{}, log, RestoreRequest{
+		BasePath: base, CacheContentUID: "content", ContentUID: "original",
+		ArtifactContainerName: "main", ContainerID: "placeholder",
+	}, nsmount.New(log))
+	require.ErrorContains(t, err, "stop after path preparation")
+}
+
 func TestRestoreUsesSavedCUDAFormat(t *testing.T) {
 	for _, customStorageAvailable := range []bool{false, true} {
 		for _, storage := range []string{"cpu", "driver", "custom"} {

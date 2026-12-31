@@ -112,6 +112,8 @@ func (e *RestoreCleanupError) Unwrap() error { return e.Err }
 
 // RestoreRequest holds the parameters for a restore operation.
 type RestoreRequest struct {
+	// Managed imports use their local directory UID but keep ContentUID in the manifest.
+	CacheContentUID             string
 	ContentUID                  string
 	BasePath                    string
 	ContainerID                 string
@@ -228,7 +230,11 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 			return RestoreResult{}, failStep(StepResolveArtifact, err)
 		}
 	} else {
-		artifactPath, err = nsmount.ResolveArtifact(req.BasePath, req.ContentUID, req.ArtifactContainerName)
+		directoryUID := req.ContentUID
+		if req.CacheContentUID != "" {
+			directoryUID = req.CacheContentUID
+		}
+		artifactPath, err = nsmount.ResolveArtifact(req.BasePath, directoryUID, req.ArtifactContainerName)
 		if err != nil {
 			return RestoreResult{}, failStep(StepResolveArtifact, err)
 		}

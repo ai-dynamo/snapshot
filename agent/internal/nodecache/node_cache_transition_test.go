@@ -15,7 +15,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -182,6 +184,12 @@ func TestCacheImportedPublicationRecoveryUsesLocalContentUID(t *testing.T) {
 		return err
 	}})
 	next.broker.basePath = h.broker.basePath
+	next.broker.delete = func(_ context.Context, uid string) error {
+		if uid != "content-uid" {
+			return errors.New("refusing to delete another physical identity")
+		}
+		return os.RemoveAll(filepath.Join(next.broker.basePath, "artifacts", "content-uid"))
+	}
 	next.start()
 	select {
 	case ready := <-recovered:
@@ -190,6 +198,10 @@ func TestCacheImportedPublicationRecoveryUsesLocalContentUID(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("durable imported publication was not recovered")
 	}
+	assert.Equal(t, "content-uid", next.call("delete").uid)
+	removed := next.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
+	assert.True(t, removed.Status.Used.IsZero())
+	require.NoDirExists(t, filepath.Join(next.broker.basePath, "artifacts", "content-uid"))
 	assert.NotContains(t, cacheOperations(next.broker), "stage")
 	data, err := os.ReadFile(filepath.Join(unrelated, "unrelated"))
 	require.NoError(t, err)
@@ -292,6 +304,10 @@ func TestCacheImportDefersManifestValidationToRestore(t *testing.T) {
 	assert.Positive(t, ready.Status.Used.Value())
 	assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
 	assert.DirExists(t, path)
+	waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.Ready })
+	copy, miss := localcopy.ForRestore(logr.Discard(), "pod-key", h.broker.basePath, "content-uid", "physical-uid", "main", h.controller.RestoreAccess())
+	assert.Nil(t, copy)
+	assert.Equal(t, "the copy on this node belongs to another checkpoint", miss)
 }
 
 func TestCacheImportsRejectInvalidIdentity(t *testing.T) {

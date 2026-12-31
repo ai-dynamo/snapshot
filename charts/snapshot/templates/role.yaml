@@ -29,6 +29,14 @@ rules:
   - apiGroups: ["nvidia.com"]
     resources: ["snapshotstores"]
     verbs: ["get", "list", "watch"]
+  {{- if include "snapshot.nodeCacheManaged" . }}
+  - apiGroups: ["nvidia.com"]
+    resources: ["snapshotnodecaches"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["nvidia.com"]
+    resources: ["snapshotnodecaches/status"]
+    verbs: ["patch"]
+  {{- end }}
   # The UID of kube-system is the cluster ID that the agent writes in the origin record.
   - apiGroups: [""]
     resources: ["namespaces"]
