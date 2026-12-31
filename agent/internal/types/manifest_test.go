@@ -481,3 +481,13 @@ func TestArtifactManifestMatches(t *testing.T) {
 		})
 	}
 }
+
+func TestReadManifestRejectsMalformedYAML(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "manifest.yaml"), []byte("artifact: ["), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadManifest(dir); err == nil {
+		t.Fatal("ReadManifest accepted malformed YAML")
+	}
+}
