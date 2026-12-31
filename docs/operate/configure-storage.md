@@ -325,8 +325,8 @@ checkpoints. With `storage.nodeCache.enabled: true`, a restore reads a copy
 found on its node, and reads the snapshot store when the node holds none. With
 the setting off, which is the default, nothing changes.
 
-Snapshot never writes to the node cache. An administrator places and removes
-the copies with their own tools.
+For a manually managed cache, an administrator places and removes the copies
+with their own tools.
 
 A restore from a copy does not read the snapshot store. It therefore also
 works after the installation is pointed at another store. Remove the copies
@@ -723,16 +723,20 @@ chart's `56Gi` default, not the node's allocatable memory.
 By default, an S3 restore reserves each staging file before it downloads. A
 restore that does not fit is rejected at admission with `INSUFFICIENT_STORAGE`
 with either setting. If the volume fills after admission, the restore fails
-when it next reserves a file, and PageBroker returns `STORAGE_ERROR` with
-`checkpoint storage operation failed`; the response does not name `ENOSPC`.
+when it next reserves a file, and PageBroker returns `STORAGE_ERROR`.
 With `pageBroker.transferEngine.modelStreamer.restorePreallocate: false`,
 PageBroker skips the reservation and the download allocates pages as it writes
 them.
 
+This setting also applies to S3 node cache fills. PageBroker checks that
+the copy leaves 1 GiB free on the cache disk before it starts. Other writers
+can still consume that space. If preallocation fails because the disk is
+full, the fill returns `INSUFFICIENT_STORAGE`.
+
 > [!WARNING]
-> With `restorePreallocate: false`, a staging volume that fills after admission
-> crashes PageBroker with `SIGBUS`. Every checkpoint and restore in flight on
-> the node fails with it, including other tenants'. The agent only reports that
+> With `restorePreallocate: false`, a mapped write to a full staging volume
+> or cache disk can crash PageBroker with `SIGBUS`. Every checkpoint, restore
+> and cache fill in progress on the node fails. The agent only reports that
 > the PageBroker connection closed (`read PageBroker response: EOF`). To tell it
 > from other causes, check the `pagebroker` container in the agent Pod: it
 > restarts, and its last state is `terminated` with reason `Error` and
@@ -742,6 +746,8 @@ them.
 
 Before you set it to `false`, check that:
 
+- If you fill the node cache from S3, the cache disk has enough space for
+  the fill and any concurrent writes.
 - The staging volume has room for every restore and checkpoint that can run on
   the node at the same time. PageBroker admits a restore by checking its files'
   total logical size against `stagingBytes` and the volume's free space, but the

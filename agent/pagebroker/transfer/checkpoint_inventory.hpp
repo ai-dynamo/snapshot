@@ -91,6 +91,10 @@ struct CheckpointInventory {
 
 enum class TransferMode { Staged, Direct };
 
+// Restore selects the files the backend needs. PVC reads GPU data directly,
+// while S3 stages the whole publication. Cache fills always need every file.
+enum class InventoryScope { Manifest, Restore, FullPublication };
+
 // Preparation retains borrowed local access separately from the files to transfer.
 struct PreparedRestore {
   CheckpointInventory inventory;
@@ -99,6 +103,8 @@ struct PreparedRestore {
   FileDescriptor source{-1};
   // Connection of the S3 store that holds the files. Unset for a local source.
   std::shared_ptr<const S3Connection> s3_connection;
+  // Surface delayed write errors before staging files for publication.
+  bool sync_files = false;
 };
 
 // Only staging_directory is owned by the transaction and eligible for cleanup.

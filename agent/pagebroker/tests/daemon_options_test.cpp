@@ -54,6 +54,12 @@ TEST(DaemonOptionsTest, RejectsMissingDuplicateAndInvalidArguments)
   EXPECT_FALSE(Parse({"--max-concurrent-requests", "16", "--model-streamer-config", "a", "--model-streamer-config", "b"}));
 }
 
+TEST(DaemonOptionsTest, RejectsObsoleteCacheSwitch)
+{
+  EXPECT_FALSE(Parse({"--node-cache-root", "/cache", "--manage-node-cache", "on"}));
+  EXPECT_FALSE(Parse({"--custom-storage-engine", "yes"}));
+}
+
 TEST(DaemonOptionsTest, NodeCacheRootIsOptionalAndAbsolute)
 {
   auto options = Parse({});

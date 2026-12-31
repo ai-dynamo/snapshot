@@ -182,7 +182,7 @@ S3StorageBackend::PublishIndex(const PublishedArtifact& storage, const std::stri
 }
 
 CheckpointInventory
-S3StorageBackend::LoadCheckpointInventory(const PublishedArtifact& storage, bool metadata_only, Cancellation cancellation) const
+S3StorageBackend::LoadCheckpointInventory(const PublishedArtifact& storage, InventoryScope scope, Cancellation cancellation) const
 {
   const auto object = Object(storage, kCheckpointIndexName);
   auto& client = Client();
@@ -190,7 +190,7 @@ S3StorageBackend::LoadCheckpointInventory(const PublishedArtifact& storage, bool
   if (!text)
     throw CheckpointError(Failure::ARTIFACT_NOT_FOUND, "checkpoint index not found");
   auto inventory = ParseCheckpointIndex(*text);
-  if (metadata_only) {
+  if (scope == InventoryScope::Manifest) {
     std::erase_if(inventory.files, [](const auto& file) { return file.relative_path != kManifestName; });
     inventory.directories.clear();
     inventory.root_permissions = fs::perms::owner_all;
@@ -207,13 +207,14 @@ S3StorageBackend::LoadCheckpointInventory(const PublishedArtifact& storage, bool
 }
 
 PreparedRestore
-S3StorageBackend::PrepareRestore(const PublishedArtifact& storage, bool metadata_only,
+S3StorageBackend::PrepareRestore(const PublishedArtifact& storage, InventoryScope scope,
     TransferMode mode, Cancellation cancellation) const
 {
   if (mode == TransferMode::Direct)
     throw std::invalid_argument("S3 restores require staging");
   PreparedRestore prepared;
-  prepared.inventory = LoadCheckpointInventory(storage, metadata_only, cancellation);
+  prepared.mode = mode;
+  prepared.inventory = LoadCheckpointInventory(storage, scope, cancellation);
   return prepared;
 }
 

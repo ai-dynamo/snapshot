@@ -33,14 +33,24 @@ struct TransactionResources {
   std::set<std::string> destinations;
 };
 
+struct NodeCacheFillDescriptor {
+  Path fill_directory;
+  std::string artifact_uid;
+  // Keep reset out until publication or staging cleanup finishes.
+  std::unique_ptr<NodeCacheCopyAccess> access;
+};
+
 class Transaction {
  public:
-  Transaction() = default;
+  enum class Kind { Transfer, NodeCacheFill };
+  explicit Transaction(Kind kind = Kind::Transfer) : kind_(kind) {}
+  bool IsNodeCacheFill() const { return kind_ == Kind::NodeCacheFill; }
   ~Transaction();
   Transaction(const Transaction&) = delete;
   Transaction& operator=(const Transaction&) = delete;
   enum class State { NEW, PREPARING, STAGED, ABORTING, COMMITTED, ABORTED };
-  using Descriptor = std::variant<std::monostate, RestoreTransactionDescriptor, CheckpointTransactionDescriptor>;
+  using Descriptor =
+      std::variant<std::monostate, RestoreTransactionDescriptor, CheckpointTransactionDescriptor, NodeCacheFillDescriptor>;
 
   struct GpuRequest {
     gpu::Direction direction;
@@ -70,20 +80,28 @@ class Transaction {
   // Callers hold mutex() while accessing transaction state.
   std::mutex& mutex();
   State state() const;
+  bool IsTerminal() const { return state_ == State::COMMITTED || state_ == State::ABORTED; }
   void set_state(State state);
   const Descriptor& descriptor() const;
   void set_descriptor(Descriptor descriptor);
   // Returns false while cleanup is pending; otherwise leaves the descriptor empty.
   bool TryClearDescriptor();
+  // After the last read and GPU drain, staging cleanup can proceed independently.
+  void ReleaseRestoreReader();
   bool retain_terminal();
   bool expired(std::chrono::steady_clock::time_point now) const;
 
+  // Node cache fills share S3 transaction slots but use the cache disk for staging.
+  void PrepareNodeCacheFill(std::shared_ptr<TransactionResources> resources, std::chrono::steady_clock::duration lifetime);
   // Admission and initial byte reservation share one resource lock when limits are enabled.
   void PrepareTransfer(std::shared_ptr<TransactionResources> resources, uintmax_t initial_bytes,
       const PublishedArtifact* artifact = nullptr,
       std::chrono::steady_clock::duration lifetime = kDefaultTransactionLifetime, std::string origin = {});
-  // Records exclusive ownership after the capture directory has been created.
-  void OwnDirectory(const Path& directory);
+  void OwnDirectory(Path directory) noexcept;
+  bool OwnsAnyDirectory() const noexcept { return !transfer_directory_.empty(); }
+  bool OwnsDirectory(const Path& directory) const;
+  // A successful rename releases the old path so cleanup cannot remove a new owner's files.
+  void RenameStaging(const Path& directory, const Path& destination);
 
   void Reserve(uintmax_t bytes);
   Cancellation cancellation() const { return cancellation_.WithDeadline(deadline_); }
@@ -115,5 +133,6 @@ class Transaction {
   std::optional<CheckpointPublication> publication_;
   Path transfer_directory_;
   bool transfer_expired_ = false;
+  const Kind kind_;
 };
 }  // namespace snapshot::pagebroker

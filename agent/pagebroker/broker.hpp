@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "checkpoint_transaction_descriptor.hpp"
+#include "node_cache.hpp"
 #include "pagebroker_types.hpp"
 #include "restore_transaction_descriptor.hpp"
 #include "transaction.hpp"
@@ -34,7 +35,7 @@ class Broker {
   ~Broker();
   Response HandleGpuRequest(const Request& request, CancellationPtr cancellation,
                             std::vector<FileDescriptor> target_descriptors);
-  Response HandleRequest(const Request& request);
+  Response HandleRequest(const Request& request, const std::function<void()>& check_cancelled = [] {});
   void ReapExpiredTransactions(std::chrono::steady_clock::time_point now);
   using Clock = std::function<std::chrono::steady_clock::time_point()>;
   void SetClock(Clock clock);
@@ -59,7 +60,14 @@ class Broker {
   // Serves a target or a descriptor whose store is a directory.
   const TransferEngine& FilesystemArtifactEngine(const IOEngine* engine = nullptr) const;
   Response Metadata(const Request& request);
-  TransactionHandle CreateOrGetTransaction(const std::string& transaction_id);
+  std::unique_ptr<NodeCacheCopyAccess> AcquireCacheReader(const StorageBackend& source) const;
+  PreparedFill PrepareNodeCacheSources(const v1::FillNodeCacheRequest& fill, const TransferEngine& engine,
+      const Cancellation& cancellation) const;
+  Response FillNodeCache(const Request& request, const std::function<void()>& check_cancelled);
+  Response DeleteNodeCacheCopy(const Request& request, const std::function<void()>& check_cancelled);
+  Response AbortTrackedNodeCacheFills(const Request& request);
+  TransactionHandle CreateOrGetTransaction(const std::string& transaction_id,
+      Transaction::Kind kind = Transaction::Kind::Transfer);
   TransactionHandle FindTransaction(const std::string& transaction_id);
   // Acquires transactions_mutex_ and removes only the matching transaction instance.
   void EraseTransaction(const std::string& id, const TransactionHandle& transaction);
@@ -95,9 +103,11 @@ class Broker {
   Response Abort(const Request& request);
   std::chrono::seconds lifetime_;
   Path staging_root_;
-  Engines io_engines_;
   // True when the daemon started with an S3 store for requests that name no storage.
   bool startup_store_ = false;
+  NodeCache node_cache_;
+  NodeCacheAccess cache_access_;
+  Engines io_engines_;
   gpu::GpuEnginePtr gpu_engine_;
   std::shared_ptr<TransactionResources> resources_;
   // Admission for requests that name an S3 store when the daemon has no startup store.

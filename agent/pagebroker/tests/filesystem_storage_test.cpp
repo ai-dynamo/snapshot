@@ -13,14 +13,16 @@
 #include <system_error>
 #include <vector>
 
+#include "tests/file_contents.hpp"
 #include "tests/temporary_directory.hpp"
 #include "transfer/engine/transfer_engine.hpp"
 #include "transfer/filesystem/filesystem_storage.hpp"
 
 namespace snapshot::pagebroker {
+using test::Contents;
 namespace fs = std::filesystem;
 
-TEST(FilesystemStorageTest, ExclusiveCreationPreservesEveryExistingEntry)
+TEST(FilesystemStorageTest, OnlyEnsureDirectoryAcceptsAnExistingRealDirectory)
 {
   test::TemporaryDirectory root;
   fs::create_directory(root.path() / "directory");
@@ -39,6 +41,17 @@ TEST(FilesystemStorageTest, ExclusiveCreationPreservesEveryExistingEntry)
     catch (const TransferError& error) {
       EXPECT_EQ(error.code, Failure::TRANSACTION_CONFLICT);
     }
+    if (fs::is_directory(before)) {
+      EXPECT_NO_THROW(filesystem_storage::EnsureDirectory(path, fs::perms::owner_read));
+    } else {
+      try {
+        filesystem_storage::EnsureDirectory(path, fs::perms::owner_all);
+        FAIL() << "non-directory entry was accepted";
+      }
+      catch (const TransferError& error) {
+        EXPECT_EQ(error.code, Failure::STORAGE_ERROR);
+      }
+    }
     EXPECT_EQ(fs::symlink_status(path).type(), before.type());
     EXPECT_EQ(fs::symlink_status(path).permissions(), before.permissions());
   }
@@ -49,7 +62,7 @@ TEST(FilesystemStorageTest, ExclusiveCreationPreservesEveryExistingEntry)
   EXPECT_FALSE(fs::exists(root.path() / "missing"));
 }
 
-TEST(FilesystemStorageTest, ExclusiveCreationRespectsRequestedPermissionsAndUmask)
+TEST(FilesystemStorageTest, DirectoryCreationRespectsRequestedPermissionsAndUmask)
 {
   for (const auto permissions : {fs::perms::all, fs::perms::owner_all}) {
     SCOPED_TRACE(static_cast<unsigned>(permissions));
@@ -57,6 +70,9 @@ TEST(FilesystemStorageTest, ExclusiveCreationRespectsRequestedPermissionsAndUmas
     fs::create_directory(root.path() / "reference");
     const auto expected = fs::status(root.path() / "reference").permissions() & permissions;
     filesystem_storage::CreateDirectoryExclusive(root.path() / "created", permissions);
+    filesystem_storage::EnsureDirectory(root.path() / "ensured", permissions);
+    EXPECT_TRUE(fs::is_directory(root.path() / "ensured"));
+    EXPECT_EQ(fs::status(root.path() / "ensured").permissions() & fs::perms::all, expected);
     EXPECT_TRUE(fs::is_directory(root.path() / "created"));
     EXPECT_EQ(fs::status(root.path() / "created").permissions() & fs::perms::all, expected);
   }
@@ -84,7 +100,7 @@ TEST(FilesystemStorageTest, AppliesOnlyKnownRestorePermissions)
     const auto source = root.path() / "source";
     const auto destination = root.path() / "restored";
     std::ofstream(source) << "image";
-    const auto file_mode = fs::perms::owner_read | fs::perms::owner_write;
+    const auto file_mode = fs::perms::owner_read | fs::perms::owner_write | fs::perms::group_read;
     fs::permissions(source, file_mode);
     fs::create_directory(destination);
     fs::permissions(destination, fs::perms::owner_all);
@@ -117,14 +133,112 @@ Publication(const Path& store, const std::string& uid = "content-1", const std::
   destination.mutable_filesystem()->set_directory((store / "artifacts" / uid / "containers" / container).string());
   return destination;
 }
-
-std::string
-Contents(const Path& path)
-{
-  std::ifstream input(path, std::ios::binary);
-  return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
-}
 }  // namespace
+
+TEST(FilesystemStorageTest, StagingCopiesOnlyThePreparedFilesForEachScope)
+{
+  test::TemporaryDirectory root;
+  const auto publication = Publication(root.path());
+  const Path source = publication.filesystem().directory();
+  fs::create_directories(source / "gpu");
+  std::ofstream(source / "manifest.yaml") << "manifest";
+  std::ofstream(source / "gpu/memory") << "gpu data";
+  std::ofstream(source / "cpu.img") << "cpu data";
+
+  for (const auto scope : {InventoryScope::Manifest, InventoryScope::Restore, InventoryScope::FullPublication}) {
+    SCOPED_TRACE(static_cast<int>(scope));
+    const bool cpu = scope != InventoryScope::Manifest;
+    const bool gpu = scope == InventoryScope::FullPublication;
+    const auto prepared = filesystem_storage::PrepareRestore(publication, root.path(), TransferMode::Staged, {}, scope);
+    EXPECT_EQ(prepared.inventory.size_bytes(), 8u + (cpu ? 8u : 0u) + (gpu ? 8u : 0u));
+    std::ofstream(source / "late") << "new file";
+    const auto destination = root.path() / "copy";
+    filesystem_storage::StageRestore(prepared.inventory, destination);
+    EXPECT_EQ(Contents(destination / "manifest.yaml"), "manifest");
+    EXPECT_EQ(fs::exists(destination / "cpu.img"), cpu);
+    EXPECT_EQ(fs::exists(destination / "gpu"), gpu);
+    if (gpu) {
+      EXPECT_EQ(Contents(destination / "gpu/memory"), "gpu data");
+    }
+    EXPECT_FALSE(fs::exists(destination / "late"));
+    fs::remove(source / "late");
+    fs::remove_all(destination);
+  }
+}
+
+TEST(FilesystemStorageTest, DirectRestoreOpensTheSourceWithoutScanningIt)
+{
+  test::TemporaryDirectory root;
+  const auto publication = Publication(root.path());
+  const Path source = publication.filesystem().directory();
+  fs::create_directories(source);
+  fs::create_symlink("missing", source / "link");
+  const auto direct = filesystem_storage::PrepareRestore(publication, root.path(), TransferMode::Direct);
+  EXPECT_GE(direct.source.get(), 0);
+  EXPECT_TRUE(direct.inventory.files.empty());
+  EXPECT_TRUE(direct.inventory.directories.empty());
+  EXPECT_THROW(filesystem_storage::PrepareRestore(publication, root.path(), TransferMode::Staged), std::invalid_argument);
+}
+
+TEST(FilesystemStorageTest, CopiesPublicationContentsAndModes)
+{
+  test::TemporaryDirectory root;
+  const auto source = root.path() / "source";
+  const auto destination = root.path() / "copy";
+  fs::create_directories(source / "gpu");
+  std::ofstream(source / "gpu/memory") << "gpu data";
+
+  const auto root_mode = fs::perms::owner_all | fs::perms::group_exec;
+  const auto directory_mode = fs::perms::owner_read | fs::perms::owner_exec;
+  const auto file_mode = fs::perms::owner_read | fs::perms::group_read;
+  fs::permissions(source, root_mode);
+  fs::permissions(source / "gpu", directory_mode);
+  fs::permissions(source / "gpu/memory", file_mode);
+
+  const auto inventory = filesystem_storage::BuildCheckpointInventory(source);
+  filesystem_storage::StageRestore(inventory, destination);
+
+  EXPECT_EQ(Contents(destination / "gpu/memory"), "gpu data");
+  EXPECT_EQ(fs::status(destination).permissions(), root_mode);
+  EXPECT_EQ(fs::status(destination / "gpu").permissions(), directory_mode);
+  EXPECT_EQ(fs::status(destination / "gpu/memory").permissions(), file_mode);
+}
+
+TEST(FilesystemStorageTest, CopyCancelledBeforeStartCreatesNoFiles)
+{
+  test::TemporaryDirectory root;
+  const auto source = root.path() / "source";
+  const auto destination = root.path() / "copy";
+  fs::create_directory(source);
+  std::ofstream(source / "cpu.img") << "cpu data";
+  const auto inventory = filesystem_storage::BuildCheckpointInventory(source);
+  Cancellation cancellation;
+  cancellation.Cancel();
+
+  EXPECT_THROW(filesystem_storage::StageRestore(inventory, destination, cancellation), CancellationError);
+  EXPECT_FALSE(fs::exists(destination));
+}
+
+TEST(FilesystemStorageTest, RenameWithoutOverwriteKeepsExistingDestination)
+{
+  test::TemporaryDirectory root;
+  const auto source = root.path() / "source";
+  const auto destination = root.path() / "published";
+  fs::create_directory(source);
+  fs::create_directory(destination);
+  std::ofstream(source / "image") << "new";
+
+  // A plain rename would replace the empty destination directory.
+  try {
+    filesystem_storage::RenameWithoutOverwrite(source, destination);
+    FAIL() << "existing destination was replaced";
+  }
+  catch (const TransferError& error) {
+    EXPECT_EQ(error.code, Failure::TRANSACTION_CONFLICT);
+  }
+  EXPECT_EQ(Contents(source / "image"), "new");
+  EXPECT_TRUE(fs::is_empty(destination));
+}
 
 TEST(FilesystemStorageTest, WritesTheOriginRecordBesideTheContainers)
 {
@@ -221,4 +335,38 @@ TEST(FilesystemStorageTest, RefusesAnOriginOutsideTheArtifactLayoutOrBehindALink
   EXPECT_THROW(filesystem_storage::WriteOriginIfAbsent(Publication(store), root.path(), "record"), std::invalid_argument);
   EXPECT_TRUE(fs::is_empty(root.path() / "target"));
 }
-}  // namespace snapshot::pagebroker
+TEST(FilesystemStorageTest, CopyRejectsANonRegularSourceAfterInventory)
+{
+  test::TemporaryDirectory root;
+  const auto source = root.path() / "source";
+  fs::create_directory(source);
+  std::ofstream(source / "image") << "data";
+  const auto inventory = filesystem_storage::BuildCheckpointInventory(source);
+  fs::remove(source / "image");
+  fs::create_directory(source / "image");
+  try {
+    filesystem_storage::StageRestore(inventory, root.path() / "copy");
+    FAIL() << "accepted a directory in place of a file";
+  }
+  catch (const TransferError& error) {
+    EXPECT_EQ(error.code, Failure::ARTIFACT_CORRUPT);
+  }
+}
+
+TEST(FilesystemStorageTest, CopyPreservesSourceOpenErrors)
+{
+  test::TemporaryDirectory root;
+  const auto source = root.path() / "source";
+  fs::create_directory(source);
+  std::ofstream(source / "image") << "data";
+  const auto inventory = filesystem_storage::BuildCheckpointInventory(source);
+  fs::remove(source / "image");
+  try {
+    filesystem_storage::StageRestore(inventory, root.path() / "copy");
+    FAIL() << "accepted a missing source file";
+  }
+  catch (const std::system_error& error) {
+    EXPECT_EQ(error.code(), std::errc::no_such_file_or_directory);
+  }
+}
+}

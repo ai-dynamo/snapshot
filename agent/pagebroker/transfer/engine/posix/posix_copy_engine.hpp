@@ -8,19 +8,19 @@
 namespace snapshot::pagebroker {
 class PosixCopyEngine final : public TransferEngine {
  public:
-  // Retains the roots that locations are validated against. An empty
-  // storage_root refuses every checkpoint; node_cache_root is only read.
-  explicit PosixCopyEngine(Path storage_root, Path node_cache_root = {});
+  // An empty storage root refuses all checkpoints. The broker supplies the
+  // canonical cache root so restores and fills use the same directory.
+  explicit PosixCopyEngine(const Path& storage_root, Path node_cache_root = {});
 
   // Identifies the POSIX transfer implementation.
   IoEngine type() const override;
 
-  // Validates the source and prepares direct access or a CPU staging inventory.
+  // Validates the source and selects the files for staged access.
   PreparedRestore PrepareRestore(const StorageBackend& source, Cancellation cancellation = {},
-      const PublishedArtifact* artifact = nullptr, bool metadata_only = false,
+      const PublishedArtifact* artifact = nullptr, InventoryScope scope = InventoryScope::Restore,
       TransferMode mode = TransferMode::Staged) const override;
 
-  // Returns direct access or copies CPU files into owned staging.
+  // Returns direct access or copies the prepared inventory into staging.
   RestoreAccess StageRestore(PreparedRestore preparation, const Path& destination,
       Cancellation cancellation = {}) const override;
 

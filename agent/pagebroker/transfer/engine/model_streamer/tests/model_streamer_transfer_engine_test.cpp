@@ -5,10 +5,12 @@
 
 #include <gtest/gtest.h>
 #include <string_view>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -26,6 +28,7 @@
 #include <vector>
 
 #include <streamer/streamer.h>
+#include "tests/file_contents.hpp"
 #include "tests/temporary_directory.hpp"
 
 namespace fs = std::filesystem;
@@ -54,6 +57,10 @@ std::atomic<bool> hold_responses = false;
 bool expect_serial_starts = true;
 bool fail_first_session = true;
 bool timeout_first_session = false;
+bool disk_full = false;
+thread_local unsigned sync_calls = 0;
+thread_local unsigned fail_sync_at = 0;
+bool cancel_index_with_s3_error = false;
 fs::path fake_s3_root;
 int credential_status = 0;
 unsigned credential_calls = 0;
@@ -98,6 +105,9 @@ class ModelStreamerTransferEngineTest : public ::testing::Test {
     expect_serial_starts = true;
     fail_first_session = true;
     timeout_first_session = false;
+    disk_full = false;
+    sync_calls = fail_sync_at = 0;
+    cancel_index_with_s3_error = false;
     credential_status = credential_calls = 0;
     configured.clear();
     configured_endpoints.clear();
@@ -482,7 +492,7 @@ TEST_F(ModelStreamerTransferEngineTest, S3DirectModeIsRejectedThroughGenericInte
   target.mutable_artifact()->set_artifact_uid("direct");
   target.mutable_artifact()->set_container_name("main");
   const auto artifact = engine.ResolveArtifactTarget(target);
-  EXPECT_THROW(engine.PrepareRestore({}, {}, &artifact, false, TransferMode::Direct), TransferError);
+  EXPECT_THROW(engine.PrepareRestore({}, {}, &artifact, InventoryScope::Restore, TransferMode::Direct), TransferError);
   EXPECT_THROW(engine.PrepareCheckpoint({}, root_.path() / "unused", "direct", TransferMode::Direct, &artifact), TransferError);
   EXPECT_FALSE(fs::exists(root_.path() / "unused"));
   EXPECT_EQ(starts, 0u);
@@ -503,8 +513,8 @@ TEST_F(ModelStreamerTransferEngineTest, ConfiguredStoreDistinguishesCancellation
     try {
       engine.StageRestore({}, root_.path() / "staged", cancellation);
       FAIL() << "interrupted restore succeeded";
-    } catch (const TransferError& error) {
-      EXPECT_EQ(error.code, expired ? Failure::TRANSACTION_EXPIRED : Failure::INTERNAL_ERROR);
+    } catch (const CancellationError& error) {
+      EXPECT_EQ(error.reason, expired ? CancellationError::Reason::DEADLINE_EXCEEDED : CancellationError::Reason::CANCELLED);
     }
     EXPECT_FALSE(fs::exists(root_.path() / "staged"));
   }
@@ -767,8 +777,8 @@ TEST_F(ModelStreamerTransferEngineTest, CancelledRestoreDrainsBeforeEngineReplac
   try {
     stage.get();
     FAIL() << "cancelled restore succeeded";
-  } catch (const TransferError& error) {
-    EXPECT_EQ(error.code, Failure::INTERNAL_ERROR);
+  } catch (const CancellationError& error) {
+    EXPECT_EQ(error.reason, CancellationError::Reason::CANCELLED);
   }
   EXPECT_EQ(ends, 1U);
   char byte = 0;
@@ -937,9 +947,14 @@ constexpr char kRequestIndex[] =
 // GNU ld's method wrapper receives the implicit this pointer first.
 extern "C" std::optional<std::string>
 __wrap__ZN8snapshot10pagebroker8S3Client3GetB5cxx11ERKNS0_16S3ObjectLocationEmNS0_12CancellationE(
-    S3Client*, const S3ObjectLocation& object, std::size_t, Cancellation)
+    S3Client*, const S3ObjectLocation& object, std::size_t, Cancellation cancellation)
 {
   EXPECT_EQ(object.key, "artifacts/content-1/containers/main/index.json");
+  if (cancel_index_with_s3_error) {
+    cancellation.Cancel();
+    throw S3Error{};
+  }
+  cancellation.ThrowIfCancelled();
   return kRequestIndex;
 }
 
@@ -957,7 +972,7 @@ TEST_F(ModelStreamerTransferEngineTest, RestoresAPreparedRequestWithTheConnectio
   const auto target = RequestTarget("request-store");
   const auto artifact = engine.ResolveArtifactTarget(target);
 
-  auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, false, TransferMode::Staged);
+  auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, InventoryScope::Restore);
   EXPECT_NO_THROW(engine.StageRestore(std::move(prepared), root_.path() / "restored"));
   EXPECT_EQ(configured.at("region"), "us-east-1");
   EXPECT_EQ(configured.at("access_key_id"), "request-key");
@@ -967,9 +982,148 @@ TEST_F(ModelStreamerTransferEngineTest, RestoresAPreparedRequestWithTheConnectio
   EXPECT_EQ(starts, 1);
 }
 
+extern "C" int __real_posix_fallocate(int descriptor, off_t offset, off_t length);
+extern "C" int __wrap_posix_fallocate(int descriptor, off_t offset, off_t length)
+{
+  if (disk_full)
+    return ENOSPC;
+  return __real_posix_fallocate(descriptor, offset, length);
+}
+
+extern "C" int __real_msync(void*, size_t, int);
+extern "C" int __wrap_msync(void* address, size_t length, int flags)
+{
+  EXPECT_EQ(flags, MS_SYNC);
+  if (++sync_calls == fail_sync_at) {
+    errno = ENOSPC;
+    return -1;
+  }
+  return __real_msync(address, length, flags);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, MappingSyncFailurePreservesDiskFullAndAllowsTheNextRestore)
+{
+  fail_first_session = false;
+  fake_s3_root = root_.path();
+  std::ofstream(fake_s3_root / "data") << "requested";
+  std::ofstream(fake_s3_root / "manifest.yaml") << "manifest";
+  ModelStreamerTransferEngine engine(Config());
+  auto prepared = Prepared();
+  prepared.inventory.files.push_back({"s3://local-test-bucket/manifest.yaml", "manifest.yaml", 8});
+  prepared.sync_files = true;
+  fail_sync_at = 2;
+  try {
+    engine.StageRestore(std::move(prepared), root_.path() / "cache");
+    FAIL() << "staged a copy despite a failed mapping sync";
+  }
+  catch (const std::system_error& error) {
+    EXPECT_EQ(error.code(), std::errc::no_space_on_device);
+  }
+  EXPECT_EQ(sync_calls, 2u);
+  ASSERT_NO_THROW(engine.StageRestore(Prepared(), root_.path() / "restored"));
+  EXPECT_EQ(sync_calls, 2u);
+  EXPECT_EQ(test::Contents(root_.path() / "restored/data"), "requested");
+}
+
+TEST_F(ModelStreamerTransferEngineTest, NodeCacheFillReportsDiskFullBeforeStartingNativeWrites)
+{
+  disk_full = true;
+  model_streamer::settings::Options settings;
+  settings.restore_preallocate = true;
+  ModelStreamerTransferEngine engine(options_, settings);
+  const auto target = RequestTarget("request-store");
+  const auto artifact = engine.ResolveArtifactTarget(target);
+  auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, InventoryScope::FullPublication);
+
+  try {
+    engine.StageRestore(std::move(prepared), root_.path() / "cache");
+    FAIL() << "node cache fill accepted a destination without backing storage";
+  }
+  catch (const std::system_error& error) {
+    EXPECT_EQ(error.code(), std::errc::no_space_on_device);
+  }
+  EXPECT_EQ(starts, 0);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, NodeCacheFillHonorsDisabledPreallocation)
+{
+  disk_full = true;  // Any call to posix_fallocate would fail.
+  fail_first_session = false;
+  fake_s3_root = root_.path();
+  const auto payload = root_.path() / "artifacts/content-1/containers/main/data";
+  fs::create_directories(payload);
+  std::ofstream(payload / "data") << "requested";
+  std::ofstream(payload / "manifest.yaml") << "manifest";
+  model_streamer::settings::Options settings;
+  settings.restore_preallocate = false;
+  ModelStreamerTransferEngine engine(options_, settings);
+  const auto target = RequestTarget("request-store");
+  const auto artifact = engine.ResolveArtifactTarget(target);
+  auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, InventoryScope::FullPublication);
+  ASSERT_NO_THROW(engine.StageRestore(std::move(prepared), root_.path() / "cache"));
+  EXPECT_EQ(fs::file_size(root_.path() / "cache/data"), 9u);
+  std::ifstream staged(root_.path() / "cache/data");
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(staged), std::istreambuf_iterator<char>()), "requested");
+}
+
 TEST_F(ModelStreamerTransferEngineTest, RefusesARestoreThatTheEngineDidNotPrepare)
 {
   ModelStreamerTransferEngine engine(Config());
   EXPECT_THROW(engine.StageRestore({}, root_.path() / "restored"), TransferError);
   EXPECT_EQ(starts, 0);
+}
+
+namespace snapshot::pagebroker {
+TEST_F(ModelStreamerTransferEngineTest, CacheFillPreservesCancellationInPreparationAndStaging)
+{
+  for (const bool preparation : {true, false}) {
+    SCOPED_TRACE(preparation ? "prepare" : "stage");
+    for (const bool expired : {false, true}) {
+      SCOPED_TRACE(expired ? "deadline" : "cancelled");
+      ModelStreamerTransferEngine engine(options_);
+      const auto target = RequestTarget("request-store");
+      const auto artifact = engine.ResolveArtifactTarget(target);
+      auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, InventoryScope::FullPublication);
+      Cancellation cancellation;
+      if (!expired)
+        cancellation.Cancel();
+      else
+        cancellation = cancellation.WithDeadline(Cancellation::Clock::now());
+      try {
+        if (preparation)
+          engine.PrepareRestore(target.storage(), cancellation, &artifact, InventoryScope::FullPublication);
+        else
+          engine.StageRestore(std::move(prepared), root_.path() / "interrupted", cancellation);
+        FAIL() << "interrupted full copy succeeded";
+      }
+      catch (const CancellationError& error) {
+        EXPECT_EQ(error.reason, expired ? CancellationError::Reason::DEADLINE_EXCEEDED : CancellationError::Reason::CANCELLED);
+      }
+      catch (const std::exception& error) {
+        ADD_FAILURE() << "full copy lost its cancellation type: " << error.what();
+      }
+      EXPECT_FALSE(fs::exists(root_.path() / "interrupted"));
+      EXPECT_EQ(starts, 0u);
+    }
+  }
+}
+
+TEST_F(ModelStreamerTransferEngineTest, CacheFillPreservesCancellationWhenTheIndexReadFails)
+{
+  ModelStreamerTransferEngine engine(options_);
+  const auto target = RequestTarget("request-store");
+  const auto artifact = engine.ResolveArtifactTarget(target);
+  cancel_index_with_s3_error = true;
+  try {
+    engine.PrepareRestore(target.storage(), {}, &artifact, InventoryScope::FullPublication);
+    FAIL() << "cancelled full copy preparation succeeded";
+  }
+  catch (const CancellationError& error) {
+    EXPECT_EQ(error.reason, CancellationError::Reason::CANCELLED);
+  }
+  catch (const std::exception& error) {
+    ADD_FAILURE() << "S3 error lost the cancellation reason: " << error.what();
+  }
+  EXPECT_EQ(starts, 0u);
+}
 }

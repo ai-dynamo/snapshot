@@ -54,6 +54,9 @@ using snapshot::pagebroker::Response;
 namespace {
 constexpr char kStorageConfigOption[] = "--storage-config";
 constexpr char kModelStreamerConfigOption[] = "--model-streamer-config";
+constexpr char kOptionOn[] = "on";
+constexpr char kOptionOff[] = "off";
+constexpr char kCustomStorageEngineOption[] = "--custom-storage-engine";
 constexpr char kNodeCacheRootOption[] = "--node-cache-root";
 constexpr char kFilesystemStoreRootOption[] = "--filesystem-store-root";
 // Bounds the serialized request that follows the 4-byte length header.
@@ -271,12 +274,12 @@ WriteAll(int fd, const void* buffer, size_t size)
 }
 
 void
-SendResponse(int connection, const Response& response, int pidfd = -1)
+SendResponse(int connection, const Response& response, int descriptor = -1)
 {
   const std::string message = response.SerializeAsString();
   const uint32_t size = htonl(message.size());
   size_t sent = 0;
-  if (pidfd >= 0) {
+  if (descriptor >= 0) {
     alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control{};
     iovec data{const_cast<uint32_t*>(&size), sizeof(size)};
     msghdr header{};
@@ -288,13 +291,13 @@ SendResponse(int connection, const Response& response, int pidfd = -1)
     rights->cmsg_level = SOL_SOCKET;
     rights->cmsg_type = SCM_RIGHTS;
     rights->cmsg_len = CMSG_LEN(sizeof(int));
-    std::memcpy(CMSG_DATA(rights), &pidfd, sizeof(pidfd));
+    std::memcpy(CMSG_DATA(rights), &descriptor, sizeof(descriptor));
     ssize_t written;
     do {
       written = sendmsg(connection, &header, MSG_NOSIGNAL);
     } while (written < 0 && errno == EINTR);
     if (written <= 0) {
-      LogError("send broker pidfd", {errno, std::generic_category()});
+      LogError("send response descriptor", {errno, std::generic_category()});
       return;
     }
     sent = static_cast<size_t>(written);
@@ -310,7 +313,8 @@ RequestFailed(const Request& request, Failure::Code code, const std::string& mes
 {
   Response response;
   response.set_request_id(request.request_id());
-  response.set_transaction_id(request.transaction_id());
+  if (request.has_transaction_id())
+    response.set_transaction_id(request.transaction_id());
   response.mutable_failure()->set_code(code);
   response.mutable_failure()->set_message(message);
   return response;
@@ -340,6 +344,18 @@ CommandName(Request::CommandCase command)
       return "abort";
     case Request::kGetArtifactMetadata:
       return "get_artifact_metadata";
+    case Request::kFillNodeCache:
+      return "fill_node_cache";
+    case Request::kProbeNodeCacheCopy:
+      return "probe_node_cache_copy";
+    case Request::kInspectNodeCacheCopy:
+      return "inspect_node_cache_copy";
+    case Request::kDeleteNodeCacheCopy:
+      return "delete_node_cache_copy";
+    case Request::kResetNodeCache:
+      return "reset_node_cache";
+    case Request::kAbortTrackedNodeCacheFills:
+      return "abort_tracked_node_cache_fills";
     default:
       return "invalid";
   }
@@ -369,6 +385,18 @@ ResultName(const Response& response)
       return "aborted";
     case Response::kGetArtifactMetadataComplete:
       return "artifact_metadata";
+    case Response::kNodeCacheFillStaged:
+      return "node_cache_fill_staged";
+    case Response::kProbeNodeCacheCopyComplete:
+      return "node_cache_copy_probed";
+    case Response::kInspectNodeCacheCopyComplete:
+      return "node_cache_copy_inspected";
+    case Response::kDeleteNodeCacheCopyComplete:
+      return "node_cache_copy_deleted";
+    case Response::kResetNodeCacheComplete:
+      return "node_cache_reset";
+    case Response::kAbortTrackedNodeCacheFillsComplete:
+      return "tracked_node_cache_fills_aborted";
     case Response::kFailure:
       return "failed";
     default:
@@ -384,8 +412,11 @@ LogOutcome(const Request& request, const Response& response,
            std::optional<std::chrono::milliseconds> duration = std::nullopt)
 {
   std::osyncstream log(std::cerr);
-  log << "transaction=" << request.transaction_id()
-      << " command=" << CommandName(request.command_case())
+  if (request.has_transaction_id())
+    log << "transaction=" << request.transaction_id();
+  else
+    log << "request=" << request.request_id();
+  log << " command=" << CommandName(request.command_case())
       << " result=" << ResultName(response);
   if (duration) {
     log << " duration_ms=" << duration->count();
@@ -580,7 +611,15 @@ HandleConnection(int connection, Broker& broker, GpuConnections& gpu_connections
         return;
       }
       const auto request_start = std::chrono::steady_clock::now();
-      response = broker.HandleRequest(request);
+      response = broker.HandleRequest(request, [connection] {
+        // Check for disconnect before destructive work and during inspection.
+        pollfd socket{connection, POLLRDHUP, 0};
+        const int ready = poll(&socket, 1, 0);
+        if (shutting_down.load(std::memory_order_relaxed) || ready != 0)
+          throw snapshot::pagebroker::TransferError(Failure::UNAVAILABLE, "cache request cancelled");
+      });
+      if (response.ByteSizeLong() > kMaxMessageSize)
+        response = RequestFailed(request, Failure::STORAGE_ERROR, "response is too large");
       const auto duration =
           std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - request_start);
       LogOutcome(request, response, duration);
@@ -695,6 +734,16 @@ Serve(FileDescriptor& listener, Broker& broker, size_t max_concurrent_requests)
   WaitForHandlers(handlers);
 }
 
+bool
+ParseOnOff(std::string_view option, std::string_view input)
+{
+  if (input == kOptionOn)
+    return true;
+  if (input == kOptionOff)
+    return false;
+  throw std::invalid_argument("invalid value for " + std::string(option) + ": " + std::string(input));
+}
+
 size_t
 ParseSize(std::string_view option, std::string_view input, bool allow_zero)
 {
@@ -733,11 +782,8 @@ ParseDaemonOptions(std::span<const std::string_view> arguments)
     const auto input = arguments[index];
     if (input.empty())
       throw std::invalid_argument("empty value for " + std::string(option));
-    if (option == "--custom-storage-engine") {
-      if (input != "on" && input != "off") {
-        throw std::invalid_argument("invalid value for --custom-storage-engine: " + std::string(input));
-      }
-      options.enable_gpu = input == "on";
+    if (option == kCustomStorageEngineOption) {
+      options.enable_gpu = ParseOnOff(option, input);
     } else if (option == "--max-concurrent-requests") {
       options.max_concurrent_requests = ParseSize(option, input, false);
     } else if (option == "--custom-storage-staging-bytes-per-gpu") {

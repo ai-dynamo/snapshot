@@ -6,8 +6,10 @@ package pagebroker
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -239,6 +241,85 @@ func (c Client) artifactMetadata(ctx context.Context, transactionID string, requ
 	return result, nil
 }
 
+// FillNodeCache stages the publications in the node cache and returns their
+// total size. Commit publishes the copy and Abort discards it.
+func (c Client) FillNodeCache(ctx context.Context, transactionID, artifactUID string, sources []*NodeCacheSource, freeBytes uint64, timeout time.Duration) (uint64, error) {
+	if artifactUID == "" || len(sources) == 0 {
+		return 0, fmt.Errorf("PageBroker node cache fill requires an artifact UID and sources")
+	}
+	if timeout < 0 {
+		return 0, fmt.Errorf("PageBroker node cache fill timeout must be nonnegative")
+	}
+	// Round up so a positive subsecond timeout never selects the broker default.
+	seconds := timeout / time.Second
+	if timeout%time.Second != 0 {
+		seconds++
+	}
+	if seconds > math.MaxUint32 {
+		return 0, fmt.Errorf("PageBroker node cache fill timeout exceeds the protocol limit")
+	}
+	response, err := c.request(ctx, transactionID, &Request_FillNodeCache{
+		FillNodeCache: &FillNodeCacheRequest{
+			ArtifactUid:               artifactUID,
+			Sources:                   sources,
+			FreeBytes:                 freeBytes,
+			TransactionTimeoutSeconds: uint32(seconds),
+		},
+	})
+	if err != nil {
+		return 0, err
+	}
+	result := response.GetNodeCacheFillStaged()
+	if result == nil {
+		return 0, fmt.Errorf("unexpected PageBroker node cache fill response")
+	}
+	return result.GetSizeBytes(), nil
+}
+
+// DeleteNodeCacheCopy removes a published node cache copy. A copy in use by a
+// restore or fill returns NODE_CACHE_COPY_IN_USE.
+func (c Client) DeleteNodeCacheCopy(ctx context.Context, artifactUID string) error {
+	if artifactUID == "" {
+		return fmt.Errorf("PageBroker node cache delete requires an artifact UID")
+	}
+	response, err := c.request(ctx, "", &Request_DeleteNodeCacheCopy{
+		DeleteNodeCacheCopy: &DeleteNodeCacheCopyRequest{ArtifactUid: artifactUID},
+	})
+	if err != nil {
+		return err
+	}
+	if response.GetDeleteNodeCacheCopyComplete() == nil {
+		return fmt.Errorf("unexpected PageBroker node cache delete response")
+	}
+	return nil
+}
+
+// ResetNodeCache clears all copies in the managed cache before the first grant.
+func (c Client) ResetNodeCache(ctx context.Context) error {
+	response, err := c.request(ctx, "", &Request_ResetNodeCache{ResetNodeCache: &ResetNodeCacheRequest{}})
+	if err != nil {
+		return err
+	}
+	if response.GetResetNodeCacheComplete() == nil {
+		return fmt.Errorf("unexpected PageBroker response to ResetNodeCache")
+	}
+	return nil
+}
+
+// AbortTrackedNodeCacheFills drains the captured fills and removes only their work.
+func (c Client) AbortTrackedNodeCacheFills(ctx context.Context) error {
+	response, err := c.request(ctx, "", &Request_AbortTrackedNodeCacheFills{
+		AbortTrackedNodeCacheFills: &AbortTrackedNodeCacheFillsRequest{},
+	})
+	if err != nil {
+		return err
+	}
+	if response.GetAbortTrackedNodeCacheFillsComplete() == nil {
+		return fmt.Errorf("unexpected PageBroker response to AbortTrackedNodeCacheFills")
+	}
+	return nil
+}
+
 func validateArtifactTarget(target *ArtifactTarget) error {
 	if target.GetStoreId() == "" || target.GetArtifact().GetArtifactUid() == "" || target.GetArtifact().GetContainerName() == "" {
 		return fmt.Errorf("PageBroker artifact target requires store ID, artifact UID and container name")
@@ -257,4 +338,54 @@ func validatePublishedArtifact(artifact *PublishedArtifact) error {
 // capture can write to directly. An object store is not.
 func IsFilesystemStore(storage *StorageBackend) bool {
 	return storage.GetFilesystem().GetDirectory() != ""
+}
+
+// ProbeNodeCacheCopy checks presence only. Pass an empty container to check the directory.
+func (c Client) ProbeNodeCacheCopy(ctx context.Context, uid, container string) (*ProbeNodeCacheCopyComplete, error) {
+	if err := artifact.ValidatePathElement("artifact UID", uid); err != nil {
+		return nil, err
+	}
+	if container != "" {
+		if err := artifact.ValidatePathElement("container", container); err != nil {
+			return nil, err
+		}
+	}
+	response, err := c.request(ctx, "", &Request_ProbeNodeCacheCopy{
+		ProbeNodeCacheCopy: &ProbeNodeCacheCopyRequest{ArtifactUid: uid, ContainerName: container},
+	})
+	if err != nil {
+		return nil, err
+	}
+	result := response.GetProbeNodeCacheCopyComplete()
+	switch result.GetState() {
+	case NodeCacheCopyState_PRESENT, NodeCacheCopyState_ABSENT, NodeCacheCopyState_DELETION_PENDING:
+		return result, nil
+	default:
+		return nil, fmt.Errorf("unexpected PageBroker node cache probe response")
+	}
+}
+
+// InspectNodeCacheCopy reports ownership and the size of a managed copy.
+func (c Client) InspectNodeCacheCopy(ctx context.Context, uid string) (*InspectNodeCacheCopyComplete, error) {
+	if err := artifact.ValidatePathElement("artifact UID", uid); err != nil {
+		return nil, err
+	}
+	response, err := c.request(ctx, "", &Request_InspectNodeCacheCopy{
+		InspectNodeCacheCopy: &InspectNodeCacheCopyRequest{ArtifactUid: uid},
+	})
+	if err != nil {
+		return nil, err
+	}
+	result := response.GetInspectNodeCacheCopyComplete()
+	switch result.GetState() {
+	case NodeCacheCopyState_MANAGED:
+		if result.SizeBytes <= math.MaxInt64 {
+			return result, nil
+		}
+	case NodeCacheCopyState_UNMANAGED, NodeCacheCopyState_ABSENT, NodeCacheCopyState_DELETION_PENDING:
+		if result.SizeBytes == 0 {
+			return result, nil
+		}
+	}
+	return nil, fmt.Errorf("unexpected PageBroker node cache inspection response")
 }

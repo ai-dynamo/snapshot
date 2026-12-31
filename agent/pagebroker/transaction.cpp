@@ -3,6 +3,7 @@
 
 #include "transaction.hpp"
 
+#include <filesystem>
 #include <utility>
 
 #include "transfer/filesystem/filesystem_storage.hpp"
@@ -24,7 +25,7 @@ void
 Transaction::set_state(State state)
 {
   state_ = state;
-  if ((state == State::COMMITTED || state == State::ABORTED) && gpu_operation) {
+  if (IsTerminal() && gpu_operation) {
     gpu_operation->target_descriptors.clear();
   }
   ReleaseAbortedDestination();
@@ -42,6 +43,13 @@ Transaction::set_descriptor(Descriptor descriptor)
   descriptor_ = std::move(descriptor);
 }
 
+void
+Transaction::ReleaseRestoreReader()
+{
+  if (auto* restore = std::get_if<RestoreTransactionDescriptor>(&descriptor_))
+    restore->ReleaseReader();
+}
+
 bool
 Transaction::TryClearDescriptor()
 {
@@ -55,17 +63,13 @@ Transaction::TryClearDescriptor()
 bool
 Transaction::HasPendingCleanup() const
 {
-  return !transfer_directory_.empty() || (resources_ && !released_);
+  return OwnsAnyDirectory() || (resources_ && !released_);
 }
 
 bool
 Transaction::CanRetainTerminal() const
 {
-  if (terminal_retained_)
-    return false;
-  if (state_ != State::COMMITTED && state_ != State::ABORTED)
-    return false;
-  return !HasPendingCleanup();
+  return !terminal_retained_ && IsTerminal() && !HasPendingCleanup();
 }
 
 bool
@@ -80,8 +84,7 @@ Transaction::retain_terminal()
 bool
 Transaction::expired(std::chrono::steady_clock::time_point now) const
 {
-  return deadline_ != Cancellation::Clock::time_point::max() &&
-         state_ != State::COMMITTED && state_ != State::ABORTED &&
+  return !IsTerminal() && deadline_ != Cancellation::Clock::time_point::max() &&
          (transfer_expired_ || now >= deadline_);
 }
 
@@ -92,6 +95,20 @@ Transaction::~Transaction()
     std::lock_guard lock(resources_->mutex);
     resources_->destinations.erase(publication_->artifact.artifact_handle());
   }
+}
+
+void
+Transaction::PrepareNodeCacheFill(
+    std::shared_ptr<TransactionResources> resources, std::chrono::steady_clock::duration lifetime)
+{
+  deadline_ = Cancellation::Clock::now() + lifetime;
+  if (!resources)
+    return;
+  std::lock_guard lock(resources->mutex);
+  if (resources->active >= resources->transaction_limit)
+    throw TransferError(Failure::UNAVAILABLE, "S3 transaction admission limit reached");
+  resources_ = std::move(resources);
+  ++resources_->active;
 }
 
 void
@@ -117,9 +134,24 @@ Transaction::PrepareTransfer(std::shared_ptr<TransactionResources> resources, ui
 }
 
 void
-Transaction::OwnDirectory(const Path& directory)
+Transaction::OwnDirectory(Path directory) noexcept
 {
-  transfer_directory_ = directory;
+  transfer_directory_ = std::move(directory);
+}
+
+void
+Transaction::RenameStaging(const Path& directory, const Path& destination)
+{
+  if (!OwnsDirectory(directory))
+    throw std::logic_error("transaction does not own the directory");
+  filesystem_storage::RenameWithoutOverwrite(directory, destination);
+  transfer_directory_.clear();
+}
+
+bool
+Transaction::OwnsDirectory(const Path& directory) const
+{
+  return !directory.empty() && transfer_directory_ == directory;
 }
 
 void
@@ -181,7 +213,7 @@ Transaction::RemoveStaging(const Path& directory)
   ReleaseReservation();
   transfer_directory_.clear();
   ReleaseAbortedDestination();
-  if (state_ == State::COMMITTED || state_ == State::ABORTED)
+  if (IsTerminal())
     TryClearDescriptor();
 }
 

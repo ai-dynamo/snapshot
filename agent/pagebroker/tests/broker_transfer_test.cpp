@@ -16,6 +16,7 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -68,7 +69,7 @@ TEST_F(BrokerTransferTest, PosixRestoreHonorsCancellationInBothModesBeforeAccess
     for (bool expired : {false, true}) {
       SCOPED_TRACE(static_cast<int>(mode));
       SCOPED_TRACE(expired);
-      auto preparation = engine.PrepareRestore(source, {}, nullptr, false, mode);
+      auto preparation = engine.PrepareRestore(source, {}, nullptr, InventoryScope::Restore, mode);
       Cancellation cancellation;
       if (expired)
         cancellation = cancellation.WithDeadline(Cancellation::Clock::now() - std::chrono::seconds(1));
@@ -693,6 +694,38 @@ TEST_F(BrokerTransferTest, RestoreCreationRejectsEntriesAppearingDuringPreparati
   }
 }
 
+TEST_F(BrokerTransferTest, SourceSizeChangesAfterPreparationFailAndReleaseStaging)
+{
+  for (const auto& [initial, changed] : std::vector<std::pair<std::string, std::string>>{
+           {"image", "larger"}, {"image", "x"}, {"", "grew"}}) {
+    SCOPED_TRACE(changed);
+    Broker broker(staging_, storage_);
+    const auto resources = Limit(broker, 100);
+    const auto output = staging_ / "restore/restore";
+    std::ofstream(source_ / "image") << initial;
+    bool replaced = false;
+    {
+      ScopedMkdirHook hook([&](const char* path) {
+        if (Path(path) == output) {
+          std::ofstream(source_ / "image") << changed;
+          replaced = true;
+        }
+      });
+      const auto response = broker.HandleRequest(Restore());
+      EXPECT_TRUE(replaced);
+      EXPECT_EQ(response.failure().code(), Failure::ARTIFACT_CORRUPT) << response.DebugString();
+    }
+    EXPECT_FALSE(fs::exists(output));
+    EXPECT_EQ(resources->active, 0u);
+    EXPECT_EQ(resources->reserved, 0u);
+    auto retry = Restore();
+    retry.set_transaction_id("retry");
+    ASSERT_TRUE(broker.HandleRequest(retry).has_staged_restore_directory());
+    retry.mutable_abort();
+    EXPECT_TRUE(broker.HandleRequest(retry).has_abort_complete());
+  }
+}
+
 TEST_F(BrokerTransferTest, RestoreMkdirRejectsExpiryAndCancellationWithoutLeakingStaging)
 {
   for (const bool expire : {false, true}) {
@@ -742,7 +775,7 @@ class RecordingS3Engine : public TransferEngine {
     if (storage.kind_case() != StorageBackend::KIND_NOT_SET)
       validated_storage = storage;
   }
-  PreparedRestore PrepareRestore(const StorageBackend& source, Cancellation, const PublishedArtifact*, bool,
+  PreparedRestore PrepareRestore(const StorageBackend& source, Cancellation, const PublishedArtifact*, InventoryScope,
       TransferMode) const override
   {
     restore_source = source;
