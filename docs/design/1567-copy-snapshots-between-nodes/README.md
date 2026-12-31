@@ -149,8 +149,10 @@ source as follows.
    Otherwise, grant one store download through the fill queue.
 
 Every store grant, including a retry, counts toward `maxStoreFills` across all
-stores. When the limit is reached, store downloads wait. Node transfers can
-still start.
+stores. The operator counts each grant before considering the next node,
+even before the receiver reports `Filling`. If the grant write times out,
+it reads the object before granting another download. When the limit is
+reached, store downloads wait. Node transfers can still start.
 
 For a node transfer, the operator first writes the destination node in
 `spec.send` on the sender's `SnapshotNodeCache`. Once that write succeeds, it
@@ -181,10 +183,10 @@ The coordinator authorizes `node-b` to send the copy, then assigns
 
 ```mermaid
 sequenceDiagram
-    participant S as Sender agent
-    participant B as Sender PageBroker
-    participant P as Receiver PageBroker
-    participant R as Receiver agent
+    participant S as node-b agent
+    participant B as node-b PageBroker
+    participant P as node-d PageBroker
+    participant R as node-d agent
     S->>B: Allow node-d to read the copy
     R->>P: Fetch the copy from node-b
     P->>B: Connect and authenticate
@@ -194,31 +196,35 @@ sequenceDiagram
     P-->>R: Confirm publication
 ```
 
-1. The sender's cache controller checks the selection and the `Ready` row.
-   It passes the permission to PageBroker. Repeated updates for the same
-   grant cannot start another transfer in the same broker process.
-2. The receiver records `Filling`, `lastGrantUID` and the artifact UID in one
-   status write against the version that grants the fill. It starts work
-   only after confirming that write and the same grant. A node fill needs
-   no store access, credentials, or store synchronization.
-3. The receiver connects to the address in `spec.source`. The sender may
-   still be installing the permission. Allow up to one minute for connection
-   and setup within the Phase 1 fill timeout. Both PageBrokers authenticate
-   each other and check the grant before exchanging snapshot data.
-4. The sender takes the existing read lease before its first directory
-   lookup. It lists the files, sizes, and modes for the requested containers.
-   Both peers locate the managed directory by `spec.snapshots[].contentUID`.
-   For imports, `artifactUID` identifies the original source in the manifest.
-5. The receiver validates the file list against the expected containers.
-   It checks the remaining cache budget and available disk space after
-   filesystem headroom separately. It honors the preallocation setting.
-6. NIXL transfers the files over InfiniBand. PageBroker stages all containers
-   in `.fill/<uid>.<transaction-id>`. It checks completeness, sizes, and modes
-   and writes the Phase 1 ownership marker.
-7. The receiver checks the deadline, remaining allowance, and any observed
-   withdrawal. Only Commit publishes the copy in one rename. The cache
-   controller records `Ready`, the artifact UID, and size together.
-   A late reply for a previous grant cannot settle a newer attempt.
+1. **Allow the read.** The `node-b` agent checks that the copy is still
+   selected and marked `Ready`. It tells PageBroker to allow the read.
+   If the agent sends the grant again, the same PageBroker process does
+   not start a second transfer.
+2. **Start the fill.** The `node-d` agent writes `Filling`, `lastGrantUID`,
+   and the artifact UID together, using the object version that granted the
+   fill. It starts the copy once the write succeeds and the grant still
+   matches. This path needs no store access, credentials, or synchronization.
+3. **Connect.** PageBroker on `node-d` connects to the address in
+   `spec.source`. The grant on `node-b` may still be arriving. Connection
+   and setup have one minute within the Phase 1 fill timeout. The PageBrokers
+   authenticate each other and check the grant before sending data.
+4. **List the files.** Both PageBrokers use `spec.snapshots[].contentUID`
+   to locate the copy. Before looking up the directory, PageBroker on `node-b`
+   takes a read lease. It lists each requested container's files, sizes, and
+   modes. For imports, the manifest's `artifactUID` identifies the original
+   source.
+5. **Check space.** PageBroker on `node-d` checks the file list against the
+   expected containers. The copy must fit both the remaining cache budget
+   and the free disk space after the filesystem reserve. PageBroker uses the
+   configured preallocation setting.
+6. **Copy the files.** NIXL transfers the files over InfiniBand. PageBroker
+   on `node-d` stages all containers in `.fill/<uid>.<transaction-id>`.
+   It checks that every file is present with the expected size and mode,
+   then writes the Phase 1 ownership marker.
+7. **Publish the copy.** The `node-d` agent checks the deadline, remaining
+   byte allowance, and whether it has seen a grant withdrawal. On Commit,
+   PageBroker publishes the copy with one rename. The agent records `Ready`,
+   the artifact UID, and the size together. It ignores replies for older grants.
 
 The coordinator checks the current selection and object version on each grant
 write. Either grant entry reserves the sender. A node can send one copy
@@ -235,51 +241,34 @@ read lease. Removal waits for the lease, as it does for a restore.
 
 ### Failure and Recovery
 
-Both sources share the Phase 1 limit of three attempts. A connection timeout,
-failed transfer, or interrupted fill counts once. The receiver records
-the state, attempt count, failure time, and failed sender in one status
-write. The coordinator derives the next action from that row.
+Node and store fills share one attempt count and follow the
+[Phase 1 retry rules][phase-1-retries]. If the first attempt fails during a node
+transfer, the coordinator tries another eligible sender after the retry delay. If none
+is free, it queues a store fill. If the first attempt used the store, the
+retry also uses the store. After a second failure from either source, the
+final attempt uses the store.
 
-| Result | Next action |
-| --- | --- |
-| First node transfer fails | Release the pair. After at least one minute, choose a free sender other than `lastFailedSender`. If none is free, queue a Store fill. |
-| First Store attempt fails | Release the slot. Queue a fresh grant after at least one minute. |
-| Second attempt fails | Release the grant or pair. Queue a fresh Store grant after at least five minutes. |
-| Third attempt fails | Report `Failed` with reason `RetriesExhausted`. Release the grant. The Phase 1 administrator reset permits another attempt. |
-| Copy exceeds the cache budget | Report `Failed` with reason `SizeLimit`. Changing the sender cannot make the copy fit. |
-| Coordinator cancels the fill | Charge no attempt. Return to `Pending` if still selected. |
+- **Coordinator restarts or misses a write reply.** It reads both node cache
+  objects and checks the grant UID, node names, and content. It clears an
+  unmatched send permission or withdraws a receive grant with no matching
+  permission. It waits for active work to finish before assigning another
+  source. A late result cannot clear a newer grant.
+- **Sender restarts.** If the connection breaks after copying starts, the
+  receiver fails the attempt. After restart, the sender's PageBroker can
+  accept the grant again if its agent confirms the grant is still current.
+  Only one transfer can run under that grant at a time.
+- **Receiver restarts or loses contact.** After a restart or a lost Commit
+  reply, the receiver follows [Phase 1 recovery][phase-1-recovery]. The
+  [Phase 1 heartbeat rules][fill-queue] apply to the receiver's grant.
+  During a node transfer, the receiver sends heartbeats independently of
+  store access. An idle sender sends none.
+- **Either node loses its selection.** The coordinator clears both sides of
+  the grant. The sender stops accepting connections and drains active work.
+  The receiver cancels the fill when it sees the withdrawal. If it already
+  published the copy, it follows Phase 1 removal rules.
 
-The coordinator returns the receiver to the queue tail and checks the
-delay from `lastFailureTime` on each pass. Store and Node attempts share
-the Phase 1 minute check. A receiver cannot start a grant that matches
-`status.lastGrantUID`, even if release fails. Use `lastFailedSender` only
-to choose another sender. Clear it on a Store failure, success, terminal failure,
-or removal of the row. Cancellation preserves the previous retry history.
-
-- **Store grant write.** Count a new grant before considering the next node,
-  even if the receiver has yet to report `Filling`. If the write times out,
-  read the object before granting another download.
-- **Coordinator restart or lost write reply.** Read both objects before
-  acting. Match the grant UID, peers, and content. Clear orphaned send
-  permissions. Withdraw a node source without a matching permission.
-  Reconsider the copy after any active attempt settles. Never clear a
-  newer grant using an old result.
-- **Receiver restart or lost Commit reply.** Use Phase 1 recovery. Drain
-  abandoned work and inspect the directory. Recover a published managed
-  copy as `Ready`. Count an interrupted, unpublished attempt once.
-- **Sender restart.** The receiver treats a broken transfer as a failure.
-  It never reconnects after data transfer starts. A restarted broker can
-  install a still-current permission after the agent checks its object
-  again. Only one transfer can be active for a grant. This design keeps
-  no durable record of consumed permissions on the sender.
-- **Lost contact.** Apply the Phase 1 heartbeat and five-minute silence
-  rules to the receiver's grant. A node fill can send heartbeats without
-  store synchronization. An idle sender needs no heartbeat.
-- **Withdrawal.** Clear a withdrawn peer's grant with its selection.
-  Revoke the matching grant on the other node. Stop admitting connections
-  and drain active work. A receiver that observes withdrawal cancels its
-  fill. If Commit won the race, account for the copy and apply Phase 1
-  removal. Keep the directory while another selected copy uses it.
+[phase-1-retries]: https://github.com/ai-dynamo/snapshot/blob/82c7fd9911631ad65ae61e843cfca332a05f56e1/docs/design/1048-node-cache-preheat/README.md#fill
+[phase-1-recovery]: https://github.com/ai-dynamo/snapshot/blob/82c7fd9911631ad65ae61e843cfca332a05f56e1/docs/design/1048-node-cache-preheat/README.md#failure-and-recovery
 
 ### API
 
@@ -411,7 +400,10 @@ The coordinator copies the sender's reported address into the node source.
 | `status.sender` | optional object | Listener report. While enabled, absence means the controller has yet to report. |
 | `status.sender.address` | optional string | Listener address and port. An absent or empty address in a report means the node uses the store. |
 | `status.sender.message` | optional string | Reason the listener is unavailable, such as a missing card or a port in use. |
-| `status.snapshots[].lastFailedSender` | optional string | Node name of the last failed sender during a retry. Write it with `attempts` and `lastFailureTime`. |
+| `status.snapshots[].lastFailedSender` | optional string | Node name to skip when choosing a sender for the retry. Write it with the state, `attempts`, and `lastFailureTime`. |
+
+Clear `lastFailedSender` after a store failure, a successful fill, a terminal
+failure, or removal of the status row. Cancellation preserves retry history.
 
 Use the Phase 1 limit of 36 bytes for content UIDs. Limit node names to
 253 bytes, grant UIDs to 36 bytes, and addresses and sender messages to
