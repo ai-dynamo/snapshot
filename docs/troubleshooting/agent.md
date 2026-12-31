@@ -8,8 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 Use this page when the node agent, a component it runs, or the pod group
 coordinator fails. It covers an agent or restore Pod that will not start, a GPU that fails with
 `target GPU is unavailable`, PageBroker that does not start after an S3 settings
-change, CRIU reporting `Unable to create tun`, and a coordinator Pod that
-stays unready with pod groups enabled.
+change, and a coordinator Pod that stays unready with pod groups enabled.
 
 ## The Agent or a Restore Pod Will Not Start
 
@@ -47,14 +46,6 @@ PageBroker also refuses to start on a key it does not know in
 `pageBroker.transferEngine.modelStreamer`, so a misspelled key shows up as a
 failing pod, not as a rendering error. Read the PageBroker container log for the
 rejected setting.
-
-## CRIU Reports `Unable to create tun`
-
-`Error (criu/tun.c:85): tun: Unable to create tun: No such file or directory`
-comes from a nonfatal TUN capability probe and can appear on successful
-restores. Workloads that do not use TUN devices do not need a `/dev/net/tun`
-mount. For a failed restore, look past this line to the final CRIU errors and
-the agent's `CRIU restore tail` diagnostics.
 
 ## Group Restore Waits for Agent Authorization
 

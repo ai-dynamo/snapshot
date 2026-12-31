@@ -108,7 +108,7 @@ pipeline use cases.
 
 The framework recipes do not need `/dev/net/tun`. If the device is absent, CRIU can
 log a nonfatal TUN capability-probe error. See
-[TUN probe errors](../troubleshooting/agent.md#criu-reports-unable-to-create-tun).
+[TUN probe errors](../troubleshooting/restores.md#a-failed-restore-shows-tun-unable-to-create-tun).
 
 Each recipe ships a ready-to-apply `SnapshotJob`. Its shape is:
 
