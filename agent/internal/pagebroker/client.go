@@ -246,7 +246,8 @@ func exchange(ctx context.Context, connection *net.UnixConn, request *Request, f
 	return response, err
 }
 
-// exchangeResponse returns a broker pidfd only when the request sets RequestBrokerPidfd.
+// Only storage preparation and managed inspection may return a descriptor.
+// The caller owns the returned file.
 func exchangeResponse(ctx context.Context, connection *net.UnixConn, request *Request, files ...*os.File) (*Response, *os.File, error) {
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = connection.CloseWrite()

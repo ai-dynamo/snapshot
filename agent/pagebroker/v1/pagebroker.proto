@@ -169,7 +169,7 @@ message NodeCacheSource
 message FillNodeCacheRequest
 {
   // Local PodSnapshotContent UID under artifacts/. An import keeps its original UID in the source.
-  string content_uid = 1;
+  string artifact_uid = 1;
   repeated NodeCacheSource sources = 2;
   uint64 free_bytes = 3;        // Room left under the node cache size limit.
   // Covers staging through Commit. Zero uses the broker default.
@@ -178,6 +178,63 @@ message FillNodeCacheRequest
 }
 // The copy is staged. Commit publishes it and Abort removes it.
 message NodeCacheFillStaged { uint64 size_bytes = 1; }
+
+// Delete, Probe, Inspect and bulk abort use only the request ID.
+// Delete the authorized artifact UID. Active readers cause NODE_CACHE_COPY_IN_USE.
+// Rename into .delete/ before cleanup. Return any cleanup error to the caller.
+// Succeed when both paths are absent. Writable caches clear leftovers at startup.
+message DeleteNodeCacheCopyRequest
+{
+  // Local PodSnapshotContent UID under artifacts/. An import keeps its original UID in the source.
+  string artifact_uid = 1;
+}
+message DeleteNodeCacheCopyComplete {}
+
+enum NodeCacheCopyState {
+  NODE_CACHE_COPY_STATE_UNSPECIFIED = 0;
+  ABSENT = 1;
+  DELETION_PENDING = 2; // Detached from publication, still occupies disk space.
+  PRESENT = 3;          // Probe only. Does not establish ownership.
+  UNMANAGED = 4;        // Inspect only. No valid ownership marker. Never adopt this directory.
+  MANAGED = 5;          // Inspect only. Published under the managed marker.
+}
+
+// Check only the path. An empty container name selects the copy directory.
+message ProbeNodeCacheCopyRequest
+{
+  // Local PodSnapshotContent UID of the managed copy.
+  string artifact_uid = 1;
+  string container_name = 2;
+}
+message ProbeNodeCacheCopyComplete { NodeCacheCopyState state = 1; }
+
+// Recover ownership and size without reading file contents.
+// A valid ownership marker with an invalid layout yields ARTIFACT_CORRUPT.
+message InspectNodeCacheCopyRequest
+{
+  // Local PodSnapshotContent UID of the managed copy.
+  string artifact_uid = 1;
+  reserved 2, 3;
+  reserved "presence_only", "container_name";
+}
+message InspectNodeCacheCopyComplete
+{
+  reserved 3;
+  reserved "manifests";
+  NodeCacheCopyState state = 1;
+  uint64 size_bytes = 2; // MANAGED only.
+}
+
+// Signal all registered fills before attempting cleanup for each one.
+// Committed fills retain their results for Commit retries until normal expiry.
+// Failed cleanups remain tracked. Later fills and other transfers are untouched.
+message AbortTrackedNodeCacheFillsRequest {}
+message AbortTrackedNodeCacheFillsComplete {}
+
+// Clear the dedicated managed cache before its first grant. Request ID only.
+// NODE_CACHE_COPY_IN_USE leaves all files intact. Retry after users finish.
+message ResetNodeCacheRequest {}
+message ResetNodeCacheComplete {}
 
 // Captures into a temporary directory beside the destination, which Commit renames into place.
 message PrepareDirectCheckpointRequest
@@ -237,6 +294,11 @@ message Request
     // Storage extensions use 20+; 12-19 are reserved for the CUDA workstream.
     GetArtifactMetadataRequest get_artifact_metadata = 20;
     FillNodeCacheRequest fill_node_cache = 21;
+    DeleteNodeCacheCopyRequest delete_node_cache_copy = 22;
+    AbortTrackedNodeCacheFillsRequest abort_tracked_node_cache_fills = 23;
+    InspectNodeCacheCopyRequest inspect_node_cache_copy = 24;
+    ProbeNodeCacheCopyRequest probe_node_cache_copy = 25;
+    ResetNodeCacheRequest reset_node_cache = 26;
   }
 }
 
@@ -291,9 +353,10 @@ message Failure
     INSUFFICIENT_STORAGE = 4;
     // Storage I/O failed. The caller may Abort the transaction before retrying with a new transaction ID.
     STORAGE_ERROR = 5;
-    // The operation failed or was cancelled. Abort the transaction before retrying.
+    // The operation failed. Abort the transaction before retrying; cleanup may require another attempt.
     INTERNAL_ERROR = 6;
-    // PageBroker is stopping or its GPU handler budget is full. No operation started.
+    // PageBroker is stopping, busy, or performing cache maintenance. Explicit fill cancellation
+    // and maintenance can return this after work starts. Expiry uses TRANSACTION_EXPIRED.
     UNAVAILABLE = 7;
     // Storage extensions use 20+ to avoid the CUDA workstream's failure codes.
     STORE_MISMATCH = 20;       // Descriptor/target names another configured store; no storage I/O.
@@ -307,6 +370,7 @@ message Failure
     // start. Unknown or reaped transactions return TRANSACTION_NOT_FOUND.
     TRANSACTION_EXPIRED = 27;
     NODE_CACHE_SIZE_LIMIT = 28; // The copy does not fit under the policy cache size limit.
+    NODE_CACHE_COPY_IN_USE = 29; // A restore or fill is reading the copy.
     NODE_CACHE_COPY_EXISTS = 30; // A final entry exists. Verify the copy before treating it as ready.
   }
   optional Code code = 1;
@@ -334,6 +398,11 @@ message Response
     Capabilities capabilities = 12;
     GetArtifactMetadataComplete get_artifact_metadata_complete = 20;
     NodeCacheFillStaged node_cache_fill_staged = 21;
+    DeleteNodeCacheCopyComplete delete_node_cache_copy_complete = 22;
+    AbortTrackedNodeCacheFillsComplete abort_tracked_node_cache_fills_complete = 23;
+    InspectNodeCacheCopyComplete inspect_node_cache_copy_complete = 24;
+    ProbeNodeCacheCopyComplete probe_node_cache_copy_complete = 25;
+    ResetNodeCacheComplete reset_node_cache_complete = 26;
   }
 }
 

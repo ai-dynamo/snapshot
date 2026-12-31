@@ -35,12 +35,16 @@ struct TransactionResources {
 
 struct NodeCacheFillDescriptor {
   Path fill_directory;
-  Path final_directory;
+  std::string artifact_uid;
+  // Keep reset out until publication or staging cleanup finishes.
+  std::unique_ptr<NodeCacheCopyAccess> access;
 };
 
 class Transaction {
  public:
-  Transaction() = default;
+  enum class Kind { Transfer, NodeCacheFill };
+  explicit Transaction(Kind kind = Kind::Transfer) : kind_(kind) {}
+  bool IsNodeCacheFill() const { return kind_ == Kind::NodeCacheFill; }
   ~Transaction();
   Transaction(const Transaction&) = delete;
   Transaction& operator=(const Transaction&) = delete;
@@ -76,11 +80,14 @@ class Transaction {
   // Callers hold mutex() while accessing transaction state.
   std::mutex& mutex();
   State state() const;
+  bool IsTerminal() const { return state_ == State::COMMITTED || state_ == State::ABORTED; }
   void set_state(State state);
   const Descriptor& descriptor() const;
   void set_descriptor(Descriptor descriptor);
   // Returns false while cleanup is pending; otherwise leaves the descriptor empty.
   bool TryClearDescriptor();
+  // After the last read and GPU drain, staging cleanup can proceed independently.
+  void ReleaseRestoreReader();
   bool retain_terminal();
   bool expired(std::chrono::steady_clock::time_point now) const;
 
@@ -126,5 +133,6 @@ class Transaction {
   std::optional<CheckpointPublication> publication_;
   Path transfer_directory_;
   bool transfer_expired_ = false;
+  const Kind kind_;
 };
 }  // namespace snapshot::pagebroker
