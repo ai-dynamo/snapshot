@@ -1,0 +1,7 @@
+kind: Changed
+body: |-
+  When `NVIDIA_VISIBLE_DEVICES` names GPUs, the agent resolves the list
+  against one GPU listing instead of one `nvidia-smi` run per entry. A list
+  of GPU UUIDs only runs no `nvidia-smi` and resolves against the
+  container's GPU listing.
+time: 2026-12-31T07:40:50Z
