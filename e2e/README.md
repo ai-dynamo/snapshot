@@ -586,13 +586,22 @@ SNAPSHOT_E2E_DEPLOYMENT_REUSE=true SNAPSHOT_E2E_FRAMEWORK=vllm \
   -m framework -n 0 -vv -s
 ```
 
-The GPU case uses the framework manifests and inference checks. It creates a
-separate application `ConfigMap` and model cache claim. To use cached weights,
-set `SNAPSHOT_E2E_MODEL_CACHE_SERVER` and `SNAPSHOT_E2E_MODEL_CACHE_PATH` to an
-NFS export that already holds the model. If both variables are unset, the guide
-downloads the model into its PVC. The source `Pod` needs DNS and egress to the
-model host. See
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:26d50fc9ba62d5ae78171afb401ba4ab440639f96c7efaedd3f9e21ebf05b97a -->
+
+The [GPU case](tests/test_deployment_reuse.py) uses the framework manifests and
+inference checks. The test also reads each restored Pod's logs to check that it
+did not run the source startup path. The test fails if it cannot read those logs.
+
+The test creates a separate application `ConfigMap` and model cache claim.
+To use cached weights, set `SNAPSHOT_E2E_MODEL_CACHE_SERVER` and
+`SNAPSHOT_E2E_MODEL_CACHE_PATH` to an NFS export that already holds the model.
+If both variables are unset, the guide downloads the model into its PVC. The
+source `Pod` needs DNS and egress to the model host. See
 [Snapshot E2E](#framework-tests) for cache setup details.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 By default, the test restores one replica at a time. To test concurrent
 restores, set `SNAPSHOT_E2E_CONCURRENT_RESTORES=true` on a node with capacity
