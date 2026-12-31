@@ -60,6 +60,14 @@ func (checkpointPathRuntime) ResolveContainerPodUID(context.Context, string) (st
 	return "", errors.New("not implemented")
 }
 
+func (checkpointPathRuntime) ResolvePodSandboxIPs(context.Context, string) (string, []string, error) {
+	return "", nil, errors.New("not implemented")
+}
+
+func (checkpointPathRuntime) ResolveContainerSandboxID(context.Context, string) (string, error) {
+	return "", errors.New("not implemented")
+}
+
 func (checkpointPathRuntime) ContainerRunning(context.Context, string) (bool, error) {
 	return false, errors.New("not implemented")
 }

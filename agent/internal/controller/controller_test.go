@@ -70,6 +70,16 @@ type fakeRuntime struct {
 	// podUID is the Pod's UID on the node, as the runtime reports it.
 	podUID   string
 	podUIDFn func(context.Context, string) (string, error)
+	// sandboxIPs are the IPs of the Pod's sandbox, sandboxID its ID (defaulting
+	// to "sandbox-1" when sandboxIPs is non-empty), and sandboxPodUIDs the Pod
+	// UIDs they were asked for. containerSandboxID overrides the sandbox ID
+	// reported for destination containers; when empty, it matches sandboxID.
+	sandboxID             string
+	sandboxIPs            []string
+	sandboxPodUIDs        []string
+	containerSandboxID    string
+	containerSandboxErr   error
+	containerSandboxCalls []string
 	// exited holds the IDs of containers that no longer run; every other
 	// container runs.
 	exited       map[string]bool
@@ -142,6 +152,39 @@ func (r *fakeRuntime) ResolveContainerPodUID(ctx context.Context, id string) (st
 		return r.podUID, nil
 	}
 	return "", errors.New("the runtime cannot identify the Pod UID")
+}
+
+func (r *fakeRuntime) ResolvePodSandboxIPs(_ context.Context, podUID string) (string, []string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sandboxPodUIDs = append(r.sandboxPodUIDs, podUID)
+	if len(r.sandboxIPs) != 0 {
+		id := r.sandboxID
+		if id == "" {
+			id = "sandbox-1"
+		}
+		return id, r.sandboxIPs, nil
+	}
+	return "", nil, errors.New("not implemented")
+}
+
+func (r *fakeRuntime) ResolveContainerSandboxID(_ context.Context, id string) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.containerSandboxCalls = append(r.containerSandboxCalls, id)
+	if r.containerSandboxErr != nil {
+		return "", r.containerSandboxErr
+	}
+	if r.containerSandboxID != "" {
+		return r.containerSandboxID, nil
+	}
+	if r.sandboxID != "" {
+		return r.sandboxID, nil
+	}
+	if len(r.sandboxIPs) != 0 {
+		return "sandbox-1", nil
+	}
+	return "", errors.New("not implemented")
 }
 
 func (r *fakeRuntime) ContainerState(ctx context.Context, id string) (runtimeapi.ContainerState, error) {
@@ -261,6 +304,7 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 	w.requeueCaptureFn = w.captureQueue.AddAfter
 	w.snapshotBoundFn = snapshotAlwaysBound
 	w.storage = storeAccess{}
+	w.podIPWaitTimeout = 0
 	w.retryStatusQueue.ShutDown()
 	w.retryStatusQueue = newRetryStatusQueue(time.Millisecond)
 	t.Cleanup(w.restoreQueue.ShutDown)
