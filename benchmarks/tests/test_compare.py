@@ -4,6 +4,7 @@
 import contextlib
 import io
 import json
+import re
 import socket
 import tempfile
 import threading
@@ -792,6 +793,11 @@ class EndpointTests(unittest.TestCase):
             request = b""
             while b"\r\n\r\n" not in request:
                 request += theirs.recv(4096)
+            # Read the body too. A close before that breaks the client's send.
+            headers, _, body = request.partition(b"\r\n\r\n")
+            length = int(re.search(rb"Content-Length: (\d+)", headers).group(1))
+            while len(body) < length:
+                body += theirs.recv(4096)
             served.append(request)
             theirs.sendall(reply)
             theirs.close()
