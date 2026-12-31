@@ -140,12 +140,19 @@ Create a `PodSnapshot` to checkpoint a running pod, and annotate a new pod with
 `nvidia.com/restore-from` to restore it. Higher-level systems wire these
 primitives into their own control loop.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:afebc553f6f15b7f7e732fc40e1b2ba67f14e5a6e0edff4ea092b54a01e0187d -->
+
 | Resource | Scope | Role |
 |----------|-------|------|
 | `PodSnapshot` | Namespaced | Created by callers to request a checkpoint, or to reference an artifact for restore. |
-| `PodSnapshotContent` | Cluster-scoped | System-managed record of the physical artifact, bound to a `PodSnapshot`. Created by the operator, never by the caller. |
+| `PodSnapshotContent` | Cluster-scoped | System-managed record of a snapshot, available to `PodSnapshot` and `SharedSnapshot` objects. |
+| `SharedSnapshot` | Cluster-scoped | Makes a snapshot available to allowed namespaces, or imports one from a snapshot store. |
 | `SnapshotJob` | Namespaced | Runs a pod from a template and checkpoints it into a `PodSnapshot` once ready (a self-contained checkpoint job). |
 | `nvidia.com/restore-from` | Namespaced | Pod annotation that triggers a restore from a named `PodSnapshot` in the same namespace. |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Under the hood, a control-plane operator and a per-node agent perform the CRIU
 and `cuda-checkpoint` work; see [Architecture](docs/overview/architecture-overview.md).

@@ -65,6 +65,10 @@ imported content, which describes a snapshot that this cluster did not
 checkpoint. Imported content requires `storage` with a `snapshotStoreName` and
 `reclaimPolicy: Retain`, and has no `checkpointRetryLimit` and no `podGroup`.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:46a2f018c646fd3b4932f749a1a90a99bfaf1419a44e47b6e80a502a1ca74dc7 -->
+
 | Field                   | Type         | Required | Description                                                                                                                                                                                                      |
 |-------------------------|--------------|----------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `snapshotRef.namespace` | string       | with `snapshotRef` | Namespace of the `PodSnapshot` that took the snapshot. |
@@ -74,8 +78,10 @@ checkpoint. Imported content requires `storage` with a `snapshotStoreName` and
 | `source.nodeName`       | string       | with `source` | Node the source pod runs on; selects the node agent that performs the dump. |
 | `storage.storeID`       | string       | with `storage` | Backend-neutral store binding, immutable with the rest of `spec`. When `storage` is present, the ID must be `store-v1-` followed by 64 lowercase hexadecimal characters. Omitted by legacy filesystem producers. |
 | `checkpointRetryLimit`  | int32                     | no       | The retry limit copied from the `PodSnapshot`. For standalone checkpoints, an unset value uses `config.checkpoint.defaultRetryLimit`.                                                          |
-| `containers`            | []ContainerSnapshotConfig | no       | The `PodSnapshot`'s [container settings](#container-settings), with defaults filled in. Every restore of this checkpoint uses them, even after the `PodSnapshot` or `SnapshotJob` changes or is gone.            |
+| `containers`            | []ContainerSnapshotConfig | no | [Container settings](#container-settings) applied to every restore. The operator copies them from the `PodSnapshot` for a checkpoint, or from the `SharedSnapshot` that created imported content. |
 | `podGroup` | PodGroupSnapshotMembership | no | Coordinated checkpoint membership. Omitted means standalone. See [Pod Group Membership](#pod-group-membership). |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 `status`:
 
