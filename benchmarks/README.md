@@ -31,6 +31,16 @@ The runner uses the engine guide workloads, or for SGLang their copy in
 `snapshot_e2e.lifecycle` helpers. Benchmarks need large engine images and take minutes
 per model, so they run manually, outside the e2e CI suite.
 
+- `snapshot_benchmarks/compare.py` — runs the `compare` command: a stock cold
+  start and a Snapshot restore on the same model
+- `snapshot_benchmarks/endpoint.py` — sends the check request through a
+  port-forward
+- `snapshot_benchmarks/servers.py` — the stock server's commands and routes
+- `snapshot_benchmarks/compare_workload.py` — Pod manifests for `compare`
+- `snapshot_benchmarks/nodes.py` — chooses the nodes for `compare`
+- `snapshot_benchmarks/snapshot_storage.py` — finds the storage that holds the
+  snapshot for `compare`
+- `workloads/vllm/stock/` — Pod templates for the stock vLLM server
 - `snapshot_benchmarks/schema.py` — the `RunResult` data model written to disk
 - `snapshot_benchmarks/run.py` — runs one model and engine configuration
 - `snapshot_benchmarks/engines/` — vLLM, SGLang and TRT-LLM adapters that load
@@ -51,10 +61,17 @@ per model, so they run manually, outside the e2e CI suite.
   summary" log line for sub-second-precision phase timing
 - `snapshot_benchmarks/metadata.py` — collects GPU/driver/storage/placement
   metadata for every run
-- `snapshot_benchmarks/cli.py` — `run` / `sweep` / `metadata` / `report`
-  subcommands
+- `snapshot_benchmarks/cli.py` — `run` / `sweep` / `compare` / `metadata` /
+  `report` subcommands
 - `models.yaml` — an example model list for sweeps
 - `results/` — gitignored, per-invocation raw JSON output
+
+## Comparing cold start with restore
+
+`compare` starts a vLLM replica with the stock `vllm serve` command, then
+restores one from a snapshot, and names the faster one. It needs vLLM 0.35.0 or
+later. See [Comparing Cold Start With
+Restore](../docs/development/benchmarks-guide.md#comparing-cold-start-with-restore).
 
 ## Running a benchmark
 

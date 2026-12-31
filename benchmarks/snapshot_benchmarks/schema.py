@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import statistics
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -66,8 +67,12 @@ class BenchmarkEnvironment:
     restore timing to the wrong hardware.
     """
 
-    storage_class: str | None = None
+    storage_class: str | None = None  # of the snapshot; None for S3
     storage_provisioner: str | None = None
+    # Only `compare` sets these three.
+    snapshot_store: str | None = None  # SnapshotStore name
+    snapshot_store_type: str | None = None  # "pvc" | "s3"
+    weights_storage_class: str | None = None
     k8s_version: str | None = None
     capture_node: str | None = None
     restore_node: str | None = None
@@ -275,6 +280,112 @@ class RunResult:
         return _to_json_value(self)
 
 
+@dataclass
+class CompareNodes:
+    source: str
+    measured: str
+    chosen_by: str  # "tool" | "flag" | "mixed"
+
+
+@dataclass
+class CompareCheckpoint:
+    """The one-time checkpoint cost that every restore depends on."""
+
+    agent_seconds: float | None = None
+    wall_seconds: float | None = None
+    snapshot_bytes: int | None = None
+
+
+@dataclass
+class CompareAttempt:
+    """One measured start. Unlike `RunResult`, these times come from the
+    tool's own monotonic clock: `total_seconds` runs from the first read of
+    the pod with `PodScheduled=True` to the first correct answer. The other
+    offsets share that start and are None when the tool did not see the event
+    before the first answer."""
+
+    index: int
+    pod: str
+    node: str
+    total_seconds: float
+    container_started_seconds: float | None = None
+    ready_seconds: float | None = None
+    poll_round_trip_seconds: float | None = None
+    poll_count: int | None = None  # completion requests sent, including the good one
+    max_failed_poll_seconds: float | None = None  # longest request without the answer
+    answer: str | None = None
+    page_cache_dropped: bool = False
+    agent_phases: AgentLogPhases | None = None
+
+
+@dataclass
+class CompareOption:
+    name: str  # "cold-start" | "restore"
+    command: list[str]
+    attempts: list[CompareAttempt] = field(default_factory=list)
+
+    @property
+    def count(self) -> int:
+        return len(self.attempts)
+
+    @property
+    def mean_seconds(self) -> float | None:
+        if not self.attempts:
+            return None
+        return statistics.fmean(a.total_seconds for a in self.attempts)
+
+    @property
+    def stddev_seconds(self) -> float | None:
+        """Sample standard deviation; None for fewer than two attempts."""
+        if len(self.attempts) < 2:
+            return None
+        return statistics.stdev(a.total_seconds for a in self.attempts)
+
+
+@dataclass
+class Recommendation:
+    option: str
+    reason: str
+
+
+@dataclass
+class CompareResult:
+    """The raw output of one `compare` invocation. `report.py` reads it back
+    as a plain dict, so `to_json_dict` fixes the key order and names."""
+
+    schema_version: int
+    run_id: str
+    timestamp_utc: str
+    environment: BenchmarkEnvironment
+    engine: BenchmarkEngine
+    model: ModelInfo
+    nodes: CompareNodes | None  # None only in a failure before nodes were chosen
+    git_sha: str | None = None
+    checkpoint: CompareCheckpoint | None = None
+    options: list[CompareOption] = field(default_factory=list)
+    recommendation: Recommendation | None = None
+    warnings: list[str] = field(default_factory=list)
+
+    kind = "compare"
+
+    def to_json_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "kind": self.kind,
+            "run_id": self.run_id,
+            "timestamp_utc": self.timestamp_utc,
+            "git_sha": self.git_sha,
+            "environment": _to_json_value(self.environment),
+            "engine": _to_json_value(self.engine),
+            "model": _to_json_value(self.model),
+            "nodes": _to_json_value(self.nodes),
+            "checkpoint": _to_json_value(self.checkpoint),
+            "options": _to_json_value(self.options),
+            "recommendation": _to_json_value(self.recommendation),
+            "warnings": list(self.warnings),
+        }
+
+
 def _to_json_value(value: Any) -> Any:
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         result: dict[str, Any] = {}
@@ -294,3 +405,5 @@ def _to_json_value(value: Any) -> Any:
 
 
 SCHEMA_VERSION = 2
+# Compare results are a separate kind with their own version line.
+COMPARE_SCHEMA_VERSION = 1

@@ -1,0 +1,74 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# A stock vLLM server restored from a snapshot. Based on
+# docs/using-snapshot/vllm/restore/1-gpu.yaml, without app.py.
+# compare_workload.py sets the name, node, image, command, snapshot name,
+# model volume, GPU count, and /dev/shm size.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vllm-restore
+  annotations:
+    nvidia.com/restore-from: ""  # set by compare_workload.py
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 1
+  runtimeClassName: nvidia
+  securityContext:
+    seccompProfile:
+      type: Localhost
+      localhostProfile: profiles/block-iouring.json
+  nodeSelector:
+    nvidia.com/gpu.present: "true"
+  # The health route can answer before the GPU state is back.
+  readinessGates:
+    - conditionType: nvidia.com/Restored
+  containers:
+    - name: main
+      image: ""  # set by compare_workload.py
+      imagePullPolicy: IfNotPresent
+      # The source's command. Snapshot replaces it with its restore proxy,
+      # which waits for the restore and then follows the restored process.
+      command: []  # set by compare_workload.py
+      env:
+        - name: HF_HOME
+          value: /hf-cache
+        - name: HF_HUB_OFFLINE
+          value: "1"
+        - name: HF_HUB_DISABLE_XET
+          value: "1"
+        - name: SNAPSHOT_CONTROL_DIR
+          value: /snapshot-control
+      ports:
+        - name: api
+          containerPort: 8000
+      resources:
+        limits:
+          nvidia.com/gpu: "1"
+      readinessProbe:
+        httpGet:
+          path: /health
+          port: api
+        periodSeconds: 1
+      volumeMounts:
+        - name: model-cache
+          mountPath: /hf-cache
+          readOnly: true
+        - name: snapshot-control
+          mountPath: /snapshot-control
+          subPath: main
+        - name: shm
+          mountPath: /dev/shm
+  volumes:
+    - name: model-cache
+      persistentVolumeClaim:
+        claimName: model-cache
+        readOnly: true
+    - name: snapshot-control
+      emptyDir:
+        medium: Memory
+    - name: shm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 1Gi

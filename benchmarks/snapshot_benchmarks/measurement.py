@@ -205,10 +205,37 @@ def find_checkpoint_timing(text, content_name):
     return payloads[0]
 
 
-def checkpoint_measurement(cfg, node, uid, content_name, folder):
+def checkpoint_measurement(
+    cfg,
+    node,
+    uid,
+    content_name,
+    folder,
+    *,
+    warnings=None,
+    root=None,
+    files=True,
+):
+    """Returns (artifact bytes, agent seconds). A checkpoint without GPU
+    CustomStorage files is an error, because the published results all use
+    that path. A caller that passes `warnings` accepts the driver-managed
+    format instead, and gets a warning added to that list.
+
+    `root` is the shell-quoted artifact directory in the agent, when it is not
+    in the default volume. `files=False` is for a store with no files to list
+    (S3); the size is then None."""
     agent = lifecycle.checkpoint_agent_pod(cfg.snapshot_e2e_config(), node)
-    root = lifecycle.checkpoint_artifact_path(uid)
     text = agent_log(cfg, node, folder / "checkpoint-agent.log")
+    if not files:
+        timing = find_checkpoint_timing(text, content_name)
+        save(folder / "checkpoint-timing.json", timing)
+        if warnings is not None:
+            warnings.append(
+                "The snapshot is in S3, so the tool cannot tell its size or "
+                "whether it uses GPU CustomStorage."
+            )
+        return None, seconds(timing["duration"])
+    root = root or lifecycle.checkpoint_artifact_path(uid)
     # The stock agent has no Python. NUL fields preserve arbitrary filenames.
     output = k8s.exec_command(
         cfg.snapshot_namespace,
@@ -221,7 +248,12 @@ def checkpoint_measurement(cfg, node, uid, content_name, folder):
     inventory = parse_checkpoint_inventory(output)
     save(folder / "artifacts.json", inventory)
     if not any(is_gpu_manifest(f["path"]) for f in inventory["files"]):
-        raise ValueError("Checkpoint lacks PageBroker CustomStorage GPU manifests")
+        if warnings is None:
+            raise ValueError("Checkpoint lacks PageBroker CustomStorage GPU manifests")
+        warnings.append(
+            "The snapshot does not use GPU CustomStorage, so its checkpoint and "
+            "restore times do not show the faster GPU path."
+        )
     timing = find_checkpoint_timing(text, content_name)
     save(folder / "checkpoint-timing.json", timing)
     return inventory["total_bytes"], seconds(timing["duration"])

@@ -18,6 +18,31 @@ def set_env(container, name, value):
     container["env"].append(dict(name=name, value=value))
 
 
+def add_multi_gpu_launcher(pod, guide_dir, container_name, agent_image=None):
+    """Add the guide's launcher delivery, without its large-model sizing.
+
+    Without `agent_image`, the guide's `${SNAPSHOT_AGENT_IMAGE}` placeholder
+    stays for the caller to replace."""
+    path = guide_dir / "capture/glm-5.3.yaml"
+    multi = yaml.safe_load(path.read_text())["spec"]["template"]["spec"]
+    spec = pod["spec"]
+    installers = [
+        c for c in multi["initContainers"] if c["name"] == "snapshot-cuda-install"
+    ]
+    if agent_image:
+        for installer in installers:
+            installer["image"] = agent_image
+    spec.setdefault("initContainers", []).extend(installers)
+    spec["volumes"].extend(v for v in multi["volumes"] if v["name"] == "snapshot-cuda")
+    main = next(c for c in spec["containers"] if c["name"] == container_name)
+    reference = next(c for c in multi["containers"] if c["name"] == container_name)
+    main["volumeMounts"].extend(
+        m for m in reference["volumeMounts"] if m["name"] == "snapshot-cuda"
+    )
+    command = reference["command"]
+    main["command"] = command[: command.index("--") + 1] + main["command"]
+
+
 class GuideEngine:
     container_name = "main"
 
@@ -63,29 +88,7 @@ class GuideEngine:
     def build_source_pod(self, **kwargs):
         pod = self._build("capture/qwen3-0.6b.yaml", **kwargs)
         if kwargs["model"].tp > 1:
-            # Reuse the guide's launcher delivery without its large-model sizing.
-            path = self.guide_dir / "capture/glm-5.3.yaml"
-            multi = yaml.safe_load(path.read_text())["spec"]["template"]["spec"]
-            spec = pod["spec"]
-            spec.setdefault("initContainers", []).extend(
-                c
-                for c in multi["initContainers"]
-                if c["name"] == "snapshot-cuda-install"
-            )
-            spec["volumes"].extend(
-                v for v in multi["volumes"] if v["name"] == "snapshot-cuda"
-            )
-            main = next(
-                c for c in spec["containers"] if c["name"] == self.container_name
-            )
-            reference = next(
-                c for c in multi["containers"] if c["name"] == self.container_name
-            )
-            main["volumeMounts"].extend(
-                m for m in reference["volumeMounts"] if m["name"] == "snapshot-cuda"
-            )
-            command = reference["command"]
-            main["command"] = command[: command.index("--") + 1] + main["command"]
+            add_multi_gpu_launcher(pod, self.guide_dir, self.container_name)
         return pod
 
     def build_restore_pod(self, *, snapshot_name, **kwargs):
