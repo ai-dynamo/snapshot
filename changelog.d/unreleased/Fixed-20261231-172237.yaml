@@ -1,0 +1,6 @@
+kind: Fixed
+body: |-
+  A failed restore no longer reports the CRIU `/dev/net/tun` support check as
+  its cause. The failure message also keeps what the CRIU RPC call returned. See
+  [A Failed Restore Shows `tun: Unable to create tun`](docs/troubleshooting/restores.md#a-failed-restore-shows-tun-unable-to-create-tun).
+time: 2026-12-31T17:22:37Z

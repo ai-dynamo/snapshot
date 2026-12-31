@@ -140,16 +140,30 @@ func ExecuteRestore(
 		// Read before cleanup: without a work dir the log lives in the image dir.
 		lastErr := logging.LastRestoreError(imageDirPath, settings.WorkDir, criuOpts.GetLogFile())
 		cleanupAfterError()
-		if lastErr != "" {
-			// The RPC error carries CRIU's first logged error, which can be an
-			// earlier non-fatal one; the last one names what stopped restore.
-			return 0, nil, prepare, restore, fmt.Errorf("CRIU restore failed: %s", lastErr)
-		}
-		return 0, nil, prepare, restore, fmt.Errorf("CRIU restore failed: %w", err)
+		return 0, nil, prepare, restore, restoreError(err, lastErr)
 	}
 	restore = time.Since(restoreStart)
 
 	return notify.restoredPID, cleanup, prepare, restore, nil
+}
+
+// restoreError describes a failed CRIU restore. rpcErr carries CRIU's first
+// logged error, which can be an earlier non-fatal one, so lastErr, the last one
+// in restore.log, names what stopped the restore when there is one.
+func restoreError(rpcErr error, lastErr string) error {
+	var note string
+	if strings.Contains(rpcErr.Error(), logging.TUNSupportCheckError) {
+		note = "; the earlier /dev/net/tun support check did not stop the restore"
+	}
+	if lastErr == "" {
+		return fmt.Errorf("CRIU restore failed: %w%s", rpcErr, note)
+	}
+	if strings.Contains(rpcErr.Error(), lastErr) {
+		return fmt.Errorf("CRIU restore failed: %s", lastErr)
+	}
+	// The RPC message ends its lines inside the parentheses; keep it on one.
+	returned := strings.Join(strings.Fields(rpcErr.Error()), " ")
+	return fmt.Errorf("CRIU restore failed: %s%s; CRIU RPC call returned: %s", lastErr, note, returned)
 }
 
 // BuildRestoreOpts assembles CriuOpts for a CRIU restore from the checkpoint manifest.

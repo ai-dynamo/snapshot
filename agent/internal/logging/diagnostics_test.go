@@ -69,6 +69,26 @@ func TestLastCRIUError(t *testing.T) {
 			want: "7 killed by signal 9: Killed",
 		},
 		{
+			name: "does not report the TUN support check, only a task exit",
+			log: `(00.004280) Error (criu/tun.c:85): tun: Unable to create tun: No such file or directory
+(00.083100) Error (criu/cr-restore.c:1273): 1 exited, status=1
+(00.083487) Error (criu/cr-restore.c:2390): Restoring FAILED.
+`,
+			want: "1 exited, status=1",
+		},
+		{
+			name: "the TUN support check alone is not a cause",
+			log:  "(00.004280) 1: Error (criu/tun.c:85): tun: Unable to create tun: No such file or directory\n",
+		},
+		{
+			name: "reports a TUN error that stops a restore",
+			log: `(00.004280) Error (criu/tun.c:85): tun: Unable to create tun: No such file or directory
+(00.035584)      1: Error (criu/tun.c:300): tun: Can't attach to tun0: Device or resource busy
+(00.035998) Error (criu/cr-restore.c:2419): Restoring FAILED.
+`,
+			want: "tun: Can't attach to tun0: Device or resource busy",
+		},
+		{
 			name: "summary alone is not a cause",
 			log:  "(00.083487) Error (criu/cr-restore.c:2390): Restoring FAILED.\n",
 		},

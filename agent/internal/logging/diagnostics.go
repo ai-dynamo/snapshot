@@ -58,7 +58,7 @@ func LogRestoreErrors(checkpointPath, workDir, name string, log logr.Logger) {
 
 // LastRestoreError returns the last error CRIU logged in its restore log called
 // name, or "" when there is none. CRIU's RPC response carries the first error it logged instead,
-// which is often an earlier, non-fatal one.
+// which is often an earlier, non-fatal one. The TUN support check is never returned.
 func LastRestoreError(checkpointPath, workDir, name string) string {
 	logPath := findRestoreLog(checkpointPath, workDir, name)
 	if logPath == "" {
@@ -75,6 +75,10 @@ func LastRestoreError(checkpointPath, workDir, name string) string {
 // Errors logged after it come from teardown, not from what stopped the restore.
 const criuRestoreSummary = "Restoring FAILED."
 
+// TUNSupportCheckError is what CRIU logs when it cannot open /dev/net/tun to
+// check TUN support. The check does not stop a restore.
+const TUNSupportCheckError = "tun: Unable to create tun"
+
 // criuFollowOnError matches CRIU messages that can follow the underlying
 // restore failure:
 //   - Restore failure summary: "Restoring FAILED."
@@ -87,8 +91,8 @@ const criuRestoreSummary = "Restoring FAILED."
 var criuFollowOnError = regexp.MustCompile(`^(Restoring FAILED\.|\d+ exited, status=\d+|\d+ killed by signal \d+: .*|mnt: Unable to remove /tmp/cr-tmpfs\.[A-Za-z0-9]{6}: .*)$`)
 
 // lastCRIUError returns the message of the last "Error (file:line): msg" line
-// logged before the restore summary, skipping follow-on errors unless nothing
-// else was logged.
+// logged before the restore summary, skipping the TUN support check, and
+// follow-on errors unless nothing else was logged.
 func lastCRIUError(content string) string {
 	lines := strings.Split(content, "\n")
 	summary := len(lines)
@@ -101,7 +105,7 @@ func lastCRIUError(content string) string {
 	fallback := ""
 	for i := min(summary, len(lines)-1); i >= 0; i-- {
 		msg := criuErrorMessage(lines[i])
-		if msg == "" || msg == criuRestoreSummary {
+		if msg == "" || msg == criuRestoreSummary || strings.HasPrefix(msg, TUNSupportCheckError) {
 			continue
 		}
 		if !criuFollowOnError.MatchString(msg) {

@@ -240,6 +240,34 @@ helm upgrade snapshot oci://ghcr.io/ai-dynamo/snapshot/snapshot \
   --set config.criu.mntnsCompatMode=true
 ```
 
+## A Failed Restore Shows `tun: Unable to create tun`
+
+CRIU logs this message when it cannot open `/dev/net/tun` for a TUN support
+check (`check_tun_netns_cr()`). The check does not stop a checkpoint or a
+restore, so the message can also appear when they succeed. A restore failure
+message can also quote it, with a note that the check did not stop the restore.
+The text after `CRIU RPC call returned:` is usually the first error that CRIU
+logged, which is not always the cause. If the call failed before CRIU replied, it
+is the error of the call itself, such as `EOF`, and is not in `restore.log`.
+
+```text
+Error (criu/tun.c:85): tun: Unable to create tun: No such file or directory
+```
+
+To find the cause of a failed restore, do these steps:
+
+1. Read the full `restore.log`. To keep a copy, see
+   [The Agent Log Has Only Part of the Restore Log](#the-agent-log-has-only-part-of-the-restore-log).
+2. Find the error that stopped the restore, before the `Restoring FAILED.` line.
+3. Do not treat the message above as the cause.
+4. Correct the cause of the restore failure.
+
+If `restore.log` has no other error, the cause is not in this log. Read the agent
+log on the restore Pod's node from the start of the restore.
+
+This message alone does not mean that the Pod needs a `/dev/net/tun` mount.
+Other TUN errors can stop a restore.
+
 ## A Restore from an Imported Snapshot Logs Another `content_uid`
 
 For a snapshot that a `SharedSnapshot` imported, the node agent logs the UID
@@ -692,7 +720,8 @@ Otherwise investigate the listed processes or a nested mount before retrying.
 - A kernel or CRIU version that cannot recreate a resource the dump recorded
 - An AppArmor profile CRIU cannot apply
 
-Look past CRIU's nonfatal probes, such as the TUN message above, to the final
+Look past CRIU's nonfatal probes, such as
+[the TUN message](#a-failed-restore-shows-tun-unable-to-create-tun), to the final
 errors in the agent log. For `mnt-v2: Failed to copy sharing`, see
 [A Restore Fails with `mnt-v2: Failed to copy sharing`](#a-restore-fails-with-mnt-v2-failed-to-copy-sharing). Check the restore pod against the
 [supported frameworks](../using-snapshot/README.md).
