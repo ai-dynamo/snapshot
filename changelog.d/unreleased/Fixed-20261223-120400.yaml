@@ -1,0 +1,6 @@
+kind: Fixed
+body: |-
+  On a runtime that reports its version without a leading `v`, such as
+  Bottlerocket containerd, restores no longer fail. The agent now reads the
+  runtime version to decide if it can use the restore proxy.
+time: 2026-12-23T12:04:00Z
