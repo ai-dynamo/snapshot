@@ -166,7 +166,7 @@ func captureTestController(t *testing.T, fc *fakeCheckpointer, typed client.Clie
 	w.reviveGPUProcessesFn = (&testNodeProcesses{}).Revive
 	w.manifests.fetch = nil
 	w.snapshotBoundFn = snapshotAlwaysBound
-	w.storage = storeAccess{}
+	w.storage = storeAccess{resolveStorage: testStoreResolver(nil, nil)}
 	w.contentIndexer = cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{podRefIndex: podRefIndexFunc})
 	for _, o := range objs {
 		if _, ok := o.(*snapshotv1alpha1.PodSnapshotContent); ok {

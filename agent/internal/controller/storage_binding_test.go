@@ -31,7 +31,7 @@ func TestResolveBoundRestoreArtifactFindsPublishedContainer(t *testing.T) {
 			{ContainerName: "main", ArtifactHandle: "artifacts/content/containers/main"},
 		},
 	}
-	artifacts := restoreArtifacts{storage: &storeAccess{}}
+	artifacts := restoreArtifacts{storage: &storeAccess{resolveStorage: testStoreResolver(nil, nil)}}
 	target := &restoreTarget{SnapshotName: "snap", ContentUID: "content-uid", SourceContainerName: "main"}
 
 	artifact, err := artifacts.resolveBoundRestoreArtifact(t.Context(), target, content)
@@ -59,7 +59,7 @@ func TestResolveBoundRestoreArtifactPendingWhenNotYetPublished(t *testing.T) {
 		{"status for a different container", withOtherContainer},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			artifacts := restoreArtifacts{storage: &storeAccess{}}
+			artifacts := restoreArtifacts{storage: &storeAccess{resolveStorage: testStoreResolver(nil, nil)}}
 			target := &restoreTarget{SnapshotName: "snap", ContentUID: "content-uid", SourceContainerName: "main"}
 
 			_, err := artifacts.resolveBoundRestoreArtifact(t.Context(), target, tc.content)

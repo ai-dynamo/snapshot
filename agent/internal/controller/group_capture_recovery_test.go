@@ -390,7 +390,7 @@ func TestCaptureSuccessorWakesAfterTheFailedOwnerReleasesItsClaim(t *testing.T) 
 					SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 						err := c.SubResource(sub).Patch(ctx, obj, patch, opts...)
 						content, ok := obj.(*snapshotv1alpha1.PodSnapshotContent)
-						if err == nil && ok && content.UID == owner.UID && isContentFailed(content) {
+						if err == nil && ok && content.UID == owner.UID && snapshotv1alpha1.IsPodSnapshotContentFailed(content) {
 							close(published)
 							select {
 							case <-resume:
@@ -433,10 +433,10 @@ func TestCaptureSuccessorWakesAfterTheFailedOwnerReleasesItsClaim(t *testing.T) 
 					t.Log("Deliver the terminal update and look for a separate watch wake")
 					adds := h.captureEnqueues.count(successor.Name)
 					deliverStatus()
-					h.observedContent(owner, isContentFailed)
+					h.observedContent(owner, snapshotv1alpha1.IsPodSnapshotContentFailed)
 					require.Eventually(t, func() bool { return h.captureEnqueues.count(successor.Name) > adds }, time.Second, time.Millisecond)
 				} else {
-					h.observedContent(owner, isContentFailed)
+					h.observedContent(owner, snapshotv1alpha1.IsPodSnapshotContentFailed)
 					synctest.Wait()
 					assert.Greater(t, h.captureEnqueues.count(successor.Name), initialAdds)
 
@@ -749,7 +749,7 @@ func TestGroupCaptureKeepsAnUnknownSource(t *testing.T) {
 				require.NotNil(t, failed)
 				assert.Equal(t, reasonCheckpointInterrupted, failed.Reason)
 				assert.Contains(t, failed.Message, "no startedContainerID")
-				h.observedContent(content, isContentFailed)
+				h.observedContent(content, snapshotv1alpha1.IsPodSnapshotContentFailed)
 			}
 			h.capture(content.Name)
 			assert.Zero(t, h.captureRetryCount(content.Name))
