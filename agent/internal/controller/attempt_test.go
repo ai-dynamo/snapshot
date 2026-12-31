@@ -99,7 +99,7 @@ func TestAttemptCheckpointSendsTheOriginRecordOfABoundContent(t *testing.T) {
 		storage: storeAccess{
 			clusterIDFn: func(context.Context) (string, error) {
 				return "cluster-1", nil
-			},
+			}, resolveStorage: testStoreResolver(nil, nil),
 		},
 		checkpointFn: func(_ context.Context, p CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 			got = p
@@ -130,7 +130,7 @@ func TestAttemptCheckpointFailsWhenTheClusterIDCannotBeRead(t *testing.T) {
 		storage: storeAccess{
 			clusterIDFn: func(context.Context) (string, error) {
 				return "", &snapshotstore.UnavailableError{Message: "the cluster ID cannot be read"}
-			},
+			}, resolveStorage: testStoreResolver(nil, nil),
 		},
 		checkpointFn: func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 			called = true
@@ -159,7 +159,7 @@ func TestAttemptCheckpointSendsNoOriginForAContentWithNoStore(t *testing.T) {
 			clusterIDFn: func(context.Context) (string, error) {
 				t.Fatal("the cluster ID is not needed without a store")
 				return "", nil
-			},
+			}, resolveStorage: testStoreResolver(nil, nil),
 		},
 		checkpointFn: func(_ context.Context, p CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 			got = p
@@ -274,8 +274,8 @@ func TestRunCheckpointRecordsEitherOutcome(t *testing.T) {
 
 			require.NoError(t, err, "a recorded outcome leaves the queue nothing to retry")
 			got := getContent(t, w, content.Name)
-			require.Equal(t, tc.wantReady, isContentReady(got))
-			require.Equal(t, !tc.wantReady, isContentFailed(got))
+			require.Equal(t, tc.wantReady, snapshotv1alpha1.IsPodSnapshotContentSucceeded(got))
+			require.Equal(t, !tc.wantReady, snapshotv1alpha1.IsPodSnapshotContentFailed(got))
 			if !tc.wantReady {
 				assert.Equal(t, "CheckpointFailed",
 					meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed).Reason)
@@ -366,10 +366,10 @@ func TestRunCheckpointRetriesUntilTheBudgetRuns(t *testing.T) {
 			assert.Equal(t, tc.wantAttempts, attempts, "number of attempts")
 			got := getContent(t, w, content.Name)
 			if tc.wantReason == "" {
-				assert.True(t, isContentReady(got), "a capture that succeeded on retry must be Ready")
+				assert.True(t, snapshotv1alpha1.IsPodSnapshotContentSucceeded(got), "a capture that succeeded on retry must be Ready")
 				return
 			}
-			require.True(t, isContentFailed(got))
+			require.True(t, snapshotv1alpha1.IsPodSnapshotContentFailed(got))
 			assert.Equal(t, tc.wantReason,
 				meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed).Reason)
 		})
@@ -521,7 +521,7 @@ func TestRunCheckpointWarnsAboutALivenessProbe(t *testing.T) {
 				assert.Equal(t, corev1.EventTypeWarning, warnings[0].Type)
 				assert.Contains(t, warnings[0].Message, "about 20s")
 			}
-			assert.True(t, isContentReady(getContent(t, w, content.Name)))
+			assert.True(t, snapshotv1alpha1.IsPodSnapshotContentSucceeded(getContent(t, w, content.Name)))
 		})
 	}
 }
@@ -619,7 +619,7 @@ func TestRunCheckpointEndsACuInterposeSourceOnlyIfPreparationMayHaveBegun(t *tes
 				assert.Zero(t, signalled, "a source that preparation left unchanged must not be signalled")
 			}
 			got := getContent(t, w, content.Name)
-			require.True(t, isContentFailed(got))
+			require.True(t, snapshotv1alpha1.IsPodSnapshotContentFailed(got))
 			assert.Equal(t, reasonCheckpointFailed,
 				meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed).Reason)
 		})

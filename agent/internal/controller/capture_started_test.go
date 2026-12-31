@@ -67,7 +67,7 @@ func TestRunCheckpointRecordsTheStartBeforeTheDump(t *testing.T) {
 		"main", "abc123", 42, false, string(content.UID), t.TempDir()))
 
 	got := getContent(t, w, content.Name)
-	assert.True(t, isContentReady(got))
+	assert.True(t, snapshotv1alpha1.IsPodSnapshotContentSucceeded(got))
 	assert.True(t, contentStarted(got), "Ready must not remove Started")
 }
 
@@ -80,7 +80,7 @@ func TestRunCheckpointLeavesTheSourceAloneWhenTheStartIsNotRecorded(t *testing.T
 		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 			// Only the record is refused, so a failure write that carried
 			// Started would land and be caught below.
-			if written := obj.(*snapshotv1alpha1.PodSnapshotContent); contentStarted(written) && !isContentFailed(written) {
+			if written := obj.(*snapshotv1alpha1.PodSnapshotContent); contentStarted(written) && !snapshotv1alpha1.IsPodSnapshotContentFailed(written) {
 				return errors.New("apiserver unavailable")
 			}
 			return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
@@ -137,7 +137,7 @@ func TestRunCheckpointRetriesACaptureItStarted(t *testing.T) {
 		"main", "abc123", os.Getpid(), false, string(content.UID), t.TempDir()))
 
 	assert.Equal(t, 2, dumps)
-	assert.True(t, isContentReady(getContent(t, w, content.Name)))
+	assert.True(t, snapshotv1alpha1.IsPodSnapshotContentSucceeded(getContent(t, w, content.Name)))
 }
 
 // startedElsewhere marks content as started by an agent process that is gone.
@@ -208,7 +208,7 @@ func TestReconcileCapture_RestartedAgentNeverRunsAStartedCheckpointAgain(t *test
 			assert.Equal(t, len(tc.wantStopped) > 0, sawEventReason(events, reasonSourcePodTerminated))
 			got := getContent(t, w, content.Name)
 			if wantDump {
-				assert.True(t, isContentReady(got))
+				assert.True(t, snapshotv1alpha1.IsPodSnapshotContentSucceeded(got))
 				return
 			}
 			failed := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
@@ -327,8 +327,8 @@ func TestReconcileCapture_RestartedAgentPublishesAStartedCheckpointThatCommitted
 	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 
 	got := getContent(t, w, content.Name)
-	assert.True(t, isContentReady(got))
-	assert.False(t, isContentFailed(got))
+	assert.True(t, snapshotv1alpha1.IsPodSnapshotContentSucceeded(got))
+	assert.False(t, snapshotv1alpha1.IsPodSnapshotContentFailed(got))
 	assert.Empty(t, *stopped)
 }
 
@@ -360,8 +360,8 @@ func TestReconcileCapture_RestartedAgentWaitsForACommittedCheckpointItCannotRead
 	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 
 	got := getContent(t, w, content.Name)
-	assert.True(t, isContentReady(got))
-	assert.False(t, isContentFailed(got))
+	assert.True(t, snapshotv1alpha1.IsPodSnapshotContentSucceeded(got))
+	assert.False(t, snapshotv1alpha1.IsPodSnapshotContentFailed(got))
 	assert.Empty(t, *stopped)
 }
 
@@ -450,7 +450,7 @@ func TestReconcileCapture_AgentRetriesACheckpointItStarted(t *testing.T) {
 			failedWrites := 0
 			funcs := interceptor.Funcs{
 				SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-					if isContentFailed(obj.(*snapshotv1alpha1.PodSnapshotContent)) {
+					if snapshotv1alpha1.IsPodSnapshotContentFailed(obj.(*snapshotv1alpha1.PodSnapshotContent)) {
 						failedWrites++
 						return errors.New("apiserver unavailable")
 					}
@@ -481,7 +481,7 @@ func TestReconcileCapture_AgentRetriesACheckpointItStarted(t *testing.T) {
 
 			assert.Equal(t, 2, dumps)
 			assert.Empty(t, *stopped)
-			assert.True(t, isContentReady(getContent(t, w, content.Name)))
+			assert.True(t, snapshotv1alpha1.IsPodSnapshotContentSucceeded(getContent(t, w, content.Name)))
 		})
 	}
 }
@@ -500,7 +500,7 @@ func TestReconcileCapture_AgentLeavesAWorkOrderThatSettledBehindItsCache(t *test
 			require.NoError(t, w.reconcileCapture(ctx, name))
 			got := getContent(t, w, name)
 			require.True(t, contentStarted(got))
-			require.True(t, isContentFailed(got))
+			require.True(t, snapshotv1alpha1.IsPodSnapshotContentFailed(got))
 		}},
 		{name: "it failed after another agent process started it", settle: func(t *testing.T, w *NodeController, name string) {
 			live := getContent(t, w, name)
@@ -537,7 +537,7 @@ func TestReconcileCapture_AgentLeavesAWorkOrderThatSettledBehindItsCache(t *test
 			assert.Len(t, events.Actions(), actions, "no event is sent")
 			got := getContent(t, w, content.Name)
 			assert.Equal(t, settled.ResourceVersion, got.ResourceVersion, "no status is written")
-			assert.False(t, isContentReady(got))
+			assert.False(t, snapshotv1alpha1.IsPodSnapshotContentSucceeded(got))
 		})
 	}
 }
@@ -624,7 +624,7 @@ func TestReconcileCapture_RetriesWhenACachedStartCannotBeVerified(t *testing.T) 
 
 	require.NoError(t, w.reconcileCapture(t.Context(), content.Name))
 	assert.Equal(t, 1, dumps)
-	assert.True(t, isContentReady(getContent(t, w, content.Name)))
+	assert.True(t, snapshotv1alpha1.IsPodSnapshotContentSucceeded(getContent(t, w, content.Name)))
 }
 
 // A container that replaced the one the checkpoint started on was never
@@ -637,7 +637,7 @@ func TestReconcileCapture_AgentNeverTakesAContainerThatReplacedTheOneItStarted(t
 	failedWrites := 0
 	funcs := interceptor.Funcs{
 		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-			if isContentFailed(obj.(*snapshotv1alpha1.PodSnapshotContent)) {
+			if snapshotv1alpha1.IsPodSnapshotContentFailed(obj.(*snapshotv1alpha1.PodSnapshotContent)) {
 				failedWrites++
 				if failedWrites == 1 {
 					return errors.New("apiserver unavailable")

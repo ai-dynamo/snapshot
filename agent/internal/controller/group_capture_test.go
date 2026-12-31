@@ -340,7 +340,7 @@ func TestGroupCheckpointThatCannotRecordItsStartFailsTheAttempt(t *testing.T) {
 	require.False(t, isContentTerminal(worker), "start must be verified before failure is reported")
 	h.capture(worker.Name)
 	worker = h.liveContent(worker.Name)
-	require.True(t, isContentFailed(worker))
+	require.True(t, snapshotv1alpha1.IsPodSnapshotContentFailed(worker))
 	assert.Equal(t, reasonCheckpointFailed, condition(worker, snapshotv1alpha1.PodSnapshotConditionFailed).Reason,
 		"the member that could not record its start reports its own reason")
 	assert.Nil(t, condition(worker, snapshotv1alpha1.PodSnapshotConditionStarted))
@@ -613,7 +613,7 @@ func TestMemberStartProtectsCleanup(t *testing.T) {
 				assert.True(t, apierrors.IsNotFound(err), "cleanup released the finalizer: %v", err)
 			} else {
 				require.NoError(t, err)
-				assert.True(t, isContentFailed(live))
+				assert.True(t, snapshotv1alpha1.IsPodSnapshotContentFailed(live))
 				assert.NotContains(t, live.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer)
 			}
 		})
@@ -742,7 +742,7 @@ func TestGroupCheckpointFailureStopsTheRecordedContainer(t *testing.T) {
 				assert.False(t, isContentTerminal(content))
 			} else if !tc.cancelAfterStart {
 				require.Zero(t, h.captureRetryCount(content.Name))
-				assert.True(t, isContentFailed(content))
+				assert.True(t, snapshotv1alpha1.IsPodSnapshotContentFailed(content))
 			}
 			require.NotEmpty(t, content.Status.StartedContainerID)
 			require.Len(t, h.stops.list(), max(1, tc.failStops))
@@ -751,7 +751,7 @@ func TestGroupCheckpointFailureStopsTheRecordedContainer(t *testing.T) {
 			}
 
 			events := eventsForReason(h.pods, tc.wantEvent)
-			if tc.failStops > 0 || !isContentFailed(content) {
+			if tc.failStops > 0 || !snapshotv1alpha1.IsPodSnapshotContentFailed(content) {
 				assert.Empty(t, events, "retries do not report a terminal transition")
 			} else {
 				assert.Len(t, events, 1)
@@ -905,7 +905,7 @@ func TestGroupCheckpointThatPanicsAfterItConcludedKeepsItsOutcome(t *testing.T) 
 	panicking.Store(true)
 	funcs := &interceptor.Funcs{SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 		if content, ok := obj.(*snapshotv1alpha1.PodSnapshotContent); ok && content.Name == "content-leader" &&
-			isContentReady(content) && panicking.Load() {
+			snapshotv1alpha1.IsPodSnapshotContentSucceeded(content) && panicking.Load() {
 			panic("recording Ready panicked")
 		}
 		return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
@@ -1074,7 +1074,7 @@ func TestGroupCheckpointWhenTheStartWriteConflicts(t *testing.T) {
 				assert.Equal(t, []string{id, id}, writes)
 				assert.Equal(t, id, got.Status.StartedContainerID)
 				assert.NotNil(t, condition(got, "External"))
-				assert.True(t, isContentReady(got))
+				assert.True(t, snapshotv1alpha1.IsPodSnapshotContentSucceeded(got))
 				assert.Empty(t, h.stops.list())
 			}
 		})
@@ -1142,7 +1142,7 @@ func TestGroupCheckpointAfterARestart(t *testing.T) {
 					assert.Empty(t, eventsForReason(h.pods, reasonSourcePodTerminationFailed))
 					h.capture(content.Name)
 					assert.Len(t, h.stops.list(), wantContainerOperationAttempts+1)
-					assert.True(t, isContentFailed(h.liveContent(content.Name)))
+					assert.True(t, snapshotv1alpha1.IsPodSnapshotContentFailed(h.liveContent(content.Name)))
 					return
 				}
 				h.capture(content.Name)
@@ -1172,7 +1172,7 @@ func TestGroupCheckpointAfterARestart(t *testing.T) {
 		h.setSnapshotClient(interceptor.NewClient(h.snapshots, interceptor.Funcs{
 			SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 				current, ok := obj.(*snapshotv1alpha1.PodSnapshotContent)
-				if ok && isContentFailed(current) && failures == 0 {
+				if ok && snapshotv1alpha1.IsPodSnapshotContentFailed(current) && failures == 0 {
 					failures++
 					return errors.New("the first failure report was refused")
 				}
@@ -1280,7 +1280,7 @@ func TestStartedGroupCaptureRecoversWithoutMembership(t *testing.T) {
 			assert.False(t, fc.wasCalled())
 
 			if tc.artifact {
-				assert.True(t, isContentReady(got))
+				assert.True(t, snapshotv1alpha1.IsPodSnapshotContentSucceeded(got))
 				assert.Empty(t, h.stops.list())
 				return
 			}
@@ -1351,10 +1351,9 @@ func TestGroupCheckpointThatFailsBeforeItJoins(t *testing.T) {
 				g.contents[0].Spec.Storage = &snapshotv1alpha1.CheckpointStorageBinding{StoreID: testStoreID}
 			},
 			fail: func(h *groupHarness) {
-				h.setup().storage = &storeAccess{
-					resolveStoreFn: func(*snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
-						panic("store could not be resolved")
-					},
+				h.setup().storage = &storeAccess{resolveStorage: testStoreResolver(func(*snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
+					panic("store could not be resolved")
+				}, nil),
 				}
 			},
 			want: "AgentPanic",
@@ -1931,8 +1930,8 @@ func TestGroupCaptureDoesNotStopAnEndedSource(t *testing.T) {
 			h.step()
 			h.capture(g.contents[0].Name)
 			failed := h.liveContent(g.contents[0].Name)
-			require.True(t, isContentFailed(failed))
-			h.observedContent(failed, isContentFailed)
+			require.True(t, snapshotv1alpha1.IsPodSnapshotContentFailed(failed))
+			h.observedContent(failed, snapshotv1alpha1.IsPodSnapshotContentFailed)
 			h.capture(g.contents[0].Name)
 			assert.Equal(t, failed.Status.Conditions, h.liveContent(g.contents[0].Name).Status.Conditions)
 			assert.Empty(t, h.stops.list())
@@ -2021,7 +2020,7 @@ func TestGroupCaptureDoesNotPublishReadyToAReplacement(t *testing.T) {
 	h.setSnapshotClient(interceptor.NewClient(h.snapshots, interceptor.Funcs{
 		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 			current, ok := obj.(*snapshotv1alpha1.PodSnapshotContent)
-			if !ok || sub != "status" || !isContentReady(current) || replaced {
+			if !ok || sub != "status" || !snapshotv1alpha1.IsPodSnapshotContentSucceeded(current) || replaced {
 				return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
 			}
 			var original snapshotv1alpha1.PodSnapshotContent

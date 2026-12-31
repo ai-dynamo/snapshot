@@ -12,6 +12,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/events"
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
@@ -193,7 +194,7 @@ func (op *restoreOperation) recordLastFailure(record *types.ContainerRetryStatus
 func failureSummary(f *executor.RestoreFailure) *types.FailureSummary {
 	return &types.FailureSummary{
 		Step:             string(f.Step),
-		Cause:            truncateUTF8(f.Cause.Error(), types.FailureCauseMaxBytes),
+		Cause:            events.TruncateUTF8(f.Cause.Error(), types.FailureCauseMaxBytes),
 		SnapshotUnusable: snapshotUnusablePageBrokerCodes[failureCode(f.Cause)],
 	}
 }

@@ -602,7 +602,7 @@ func validateRestoredProcess(targetRoot string, restoredPID int, log logr.Logger
 }
 
 func validateRestoreManifest(req RestoreRequest, manifest *types.CheckpointManifest) error {
-	if manifest.Artifact.ContentUID != req.ContentUID || manifest.Artifact.ContainerName != req.ArtifactContainerName {
+	if !manifest.Artifact.Matches(req.ContentUID, req.ArtifactContainerName) {
 		return fmt.Errorf(
 			"checkpoint manifest artifact %s/%s does not match requested artifact %s/%s",
 			manifest.Artifact.ContentUID,
