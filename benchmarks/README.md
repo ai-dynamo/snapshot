@@ -38,6 +38,8 @@ per model, so they run manually, outside the e2e CI suite.
 - `snapshot_benchmarks/servers.py` — the stock server's commands and routes
 - `snapshot_benchmarks/compare_workload.py` — Pod manifests for `compare`
 - `snapshot_benchmarks/nodes.py` — chooses the nodes for `compare`
+- `snapshot_benchmarks/snapshot_storage.py` — finds the storage that holds the
+  snapshot for `compare`
 - `workloads/vllm/stock/` — Pod templates for the stock vLLM server
 - `snapshot_benchmarks/schema.py` — the `RunResult` data model written to disk
 - `snapshot_benchmarks/run.py` — runs one model and engine configuration

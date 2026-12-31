@@ -10,7 +10,7 @@ kind: Pod
 metadata:
   name: vllm-restore
   annotations:
-    nvidia.com/restore-from: ${SNAPSHOT_NAME}
+    nvidia.com/restore-from: ""  # set by compare_workload.py
 spec:
   restartPolicy: Never
   terminationGracePeriodSeconds: 1
@@ -26,10 +26,11 @@ spec:
     - conditionType: nvidia.com/Restored
   containers:
     - name: main
-      image: ${ENGINE_IMAGE}
+      image: ""  # set by compare_workload.py
       imagePullPolicy: IfNotPresent
       # The source's command. Snapshot replaces it with its restore proxy,
       # which waits for the restore and then follows the restored process.
+      command: []  # set by compare_workload.py
       env:
         - name: HF_HOME
           value: /hf-cache

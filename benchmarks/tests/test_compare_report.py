@@ -118,6 +118,19 @@ class CompareReportTest(unittest.TestCase):
         self.assertIn("Checkpoint: 12.30 s in the agent, 14.00 s wall, 3.00 GB", text)
         self.assertIn("Recommendation: restore. Restore is faster.", text)
 
+    def test_storage_of_the_weights_and_the_snapshot(self):
+        env = {
+            "storage_class": "nfs",
+            "weights_storage_class": "local",
+            "snapshot_store": "team",
+            "snapshot_store_type": "pvc",
+        }
+        text = report.render([compare_result(environment=env)])
+        self.assertIn("- Weights: 1.20 GB, storage class local", text)
+        self.assertIn("- Snapshot store: team (PVC), storage class nfs", text)
+        env.update(storage_class=None, snapshot_store_type="s3")
+        self.assertIn("- Snapshot store: team (S3)\n", report.render([compare_result(environment=env)]))
+
     def test_clock_note_states_start_stop_and_poll(self):
         text = report.render([compare_result()])
         self.assertIn("first sees the pod scheduled", text)

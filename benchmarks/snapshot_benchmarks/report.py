@@ -201,14 +201,26 @@ def _render_compare(results: list[dict]) -> str:
     return text
 
 
+def _on_storage_class(name: str | None) -> str:
+    return f", storage class {name}" if name else ""
+
+
 def _render_compare_details(r: dict, f) -> str:
     model, engine, nodes = r["model"], r["engine"], r["nodes"]
+    env = r.get("environment") or {}
     text = f"\n### {model['label']} ({engine['name']}, run {r['run_id']})\n\n"
     lines = [
         f"- Source node: {nodes['source']}",
         f"- Measured node: {nodes['measured']} (chosen by {nodes['chosen_by']})",
-        f"- Weights: {_fmt_bytes(model.get('reported_weights_bytes'))}",
+        f"- Weights: {_fmt_bytes(model.get('reported_weights_bytes'))}"
+        + _on_storage_class(env.get("weights_storage_class")),
     ]
+    if env.get("snapshot_store_type"):
+        name = env.get("snapshot_store") or "the default store"
+        lines.append(
+            f"- Snapshot store: {name} ({env['snapshot_store_type'].upper()})"
+            + _on_storage_class(env.get("storage_class"))
+        )
     checkpoint = r.get("checkpoint")
     if checkpoint:
         lines.append(

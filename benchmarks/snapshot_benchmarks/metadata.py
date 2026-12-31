@@ -125,7 +125,7 @@ def collect_gpu_identity(
 def collect_environment(
     *,
     pvc_namespace: str,
-    pvc_name: str,
+    pvc_name: str | None,
     capture_node: str | None = None,
     restore_node: str | None = None,
 ) -> BenchmarkEnvironment:
@@ -138,8 +138,11 @@ def collect_environment(
     PVC (`storage.pvc.name`, mounted by every snapshot-agent) lives in the
     Snapshot release's own namespace, which a hand-installed cluster commonly
     keeps separate from the workload namespace (e.g. `snapshot` vs.
-    `default`) -- see `BenchmarkConfig`'s docstring in `run.py`."""
-    storage_class, provisioner = storage_backend(pvc_namespace, pvc_name)
+    `default`) -- see `BenchmarkConfig`'s docstring in `run.py`. `compare`
+    passes no `pvc_name`: it learns the storage from the finished snapshot."""
+    storage_class, provisioner = (
+        storage_backend(pvc_namespace, pvc_name) if pvc_name else (None, None)
+    )
     return BenchmarkEnvironment(
         storage_class=storage_class,
         storage_provisioner=provisioner,

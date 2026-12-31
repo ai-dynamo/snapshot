@@ -28,6 +28,7 @@ from snapshot_benchmarks.schema import (
     GpuIdentity,
 )
 from snapshot_benchmarks.servers import SERVERS
+from snapshot_benchmarks.snapshot_storage import SnapshotStorage
 
 SERVER = SERVERS["vllm"]
 MODEL = ModelSpec("Qwen3 0.6B", "/hf-cache/Qwen3-0.6B")
@@ -40,7 +41,6 @@ def config(**overrides):
         workload_namespace="workloads",
         snapshot_namespace="snapshot",
         release="snapshot",
-        pvc_name="checkpoints",
         kubeconfig=None,
         context="test-context",
         model_pvc="models",
@@ -281,6 +281,7 @@ def cluster(choice=NodeChoice("node-a", "node-b", "tool")):
     """Fakes the Kubernetes and worker-1 boundaries of `run_compare`."""
     events = []
     pods = {}
+    stores_used = []
     clock = FakeClock()
 
     def create_pod(body):
@@ -294,7 +295,10 @@ def cluster(choice=NodeChoice("node-a", "node-b", "tool")):
     def delete_pod(namespace, name):
         events.append(("delete", name))
 
-    def create_podsnapshot(namespace, name, pod_name, uid, *, container, containers):
+    def create_podsnapshot(
+        namespace, name, pod_name, uid, *, container, containers, store_name=None
+    ):
+        stores_used.append(store_name)
         events.append(("snapshot", name, pod_name, uid, container, containers))
         clock.sleep(1.0)
         return {}
@@ -341,7 +345,13 @@ def cluster(choice=NodeChoice("node-a", "node-b", "tool")):
         "lifecycle.delete_podsnapshot": None,
         "lifecycle.delete_podsnapshotcontent": None,
         "lifecycle.wait_for_custom_object_deleted": None,
-        "metadata.collect_environment": BenchmarkEnvironment(storage_class="fast"),
+        "metadata.collect_environment": BenchmarkEnvironment(),
+        "metadata.storage_backend": ("fast", "csi.example.com"),
+        "snapshot_storage.check_store": None,
+        "snapshot_storage.find": SnapshotStorage(
+            "pvc", store="default", claim="checkpoints", directory="/checkpoints"
+        ),
+        "lifecycle.checkpoint_agent_pod": "agent-pod",
         "metadata.collect_gpu_identity": GpuIdentity(gpu_product="GPU", gpu_driver_version="1"),
         "metadata.engine_version": "0.35.0",
         "measurement.checkpoint_measurement": (123456, 12.3),
@@ -360,6 +370,7 @@ def cluster(choice=NodeChoice("node-a", "node-b", "tool")):
             patch("snapshot_benchmarks.compare.client.CoreV1Api")
         ).return_value
         mocks["events"] = events
+        mocks["stores_used"] = stores_used
         mocks["pods"] = pods
         mocks["clock"] = clock
         mocks["endpoint"] = endpoint
@@ -383,6 +394,36 @@ def run(mocks, tmp, cfg=None, **kwargs):
 
 
 class RunCompareTests(unittest.TestCase):
+    def test_storage_comes_from_the_finished_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp, cluster() as mocks:
+            result = run(mocks, tmp)
+            self.assertEqual(mocks["stores_used"], [None])
+            mocks["snapshot_storage.check_store"].assert_not_called()
+            env = result.environment
+            self.assertEqual((env.snapshot_store, env.snapshot_store_type), ("default", "pvc"))
+            self.assertEqual((env.storage_class, env.weights_storage_class), ("fast", "fast"))
+            kwargs = mocks["measurement.checkpoint_measurement"].call_args.kwargs
+            self.assertEqual(kwargs["root"], "/checkpoints/artifacts/content-uid/containers/main")
+
+    def test_named_s3_store(self):
+        with tempfile.TemporaryDirectory() as tmp, cluster() as mocks:
+            mocks["snapshot_storage.find"].return_value = SnapshotStorage("s3", store="bucket")
+            mocks["measurement.checkpoint_measurement"].return_value = (None, 12.3)
+            result = run(mocks, tmp, config(snapshot_store="bucket"))
+            mocks["snapshot_storage.check_store"].assert_called_once_with("bucket")
+            self.assertEqual(mocks["stores_used"], ["bucket"])
+            self.assertFalse(mocks["measurement.checkpoint_measurement"].call_args.kwargs["files"])
+            self.assertEqual(result.environment.snapshot_store_type, "s3")
+            self.assertIsNone(result.environment.storage_class)
+            self.assertIsNone(result.checkpoint.snapshot_bytes)
+
+    def test_unusable_store_stops_before_the_first_pod(self):
+        with tempfile.TemporaryDirectory() as tmp, cluster() as mocks:
+            mocks["snapshot_storage.check_store"].side_effect = RuntimeError("not Ready")
+            with self.assertRaisesRegex(RuntimeError, "not Ready"):
+                run(mocks, tmp, config(snapshot_store="bucket"))
+            self.assertEqual(mocks["events"], [])
+
     def test_order_of_operations_and_nodes(self):
         with tempfile.TemporaryDirectory() as tmp, cluster() as mocks:
             result = run(mocks, tmp, config(cold_start_count=2, restore_count=2))

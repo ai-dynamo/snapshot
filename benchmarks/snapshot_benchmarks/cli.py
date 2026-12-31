@@ -49,7 +49,7 @@ def _parse_toleration(value: str) -> dict[str, str]:
     return {"key": key, "operator": "Equal", "value": val, "effect": effect}
 
 
-def _add_cluster_args(parser: argparse.ArgumentParser) -> None:
+def _add_cluster_args(parser: argparse.ArgumentParser, *, pvc_name: bool = True) -> None:
     parser.add_argument("--context", required=True, help="Explicit Kubernetes context")
     parser.add_argument(
         "--namespace",
@@ -70,11 +70,12 @@ def _add_cluster_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Helm release name. Defaults to E2EConfig.from_env().",
     )
-    parser.add_argument(
-        "--pvc-name",
-        default=None,
-        help="Checkpoint PVC name. Defaults to E2EConfig.from_env().",
-    )
+    if pvc_name:
+        parser.add_argument(
+            "--pvc-name",
+            default=None,
+            help="Checkpoint PVC name. Defaults to E2EConfig.from_env().",
+        )
 
 
 def _benchmark_config(args: argparse.Namespace) -> BenchmarkConfig:
@@ -312,7 +313,7 @@ def _parse_options(value: str) -> tuple[str, ...]:
     options = tuple(item.strip() for item in value.split(","))
     try:
         compare.CompareConfig(
-            "ns", "ns", "release", "pvc", None, "context", "models", options=options
+            "ns", "ns", "release", None, "context", "models", options=options
         )
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from None
@@ -326,10 +327,10 @@ def cmd_compare(args: argparse.Namespace) -> int:
         workload_namespace=namespace,
         snapshot_namespace=args.snapshot_namespace or namespace,
         release=args.release or base.release,
-        pvc_name=args.pvc_name or base.pvc_name,
         kubeconfig=base.kubeconfig,
         context=args.context,
         model_pvc=args.model_pvc,
+        snapshot_store=args.snapshot_store,
         drop_page_cache=not args.no_drop_page_cache,
         cold_start_count=args.cold_start_count,
         restore_count=args.restore_count,
@@ -552,7 +553,7 @@ def build_parser() -> argparse.ArgumentParser:
         "compare",
         help="Time a cold start and a restore of a stock server and name the faster one.",
     )
-    _add_cluster_args(compare_parser)
+    _add_cluster_args(compare_parser, pvc_name=False)
     compare_parser.add_argument(
         "--engine", choices=sorted(servers.SERVERS), default="vllm"
     )
@@ -594,6 +595,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     compare_parser.add_argument(
         "--model-pvc", required=True, help="Read-only, pre-populated model volume"
+    )
+    compare_parser.add_argument(
+        "--snapshot-store",
+        help="SnapshotStore for the snapshot, on a PVC or in S3 (default: the "
+        "default store of the Snapshot installation)",
     )
     compare_parser.add_argument(
         "--options",

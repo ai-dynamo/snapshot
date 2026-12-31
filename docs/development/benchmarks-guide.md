@@ -20,9 +20,10 @@ See the [published results](../overview/performance.md).
   to skip cache clearing.
 - An engine image that supports the selected guide application's APIs.
 - A populated model PVC, mounted read-only at `/hf-cache`.
-- A writable work PVC for compiler caches.
-- A filesystem snapshot volume, passed with `--pvc-name`. Artifact inventory does
-  not support bound or remote stores.
+- For `run` and `sweep`, a writable work PVC for compiler caches.
+- For `run` and `sweep`, a filesystem snapshot volume, passed with `--pvc-name`.
+  Artifact inventory does not support bound or remote stores. For `compare`, see
+  [Choosing the Storage](#choosing-the-storage).
 - The NVIDIA runtime class, `/dev/net/tun` and the node's
   `profiles/block-iouring.json` seccomp profile, as required by the guide templates.
 
@@ -132,8 +133,7 @@ restores the same model from a snapshot. Use it to decide whether Snapshot
 helps your model on your cluster.
 
 `compare` needs vLLM 0.35.0 or later. It uses the checkpoint routes of the
-engine. It runs the stock `vllm serve` command, with no `app.py`. It does not
-need a work PVC.
+engine. It runs the stock `vllm serve` command, with no `app.py`.
 
 The command does these steps:
 
@@ -172,20 +172,44 @@ These options change what `compare` measures and keeps:
 | `--keep` | Skips the final cleanup. The snapshot, its content, the ConfigMap, and a failed Pod stay. The tool still deletes each Pod after its attempt. |
 | `--timeout` | Seconds to wait for each stage. It does not limit the whole run. The default is 1800. |
 
+### Choosing the Storage
+
+The result depends on your storage. A cold start reads the model weights. A
+restore reads the snapshot. Measure with the storage that you plan to use:
+
+- **Model weights:** put the model on a PVC and pass it with `--model-pvc`. The
+  PVC can use any storage class that the source node and the measured node can
+  mount at the same time. `compare` cannot load weights directly from S3.
+- **Snapshot:** without a flag, the snapshot goes to the default store of your
+  Snapshot installation. To use another PVC or an S3 bucket,
+  [create a `SnapshotStore`](../operate/configure-storage.md#create-a-store) and
+  pass its name with `--snapshot-store`. The store must be `Ready`. First, turn
+  on two Helm values that are off by default; see
+  [Enable Artifact Addressing](../operate/configure-storage.md#enable-artifact-addressing).
+
+To compare two storage systems, run `compare` one time with each. The report
+shows the storage of the weights and of the snapshot. For S3, it does not show
+the snapshot size, because the tool cannot list the files.
+
+`compare` clears the page cache of the node. It does not clear a cache in the
+storage server, so a second read of the same files can be faster.
+
+### Running the Comparison
+
 To write the manifests without Kubernetes calls, add `--dry-run`:
 
 ```bash
 uv run --project benchmarks python -m snapshot_benchmarks compare \
   --context "$BENCHMARK_CONTEXT" --namespace "$WORKLOAD_NAMESPACE" \
   --snapshot-namespace "$SNAPSHOT_NAMESPACE" --release "$SNAPSHOT_RELEASE" \
-  --pvc-name "$CHECKPOINT_PVC" --model-pvc "$MODEL_PVC" \
+  --model-pvc "$MODEL_PVC" \
   --engine vllm --model /hf-cache/Qwen3-0.6B --model-label Qwen3-0.6B \
   --image "$ENGINE_IMAGE" --tp 1 --dry-run
 ```
 
 Run the same command without `--dry-run` to measure. The `report` command
 reads the result file and shows the comparison table, the checkpoint time, the
-nodes, the recommendation, and any warnings.
+storage, the nodes, the recommendation, and any warnings.
 
 ## Workload Options
 

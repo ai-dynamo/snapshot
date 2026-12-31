@@ -16,8 +16,9 @@ spec:
     nvidia.com/gpu.present: "true"
   containers:
     - name: main
-      image: ${ENGINE_IMAGE}
+      image: ""  # set by compare_workload.py
       imagePullPolicy: IfNotPresent
+      command: []  # set by compare_workload.py
       env:
         - name: HF_HOME
           value: /hf-cache

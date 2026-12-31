@@ -28,7 +28,14 @@ from kubernetes.client import ApiException
 from snapshot_e2e import k8s, lifecycle
 from snapshot_e2e.infra.preflight import load_config
 
-from snapshot_benchmarks import compare_workload, measurement, metadata, nodes, results
+from snapshot_benchmarks import (
+    compare_workload,
+    measurement,
+    metadata,
+    nodes,
+    results,
+    snapshot_storage,
+)
 from snapshot_benchmarks.endpoint import EndpointUnavailable, PortForwardEndpoint
 from snapshot_benchmarks.engines import ModelSpec
 from snapshot_benchmarks.run import (
@@ -85,7 +92,6 @@ class CompareConfig:
     workload_namespace: str
     snapshot_namespace: str
     release: str
-    pvc_name: str
     kubeconfig: str | None
     context: str
     model_pvc: str
@@ -96,6 +102,8 @@ class CompareConfig:
     source_node: str | None = None
     measured_node: str | None = None
     runtime_class_name: str = "nvidia"
+    # A SnapshotStore name. None selects the default store.
+    snapshot_store: str | None = None
 
     def __post_init__(self):
         for name in ("cold_start_count", "restore_count"):
@@ -119,7 +127,7 @@ class CompareConfig:
         return k8s.E2EConfig(
             namespace=self.workload_namespace,
             release=self.release,
-            pvc_name=self.pvc_name,
+            pvc_name="",  # not used by the helpers that compare calls
             kubeconfig=self.kubeconfig,
         )
 
@@ -127,7 +135,7 @@ class CompareConfig:
         return k8s.E2EConfig(
             namespace=self.snapshot_namespace,
             release=self.release,
-            pvc_name=self.pvc_name,
+            pvc_name="",  # not used by the helpers that compare calls
             kubeconfig=self.kubeconfig,
         )
 
@@ -263,7 +271,7 @@ def _agent_image(cfg: CompareConfig, node: str) -> str:
     raise RuntimeError("No snapshot-agent on selected node: " + node)
 
 
-def _podsnapshot_body(namespace, name, pod_name, pod_uid, server) -> dict:
+def _podsnapshot_body(namespace, name, pod_name, pod_uid, server, store_name=None) -> dict:
     """The body `lifecycle.create_podsnapshot` sends; for the dry run only."""
     return {
         "apiVersion": f"{lifecycle.GROUP}/{lifecycle.VERSION}",
@@ -278,6 +286,7 @@ def _podsnapshot_body(namespace, name, pod_name, pod_uid, server) -> dict:
                 }
             },
             "containers": server.snapshot_containers(),
+            **({"snapshotStoreName": store_name} if store_name else {}),
         },
     }
 
@@ -390,6 +399,7 @@ def render_dry_run(
                 source_name,
                 "<source-pod-uid>",
                 server,
+                cfg.snapshot_store,
             ),
         )
         measurement.save(
@@ -609,10 +619,15 @@ def run_compare(
         result.warnings.extend(choice.warnings)
         result.environment = metadata.collect_environment(
             pvc_namespace=cfg.snapshot_namespace,
-            pvc_name=cfg.pvc_name,
+            pvc_name=None,
             capture_node=choice.source if "restore" in cfg.options else None,
             restore_node=choice.measured,
         )
+        result.environment.weights_storage_class, _ = metadata.storage_backend(
+            ns, cfg.model_pvc
+        )
+        if cfg.snapshot_store and "restore" in cfg.options:
+            snapshot_storage.check_store(cfg.snapshot_store)
         if "cold-start" in cfg.options:
             option = CompareOption("cold-start", server.cold_start_command(model))
             result.options.append(option)
@@ -659,6 +674,7 @@ def run_compare(
                 source_pod.metadata.uid,
                 container=server.container_name,
                 containers=server.snapshot_containers(),
+                store_name=cfg.snapshot_store,
             )
             snap, content = lifecycle.wait_for_snapshot_ready(
                 ns, snapshot_name, timeout=timeout
@@ -668,6 +684,18 @@ def run_compare(
             content_uid = content["metadata"]["uid"]
             measurement.save(folder / "snapshot.json", snap)
             measurement.save(folder / "content.json", content)
+            storage = snapshot_storage.find(
+                cfg.snapshot_namespace,
+                lifecycle.checkpoint_agent_pod(cfg.snapshot_e2e_config(), choice.source),
+                content,
+            )
+            environment = result.environment
+            environment.snapshot_store = storage.store
+            environment.snapshot_store_type = storage.type
+            if storage.claim:
+                environment.storage_class, environment.storage_provisioner = (
+                    metadata.storage_backend(cfg.snapshot_namespace, storage.claim)
+                )
             snapshot_bytes, agent_seconds = measurement.checkpoint_measurement(
                 cfg,
                 choice.source,
@@ -675,6 +703,8 @@ def run_compare(
                 content_name,
                 folder,
                 warnings=result.warnings,
+                root=storage.artifact_path(content_uid),
+                files=storage.directory is not None,
             )
             result.checkpoint = CompareCheckpoint(
                 agent_seconds=agent_seconds,

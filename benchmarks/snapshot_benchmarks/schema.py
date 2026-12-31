@@ -67,8 +67,12 @@ class BenchmarkEnvironment:
     restore timing to the wrong hardware.
     """
 
-    storage_class: str | None = None
+    storage_class: str | None = None  # of the snapshot; None for S3
     storage_provisioner: str | None = None
+    # Only `compare` sets these three.
+    snapshot_store: str | None = None  # SnapshotStore name
+    snapshot_store_type: str | None = None  # "pvc" | "s3"
+    weights_storage_class: str | None = None
     k8s_version: str | None = None
     capture_node: str | None = None
     restore_node: str | None = None
