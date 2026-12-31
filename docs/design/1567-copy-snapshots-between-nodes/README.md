@@ -125,7 +125,8 @@ When node transfers are enabled, PageBroker checks device access and opens a
 listener. At startup, the agent publishes the listener address in
 `status.sender.address` on its node's `SnapshotNodeCache`. The agent updates
 the report when availability changes. If the listener fails, the agent clears
-the address and reports the reason.
+the address and reports the reason. A node needs no incoming grant to
+report its listener or serve a selected `Ready` copy with send permission.
 
 The operator chooses a source for each fill. For a new `SnapshotNodeCache`,
 it waits up to five minutes from `metadata.creationTimestamp` for the agent's
@@ -161,9 +162,19 @@ Each agent reads its own node's assignment. The sender's agent tells its
 PageBroker which receiver may read the copy. The receiver's agent gives its
 PageBroker the sender's address so it can connect and fetch the files.
 
-[fill-queue]: https://github.com/ai-dynamo/snapshot/blob/8107a8bcd/docs/design/1048-node-cache-preheat/README.md#fill-queue
+[fill-queue]: https://github.com/ai-dynamo/snapshot/blob/82c7fd991/docs/design/1048-node-cache-preheat/README.md#fill-queue
 
 ### Transfer
+
+With a fresh Store or Node grant, the receiver checks an unreported
+destination as in Phase 1. A grant change alone does not invalidate the
+local check. If the managed copy matches, the receiver records `Ready`,
+its size and the artifact UID without a transfer. It records
+`lastGrantUID` in the same write only if a fresh grant names this copy.
+
+An inconclusive check leaves the grant unused. Before a transfer, the
+receiver accounts for other selected copies without status rows as in
+Phase 1. The transfer requires a current grant.
 
 The coordinator authorizes `node-b` to send the copy, then assigns
 `node-b` as the source for `node-d`.
@@ -524,6 +535,9 @@ two coordinator writes to the Phase 1 flow to set and clear `spec.send`.
 
 **Cache controller and PageBroker tests**
 
+- With either source, recover a matching managed destination without
+  starting a transfer. Verify the release order for a Node grant.
+- Report a listener and serve an authorized reader without an incoming grant.
 - Use a node source while the store is unavailable. Compare the resulting
   files, sizes, and modes with a Store fill. For an import, verify both peers use the
   local directory and preserve the source UID in the manifest.
