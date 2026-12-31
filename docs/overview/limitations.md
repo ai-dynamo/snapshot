@@ -17,6 +17,15 @@ Snapshot currently focuses on inference cold-start; further use cases are on the
   attempt marked for deletion stays in use while any Pod carries its claim,
   including released Pods. Automatic cleanup keeps a finished attempt until
   all its recorded Pods are gone.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b8215567a7dc9e7ee14422e58e35a56bd9aa6444b4e37ce3d0651c06bdbc8c6a -->
+
+- Restore destinations require cgroup v2. See
+  [Troubleshoot Restores](../troubleshooting/restores.md#cgroup-v1-error).
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 - vGPU is not supported.
 - Runs only on NVIDIA GPUs supported by the required CUDA driver.
 - The checkpointed workload must not have tools that intercept `libcuda.so`
