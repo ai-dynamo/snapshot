@@ -101,6 +101,9 @@ proxy. Restore pods then need an inert command, and the container does not
 follow the restored workload. See
 [Nodes Without the Restore Proxy](../reference/restore-pod-contract.md#nodes-without-the-restore-proxy).
 
+If NRI is enabled but the runtime does not answer the agent for 30 seconds, the
+agent exits, and the DaemonSet restarts it.
+
 ### Pod Groups
 
 > **Do not use pod groups yet.** They are alpha and experimental, and the work
