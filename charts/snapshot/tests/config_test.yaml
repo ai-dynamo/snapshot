@@ -89,6 +89,27 @@ tests:
       - failedTemplate:
           errorPattern: "defaultRetryLimit"
 
+  - it: keeps waiting for snapshots indefinitely by default
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'snapshotWaitSeconds: 0\n'
+
+  - it: renders the restore snapshot wait limit
+    set:
+      config.restore.snapshotWaitSeconds: 60
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'snapshotWaitSeconds: 60\n'
+
+  - it: refuses a negative restore snapshot wait limit
+    set:
+      config.restore.snapshotWaitSeconds: -1
+    asserts:
+      - failedTemplate:
+          errorPattern: "snapshotWaitSeconds"
+
   - it: configures direct restore independently of CRIU I/O
     set:
       pageBroker.restoreMode: direct

@@ -485,8 +485,12 @@ the `nvidia.com/Restored` condition. An agent that restarts continues the
 restore from it.
 
 All attempts of a restore share one deadline, `config.restore.timeoutSeconds`,
-from the start of the first. Only a failure that left the container untouched
-is retried; see
+from the start of the first. Before the first attempt starts,
+`config.restore.snapshotWaitSeconds` (default `0`, unbounded) optionally limits
+how long a standalone restore waits for its `PodSnapshot` and bound
+`PodSnapshotContent` to exist and become `Ready`; time spent waiting does not
+count toward `config.restore.timeoutSeconds`. Only a failure that left the
+container untouched is retried; see
 [Restore Retry](../design/restore-retry/README.md#recovery-after-a-failed-attempt).
 
 When a destination container starts again after the restore ended, the node

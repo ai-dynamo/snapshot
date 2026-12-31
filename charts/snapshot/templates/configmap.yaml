@@ -139,6 +139,7 @@ data:
       restoreTimeoutSeconds: {{ .Values.config.restore.timeoutSeconds }}
       defaultRetryLimit: {{ .Values.config.restore.defaultRetryLimit | default 0 }}
       skipCompatCheck: {{ .Values.config.restore.skipCompatCheck }}
+      snapshotWaitSeconds: {{ .Values.config.restore.snapshotWaitSeconds | default 0 | int64 }}
       {{- with .Values.config.restore.preserveLogs }}
       {{- if .enabled }}
       preserveLogs:

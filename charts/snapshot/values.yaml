@@ -482,6 +482,10 @@ config:
     # restore can opt out with the nvidia.com/snapshot-skip-compat-check
     # annotation on the restore pod.
     skipCompatCheck: false
+    # Maximum seconds a standalone restore waits for its PodSnapshot and bound
+    # PodSnapshotContent to exist and become Ready, measured from when the
+    # earliest destination container started. 0 waits indefinitely.
+    snapshotWaitSeconds: 0
     # Keep a copy of each restore attempt's log on the node, so a restore can
     # be investigated after its Pod is gone. Off by default. See
     # docs/troubleshooting/restores.md.
