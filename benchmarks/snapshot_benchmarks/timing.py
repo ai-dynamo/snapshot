@@ -98,3 +98,10 @@ def restore_metrics(directory):
         start_ns=start,
         wake_complete_ns=end,
     )
+
+
+def gigabytes_per_second(size_bytes, duration_s):
+    """Decimal GB/s, or None when the size or duration is missing or not positive."""
+    if not size_bytes or not duration_s or size_bytes < 0 or duration_s < 0:
+        return None
+    return size_bytes / duration_s / 1e9

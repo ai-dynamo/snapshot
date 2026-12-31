@@ -27,7 +27,7 @@ from kubernetes import client
 from snapshot_benchmarks import cli, measurement, report, run
 from snapshot_benchmarks.engines import ModelSpec
 from snapshot_benchmarks.schema import AgentLogPhases, BenchmarkEnvironment, GpuIdentity
-from snapshot_benchmarks.timing import restore_metrics
+from snapshot_benchmarks.timing import gigabytes_per_second, restore_metrics
 from snapshot_benchmarks.workload import app_configmap, instrument_pod
 
 
@@ -824,6 +824,67 @@ class BenchmarkTests(unittest.TestCase):
                     text,
                 )
                 self.assertIn("| 4.00 | 2.00 | 7.00 | 18.00 | 31.00 |", text)
+
+    def test_throughput_needs_a_positive_size_and_duration(self):
+        self.assertEqual(gigabytes_per_second(2_000_000_000, 4), 0.5)
+        for size, duration in (
+            (None, 4),
+            (0, 4),
+            (2_000_000_000, None),
+            (2_000_000_000, 0),
+            (2_000_000_000, -1),
+        ):
+            with self.subTest(size=size, duration=duration):
+                self.assertIsNone(gigabytes_per_second(size, duration))
+
+    def test_run_records_and_reports_transfer_throughput(self):
+        def run_and_report(checkpoint):
+            with tempfile.TemporaryDirectory() as tmp, cluster() as mocks:
+                mocks["measurement.checkpoint_measurement"].return_value = checkpoint
+                mocks["measurement.restored_measurement"].side_effect = [
+                    dict(
+                        total_s=agent + 1,
+                        agent_s=agent,
+                        setup_s=0,
+                        criu_s=0,
+                        cuda_s=agent,
+                        wake_handoff_s=1,
+                    )
+                    for agent in (1, 2, 4)
+                ]
+                result = run.run_benchmark(
+                    config(),
+                    cli.ENGINES["vllm"],
+                    ModelSpec("Test", "/hf-cache/test"),
+                    image="test",
+                    evidence_dir=Path(tmp),
+                    run_id="throughput",
+                    progress=lambda _: None,
+                ).to_json_dict()
+            rates = [
+                a["measurement"]["throughput_gb_per_s"]
+                for a in result["restore_attempts"]
+            ]
+            return result, rates, report.render([result])
+
+        result, rates, text = run_and_report((2_000_000_000, 4))
+        self.assertEqual(result["checkpoint"]["throughput_gb_per_s"], 0.5)
+        # The wake handoff is not part of the restore window.
+        self.assertEqual(rates, [2, 1, 0.5])
+        self.assertIn("## Effective data transfer throughput", text)
+        # The mean of the rates, not the size divided by the mean time (0.86).
+        self.assertIn("| Test | vllm | TP1 | 0.50 | 1.17 ± 0.76 |", text)
+
+        # Results saved before this metric existed do not have the values.
+        del result["checkpoint"]["throughput_gb_per_s"]
+        for attempt in result["restore_attempts"]:
+            del attempt["measurement"]["throughput_gb_per_s"]
+        self.assertIn("| Test | vllm | TP1 | - | - |", report.render([result]))
+
+        result, rates, text = run_and_report((0, 4))
+        self.assertIsNone(result["checkpoint"]["throughput_gb_per_s"])
+        self.assertEqual(rates, [None, None, None])
+        self.assertIn("| Test | vllm | TP1 | - | - |", text)
 
     def test_failure_retains_evidence_and_cleans_owned_resources(self):
         with tempfile.TemporaryDirectory() as tmp, cluster() as mocks:

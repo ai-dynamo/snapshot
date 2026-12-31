@@ -119,6 +119,7 @@ def render(results: list[dict]) -> str:
     current = [r for r in current if r.get("outcome", "passed") == "passed" and r.get("cold_start")]
     if not current:
         return (_render_legacy(legacy) if legacy else "") + first_response_text
+    throughput = []
     headline, cold, restore, environment = [], [], [], []
     f = lambda value: "-" if value is None else f"{value:.2f}"
     for r in current:
@@ -162,6 +163,14 @@ def render(results: list[dict]) -> str:
                 + [f(elapsed)]
             )
         if timings:
+            rates = [t.get("throughput_gb_per_s") for t in timings]
+            throughput.append(
+                prefix
+                + [
+                    f((r.get("checkpoint") or {}).get("throughput_gb_per_s")),
+                    "-" if None in rates else spread("throughput_gb_per_s"),
+                ]
+            )
             restore.append(
                 prefix
                 + [
@@ -219,6 +228,19 @@ def render(results: list[dict]) -> str:
             ],
             cold,
         )
+    if throughput:
+        text += "\n\n## Effective data transfer throughput\n\n"
+        text += _table(
+            [
+                "Model",
+                "Engine",
+                "Parallelism",
+                "Checkpoint (GB/s)",
+                "Restore (GB/s, mean ± SD)",
+            ],
+            throughput,
+        )
+        text += "\n\nThroughput is the checkpoint size divided by the agent's checkpoint or restore duration, in decimal GB/s. The duration includes work that moves no data, so this is not the network or storage bandwidth. Restore rates are computed per attempt before averaging and exclude the application wake.\n"
     text += "\n\nEach run saves the raw timings.\n\n## Where the restore time goes (s)\n\n"
     text += _table(
         [
