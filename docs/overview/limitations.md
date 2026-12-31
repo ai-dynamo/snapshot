@@ -29,6 +29,10 @@ Snapshot currently focuses on inference cold-start; further use cases are on the
   agent restores without the proxy: restore Pods need an inert command there,
   and the container does not follow the restored workload. See
   [Nodes Without the Restore Proxy](../reference/restore-pod-contract.md#nodes-without-the-restore-proxy).
+- A restore brings back the files that the workload created in the container
+  filesystem. It does not bring back a change to a file that the destination
+  container already has, such as a file from the image. The exception is a
+  file that a checkpointed process holds open or mapped.
 - Snapshot supports Pods in the node's user namespace only. A Pod that sets
   `hostUsers: false` can be checkpointed, but its snapshot cannot be restored.
   The node agent refuses a restore into a container that has its own user
