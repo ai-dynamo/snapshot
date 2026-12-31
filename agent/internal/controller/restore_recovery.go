@@ -256,7 +256,7 @@ func (op *restoreOperation) reportFailedAttempt(ctx context.Context, record *typ
 	if record.RetryLimit == 0 {
 		return
 	}
-	emitPodEvent(ctx, op.controller.clientset, op.log, op.pod, snapshotEventComponent, corev1.EventTypeWarning, restoreAttemptFailedReason,
+	op.controller.events.emit(ctx, op.log, op.pod, corev1.EventTypeWarning, restoreAttemptFailedReason,
 		fmt.Sprintf(restoreAttemptFailedMessage, record.Attempt, record.RetryLimit+1, op.destination, f.Error(), recovery))
 }
 
@@ -271,7 +271,7 @@ func (op *restoreOperation) retriesExhausted(ctx context.Context, record *types.
 	if outOfTime {
 		err = fmt.Errorf("restore ran out of time after attempt %d of %d: %w", record.Attempt, record.RetryLimit+1, cause)
 	}
-	emitPodEvent(ctx, op.controller.clientset, op.log, op.pod, snapshotEventComponent, corev1.EventTypeWarning, restoreRetriesExhaustedReason,
+	op.controller.events.emit(ctx, op.log, op.pod, corev1.EventTypeWarning, restoreRetriesExhaustedReason,
 		fmt.Sprintf(restoreRetriesExhaustedMessage, op.destination, err.Error()))
 	return err
 }

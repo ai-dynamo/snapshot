@@ -81,6 +81,10 @@ type NodeController struct {
 	hostProcPath string
 	// restoreLogs keeps a copy of each restore log. Nil when off.
 	restoreLogs *restorelogs.Store
+	// events writes queued events off the path that produced them, once
+	// QueueEvents has asked for it.
+	events      *eventWriter
+	queueEvents bool
 
 	reviveGPUProcessesFn func(context.Context, []int, string, logr.Logger) error
 	restoreQueue         workqueue.TypedRateLimitingInterface[client.ObjectKey]
@@ -403,8 +407,9 @@ func newDefaultController(
 		groupStatus:             targetstatus.NewWriter(clientset),
 		podVolumes:              snapshotruntime.PodControlVolumes{PodsDir: snapshotruntime.KubeletPodsDir},
 	}
+	w.events = newEventWriter(clientset)
 	w.artifacts = restoreArtifacts{config: cfg, log: log, storage: &w.storage}
-	w.compatibility = restoreCompatibility{config: cfg, clientset: clientset, log: log, compare: compat.Compare, manifests: &w.manifests}
+	w.compatibility = restoreCompatibility{config: cfg, clientset: clientset, events: w.events, log: log, compare: compat.Compare, manifests: &w.manifests}
 	w.staging = stagingGuard{path: cfg.PageBroker.StagingPath, capacity: snapshotruntime.StagingCapacity, minimumSize: snapshotruntime.MinimumImageSize}
 	if cfg.Storage.NodeCacheEnabled {
 		w.artifacts.nodeCacheBasePath = types.NodeCacheBasePath
@@ -436,7 +441,9 @@ func newDefaultController(
 		return executor.FetchArtifactManifest(ctx, cfg.PageBroker.ControlSocketPath, artifact)
 	}
 	w.captureStatus = contentStatus{client: typedClient, manifests: &w.manifests}
-	w.readiness = checkpointReadiness{checkpointGates: &w.checkpointGates, clientset: clientset, status: w.captureStatus}
+	w.readiness = checkpointReadiness{
+		checkpointGates: &w.checkpointGates, clientset: clientset, events: w.events, status: w.captureStatus,
+	}
 	return w
 }
 
@@ -444,6 +451,14 @@ func newDefaultController(
 // whose runtime cannot run it. Call it before Run.
 func (w *NodeController) RestoreWithoutProxy() {
 	w.withoutProxy = true
+}
+
+// QueueEvents writes Normal events off the path that produces them; see
+// [eventWriter]. Call it before Run. Without it every event is written where
+// it is emitted, which is what the controller's own tests rely on to see an
+// event as soon as the call that emits it returns.
+func (w *NodeController) QueueEvents() {
+	w.queueEvents = true
 }
 
 // Run starts the local pod informers and processes checkpoint/restore events.
@@ -472,6 +487,12 @@ func (w *NodeController) Run(ctx context.Context) error {
 		go w.restoreLogs.Run(w.log)
 		// Runs after the pod groups' drain, whose restores can still add logs.
 		defer func() { w.drainRestoreLogs(ctx, drainDeadline()) }()
+	}
+
+	if w.queueEvents {
+		w.events.Start()
+		// Runs after the pod groups' drain, whose restores still queue events.
+		defer func() { w.drainEvents(ctx, drainDeadline()) }()
 	}
 
 	w.log.Info("Watching pods cluster-wide (all namespaces)")
@@ -875,7 +896,7 @@ func (w *NodeController) handleTerminalRestorePod(ctx context.Context, pod *core
 	// once per interval for as long as the pod exists.
 	record, _ := podcontract.RestoreContainerIDsFromAnnotations(pod.Annotations)
 	w.keepRestoreRecord(pod, record)
-	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, eventType, reason, message)
+	w.events.emit(ctx, w.log, pod, eventType, reason, message)
 	return w.removeRestoreFinalizerWithEvent(ctx, pod)
 }
 
@@ -896,7 +917,7 @@ func (w *NodeController) reconcileRestorePod(ctx context.Context, pod *corev1.Po
 		return true
 	case err != nil:
 		w.log.Error(err, "Failed to protect restore Pod", "pod", podKey)
-		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreFinalizerUpdateFailedReason, err.Error())
+		w.events.emit(ctx, w.log, pod, corev1.EventTypeWarning, restoreFinalizerUpdateFailedReason, err.Error())
 		return true
 	}
 
@@ -1172,7 +1193,7 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 	case isLostRestoreFence(err):
 		return true
 	case err != nil:
-		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
+		w.events.emit(ctx, w.log, pod, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
 		return true
 	}
 
@@ -1183,7 +1204,7 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 	}
 	pod = written
 	if !restoreStarted {
-		warnControlVolumeOnDisk(ctx, w.clientset, w.log, pod)
+		warnControlVolumeOnDisk(ctx, w.events, w.log, pod)
 	}
 
 	results := make([]restoreResult, len(plan.mappings))
@@ -1206,11 +1227,11 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 }
 
 // warnControlVolumeOnDisk warns when the refresh environment is stored on disk.
-func warnControlVolumeOnDisk(ctx context.Context, clientset kubernetes.Interface, log logr.Logger, pod *corev1.Pod) {
+func warnControlVolumeOnDisk(ctx context.Context, events *eventWriter, log logr.Logger, pod *corev1.Pod) {
 	if !controlVolumeOnDisk(pod) {
 		return
 	}
-	emitPodEvent(ctx, clientset, log, pod, snapshotEventComponent, corev1.EventTypeWarning, controlVolumeOnDiskReason,
+	events.emit(ctx, log, pod, corev1.EventTypeWarning, controlVolumeOnDiskReason,
 		fmt.Sprintf("The %s volume is not in memory, so %s, which can hold Secret values, is stored on the node's disk. Set medium: Memory on the volume.",
 			podcontract.SnapshotControlVolumeName, podcontract.RefreshEnvironmentFile))
 }
@@ -1258,7 +1279,7 @@ func (w *NodeController) recordRestoreResults(ctx context.Context, pod *corev1.P
 			return false
 		}
 		if err != nil && !isLostRestoreFence(err) {
-			emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
+			w.events.emit(ctx, w.log, pod, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
 		}
 		return true
 	}
@@ -1468,7 +1489,7 @@ func (w *NodeController) restoreDestinationOnce(
 		result.state = restoreResultFailed
 		result.reason = err.Error()
 		logWithStep(log, err).Error(err, "Restore controller worker failed")
-		emitPodEvent(ctx, w.clientset, log, pod, snapshotEventComponent, corev1.EventTypeWarning, "RestoreWorkerFailed", err.Error())
+		w.events.emit(ctx, log, pod, corev1.EventTypeWarning, "RestoreWorkerFailed", err.Error())
 		return result
 	}
 	result.state = restoreResultSucceeded
@@ -1568,7 +1589,7 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 	// Emitted only here, so a recovered restore that never reruns stays silent.
 	if source := restoreSourceMessage(plan.artifact); source != "" {
 		op.log.Info("Restore source selected", "source", source)
-		emitPodEvent(ctx, w.clientset, op.log, pod, snapshotEventComponent, corev1.EventTypeNormal, restoreSourceSelectedReason, source)
+		w.events.emit(ctx, op.log, pod, corev1.EventTypeNormal, restoreSourceSelectedReason, source)
 	}
 
 	// One deadline covers every attempt and the post-restore action.
@@ -1606,7 +1627,7 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 			return op.attemptFailed(ctx, restoreCtx, record, err, containerStopped)
 		}
 		logWithStep(op.log, err).Error(cleanupErr, "Restore completed with cleanup errors")
-		emitPodEvent(ctx, w.clientset, op.log, pod, snapshotEventComponent, corev1.EventTypeWarning, "RestoreCleanupFailed", cleanupErr.Error())
+		w.events.emit(ctx, op.log, pod, corev1.EventTypeWarning, "RestoreCleanupFailed", cleanupErr.Error())
 	}
 	if err := op.completeRestore(ctx, restored); err != nil {
 		return err
@@ -1890,7 +1911,7 @@ func (w *NodeController) removeRestoreFinalizerWithEvent(ctx context.Context, po
 			return true
 		}
 		w.log.Error(err, "Failed to remove restore protection finalizer", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name))
-		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreFinalizerUpdateFailedReason, err.Error())
+		w.events.emit(ctx, w.log, pod, corev1.EventTypeWarning, restoreFinalizerUpdateFailedReason, err.Error())
 		return true
 	}
 	return false
@@ -2034,7 +2055,7 @@ func (w *NodeController) finishRestoreReport(
 	err error,
 ) error {
 	if err != nil {
-		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, fmt.Sprintf("Failed to record %s restore status: %v", reason, err))
+		w.events.emit(ctx, w.log, pod, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, fmt.Sprintf("Failed to record %s restore status: %v", reason, err))
 		return err
 	}
 	// Only a recorded status transition produces a completion event.
@@ -2042,7 +2063,7 @@ func (w *NodeController) finishRestoreReport(
 	if status == corev1.ConditionTrue {
 		eventType = corev1.EventTypeNormal
 	}
-	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, eventType, reason, message)
+	w.events.emit(ctx, w.log, pod, eventType, reason, message)
 	return w.finishRestoreFinalizer(ctx, pod)
 }
 
@@ -2051,7 +2072,7 @@ func (w *NodeController) finishRestoreFinalizer(ctx context.Context, pod *corev1
 	finalizerErr := w.removeRestoreFinalizer(ctx, pod)
 	if finalizerErr != nil && !apierrors.IsConflict(finalizerErr) {
 		w.log.Error(finalizerErr, "Failed to remove restore protection finalizer", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name))
-		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreFinalizerUpdateFailedReason, finalizerErr.Error())
+		w.events.emit(ctx, w.log, pod, corev1.EventTypeWarning, restoreFinalizerUpdateFailedReason, finalizerErr.Error())
 	}
 	return finalizerErr
 }
@@ -2124,7 +2145,7 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 			if w.nowFn().Sub(since) < restoreStoreWaitTimeout {
 				if !reported {
 					w.log.Info("Restore remains in progress while its store cannot be used", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "message", message)
-					emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, snapshotstore.ReasonStoreUnavailable, message)
+					w.events.emit(ctx, w.log, pod, corev1.EventTypeWarning, snapshotstore.ReasonStoreUnavailable, message)
 				}
 				return true
 			}
@@ -2151,7 +2172,7 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
 	if restoreInProgress(pod) {
 		w.log.V(1).Info("Restore remains in progress while a dependency is pending", "pod", podKey, "reason", pending.reason, "message", pending.message)
-		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeNormal, pending.reason, pending.message)
+		w.events.emit(ctx, w.log, pod, corev1.EventTypeNormal, pending.reason, pending.message)
 		return true
 	}
 	// Report a pending transition only when the observed condition changes.
@@ -2167,11 +2188,11 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 		return true
 	case err != nil:
 		w.log.Error(err, "Failed to apply pending restore condition", "pod", podKey)
-		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, fmt.Sprintf("Failed to record pending restore status: %v", err))
+		w.events.emit(ctx, w.log, pod, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, fmt.Sprintf("Failed to record pending restore status: %v", err))
 		return true
 	}
 	w.log.V(1).Info("Restore preflight is pending", "pod", podKey, "reason", pending.reason, "message", pending.message)
-	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeNormal, pending.reason, pending.message)
+	w.events.emit(ctx, w.log, pod, corev1.EventTypeNormal, pending.reason, pending.message)
 	return true
 }
 

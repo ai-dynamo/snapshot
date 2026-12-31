@@ -196,7 +196,7 @@ func (w *NodeController) requestColdStart(ctx context.Context, pod *corev1.Pod, 
 		w.reportColdStartNotPossible(ctx, pod, destination, err.Error())
 		return err
 	}
-	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, coldStartRequestedReason,
+	w.events.emit(ctx, w.log, pod, corev1.EventTypeWarning, coldStartRequestedReason,
 		fmt.Sprintf("Restore of container %s failed: %s. Starting the container's own command in place.", destination, failure))
 	return nil
 }
@@ -213,7 +213,7 @@ func (w *NodeController) reportColdStartBlocked(ctx context.Context, pod *corev1
 func (w *NodeController) reportColdStartNotPossible(ctx context.Context, pod *corev1.Pod, destination, reason string) {
 	w.log.Info("Cold start is not possible",
 		"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "destination", destination, "reason", reason)
-	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, coldStartNotPossibleReason,
+	w.events.emit(ctx, w.log, pod, corev1.EventTypeWarning, coldStartNotPossibleReason,
 		fmt.Sprintf("Cold start of container %s is not possible: %s", destination, reason))
 }
 

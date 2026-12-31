@@ -182,7 +182,7 @@ func (w *NodeController) failInterruptedCapture(
 	}
 	err = w.failCheckpoint(ctx, logger, content, pod, reasonCheckpointInterrupted, cause)
 	if err == nil && stopped {
-		emitRecoveryEvent(ctx, w.clientset, logger, pod, reasonSourcePodTerminated,
+		emitRecoveryEvent(ctx, w.events, logger, pod, reasonSourcePodTerminated,
 			"Terminated the recorded source container after the checkpoint was interrupted")
 	}
 	return err
@@ -217,7 +217,7 @@ func (w *NodeController) endDeletedCapture(ctx context.Context, content *snapsho
 	defer w.releaseStandaloneSourceClaim(ctx, claim, content, pod)
 	stopped, err := w.endRecordedSource(ctx, content, pod, containerName)
 	if err == nil && stopped {
-		emitRecoveryEvent(ctx, w.clientset, logr.FromContextOrDiscard(ctx), pod, reasonSourcePodTerminated,
+		emitRecoveryEvent(ctx, w.events, logr.FromContextOrDiscard(ctx), pod, reasonSourcePodTerminated,
 			"Terminated the recorded source container after the checkpoint was interrupted")
 	}
 	return err

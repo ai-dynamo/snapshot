@@ -118,7 +118,7 @@ func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev
 	case isLostRestoreFence(err):
 		return err
 	case err != nil:
-		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
+		w.events.emit(ctx, w.log, pod, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
 		return err
 	}
 	w.handledRestores.Delete(string(pod.UID))
@@ -126,7 +126,7 @@ func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev
 		w.log.Info("Restoring again", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "container", container,
 			"recorded_container_id", record[container], "running_container_id", restoreContainerIDFromStatus(pod, container))
 	}
-	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeNormal, restoreRepeatedReason, message)
+	w.events.emit(ctx, w.log, pod, corev1.EventTypeNormal, restoreRepeatedReason, message)
 	return nil
 }
 
@@ -312,10 +312,10 @@ func (w *NodeController) failNotRestoredAgain(ctx context.Context, pod *corev1.P
 	case isLostRestoreFence(err):
 		return err
 	case err != nil:
-		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
+		w.events.emit(ctx, w.log, pod, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
 		return err
 	}
-	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, podcontract.RestoreReasonFailed, message)
+	w.events.emit(ctx, w.log, pod, corev1.EventTypeWarning, podcontract.RestoreReasonFailed, message)
 	return nil
 }
 

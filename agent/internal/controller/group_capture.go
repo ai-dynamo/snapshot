@@ -48,6 +48,7 @@ type memberCapture struct {
 	client              client.Client
 	startClient         client.Client
 	clientset           kubernetes.Interface
+	events              *eventWriter
 	contentIndexer      cache.Indexer
 	checkpointGates     *sync.Map
 	hookExec            lifecyclehooks.Execer
@@ -70,7 +71,7 @@ type memberCapture struct {
 
 func (w *NodeController) newMemberCapture() *memberCapture {
 	return &memberCapture{
-		config: w.config, client: w.client, clientset: w.clientset, contentIndexer: w.contentIndexer,
+		config: w.config, client: w.client, clientset: w.clientset, events: w.events, contentIndexer: w.contentIndexer,
 		startClient:     client.WithFieldValidation(w.client, client.FieldValidation(metav1.FieldValidationStrict)),
 		checkpointGates: &w.checkpointGates, hookExec: w.hookExec, hookHTTP: w.hookHTTP,
 		captureStatus: w.captureStatus, readiness: w.readiness, staging: w.staging, storage: &w.storage, podGroups: w.podGroups, now: w.nowFn,
@@ -275,10 +276,10 @@ func (w *memberCapture) settleCaptureOutcome(ctx context.Context, content *snaps
 		if err == nil && outcome.pod != nil {
 			logger := logr.FromContextOrDiscard(ctx)
 			if outcome.sourceStopped {
-				emitRecoveryEvent(ctx, w.clientset, logger, outcome.pod, reasonSourcePodTerminated,
+				emitRecoveryEvent(ctx, w.events, logger, outcome.pod, reasonSourcePodTerminated,
 					"Terminated the recorded source container after the checkpoint failed")
 			}
-			emitPodEvent(ctx, w.clientset, logger, outcome.pod, snapshotEventComponent, corev1.EventTypeWarning,
+			w.events.emit(ctx, logger, outcome.pod, corev1.EventTypeWarning,
 				outcome.reason, fmt.Sprintf("Checkpoint failed: %v", outcome.cause))
 		}
 		w.forgetCaptureOutcome(content.Name)
@@ -458,7 +459,7 @@ func (w *memberCapture) runGroupCheckpoint(
 	params.DumpWorthRepeating = w.staging.dumpWorthRepeating(ctx, params.ContainerPID)
 	params.OnDumpRepeat = func(repeat int, dumpErr error) {
 		failure, _ := w.staging.refineFullStaging(ctx, classifyCaptureFailure(dumpErr), dumpErr, params.ContainerPID)
-		reportAttemptFailed(ctx, w.clientset, logger, pod, failure.reason, repeat, budget, dumpErr)
+		reportAttemptFailed(ctx, w.events, logger, pod, failure.reason, repeat, budget, dumpErr)
 	}
 	params.Group = session
 	params.RecordStarted = start.record
@@ -1212,6 +1213,6 @@ func (w *memberCapture) failMemberOnContainerExit(
 	if err != nil {
 		return true, fmt.Errorf("write PodSnapshotContent failed status %q: %w", content.Name, err)
 	}
-	emitPodEvent(ctx, w.clientset, logger, pod, snapshotEventComponent, corev1.EventTypeWarning, "CheckpointFailed", message)
+	w.events.emit(ctx, logger, pod, corev1.EventTypeWarning, "CheckpointFailed", message)
 	return true, nil
 }
