@@ -322,6 +322,21 @@ carries depends on what creates it:
 The eight-GPU recipes in [Using Snapshot](../using-snapshot/README.md#choose-your-recipe)
 are complete examples of both.
 
+Before the workload signals readiness, it must also settle its collectives:
+
+- **MUST run every collective kind the workload uses after the restore once on
+  every communicator before readiness.** NCCL connects channels when a kind
+  first runs, so a kind first used after a restore fails. The restore renames
+  NCCL's abstract proxy socket; see
+  [#1373](https://github.com/ai-dynamo/snapshot/issues/1373). This rule no
+  longer applies once #1373 is fixed.
+- **MUST NOT run collectives in a background loop after readiness.** Multi-GPU
+  prepare removes shared memory, so a collective still in a kernel faults with
+  an illegal memory access and the capture fails. See the
+  [Workload contract](../../design/multi-gpu/README.md#workload-contract)
+  section of the multi-GPU design, which requires the application to stop GPU
+  work.
+
 ## Runtime Compatibility
 
 CRIU restores a process only if everything in it is checkpointable, so the
@@ -355,6 +370,10 @@ custom image still has to meet these:
   forking a process that already holds a CUDA context produces a child with an
   unreliable copy of that context, so a worker forked before checkpoint may not
   restore correctly.
+- **Every GPU process must descend from the container's main process.** The
+  agent finds CUDA processes with `ProcessTreePIDs` from that process
+  (`inspectContainer`), and CRIU dumps the same tree. A GPU process started
+  outside the tree, for example with `kubectl exec`, is missed by both.
 
 ## Packaging Methods
 
