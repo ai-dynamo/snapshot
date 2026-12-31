@@ -33,6 +33,10 @@ guides](../using-snapshot/README.md) -- missing the control volume, seccomp prof
 or readiness gate Snapshot relies on -- or that omits mounts or secrets the
 replica needs to start.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:adbb230b84663d4a4632beac0eb8520dfe197ee10941b5467d3b3c889ff04ddf -->
+
 When the container has a `checkpointReadinessProbe`, the agent waits for that
 probe, not for Ready, and the source pod has a `WaitingForCheckpointReadiness`
 event. The agent logs each failed check at debug level. Check a file probe from
@@ -41,17 +45,29 @@ from another pod or the node, not against `localhost` inside the container: the
 agent sends the request from the node to the pod's IP. The wait has no deadline
 of its own, so a probe that never passes waits until you delete the
 `PodSnapshot`, or until the source Pod ends: it fails, exits or is deleted, or
-a `SnapshotJob`'s `activeDeadlineSeconds` stops it. The agent then usually fails
-the `PodSnapshot` at once, for example with `SourcePodGone`. If the agent
-reports no result for a Pod that failed or is being deleted, the `PodSnapshot`
-fails with `CheckpointResultTimeout` after `operator.checkpointCompletionGrace`
-(default `5m`). It does not wait if the Pod has no container finish time and no
-deletion time (`SourcePodGone`), or if the Pod is removed (`SourcePodNotFound`).
+a `SnapshotJob`'s `activeDeadlineSeconds` stops it.
 
 If a `SnapshotJob` reports `DeadlineExceeded` and its message says the source
 Pod was last observed waiting to be scheduled, check the Pod's scheduling
 events. They can show whether any node met its resource requests and scheduling
 constraints before the Job deleted the Pod.
+
+## A Checkpoint Fails with `CheckpointResultTimeout`
+
+The source Pod failed or is being deleted. When the grace period expired, the
+operator still had no result on the bound `PodSnapshotContent`. The operator
+uses any success or failure the agent has recorded before it checks the timer.
+
+Check the agent logs on the source node for upload or storage errors. If
+uploads need more time, increase `operator.checkpointCompletionGrace`. See
+[Helm Chart Values](../reference/helm-values.md#operator).
+
+If there is no result and the Pod has neither a container finish time nor a
+deletion timestamp, the operator fails with `SourcePodGone` without waiting.
+The agent can also report `SourcePodGone`. If the Pod no longer exists and
+there is no result, the operator fails with `SourcePodNotFound` without waiting.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## A Checkpoint Fails with `InvalidCheckpointReadinessProbe`
 
