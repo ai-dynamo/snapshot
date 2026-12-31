@@ -108,10 +108,16 @@ def config() -> k8s.E2EConfig:
 
 
 @pytest.fixture
-def run(request: pytest.FixtureRequest, config: k8s.E2EConfig) -> TestRun:
+def bounded_pod_requests() -> bool:
+    """Ordinary suites keep their API defaults; cache tests opt in locally."""
+    return False
+
+
+@pytest.fixture
+def run(request: pytest.FixtureRequest, config: k8s.E2EConfig, bounded_pod_requests) -> TestRun:
     value = TestRun.new(request.node.name.replace("_", "-")[:24])
     yield value
-    lifecycle.cleanup(config, value)
+    lifecycle.cleanup(config, value, **({"bounded": True} if bounded_pod_requests else {}))
 
 
 @pytest.fixture

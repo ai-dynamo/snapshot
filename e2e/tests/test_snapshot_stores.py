@@ -189,13 +189,13 @@ def multi_store(config: k8s.E2EConfig) -> None:
 
 
 @pytest.fixture
-def scope(config: k8s.E2EConfig, run: snap.TestRun, multi_store: None):
+def scope(config: k8s.E2EConfig, run: snap.TestRun, multi_store: None, bounded_pod_requests):
     value = StoreScope(config, run.suffix)
     yield value
-    nodes = stores.agent_nodes(config)
+    nodes = stores.agent_nodes(config, **({"request_timeout": k8s.REQUEST_TIMEOUT} if bounded_pod_requests else {}))
     for extra in value.runs:
-        snap.cleanup(config, extra)
-    snap.cleanup(config, run)
+        snap.cleanup(config, extra, **({"bounded": True} if bounded_pod_requests else {}))
+    snap.cleanup(config, run, **({"bounded": True} if bounded_pod_requests else {}))
     for name in value.created:
         stores.delete_store(name)
     for name in value.created:
@@ -227,9 +227,9 @@ def ignore_missing(delete) -> None:
 
 
 def checkpoint(
-    config: k8s.E2EConfig, run: snap.TestRun, store_name: str | None = None
+    config: k8s.E2EConfig, run: snap.TestRun, store_name: str | None = None, *, bounded: bool = False
 ) -> Checkpoint:
-    source, node = create_ready_source(config, run, gpu=False)
+    source, node = create_ready_source(config, run, gpu=False, **({"bounded": True} if bounded else {}))
     observations = snap.wait_for_state_observations(
         config.namespace, run.source_pod, run.source_token, gpu=False, minimum=2
     )
@@ -244,26 +244,54 @@ def checkpoint(
     return Checkpoint(run, content, node, observations)
 
 
-def restore(config: k8s.E2EConfig, saved: Checkpoint, *, node: str | None = None) -> None:
-    """Restores the checkpoint, on node when given, and checks the state."""
+def prepare_restore(config: k8s.E2EConfig, saved: Checkpoint, *, bounded: bool = False) -> None:
+    """Remove the source once before starting one or more restores."""
+    options = {"request_timeout": k8s.REQUEST_TIMEOUT} if bounded else {}
+    k8s.delete_pod(config.namespace, saved.run.source_pod, **options)
+    snap.wait_for_pod_deleted(config.namespace, saved.run.source_pod, **({"bounded": True} if bounded else {}))
+
+
+def start_restore(
+    config: k8s.E2EConfig, saved: Checkpoint, *, node: str | None = None,
+    owner: snap.OwnedPod | None = None, deadline: float | None = None,
+) -> str:
+    """Create the restore Pod without waiting for it to complete."""
+    pod = snap.restore_pod(config=config, run=saved.run, gpu=False, source_node=node or saved.node)
+    if owner is not None:
+        return owner.create(pod, deadline=deadline)
+    return k8s.create_pod(pod).metadata.uid
+
+
+def finish_restore(
+    config: k8s.E2EConfig, saved: Checkpoint, *, uid: str | None = None, bounded: bool = False,
+) -> None:
+    """Wait for completion and check the application belonging to this run."""
     run = saved.run
-    k8s.delete_pod(config.namespace, run.source_pod)
-    snap.wait_for_pod_deleted(config.namespace, run.source_pod)
-    k8s.create_pod(
-        snap.restore_pod(config=config, run=run, gpu=False, source_node=node or saved.node)
-    )
+    options = {"uid": uid} if uid is not None else {}
+    if bounded:
+        options["bounded"] = True
     snap.wait_for_restored_condition(
-        config.namespace, run.restore_pod, "True", "RestoreSucceeded"
+        config.namespace, run.restore_pod, "True", "RestoreSucceeded", **options
     )
-    snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=300)
+    snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=300, **options)
     snap.assert_restored_state(
-        config.namespace,
-        run.restore_pod,
-        source_token=run.source_token,
-        restore_token=run.restore_token,
-        checkpoint_observations=saved.observations,
-        gpu=False,
+        config.namespace, run.restore_pod,
+        source_token=run.source_token, restore_token=run.restore_token,
+        checkpoint_observations=saved.observations, gpu=False,
+        **({"timeout": 60} if bounded else {}),
     )
+    if uid is not None:
+        k8s.read_pod(config.namespace, run.restore_pod, expected_uid=uid,
+                     **({"request_timeout": k8s.REQUEST_TIMEOUT} if bounded else {}))
+
+
+def restore(
+    config: k8s.E2EConfig, saved: Checkpoint, *, node: str | None = None, owner: snap.OwnedPod | None = None
+) -> None:
+    """Restore one checkpoint and check its state, preserving ordinary callers."""
+    prepare_restore(config, saved, bounded=owner is not None)
+    uid = start_restore(config, saved, node=node, owner=owner)
+    finish_restore(config, saved, uid=uid, bounded=owner is not None)
 
 
 def another_node(config: k8s.E2EConfig, node: str) -> str:

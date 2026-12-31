@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 
@@ -205,6 +207,11 @@ def test_pod_group_job_uses_the_same_cpu_install_and_requires_group_tests(jobs):
         "test_pod_group_restores_on_swapped_nodes",
         "test_pod_group_coordinator_tokens",
         "test_pod_group_tcp",
+        "test_only_selected_nodes_hold_a_node_cache_copy",
+        "test_fills_on_two_nodes_stay_within_the_store_limit",
+        "test_a_failed_fill_releases_the_slot_before_retry",
+        "test_a_copy_in_use_is_removed_only_after_its_restore_ends",
+        "test_a_copy_reselected_while_removing_is_removed_and_filled_again",
     }
     assert suite["env"]["SNAPSHOT_E2E_PAUSE_CRIU"] == "true"
     assert "-m pod_group" in suite["run"]
@@ -267,3 +274,92 @@ def test_native_parallel_and_serial_phases_preserve_failures(tmp_path, failed_ph
             "e2e/tests/test_snapshotjob.py",
             "e2e/tests/test_snapshot_stores.py",
         }
+
+
+def test_policy_jobs_use_disposable_releases_and_separate_backends():
+    cpu = yaml.safe_load((ROOT / ".github/workflows/e2e-cpu.yaml").read_text())
+    assert cpu["env"]["SNAPSHOT_E2E_DISPOSABLE_RELEASE"] == "true"
+    job = cpu["jobs"]["cpu-e2e"]
+    install = step(job, "Install Snapshot")["run"]
+    assert 'if [ "${SNAPSHOT_E2E_POD_GROUPS}" = "true" ]; then' in install
+    assert "storage.nodeCache.enabled=false" in install
+    serial = step(job, "Run CPU checkpoint/restore tests")["run"]
+    assignment = next(line for line in serial.splitlines() if line.strip().startswith('serial_required_tests="'))
+    required = assignment.split('"')[1].split(",")
+    pvc_cases = {
+        "test_the_last_policy_removes_a_pvc_node_cache_copy",
+        "test_a_pvc_node_cache_copy_survives_disable_and_refills_after_object_reset",
+        "test_a_pvc_copy_over_the_size_limit_fails_and_the_other_copy_stays",
+        "test_a_deleted_pvc_copy_is_missing_and_restores_read_the_store",
+        "test_a_pvc_copy_withdrawn_during_its_fill_is_gone_after_an_agent_restart",
+        "test_a_manual_pvc_copy_is_cleared_before_the_first_fill",
+    }
+    two_node_cases = {
+        "test_only_selected_nodes_hold_a_node_cache_copy",
+        "test_fills_on_two_nodes_stay_within_the_store_limit",
+        "test_a_failed_fill_releases_the_slot_before_retry",
+        "test_a_copy_in_use_is_removed_only_after_its_restore_ends",
+        "test_a_copy_reselected_while_removing_is_removed_and_filled_again",
+    }
+    pr_cases = {
+        "test_the_last_policy_removes_an_s3_node_cache_copy",
+        "test_imported_s3_snapshots_use_the_local_content_directory",
+        "test_an_s3_fill_and_a_store_restore_on_one_node_both_succeed",
+    }
+    capacity = "test_an_s3_copy_over_the_size_limit_fails_and_the_other_copy_stays"
+    full_s3_cases = pr_cases | {
+        "test_an_s3_node_cache_copy_survives_disable_and_refills_after_object_reset",
+        "test_a_deleted_s3_copy_is_missing_and_restores_read_the_store",
+        "test_an_s3_copy_withdrawn_during_its_fill_is_gone_after_an_agent_restart",
+        "test_a_manual_s3_copy_is_cleared_before_the_first_fill",
+        capacity,
+    }
+    definitions = ast.parse((ROOT / "e2e/tests/test_node_cache_policy.py").read_text())
+    def cases_using(*fixtures):
+        return {node.name for node in definitions.body if isinstance(node, ast.FunctionDef)
+                and node.name.startswith("test_")
+                and any(arg.arg in fixtures for arg in node.args.args)}
+    assert cases_using("pvc_cache") == pvc_cases
+    assert cases_using("two_node_cache") == two_node_cases
+    assert cases_using("s3_cache", "imported_cache") == full_s3_cases
+    all_cases = pvc_cases | two_node_cases | full_s3_cases
+    assert set(required) & all_cases == pvc_cases
+    assert '-m "cpu and serial"' in serial
+    group = step(job, "Run two-node CPU checkpoint/restore and coordinator authentication tests")["env"]["SNAPSHOT_E2E_REQUIRED_TESTS"]
+    assert set(group.split(",")) & all_cases == two_node_cases
+    workflow = yaml.safe_load((ROOT / ".github/workflows/e2e.yaml").read_text())
+    s3 = workflow["jobs"]["e2e-s3-stores"]
+    assert s3["env"]["SNAPSHOT_E2E_STORAGE"] == "s3"
+    assert s3["env"]["SNAPSHOT_E2E_DISPOSABLE_RELEASE"] == "true"
+    assert s3["env"]["SNAPSHOT_E2E_MULTI_STORE"] == "true"
+    for name, condition, timeout, expected in (
+        ("Run snapshot store tests over S3",
+         "github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'", 40, pr_cases),
+        ("Qualify all snapshot store tests over S3",
+         "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'", 60, full_s3_cases),
+    ):
+        selected_step = step(s3, name)
+        assert selected_step["if"] == "${{ " + condition + " }}"
+        assert selected_step["timeout-minutes"] == timeout
+        script = selected_step["run"]
+        tokens = shlex.split(script.replace("\\\n", " "), comments=True)
+        node_ids = [token for token in tokens if token.startswith("e2e/tests/test_node_cache_policy.py::")]
+        assert {node_id.split("::")[1] for node_id in node_ids} == expected
+        required = next(token.split("=", 1)[1] for token in tokens
+                        if token.startswith("SNAPSHOT_E2E_REQUIRED_TESTS="))
+        assert set(required.split(",")) == expected | {
+            "test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore",
+            "test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows",
+        }
+        if capacity in expected:
+            assert node_ids[-1].endswith("::" + capacity)
+        assert "s3-stores-e2e-junit.xml" in script
+
+
+def test_static_job_runs_node_cache_helpers_without_a_cluster():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    scripts = [step.get("run", "") for step in workflow["jobs"]["e2e-static"]["steps"]]
+    script = next(command for command in scripts if "pytest" in command)
+    tokens = shlex.split(script.replace("\\\n", " "), comments=True)
+    assert "e2e/tests/test_node_cache_helpers.py" in tokens
+    assert not any(token.startswith("e2e/tests/test_node_cache_policy.py") for token in tokens)

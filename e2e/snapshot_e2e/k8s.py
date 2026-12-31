@@ -20,6 +20,22 @@ from snapshot_e2e.infra.preflight import load_config
 
 
 SNAPSHOT_LABEL = "app.kubernetes.io/name=snapshot"
+REQUEST_TIMEOUT = (5, 20)
+
+
+def api_timeout(deadline: float | None = None) -> tuple[float, float]:
+    """Bound connection and read phases within the caller's remaining budget."""
+    if deadline is None:
+        return REQUEST_TIMEOUT
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("deadline expired before Kubernetes request")
+    connect = min(REQUEST_TIMEOUT[0], left / 2)
+    return connect, min(REQUEST_TIMEOUT[1], left - connect)
+
+
+def _request_options(request_timeout) -> dict:
+    return {} if request_timeout is None else {"_request_timeout": request_timeout}
 
 
 def bool_env(name: str) -> bool:
@@ -146,10 +162,11 @@ def list_events(
     return client.CoreV1Api().list_namespaced_event(namespace, **kwargs).items
 
 
-def create_pod(body: dict[str, Any]) -> client.V1Pod:
+def create_pod(body: dict[str, Any], *, request_timeout=None) -> client.V1Pod:
     return client.CoreV1Api().create_namespaced_pod(
         namespace=body["metadata"]["namespace"],
         body=body,
+        **_request_options(request_timeout),
     )
 
 
@@ -189,8 +206,13 @@ def ensure_secret(namespace: str, name: str, data: dict[str, str]) -> None:
             raise
 
 
-def read_pod(namespace: str, name: str) -> client.V1Pod:
-    return client.CoreV1Api().read_namespaced_pod(name=name, namespace=namespace)
+def read_pod(namespace: str, name: str, *, request_timeout=None, expected_uid: str | None = None) -> client.V1Pod:
+    pod = client.CoreV1Api().read_namespaced_pod(
+        name=name, namespace=namespace, **_request_options(request_timeout)
+    )
+    if expected_uid is not None:
+        assert pod.metadata.uid == expected_uid, f"Pod {namespace}/{name} was replaced"
+    return pod
 
 
 # JOB_NAME_LABEL is the label the batch/v1 Job controller stamps on every pod
@@ -311,9 +333,9 @@ def delete_job(namespace: str, name: str) -> bool:
         raise
 
 
-def delete_pod(namespace: str, name: str) -> bool:
+def delete_pod(namespace: str, name: str, *, request_timeout=None) -> bool:
     try:
-        client.CoreV1Api().delete_namespaced_pod(name=name, namespace=namespace)
+        client.CoreV1Api().delete_namespaced_pod(name=name, namespace=namespace, **_request_options(request_timeout))
         return True
     except ApiException as exc:
         if exc.status == 404:
@@ -346,6 +368,7 @@ def pod_logs(
     *,
     tail_lines: int | None = 120,
     container: str | None = None,
+    request_timeout=None,
 ) -> str:
     try:
         return client.CoreV1Api().read_namespaced_pod_log(
@@ -354,6 +377,7 @@ def pod_logs(
             tail_lines=tail_lines,
             container=container,
             _preload_content=True,
+            **_request_options(request_timeout),
         )
     except ApiException as exc:
         return f"<logs unavailable: {api_error_detail(exc)}>"
@@ -390,9 +414,13 @@ def exec_argv(
     argv: list[str],
     *,
     container: str | None = None,
-    timeout: int = 60,
+    timeout: float = 60,
 ) -> str:
     """Runs argv without a shell and raises ExecFailed on a non-zero exit status."""
+    deadline = time.monotonic() + timeout
+    # The SDK applies this timeout to reading a preloaded stream, but does
+    # not pass it to the WebSocket handshake. No global socket settings are
+    # changed here. The explicit loop bounds reads after connection.
     channel = stream(
         client.CoreV1Api().connect_get_namespaced_pod_exec,
         pod,
@@ -404,18 +432,22 @@ def exec_argv(
         stdout=True,
         tty=False,
         _preload_content=False,
+        _request_timeout=timeout,
     )
     output = ""
-    deadline = time.monotonic() + timeout
     try:
-        while channel.is_open() and time.monotonic() < deadline:
-            channel.update(timeout=1)
+        while channel.is_open():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ExecFailed(f"{argv!r} in {namespace}/{pod} did not finish in {timeout}s")
+            # update() polls before it reads a frame. Also bound that socket
+            # read, which can otherwise stall after only part of a frame.
+            channel.sock.settimeout(remaining)
+            channel.update(timeout=min(1, remaining))
             if channel.peek_stdout():
                 output += channel.read_stdout()
             if channel.peek_stderr():
                 output += channel.read_stderr()
-        if channel.is_open():
-            raise ExecFailed(f"{argv!r} in {namespace}/{pod} did not finish in {timeout}s")
         status = channel.returncode
     finally:
         channel.close()
@@ -469,10 +501,13 @@ def list_snapshot_daemonsets(
     namespace: str,
     release: str,
     component: str,
+    *,
+    request_timeout=None,
 ) -> list[client.V1DaemonSet]:
     return client.AppsV1Api().list_namespaced_daemon_set(
         namespace=namespace,
         label_selector=snapshot_selector(release, component),
+        **_request_options(request_timeout),
     ).items
 
 
@@ -480,10 +515,13 @@ def list_snapshot_pods(
     namespace: str,
     release: str,
     component: str,
+    *,
+    request_timeout=None,
 ) -> list[client.V1Pod]:
     return client.CoreV1Api().list_namespaced_pod(
         namespace=namespace,
         label_selector=snapshot_selector(release, component),
+        **_request_options(request_timeout),
     ).items
 
 

@@ -249,6 +249,8 @@ class FakeChannel:
         self.err = err
         self.open = True
         self.closed = False
+        self.read_timeouts = []
+        self.sock = SimpleNamespace(settimeout=self.read_timeouts.append)
 
     def is_open(self) -> bool:
         return self.open
@@ -292,6 +294,7 @@ def test_exec_argv_returns_the_output_of_a_successful_command(monkeypatch) -> No
     assert calls[0][2]["command"] == ["true"]
     assert calls[0][2]["container"] == "c"
     assert channel.closed
+    assert len(channel.read_timeouts) == 1 and 0 < channel.read_timeouts[0] <= 60
 
 
 def test_exec_argv_raises_on_a_non_zero_exit_status(monkeypatch) -> None:
@@ -301,3 +304,98 @@ def test_exec_argv_raises_on_a_non_zero_exit_status(monkeypatch) -> None:
     with pytest.raises(k8s.ExecFailed, match="exited with 1: read-only file system"):
         k8s.exec_argv("ns", "pod", ["false"])
     assert channel.closed
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_pod_requests_keep_default_options_and_accept_local_bounds(monkeypatch, bounded):
+    calls = []
+    pod = SimpleNamespace(metadata=SimpleNamespace(uid="ours"))
+    def operation(**kwargs):
+        calls.append(kwargs)
+        return pod
+    monkeypatch.setattr(k8s.client, "CoreV1Api", lambda: SimpleNamespace(
+        create_namespaced_pod=operation, read_namespaced_pod=operation,
+        delete_namespaced_pod=operation, read_namespaced_pod_log=operation))
+    options = {"request_timeout": (2, 7)} if bounded else {}
+    k8s.create_pod({"metadata": {"namespace": "ns"}}, **options)
+    assert k8s.read_pod("ns", "pod", expected_uid="ours", **options) is pod
+    assert k8s.delete_pod("ns", "pod", **options)
+    k8s.pod_logs("ns", "pod", **options)
+    for call in calls:
+        assert call.get("_request_timeout") == ((2, 7) if bounded else None)
+    with pytest.raises(AssertionError, match="replaced"):
+        k8s.read_pod("ns", "pod", expected_uid="other", **options)
+
+
+def test_api_deadline_bounds_connection_and_read_phases(monkeypatch):
+    monkeypatch.setattr(k8s.time, "monotonic", lambda: 100)
+    assert k8s.api_timeout() == (5, 20)
+    connect, read = k8s.api_timeout(103)
+    assert 0 < connect <= 5 and 0 < read <= 20
+    assert connect + read <= 3
+    with pytest.raises(TimeoutError, match="deadline expired"):
+        k8s.api_timeout(100)
+
+
+def test_pod_api_timeout_is_reported_without_retrying_a_create(monkeypatch):
+    calls = []
+    def create(**kwargs):
+        calls.append(kwargs)
+        raise k8s.ReadTimeoutError(None, "api", "read timeout")
+    monkeypatch.setattr(k8s.client, "CoreV1Api", lambda: SimpleNamespace(create_namespaced_pod=create))
+    with pytest.raises(k8s.ReadTimeoutError):
+        k8s.create_pod({"metadata": {"namespace": "ns"}}, request_timeout=(2, 7))
+    assert len(calls) == 1 and calls[0]["_request_timeout"] == (2, 7)
+
+
+def test_exec_argv_bounds_reads_after_a_slow_connection(monkeypatch):
+    channel = FakeChannel(0)
+    calls = exec_with(monkeypatch, channel)
+    clock = iter([0, 6])
+    monkeypatch.setattr(k8s.time, "monotonic", lambda: next(clock))
+    with pytest.raises(k8s.ExecFailed, match="did not finish"):
+        k8s.exec_argv("ns", "pod", ["true"], timeout=5)
+    assert calls[0][2]["_request_timeout"] == 5
+    assert channel.closed
+
+
+def test_restore_wait_bounds_poll_and_diagnostic_reads(monkeypatch):
+    seen = []
+    pod = SimpleNamespace(metadata=SimpleNamespace(uid="ours"),
+                          status=SimpleNamespace(phase="Pending", conditions=[]))
+    def read(**kwargs):
+        seen.append(kwargs)
+        return pod
+    monkeypatch.setattr(k8s.client, "CoreV1Api", lambda: SimpleNamespace(read_namespaced_pod=read))
+    monkeypatch.setattr(k8s.time, "monotonic", lambda: 100)
+    def wait(description, check, timeout, *, detail):
+        assert check() is None
+        assert "Restored" in detail()
+        assert timeout == 3
+    monkeypatch.setattr(lifecycle, "wait_for", wait)
+    lifecycle.wait_for_restored_condition("ns", "pod", "True", "RestoreSucceeded",
+                                           bounded=True, deadline=103, uid="ours")
+    assert len(seen) == 2
+    assert all(sum(call["_request_timeout"]) <= 3 for call in seen)
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_cache_agent_restart_bounds_lists_delete_and_logs(monkeypatch, bounded):
+    deleted = []
+    def pods(namespace, **kwargs):
+        assert kwargs.get("_request_timeout") == ((5, 20) if bounded else None)
+        uid = "new" if deleted else "old"
+        return SimpleNamespace(items=[SimpleNamespace(metadata=SimpleNamespace(uid=uid, name=uid),
+            spec=SimpleNamespace(node_name="node"), status=SimpleNamespace(phase="Running",
+            container_statuses=[SimpleNamespace(ready=True)]))])
+    def delete(name, namespace, **kwargs):
+        assert name == "old" and kwargs.get("_request_timeout") == ((5, 20) if bounded else None)
+        deleted.append(name)
+    def logs(**kwargs):
+        assert kwargs.get("_request_timeout") == ((5, 20) if bounded else None)
+        return lifecycle.PROXY_REGISTERED_LOG
+    monkeypatch.setattr(k8s.client, "CoreV1Api", lambda: SimpleNamespace(
+        list_namespaced_pod=pods, delete_namespaced_pod=delete, read_namespaced_pod_log=logs))
+    lifecycle.restart_agent(SimpleNamespace(namespace="ns", release="snapshot"), "node",
+                            **({"request_timeout": (5, 20)} if bounded else {}))
+    assert deleted == ["old"]

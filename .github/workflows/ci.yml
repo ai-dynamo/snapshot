@@ -160,6 +160,7 @@ jobs:
             e2e/tests/test_group_tcp.py \
             e2e/tests/test_inference.py \
             e2e/tests/test_k8s.py \
+            e2e/tests/test_node_cache_helpers.py \
             e2e/tests/test_pod_status_writers.py \
             e2e/tests/test_pr_e2e_workflow.py \
             e2e/tests/test_prune_ghcr.py \
