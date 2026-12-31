@@ -143,12 +143,11 @@ FRAMEWORKS: dict[str, FrameworkSpec] = {
     "sglang": FrameworkSpec(
         name="sglang",
         model="Qwen/Qwen3-0.6B",
-        restore_ready_file="/tmp/sglang-restore-ready",
-        restore_error_file="/snapshot-control/sglang-restore-error",
+        inference_api=InferenceAPI.OPENAI,
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
         secrets={"sglang-admin-api-key": "key"},
-        # SGLang's own log line, so it holds for the guide program and the
-        # stock server alike.
+        # SGLang's own log line: the stock server prints no pre-checkpoint
+        # output.
         cold_start_log="Load weight begin",
         # engine.resume_memory_occupation() has come within seconds of the
         # default 300s budget in CI; give it more room than the other

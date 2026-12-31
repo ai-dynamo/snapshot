@@ -24,7 +24,7 @@ you have a Ready `PodSnapshot` with a name. You use that name in
 | Method | Choose it when… | What it does | What you need |
 |--------|-----------------|--------------|---------------|
 | **`PodSnapshot`** | The running replica can be controlled and tracked | Checkpoints a replica you run yourself. You orchestrate it: bring the replica up, wait until it is ready, then trigger the checkpoint. | The source replica that the framework page deployed |
-| **`SnapshotJob`** | The running pod cannot be tracked directly | Snapshot runs the whole flow: it creates the replica, checkpoints it and tears it down. The source is discarded, so every replica, including the first, comes up via [restore](restore.md). | The ConfigMap from the framework page, if it has one, and the [Model Cache](README.md#model-cache) |
+| **`SnapshotJob`** | The running pod cannot be tracked directly | Snapshot runs the whole flow: it creates the replica, checkpoints it and tears it down. The source is discarded, so every replica, including the first, comes up via [restore](restore.md). | The ConfigMap or Secret that the framework page creates, if any, and the [Model Cache](README.md#model-cache) |
 
 ## Option 1 - `PodSnapshot` (Checkpoint a Running Pod)
 
@@ -74,6 +74,16 @@ describes.
    The `PodSnapshot` name matches `$SNAPSHOT_NAME`, the name a `SnapshotJob` uses
    for your recipe, so the restore step finds it whichever method you use.
 
+   For SGLang, copy the `PodSnapshot` of your recipe instead. It also sets the
+   `postRestore` hook that resumes the restored server. The command for Qwen3
+   0.6B is:
+
+   ```bash
+   cp sglang/capture/qwen3-0.6b-podsnapshot.yaml sglang-qwen3-0-6b-snapshot.yaml
+   ```
+
+   Replace `<pod-id>` in the copy, and apply the copy in step 3.
+
 3. Apply it and wait until the `PodSnapshot` is ready:
 
    ```bash
@@ -104,7 +114,8 @@ pipeline use cases.
   image, command, resources and any volumes it mounts.
 - **The controller adds** the rest before it creates the source pod: the
   `/snapshot-control` volume and mount, `SNAPSHOT_CONTROL_DIR`, the
-  `ready-for-snapshot` readiness probe and the seccomp profile.
+  `ready-for-snapshot` readiness probe unless the container sets
+  `checkpointReadinessProbe`, and the seccomp profile.
 
 The framework recipes do not need `/dev/net/tun`. If the device is absent, CRIU can
 log a nonfatal TUN capability-probe error. See
