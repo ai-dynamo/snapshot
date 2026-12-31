@@ -38,10 +38,9 @@ restoring from the snapshot store
 ([SNEP-1001](../1001-local-copy-restore/README.md)), but today an
 administrator has to put each copy there by hand. This proposal lets the
 administrator say which snapshots belong on which nodes, and Snapshot takes
-care of the rest: it copies them ahead of time, shows what each node holds,
-and cleans up copies that are no longer wanted. It also keeps the copies
-within a size limit on each node, and keeps the nodes from all reading the
-snapshot store at once.
+care of the copies, reports their status and removes unwanted copies.
+It limits disk usage and concurrent downloads. Creating a node cache object
+clears all local copies on that node before the first download.
 
 ## Motivation
 
@@ -87,34 +86,35 @@ A few terms first:
 - **Fill:** the work that places one copy on one node.
 - **Policy:** an object in which an administrator names snapshots and nodes.
 - **Node cache object:** one object for each selected node. Its spec lists
-  the copies that the node should hold. Its status reports the state of
-  each copy.
+  the copies that the node should hold. Its status reports the copies that the
+  agent has checked.
 - **Coordinator:** a controller in the Snapshot operator. It decides which
   copies each node holds and when a node may fill.
 - **Cache controller:** the node cache controller, a controller in the agent
   on each node. It fills and removes the copies of its node and reports them.
 - **Source:** the coordinator's permission to fill one copy, naming where to
   copy from.
-- **Store limit:** the number of nodes that may fill from the snapshot store
-  at the same time.
+- **Store limit:** a best-effort limit on the number of nodes that fill from
+  snapshot stores at the same time.
 - **Size limit:** the largest total size of the copies on one node.
 
 ### How It Works
 
-Snapshot cannot migrate manual copies to policy management. Before applying
-the first policy, remove all manually placed copies from the node cache on
-each selected node. Leave the original snapshots in the snapshot store.
+Use a dedicated cache directory. When Snapshot creates or recreates the
+node cache object, it clears all copies there, including manual copies.
+Keep the original snapshots in the snapshot store.
 
 The following steps show how a node gets and uses a copy.
 
 1. The administrator creates a policy that selects a snapshot and a group of
    nodes.
 2. The coordinator works out which copies each node should hold. It writes
-   that list into the node cache object of each node.
+   that list into the node cache object of each node. The agent clears the
+   managed cache and confirms that the node can accept fills.
 3. The coordinator lets a limited number of nodes fill at the same time. For
-   each of them, it writes a source into the entry of one copy.
-4. The cache controller sees the source and asks PageBroker to fill the
-   copy.
+   each of them, it writes a source that names one copy.
+4. The cache controller records `Filling` in the status, then asks PageBroker
+   to fill the copy.
 5. PageBroker downloads the snapshot from the snapshot store into a temporary
    directory, checks the files, and then moves the copy into place in one
    step.
@@ -137,6 +137,7 @@ sequenceDiagram
     Admin->>Coord: 1. Policy selects the snapshot and the nodes
     Coord->>CC: 2. Node cache object: the copies this node should hold
     Coord->>CC: 3. Node cache object: fill this copy from the store
+    Note over CC: 4. Record Filling and the grant UID
     CC->>PB: 4. Fill the copy
     Store->>PB: 5. Snapshot files
     PB->>CC: 5. Copy is in the node cache
@@ -163,10 +164,9 @@ the copy. Changing a policy never deletes data from the snapshot store.
 - **Node cache disabled:** Disabling the cache or unsetting
   `storage.nodeCache.maxSize` stops managed cleanup. To clear managed copies,
   delete the policies and wait for removal before disabling management.
-- **Node that returns:** A node that comes back after its Node object was
-  deleted can hold copies that no policy selects
-  ([Failure and Recovery](#failure-and-recovery)). The administrator deletes
-  them from the disk.
+- **Object replacement:** A new node cache object discards even healthy
+  copies. Restores use the store while Snapshot fills the cache again.
+  The store limit applies to these downloads.
 - **Node that cannot restore the snapshot:** A policy can select a node whose
   hardware does not fit the snapshot. Snapshot fills the copy, and the
   existing compatibility checks refuse the restore. Select nodes by a label
@@ -178,8 +178,8 @@ the copy. Changing a policy never deletes data from the snapshot store.
   a node that can also run restores.
 - **One size limit:** All nodes use the same size limit. Set a limit that
   fits the node with the smallest disk.
-- **Existing copies:** The controller counts recovered managed copies even
-  when they exceed the size limit ([Fill](#fill)).
+- **Reduced capacity:** A lower limit can leave the cache over capacity.
+  New fills wait for space. Snapshot keeps the selected copies.
 - **500 copies on a node:** A node cache object lists at most 500 copies, the
   first by namespace and name. Snapshot does not fill the others, and reports
   their count ([API](#api)).
@@ -234,12 +234,17 @@ rules:
 - **Node cache object:** The coordinator creates it when a policy first
   selects the node. It deletes it when the Node object is deleted, or when
   no policy selects the node and its copies are removed.
-- **Incomplete view:** The coordinator changes the list of a node only after
-  it has read all policies, `PodSnapshot` objects, `PodSnapshotContent`
-  objects, and Nodes. If it cannot, it changes nothing.
+- **Complete view:** At startup, the coordinator waits for its Kubernetes
+  cache to sync, then reconciles all nodes. After a change, it can reconcile
+  only the affected nodes. If it loses sync, it stops changing selections
+  and grants until it rebuilds the full view.
+- **Periodic check:** Every 30 minutes, the coordinator compares all node
+  cache objects with the current selections in its Kubernetes cache. This
+  repairs missed changes after the cache catches up. A node can start a
+  fill before the check. The agent removes unwanted copies as usual.
 
-The cache controller never adopts or removes manual copies. Clear manual
-copies before adding a node to a policy, including through a label change.
+The cache controller starts a reset only for a live, uninitialized object.
+Deleting an object alone gives no permission to remove files.
 Without a policy, Snapshot starts no new fills. It finishes removing copies
 that policies no longer select.
 
@@ -250,66 +255,159 @@ that content. A policy selects that `PodSnapshot` like any other. To fill
 the copy before users create their own snapshots, an administrator creates
 one such `PodSnapshot` and names it in the policy.
 
-The manifest of such a copy names the content of the cluster that took the
-snapshot. The artifact handle of an imported content names the same UID:
-`artifacts/<uid>/containers/<container>`. For an imported content, the cache
-controller and the restore use the UID in the handle where they use the UID
-of the content today: for the directory of the copy and for the comparison
-with the manifest. The check of SNEP-1001 does not change.
+Each node uses the local `PodSnapshotContent` UID (`contentUID`) for its
+managed directory. Policies that select the same content share one copy.
+Imports with the same store and artifact handles reuse one content.
+Distinct content UIDs require separate downloads and disk space. With room for only one, the second fill can fail with
+`SizeLimit`.
+
+The coordinator records the source UID in `spec.snapshots[].artifactUID`.
+Native content uses its own UID. For an import, the coordinator reads the
+original UID from `artifacts/<uid>/containers/<container>` in the handle.
+The source UID can contain up to 256 ASCII characters. The local UID has
+at most 36 characters. The agent validates the manifest against the source
+UID and container, even when it opens a copy under a different local UID.
+
+**Initialize a node.** The agent drains old fills, then reads the object
+again. If the UID changed or deletion started, it stops this request.
+If the object still needs initialization, the agent asks PageBroker to
+clear the managed cache. The request carries only a request ID.
+
+```mermaid
+sequenceDiagram
+    participant O as Coordinator
+    participant A as Cache controller
+    participant B as PageBroker
+    O->>A: New node cache object with selections
+    A->>B: AbortTrackedNodeCacheFills
+    B-->>A: Fills drained
+    Note over A: Confirm the same live object still needs initialization
+    A->>B: ResetNodeCache
+    alt Cache in use
+        B-->>A: Busy
+        Note over A: Retry on the shared minute check
+    else Reset succeeds
+        B-->>A: Cache empty
+        A->>O: Report initialized=true on the same object
+        O->>A: Grant a fill when eligible
+    end
+```
+
+PageBroker requires exclusive access. It checks for a disconnected caller
+before changing files. It clears private work, renames `artifacts/` to
+`.reset/` and removes that tree. It holds access until disk work stops,
+even if the caller disconnects. Active readers can finish before reset.
+
+On Busy, failure or a lost reply, the agent logs the cause and retries on
+the shared minute check. Restores use the store. The node uses no fill slot
+and spends no attempt. After success the agent sets `status.initialized`
+on the same object with a version check. If the write conflicts or its reply
+is lost, the agent reads the object again before retrying the write.
+A restart before that write can repeat the reset. An initialized object
+keeps its copies across restarts, even when the list later becomes empty.
 
 ### Fill Queue
 
-The node runs one fill at a time. `maxStoreFills` limits fills across the
-cluster; removals do not use this limit. S3 fills also share PageBroker's
+The node runs one fill at a time. `maxStoreFills` applies only to fills.
+Removals and restores use no fill slots. S3 fills also share PageBroker's
 local S3 transaction slots with other S3 operations. Their files occupy the
 node cache and consume no tmpfs staging byte budget.
 
-There is no separate queue. The node cache objects are the queue, and the
-coordinator keeps nothing that it cannot read back from them.
+The coordinator keeps one queue of waiting nodes. It adds each node once,
+in arrival order. After a restart it rebuilds the queue from the node cache
+objects. The order can change. The attempt count and minimum delays survive.
 
-1. The coordinator counts the nodes that have a source. While the count is
-   below the store limit ([API](#api)), it picks a node that has no source,
-   whose Node has a `Ready` condition with status `"True"`, and whose cache
-   controller wrote its status in the last five minutes. It writes a source
-   into one of that node's copies that is not `Ready` or `Failed`.
-2. The cache controller fills a copy when its entry has a source and the
-   status does not report the copy as `Ready` or `Failed`.
-3. When the fill ends, the cache controller reports the copy as `Ready` or
-   `Failed` in the status.
-4. The coordinator removes the source. Another node can then fill.
+1. Before granting fills, the coordinator uses a field selector to list all
+   nodes with a Store source. It counts them against one limit across all
+   stores. Below the limit, it picks a node with no source and no
+   `Filling` copy. The Node must be `Ready` and the node cache object must
+   have `status.initialized` set to true.
+2. It grants a source only to a selected copy with no status entry or with
+   state `Pending`. A copy in `Removing` counts toward the 500 status entries
+   until cleanup ends. If the list is full, a copy that needs a new entry
+   waits for space. A `Pending` copy already has an entry and can proceed.
+3. Each grant has a fresh `spec.source.grantUID` and permits one attempt.
+   The controller records the UID in `status.lastGrantUID` when it claims
+   the grant or refuses the copy because the cache is full.
+4. A matching UID and a `Filling` row keep the slot during transfer and
+   recovery. When the attempt ends, the coordinator clears the source.
+   It can reuse the slot once the API confirms release. The node cannot
+   reuse the grant, even if the source remains or the status row disappears.
+5. A node with more work joins the tail. On each pass the coordinator visits
+   each waiting node at most once. It skips copies still waiting for their
+   [retry delay](#fill) and can choose another copy on that node. If all
+   copies must wait, the node returns to the tail.
 
-The store limit is one number for the whole cluster, across all snapshot
-stores, and it covers fills only, not restores. Retries stay inside it,
-because a node keeps its source while it tries again. A node never has more
-than one source, so it fills one copy at a time.
+```mermaid
+sequenceDiagram
+    participant A as Node A
+    participant O as Coordinator
+    participant B as Node B
+    A->>O: Pending after the first failure
+    O->>O: Confirm release and put A behind B
+    O->>B: Grant the free slot
+    B->>O: Ready
+    O->>O: Release B and check A on the shared minute check
+    O->>A: New grant once the delay has elapsed
+```
 
-While a copy of its node is not `Ready` or `Failed`, the cache controller
-writes `status.updatedAt` at least once a minute. The coordinator removes
-the source of a node whose status is older than five minutes. A node with
-nothing to fill does not write it, so an old status on such a node is
-normal.
+If Kubernetes applies a grant after the request times out, concurrent
+fills can temporarily exceed the store limit. When the coordinator sees
+that the count is at or above the limit, it waits for capacity before
+granting another fill.
+
+The coordinator sets `spec.source.grantedAt` when it grants a source.
+The controller sends a heartbeat each minute only while it fills a copy
+or resolves the outcome under that grant. Every status write updates
+`status.updatedAt`. Between attempts the controller sends no heartbeats.
+
+The coordinator checks the queue on relevant changes and once a minute
+while it has grants or waiters. All nodes share this check.
+It measures silence from the later of `grantedAt` and `updatedAt`. After
+more than five minutes of silence, it releases a still-needed source and
+waits five minutes before trying that node again. A real status update
+extends this window. An older grant without `grantedAt`
+expires if `updatedAt` is missing or more than five minutes old. Keep node
+and coordinator clocks in sync to avoid early or late expiry.
+
+When the coordinator removes a copy from the selection, it clears that
+copy's source in the same update.
 
 A cache controller that cannot read its node cache object for five minutes
 cancels its fill. Until it does, more nodes than the store limit can read
 the snapshot store.
 
+For a preview upgrade or rollback, pause new grants, let active fills
+finish and clear old sources. Install the CRDs first. Resume scheduling
+when the operator and agents use the same grant rules. The agent ignores
+a source without a UID. The coordinator clears an unclaimed legacy source
+and waits for any `Filling` row to settle before it issues a new grant.
+
 ### Fill
 
 PageBroker uses these paths under the node cache root. Every `<uid>` is the
-UID of the `PodSnapshotContent`. For an imported content, it is the UID in
-the artifact handle ([Selecting Copies](#selecting-copies)).
+UID of the local `PodSnapshotContent`, including for an import.
 
 | Path | Meaning |
 | --- | --- |
 | `.fill/<uid>.<transaction-id>` | Private work for one fill attempt. |
 | `artifacts/<uid>` | The only location a restore can use. |
 | `.delete/<uid>` | An authorized removal awaiting cleanup. Every retry uses this path. |
+| `.reset/` | The detached cache during a reset. |
+
+Selection alone creates no status entry. The agent uses the recorded sizes
+to calculate free space. A new grant needs no directory checks for the
+destination or other selected copies. If the destination already exists,
+PageBroker refuses the fill. The agent applies the normal failure policy.
 
 A fill goes like this:
 
-1. The cache controller reads the `PodSnapshotContent` that the entry names,
-   and asks PageBroker to fill the copy. The request identifies the content
-   and names no path.
+1. The cache controller can go directly from no entry to `Filling`.
+   It writes `Filling` and `lastGrantUID` together against the object version
+   that grants the source. On a conflict it checks the assignment again. After
+   the write succeeds, it starts the timeout, reads the named
+   `PodSnapshotContent`, and asks PageBroker to fill the copy. The request
+   identifies the content and names no path.
 2. PageBroker reads the list of files and their sizes from the snapshot
    store. On a PVC store it scans the directory of the snapshot. On an S3
    store it reads the index that the checkpoint wrote.
@@ -326,7 +424,7 @@ A fill goes like this:
    to `artifacts/<uid>`. It never replaces an existing copy or publishes
    while `.delete/<uid>` remains.
 7. The cache controller reports the copy as `Ready`, with its size and the
-   UID of its directory.
+   source UID.
 
 Illustration I2 shows the steps.
 
@@ -336,7 +434,8 @@ sequenceDiagram
     participant PB as PageBroker
     participant Store as Snapshot store
     participant Cache as Node cache
-    CC->>PB: 1. Fill the copy of this PodSnapshotContent
+    Note over CC: 1. Claim the grant and start the timeout
+    CC->>PB: 1. Stage the source under the local content UID
     Store->>PB: 2. List of files and their sizes
     Note over PB: 3. Refuse a copy that does not fit the size limit
     Store->>PB: 4. Files
@@ -353,19 +452,22 @@ A restore never sees a partial copy, because the copy appears under
 `artifacts/` in one step. A failed or cancelled fill deletes its temporary
 directory.
 
-After a restart or a lost commit reply, the controller can recover a managed
-copy without a download. It checks the marker, each container's manifest,
-and the file types. The marker records ownership. It does not verify file
-contents. If a manual copy occupies the path, the fill fails and leaves
-the files in place.
+After an interrupted fill or a lost commit reply, the controller asks PageBroker to
+inspect the local content directory. PageBroker checks the ownership marker
+and directory layout. It reports the copy state and, for a managed copy,
+the size. The controller can then recover the copy as `Ready` without
+downloading it again. A manual copy blocks the fill and stays in place.
+
+Recovery trusts the atomic rename. It does not read manifests or verify
+file contents. A managed copy with a mismatched manifest can become
+`Ready` and fail at restore. A presence check alone never establishes
+ownership.
 
 **Size limit.**
 
-- **What counts:** the total size of the `Ready` copies. The cache
-  controller records the size of a copy when its fill ends. A withdrawn
-  `Ready` copy stays in `status.used` until removal finishes, including while
-  its files are under `.delete/`. A directory that two copies share is
-  counted for each of them. Other files on the same disk are not counted.
+- **What counts:** `status.used` includes `Ready` and `Removing` copies.
+  The cache controller keeps the size and `artifactUID` until cleanup ends,
+  even while the files are under `.delete/`. It counts each local copy once. Other files on the same disk do not count.
 - **A copy that does not fit:** is `Failed` with the reason `SizeLimit`.
   When another copy is removed from the node, or the size limit changes,
   the cache controller removes these entries from the status, and the
@@ -373,25 +475,22 @@ the files in place.
 - **A limit below the size in use:** stops new fills and keeps the existing
   copies.
 
-**Timeout.** The timeout starts when the fill starts, in step 1. When it
-ends, PageBroker stops the fill.
+**Retries.** PageBroker stops the fill when the timeout expires. A failure,
+timeout, or interruption counts once. The cache controller records the
+count, cause, and `lastFailureTime` with the new state.
 
-**Retries.** The cache controller tries a fill three times, and waits one
-minute after the first failure and five minutes after the second.
-
-- A fill that fails or reaches the timeout counts as an attempt. The cache
-  controller then reports the copy as `Pending`, with the count and the
-  cause.
-- A fill that an agent restart or a PageBroker restart interrupts counts
-  as an attempt.
-- A fill that is refused for the size limit or cancelled does not count.
-- The node cache object holds the count, so an agent restart keeps it.
-- After the third failure the copy is `Failed` with the reason
-  `RetriesExhausted`, and the cache controller makes no further attempt.
+- After the first or second failure, the controller reports `Pending`.
+  The coordinator releases the slot and waits at least one minute after
+  the first failure and five minutes after the second. It measures the
+  delay from `lastFailureTime`. The next queue pass can grant another
+  attempt if a slot is free.
+- After the third failure it reports `Failed` with reason `RetriesExhausted`.
+- A size limit refusal or cancellation costs no attempt. After cancellation,
+  a selected copy returns to `Pending`.
 - To try again, the administrator deletes the node cache object of the
   node. The coordinator creates it again, and every count starts at zero.
-  A fill that is running is cancelled. The controller recovers complete
-  managed copies from disk and reports them as `Ready` again.
+  A reset cancels the active fill and clears all local copies on this node.
+  Restores use the store until the controller reports the copy as `Ready`.
 
 ### Removal
 
@@ -401,20 +500,24 @@ The coordinator removes a copy from `spec.snapshots` in two cases:
   the rule in [Selecting Copies](#selecting-copies).
 - No policy selects a snapshot of that content for the node.
 
-The cache controller then removes the copy in these steps:
+As soon as the agent sees the withdrawal, new restores use the snapshot
+store, even if the copy still says `Ready`. The agent follows these steps
+for a published copy.
 
-1. The cache controller sees that the status reports a copy that is no
-   longer in `spec.snapshots`. From now on, the agent does not choose the
-   copy for a new restore. It reads this from the node cache object, so the
-   rule holds after an agent restart. New restores read the snapshot store.
-2. The cache controller asks PageBroker to delete the directory of the
-   copy. PageBroker records which copy each restore reads. It refuses while
-   such a restore is running, and the cache controller tries again.
+1. The cache controller writes `Removing` only if the node cache object has
+   the same UID and version and the copy is still absent from the spec.
+   On a conflict, it reads the object again before acting.
+2. After the write succeeds, the controller asks PageBroker to delete the
+   copy. PageBroker refuses while a restore reads it. The controller tries
+   again after the reader finishes.
 3. PageBroker renames the whole copy from `artifacts/<uid>` to `.delete/<uid>`
    on the same filesystem. The rename hides the copy from new restores in
    one step. PageBroker then removes only the renamed tree.
 4. Space becomes available as files are removed. Delete succeeds only after
    cleanup finishes. The cache controller then removes the status row.
+   If cleanup fails, PageBroker returns the error and leaves the detached
+   tree. The controller can repeat the authorized Delete on reconciliation.
+   PageBroker has no background deletion worker.
 
 The cache controller removes a copy only when it can read the node cache
 object of its node. When it cannot, or when the object does not exist, it
@@ -423,21 +526,23 @@ under `.delete/` without a new selection decision. The coordinator follows
 the same principle
 ([Selecting Copies](#selecting-copies)).
 
-The status records the UID of the directory of each copy, so the cache
-controller finds the directory after the content is deleted. Two contents
-can name one directory, for example an imported content and the content that
-took the snapshot. When another copy in `spec.snapshots` has the same
-directory, the cache controller keeps the directory and only removes the
-status row.
+The status row retains `contentUID` after the content is deleted. Removing an
+import leaves every other local copy and the source checkpoint untouched.
+When a withdrawn row has reason `Missing` or `RetriesExhausted`, PageBroker
+checks the local directory. A managed copy enters normal removal with its
+measured size. An absent or manual copy needs no deletion. If the check
+fails, the controller retains the row and retries.
 
 The controller cancels an active fill when it sees that the coordinator
 withdrew the source. It does not read the assignment again before commit.
 If PageBroker publishes first, the controller accounts for the copy.
 It removes the copy during reconciliation if no policy still selects it.
 
-If a policy selects the copy again during removal, the controller finishes
-removal and clears the status row. The coordinator can then grant a new fill.
-The fill cannot publish over unfinished removal.
+The coordinator can list a copy again as soon as a policy selects it. If
+reselection wins the race with the `Removing` write, the agent keeps the
+copy. Once the write succeeds, the agent finishes removal even if the copy
+returns to the spec. New restores use the store and a new fill waits until
+the controller clears the status entry.
 
 To remove a copy from one node only, the administrator changes the labels of
 that node, or changes the policy, so that no policy selects the copy for
@@ -445,48 +550,64 @@ that node.
 
 ### Failure and Recovery
 
-The agent and PageBroker inspect the copy involved in a restore, fill, or
-removal. Recovery can also inspect the reserved `.fill/` and `.delete/`
-directories. It never scans published copies to decide which to delete.
+After initialization, the agent checks individual directories only for
+restore, interrupted publication and removal. Before serving requests,
+PageBroker clears `.fill/`, `.delete/` and `.reset/` on a writable cache.
+It removes unfinished fills and detached
+copies. It leaves published copies and read-only caches untouched. A slow
+filesystem can delay startup. If cleanup fails, PageBroker logs the error
+and continues startup. Leftover files use disk space and a detached copy
+blocks publication under the same UID until cleanup succeeds.
 
-Managed PageBroker establishes recovery before serving work. Its recovery
-worker removes interrupted fills before admitting new fills. It finishes
-only already renamed trees under `.delete/`, with each UID protected from
-concurrent publication. A blocked cleanup does not stop unrelated restores.
-Cleanup errors stay visible and retryable. Manual caches have no startup sweep.
+After an agent restart, the controller calls `AbortTrackedNodeCacheFills`
+to cancel and drain old fills. Active readers stay protected. Atomic rename
+does not guarantee durability after power loss.
 
-The following rules cover process restarts. Atomic rename does not guarantee
-that directory changes survive sudden loss of node power.
+If Abort fails and a transfer can still be active, the controller keeps
+the row in `Filling` and runs the same cleanup. It retries failed cleanup
+on the shared minute check. New fills, inspections and removals wait.
+Existing ready copies can still serve restores. After cleanup, report
+the original failure once or inspect the destination if Commit ran.
 
-| Restart | Recovery |
+Before starting new work, the controller checks the recorded state against
+the result on disk. A timestamp alone cannot show that a fill stopped.
+
+| State | What the cache controller does after restart |
 | --- | --- |
-| Agent only | `CleanNodeCacheFills` cancels and drains live fills before removing their work. The controller resumes withdrawn `Ready` and interrupted `Pending` removals. Active readers stay protected. |
-| PageBroker only | Startup reclaims old fill work even when Abort reports an unknown transaction. It resumes renamed deletions. Published copies remain. New fills wait for old fill cleanup. |
-| Both processes | PageBroker recovers reserved work. The agent retains removal status and accounting until cleanup is confirmed, then permits reselection and refill. |
+| No entry | Wait for a fresh grant to fill the copy. |
+| `Pending` | Wait for a matching, unused grant before filling. |
+| `Filling` | Recover a published managed copy as `Ready`. Otherwise count the interruption once, even if the agent stopped before it called PageBroker. |
+| `Ready` | Keep the copy if selected. Otherwise start removal. |
+| `Removing` | Resume removal. Keep the size in use until PageBroker confirms cleanup. |
+| `Failed` | Keep the failure until a retry or reset allowed by [Fill](#fill). |
 
-An interrupted fill counts toward the three-attempt limit in [Fill](#fill).
-A retry after a lost Delete reply succeeds when both paths are absent.
-A lost status reply requires a fresh status read before more work starts.
+After a lost status reply, the controller reads the object again before
+acting. It updates the failure count and state in one write to avoid
+counting an attempt twice. A repeated delete succeeds when both paths are
+absent. The controller clears withdrawn entries without a copy once any
+fill work has stopped.
 
 - **Coordinator restart:** The coordinator reads the policies, snapshots,
   Nodes, and node cache objects again and continues. Until then, no copy
   is added or removed, waiting nodes wait, and a running fill continues.
-- **Cache controller not running:** The node gets no source. Its node cache
-  object lists a copy that is not `Ready`, and has no `status.updatedAt` or
-  an old one.
+- **Cache controller not running:** A `Ready` node can hold a slot until
+  the coordinator detects silence and withdraws the source.
 - **Node offline:** The coordinator removes the source of the node, as
   described in [Fill Queue](#fill-queue). The node cache object keeps its
   last content.
-- **Node that returns:** A node that comes back after its Node object was
-  deleted can still hold copies. The controller recovers managed copies
-  that a policy selects again. It leaves the others on disk.
+- **Node that returns:** A node with the same initialized object keeps
+  its copies. If the coordinator creates a new object, the agent resets
+  the cache before the first grant.
 - **Full disk:** A fill that cannot write fails ([Fill](#fill)).
-- **Manually deleted copy:** The status reports the copy as `Ready` until a
-  restore on the node does not find it. The restore reads the snapshot
-  store. The cache controller sets the copy to `Failed` with the reason
-  `Missing`, and emits a `CopyMissing` event. Snapshot does not fill the
-  copy again automatically. The administrator fills it again with the retry
-  in [Fill](#fill).
+- **Manually deleted copy:** If a restore cannot find a selected `Ready`
+  copy, it reads the snapshot store and reports the missing copy to the
+  cache controller. The controller discards the report if the node cache
+  object changed or the copy is no longer selected and Ready. Otherwise,
+  the controller sets the copy to `Failed` with reason `Missing` and emits
+  `CopyMissing`. If the status write fails, it does not retry the report.
+  The copy can remain `Ready` and count toward the size limit until another
+  restore reports it missing. Snapshot does not refill the copy automatically.
+  To retry, follow the steps in [Fill](#fill).
 
 ### API
 
@@ -547,15 +668,22 @@ spec:
       name: llm-base
       contentUID: 5f0c0f8e-3b0a-4c58-9d55-7f1d2a9e1c11
       contentName: snapcontent-5f0c0f8e
+      artifactUID: 5f0c0f8e-3b0a-4c58-9d55-7f1d2a9e1c11
       policies: [gpu-pool-a, team-a-warm]
     - namespace: team-a
       name: llm-large
       contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
       contentName: snapcontent-3c9e2b74
+      artifactUID: f4737221-8360-4524-aa7f-e85ebdb63c10
       policies: [gpu-pool-a]
-      source:
-        from: Store
+  source:
+    contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
+    from: Store
+    grantUID: 4d9d7399-6eb9-476b-8eaf-39f03f269a15
+    grantedAt: "2026-11-29T13:59:00Z"
 status:
+  initialized: true
+  lastGrantUID: 4d9d7399-6eb9-476b-8eaf-39f03f269a15
   updatedAt: "2026-11-29T14:00:00Z"
   used: 157Gi
   maxSize: 300Gi
@@ -565,11 +693,14 @@ status:
       contentUID: 5f0c0f8e-3b0a-4c58-9d55-7f1d2a9e1c11
       artifactUID: 5f0c0f8e-3b0a-4c58-9d55-7f1d2a9e1c11
       state: Ready
+      lastTransitionTime: "2026-11-29T13:50:00Z"
       size: 157Gi
     - namespace: team-a
       name: llm-large
       contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
-      state: Pending
+      artifactUID: f4737221-8360-4524-aa7f-e85ebdb63c10
+      state: Filling
+      lastTransitionTime: "2026-11-29T13:59:00Z"
       attempts: 1
       lastFailureTime: "2026-11-29T13:58:00Z"
       message: "attempt 1 failed: the snapshot store did not answer"
@@ -579,21 +710,28 @@ status:
 | --- | --- | --- |
 | `spec.snapshots` | list, at most 500 entries | The copies that the node should hold. |
 | `spec.snapshots[].namespace`, `.name` | string, required | The `PodSnapshot` that the copy is listed under. |
-| `spec.snapshots[].contentUID` | string, required | UID of the `PodSnapshotContent`. |
+| `spec.snapshots[].contentUID` | string, required | Local content UID and managed directory name. |
 | `spec.snapshots[].contentName` | string, required | Name of the `PodSnapshotContent`. The cache controller reads it to fill the copy. |
+| `spec.snapshots[].artifactUID` | string, required, at most 256 characters | Source UID. For imports, this is the UID in the artifact handle. |
 | `spec.snapshots[].policies` | list of string, 1 to 4 entries | Names of the policies that select this copy for the node, in name order. When more than 4 policies select it, the first 4. |
 | `spec.snapshots[].unlistedPolicyCount` | integer | Policies that select this copy beyond the 4 names. |
-| `spec.snapshots[].source` | object, on at most one entry | Set while the node may fill this copy. |
-| `spec.snapshots[].source.from` | enum, required | Where the copy comes from. The only value is `Store`. |
+| `spec.source` | object, optional | Set while the node may fill one selected copy. |
+| `spec.source.contentUID` | string, required | The content UID of a copy in `spec.snapshots`. |
+| `spec.source.from` | enum, required | Where the copy comes from. The only value is `Store`. |
+| `spec.source.grantUID` | UUID, optional for older objects | Unique ID of this attempt. Required on each new grant. |
+| `spec.source.grantedAt` | time, optional | When the coordinator granted the source. |
 | `spec.unlistedSnapshotCount` | integer | Selected snapshots beyond the first 500 by namespace and name. They are not filled. |
-| `status.updatedAt` | time | When the cache controller last wrote the status. |
+| `status.initialized` | boolean, optional | The agent completed reset for this object. An absent value means false. |
+| `status.lastGrantUID` | UUID, optional | Last grant the node claimed or settled. Retained until the next claim or settlement. |
+| `status.updatedAt` | time | Time of any status write, including a heartbeat permitted by [Fill Queue](#fill-queue). |
 | `status.used` | quantity | The size in use, as defined in [Fill](#fill). |
 | `status.maxSize` | quantity | The configured size limit. |
-| `status.snapshots` | list, at most 500 entries | One entry for each copy that the node holds or tried to fill, including a copy that is being removed, with `contentUID` as the key. |
+| `status.snapshots` | list, at most 500 entries | One entry for each copy that the node holds or tried to fill, including copies in removal, keyed by `contentUID`. |
 | `status.snapshots[].namespace`, `.name` | string | The `PodSnapshot` that the copy is listed under. |
-| `status.snapshots[].contentUID` | string | UID of the `PodSnapshotContent`. |
-| `status.snapshots[].artifactUID` | string | The UID that names the directory of the copy. Equal to `contentUID`, except for an imported content ([Selecting Copies](#selecting-copies)). |
-| `status.snapshots[].state` | enum | `Pending`, `Ready`, or `Failed`. |
+| `status.snapshots[].contentUID` | string | Local content UID and managed directory name. |
+| `status.snapshots[].artifactUID` | string, optional, at most 256 characters | Source UID for this copy. It can differ from the directory name. |
+| `status.snapshots[].state` | enum | `Pending` waits for a fill or retry. `Filling` marks an active attempt. `Ready` is available while selected. `Removing` marks removal in progress. `Failed` stops automatic attempts. |
+| `status.snapshots[].lastTransitionTime` | time, optional | When the agent first recorded the current state. Heartbeats and other updates to the same state leave it unchanged. |
 | `status.snapshots[].reason` | enum | Only with `Failed`: `SizeLimit`, `RetriesExhausted`, or `Missing`. |
 | `status.snapshots[].message` | string, at most 256 characters | A description of the last failure. |
 | `status.snapshots[].attempts` | integer | Failed attempts, 0 to 3. |
@@ -606,7 +744,7 @@ types use these new values:
 | Value | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `storage.nodeCache.maxSize` | quantity, such as `500Gi` | none | The size limit of the copies on each node. Without it, no node fills a copy. |
-| `storage.nodeCache.maxStoreFills` | integer, 1 or more | `2` | The store limit: the number of nodes that fill from the snapshot store at the same time. |
+| `storage.nodeCache.maxStoreFills` | integer, 1 or more | `2` | Best-effort limit on concurrent fills across all snapshot stores. |
 | `storage.nodeCache.fillTimeout` | duration, such as `2h` | `2h` | The longest time for one fill attempt. |
 
 The values apply only when `storage.nodeCache.enabled` is `true`. The number
@@ -634,7 +772,9 @@ write access to `SnapshotCachePolicy`, and delete access to
 - **Namespaces:** A policy names each namespace. It has no entry that selects
   the snapshots of all namespaces.
 - **Node cache object:** The object names snapshots and their namespaces.
-  Restrict read access to it as for `PodSnapshotContent`.
+  Restrict read access to it as for `PodSnapshotContent`. Restrict creation,
+  deletion and status writes to trusted controllers and administrators.
+  Replacing the object can destroy every local copy on that node.
 - **Events:** The copy events name snapshots ([Monitoring](#monitoring)).
   Restrict read access to them in the same way.
 - **Agent permissions:** Kubernetes permissions apply to a kind, not to one
@@ -645,11 +785,10 @@ write access to `SnapshotCachePolicy`, and delete access to
 - **Write access:** PageBroker gains write access to the node cache
   ([API](#api)). PageBroker already runs as a privileged container, so
   the read-only mount was not a security boundary.
-- **File operations:** Managed mode reserves `.fill/` and `.delete/` for
-  PageBroker. Administrators must not place manual copies there. PageBroker
-  receives identities, not paths, and rejects symbolic links in these paths.
-  Publication and removal require same-filesystem rename. The agent keeps
-  its read-only mount. Restores cannot read either private work directory.
+- **File operations:** Reserve a dedicated root for the managed cache.
+  Keep store data outside that root. PageBroker rejects symbolic links in
+  managed paths and uses same-filesystem rename. The agent mounts the cache
+  read-only. Restores cannot read `.fill/`, `.delete/` or `.reset/`.
 - **Snapshot store:** A fill only reads the snapshot store, with the
   credentials that PageBroker already has.
 - **Deleted copies:** Deleting a copy does not guarantee that its data cannot
@@ -674,14 +813,18 @@ Each selected node stores a full copy: a 189 GB snapshot on 50 nodes uses
 about 9.5 TB of local disk.
 
 Each selected node has one node cache object. Its cache controller watches
-only that object, and writes its status when a state changes and once a
-minute while the node has a copy to fill. The coordinator is the only
+only that object, and writes its status when a state changes. It sends
+minute heartbeats only under the conditions in [Fill Queue](#fill-queue). The coordinator is the only
 component that watches the policies and all snapshots.
 
 ### Monitoring
 
-The node cache object of a node shows its copies ([API](#api)). The cache
-controller also emits these events on the node cache object of its node.
+Use `lastTransitionTime` to see how long a copy has been in its current
+state. During a fill, `status.updatedAt` shows contact with the API server.
+It does not measure download progress. An old timestamp is normal while
+the node waits for a source. Use `attempts` and `lastFailureTime` to check
+when the coordinator can grant another attempt.
+The cache controller also emits these events on its node cache object.
 Each event names the `PodSnapshot` and the `PodSnapshotContent` UID.
 Kubernetes lists the events of a cluster-scoped object in the `default`
 namespace.
@@ -691,7 +834,7 @@ namespace.
 | `CopyReady` | Normal | A fill ended, and the copy is in the node cache. |
 | `CopyFailed` | Warning | A fill attempt failed or was refused. The message gives the cause and the attempt number. |
 | `CopyRemoved` | Normal | The copy was deleted from the node. |
-| `CopyMissing` | Warning | A restore found no copy for a snapshot that the node cache object reports as `Ready`. |
+| `CopyMissing` | Warning | The cache controller marked a copy as `Missing` after a restore could not find it. |
 
 The `RestoreSourceSelected` event of SNEP-1001 gains one reason for reading
 the snapshot store: the copy is being removed.
@@ -707,54 +850,81 @@ the snapshot store: the copy is being removed.
 
 ### Test Plan
 
-**Unit.** Operator tests cover the selection of copies and the sources
-under the store limit. They include two snapshots on one content, which give
-one copy that stays until the last of them is no longer selected, and two
-policies that select one copy, which lists both names. Agent tests
-cover the fill and the removal in the cache controller, with a fake
-PageBroker. They also cover an imported content: its copy is in the
-directory that the UID in the artifact handle names, a copy whose manifest
-names another UID is refused, and a directory that two contents share stays
-until the last of them is removed. Chart tests cover the new values, the
+**Unit.** Operator tests compare incremental selection with a full rebuild
+after restart. They check queue order, minimum delays, grant expiry and
+slot handoff after confirmed release. Agent tests check that a lost reply
+or a restart cannot repeat an attempt. Only active fills and recovery send
+heartbeats. Failed cleanup delays new work and preserves completed results.
+The coordinator counts grants and
+never grants a second fill on a node with a `Filling` copy. Two snapshots
+on one content give one copy until the last selection ends. A copy selected
+by two policies lists both names.
+
+Agent tests use a fake PageBroker for fill and removal. They check that
+only state changes update `lastTransitionTime` and an interrupted fill
+counts once. Two content UIDs for one source use different local directories.
+Removing one leaves the other usable. Restore checks the source UID in the
+manifest and rejects a mismatch. Chart tests cover the new values, the
 mount, and the permissions.
 PageBroker tests cover S3 fills sharing local S3 transaction slots with
 restores. A full byte budget with a free slot still admits a fill. Zero or
 busy slots refuse before S3 I/O. Fills consume no tmpfs staging bytes.
 
 Removal tests fail or stop work before rename, after rename, and halfway
-through cleanup, including after the manifest is gone. A fresh broker resumes
-only detached trees. Retries with the same or a new transaction ID finish
-cleanup. Both-path conflicts, unsafe entries, and rename errors preserve data.
+through cleanup, including after the manifest is gone. Before rename,
+a failure leaves the copy published. After rename, the controller keeps
+the size in use until cleanup succeeds. A fresh broker clears detached
+trees on a writable cache. After a lost reply, an authorized Delete with
+a new request ID and no transaction ID succeeds if both paths are absent.
+Conflicting paths, unsafe entries and rename errors preserve data.
 Overlapping artifact roots also acquire readers. A blocked cleanup on one UID
 leaves another UID usable. Tests retain accounting and exclusion through agent
 and broker restarts, lost replies, status conflicts, and object replacement.
 
-**End to end.** The existing suite gains these scenarios, for a PVC store and
-for an S3 store:
+**End to end.** The existing suite gains these scenarios. Each runs for a
+PVC store and for an S3 store, unless it names one.
 
 - A policy fills the copy on the selected nodes only, and a restore reads it.
 - Deleting the last policy that selects a content removes its managed copy.
   Disabling management leaves the files on disk.
-- A manual copy at the destination stays untouched. The controller never
-  reports it as `Ready`.
-- Withdraw a selection during a fill. If publication wins the race, the
-  controller removes the copy even after a restart.
-- With more selected nodes than the store limit, no more than the limit
-  fill at the same time.
+- Seed a manual copy before first use. Reset removes it. A manual copy
+  inserted after initialization blocks publication.
+- Restart with the same initialized object. Keep the selected copy and
+  clear private work. Recreate the object and verify a new download.
+- Hold a reader during reset. Verify that the node consumes no slot and
+  retries after the reader finishes. Disconnect before and during reset
+  and verify that a delayed request cannot remove a new publication.
+- Select 500 copies. Verify that a grant starts one fill without scanning
+  other directories. Only the current grant permits a download.
+- Withdraw a selection during a fill and restart the agent. The copy is gone
+  afterward. The test does not force the order of publication and withdrawal.
+- PVC store, two nodes: with timely API responses and healthy agents,
+  concurrent fills stay within the store limit even when more nodes wait.
+- Fail the first attempt on one node. A second node uses the slot before
+  the first node gets a new grant and restores from its copy.
 - A copy that does not fit within the size limit is `Failed` with the reason
   `SizeLimit`, and the other copies are not affected.
-- A copy that a restore reads is deleted only after that restore ends.
-- Withdrawal during an active restore waits for the reader. Once detached,
-  new restores use the store. Cleanup, status clearance, reselection, and a
-  fresh fill happen in that order, also across process restarts.
-- S3 fills contend with restores for local slots without reporting a full
-  disk or `SizeLimit` when the broker is busy.
+- PVC store, two nodes: a copy that a restore reads is deleted only after that
+  restore ends.
+- PVC store, two nodes: withdraw a copy during a restore. New restores use the
+  store. Reselect the copy while it is `Removing`. Cleanup waits for readers
+  before a fresh fill, and the size stays in use until cleanup ends.
+- S3 store: a fill and a store restore on one node both succeed. The fill
+  reports no full disk and no `SizeLimit`.
 - After a copy is deleted manually, the next restore reads the snapshot
-  store, and the copy is `Failed` with the reason `Missing`.
+  store. With no concurrent changes, the controller reports `Failed` with
+  reason `Missing` and emits `CopyMissing`.
+
+Component tests cover the cases that a cluster test cannot force: a timed-out
+grant applied late, a reselection before the `Removing` write, a restart
+during removal, publication that wins the withdrawal race, and S3 slot
+contention. Tests also verify that stale reports cannot mark a replacement
+copy as `Missing`. After a failed status write, a new restore can report the
+missing copy again.
 
 ### Graduation Criteria
 
 - **Alpha:** The kinds are `v1alpha1`.
-- **Beta:** The end-to-end scenarios pass for both store types. The effect
-  of a fill on restores on the same node is documented.
+- **Beta:** The end-to-end scenarios pass for the store types that each one
+  names. The effect of a fill on restores on the same node is documented.
 - **GA:** Field evidence shows that the documented limits hold.
