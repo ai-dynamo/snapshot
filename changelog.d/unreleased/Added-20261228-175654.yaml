@@ -1,0 +1,6 @@
+kind: Added
+body: |-
+  `Deployment` snapshot-reuse tests cover scale-to-zero, scale-up, scale-out,
+  and `Pod` replacement. GPU framework coverage is opt-in. See
+  [Snapshot E2E](e2e/README.md#deployment-snapshot-reuse).
+time: 2026-12-28T17:56:54Z

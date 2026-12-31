@@ -97,9 +97,20 @@ def continue_generation(engine: Any) -> None:
     )
 
 
-def serve_api(engine: Any, restored_text: str) -> None:
+def serve_api(
+    engine: Any, restored_text: str, *, cold_timeout: float | None = None
+) -> None:
+    deadline = time.monotonic() + cold_timeout if cold_timeout is not None else None
+    response_sent = False
+
     class GenerateHandler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            if deadline is not None:
+                self.request.settimeout(max(0.0, deadline - time.monotonic()))
+            super().setup()
+
         def do_POST(self) -> None:
+            nonlocal response_sent
             if self.path != "/generate":
                 self.send_error(404)
                 return
@@ -131,8 +142,22 @@ def serve_api(engine: Any, restored_text: str) -> None:
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            response_sent = True
 
     server = HTTPServer(("0.0.0.0", 8000), GenerateHandler)
+    mark("application_ready")
+    if deadline is not None:
+        try:
+            while not response_sent:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("The cold listener did not send a successful response")
+                server.timeout = remaining
+                server.handle_request()
+        finally:
+            server.server_close()
+        return
+
     RESTORE_READY.write_text(
         restored_text + "\n",
         encoding="utf-8",
@@ -152,9 +177,20 @@ def main() -> None:
     engine = create_engine(args.engine_args, snapshot_mode)
     mark("engine_init_end")
     try:
-        text = generate_text(engine, "The capital city of France is")
+        first_response = snapshot_mode and globals().get("benchmark_first_response", False)
+        prompt = (
+            "The capital city of Germany is"
+            if first_response
+            else "The capital city of France is"
+        )
+        text = generate_text(engine, prompt)
         print(f"SGLang pre-checkpoint output={text!r}", flush=True)
         mark("first_inference_complete")
+        if first_response:
+            serve_api(
+                engine, "", cold_timeout=globals()["benchmark_first_response_timeout"]
+            )
+
         if benchmark_token:
             for prompt, expected in [
                 ("The capital city of France is", "paris"),

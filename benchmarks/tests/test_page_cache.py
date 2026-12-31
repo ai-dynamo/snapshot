@@ -149,7 +149,10 @@ class PageCacheTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             inventory = Path(tmp) / "cache-control.json"
             inventory.write_text(
-                json.dumps(dict(model_directory="/hf-cache/resolved-snapshot"))
+                json.dumps(dict(
+                    model_directory="/hf-cache/resolved-snapshot",
+                    requested_revision="1a2b3c4d",
+                ))
             )
             script = helper["command"][-1].replace(
                 "/startup-spans/cache-control.json", str(inventory)
@@ -159,7 +162,9 @@ class PageCacheTests(unittest.TestCase):
                 patch.object(page_cache, "prepare") as prepare,
             ):
                 exec(script, {})
-            prepare.assert_called_once_with("/hf-cache/resolved-snapshot")
+            prepare.assert_called_once_with(
+                "/hf-cache/resolved-snapshot", revision="1a2b3c4d"
+            )
 
     def test_inventory_measures_logical_sizes_without_cache_operations(self):
         with (

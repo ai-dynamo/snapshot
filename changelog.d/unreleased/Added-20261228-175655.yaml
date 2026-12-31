@@ -1,0 +1,6 @@
+kind: Added
+body: |-
+  Optional first-response benchmarks retain failed samples and report counts and
+  medians for matched cold and restored workloads. See
+  [Reproducing the Benchmarks](docs/development/benchmarks-guide.md).
+time: 2026-12-28T17:56:55Z

@@ -11,8 +11,12 @@ artifact. See docs/development/benchmarks-guide.md for why.
 
 from __future__ import annotations
 
+import json
 from statistics import mean, stdev
+
 from typing import Any
+
+from snapshot_benchmarks import first_response_analysis
 
 SUPPORTED_SCHEMA_VERSIONS = (1, 2)
 
@@ -111,8 +115,10 @@ def render(results: list[dict]) -> str:
     results = [_normalize_result(r) for r in results]
     legacy = [r for r in results if r["schema_version"] == 1]
     current = [r for r in results if r["schema_version"] == 2]
+    first_response_text = _render_first_responses(current)
+    current = [r for r in current if r.get("outcome", "passed") == "passed" and r.get("cold_start")]
     if not current:
-        return _render_legacy(legacy)
+        return (_render_legacy(legacy) if legacy else "") + first_response_text
     headline, cold, restore, environment = [], [], [], []
     f = lambda value: "-" if value is None else f"{value:.2f}"
     for r in current:
@@ -258,7 +264,7 @@ def render(results: list[dict]) -> str:
             "\n## Legacy measurements (different timing boundaries)\n\n"
             + _render_legacy(legacy)
         )
-    return text
+    return text + first_response_text
 
 
 def _render_legacy(results: list[dict]) -> str:
@@ -384,3 +390,80 @@ def _render_legacy(results: list[dict]) -> str:
         lines.append("")
 
     return "\n".join(lines) + "\n"
+
+
+def _first_response_group_key(result):
+    """Group repeated runs by model, runtime and comparison controls."""
+    controls = dict(result.get("first_response_controls") or {})
+    inventory = controls.get("model_inventory") or {}
+    controls["model_inventory"] = {
+        key: inventory.get(key)
+        for key in ("resolved_model_path", "requested_revision")
+    }
+    # Residency counters describe each eviction, not the model's identity.
+    # Sorting also makes inventory order irrelevant to repeated-run grouping.
+    controls["model_inventory"]["files"] = sorted(
+        (
+            {key: entry.get(key) for key in ("file", "bytes")}
+            for entry in inventory.get("files") or []
+        ),
+        key=lambda entry: json.dumps(entry, sort_keys=True),
+    )
+    model = result.get("model") or {}
+    environment = result.get("environment") or {}
+    # Measured checkpoint byte counts can vary without changing controls.
+    return json.dumps(
+        [
+            result.get("engine"),
+            {
+                key: model.get(key)
+                for key in ("label", "hf_id_or_path", "tp", "ep", "engine_args")
+            },
+            controls,
+            {
+                key: environment.get(key)
+                for key in ("storage_class", "storage_provisioner", "k8s_version")
+            },
+        ],
+        sort_keys=True,
+    )
+
+
+def _first_response_row(group):
+    summary = first_response_analysis.summarize_group(group)
+    cold, restore = summary["cold"], summary["restore"]
+    return [
+        group[0]["model"]["label"],
+        len(group),
+        f"{cold['measured']}/{cold['passed']}/{cold['samples']}",
+        _fmt(cold["median_seconds"]),
+        f"{restore['measured']}/{restore['passed']}/{restore['samples']}",
+        _fmt(restore["median_seconds"]),
+        _fmt(summary["ratio"]),
+        "; ".join(summary["errors"]) if summary["errors"] else "matched controls",
+    ]
+
+
+def _render_first_responses(results):
+    groups = {}
+    for result in results:
+        if result.get("first_responses") or result.get("first_response_controls"):
+            groups.setdefault(_first_response_group_key(result), []).append(result)
+    if not groups:
+        return ""
+    rows = [_first_response_row(group) for group in groups.values()]
+    return (
+        "\n## First Successful Inference Response\n\n"
+        "Durations run from Pod creation to the first successful HTTP response observed "
+        "by the client inside the workload container. They include scheduling, startup, "
+        "application readiness, and client retry delays. These are non-streaming responses; "
+        "they do not measure time to first token.\n\n"
+        + _table(["Model", "Runs", "Cold measured/passed/attempted", "Cold median (s)",
+                  "Restore measured/passed/attempted", "Restore median (s)", "Ratio", "Comparison"], rows)
+        + "\n\nMedians exclude missing, failed, timed-out, and reversed observations. "
+        "Returned HTTP attempts remain in the raw JSON, including partial runs. "
+        "An exec failure before the final result marker can leave attempts unavailable. "
+        "HTTP request durations use the client's monotonic clock and exclude exec setup. "
+        "Intervals involving Kubernetes timestamps have second precision and cross-clock uncertainty. "
+        "The compiled state retained by the snapshot is an intentional cache difference.\n"
+    )

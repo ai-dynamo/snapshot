@@ -368,16 +368,26 @@ def pod_logs(
     *,
     tail_lines: int | None = 120,
     container: str | None = None,
+    strict: bool = False,
 ) -> str:
+    """Read pod logs, raising on API errors when the caller needs evidence."""
     try:
-        return client.CoreV1Api().read_namespaced_pod_log(
+        # Decode the raw response: some client versions stringify bytes when
+        # preloading text/plain, turning real newlines into literal escapes.
+        response = client.CoreV1Api().read_namespaced_pod_log(
             name=name,
             namespace=namespace,
             tail_lines=tail_lines,
             container=container,
-            _preload_content=True,
+            _preload_content=False,
         )
+        try:
+            return response.data.decode("utf-8", errors="replace")
+        finally:
+            response.release_conn()
     except ApiException as exc:
+        if strict:
+            raise
         return f"<logs unavailable: {api_error_detail(exc)}>"
 
 
