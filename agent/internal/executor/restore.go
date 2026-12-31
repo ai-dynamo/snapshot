@@ -672,9 +672,8 @@ var readInitCmdline = func(pid int) (string, error) {
 // Without the proxy, nothing in the container waits for the restore, and the
 // container does not end when the restored workload does.
 //
-// The controller calls it too, before it asks a container for a cold start: a
-// failed restore attempt can stop the container, and only the proxy reads the
-// cold-start file.
+// The controller calls it too during post-restart recovery, where a cold-started
+// container's PID 1 is already the workload command and must fail immediately.
 func CheckRestoreProxy(pid int) error {
 	cmdline, err := readInitCmdline(pid)
 	if err != nil {
@@ -686,6 +685,51 @@ func CheckRestoreProxy(pid int) error {
 			cmdline, podcontract.RestoreProxyPath))
 	}
 	return nil
+}
+
+// restoreProxyStartupTimeout and restoreProxyPollInterval bound how long
+// WaitForRestoreProxy waits for the OCI runtime init process (such as runc
+// init) to finish execve into the restore proxy. Tests override them.
+var (
+	restoreProxyStartupTimeout = 2 * time.Second
+	restoreProxyPollInterval   = 10 * time.Millisecond
+)
+
+func specUsesRestoreProxy(spec *specs.Spec) bool {
+	return spec != nil &&
+		spec.Process != nil &&
+		len(spec.Process.Args) > 0 &&
+		spec.Process.Args[0] == podcontract.RestoreProxyPath
+}
+
+// WaitForRestoreProxy checks that PID 1 is the restore proxy. When the
+// container's OCI spec configures the restore proxy as PID 1, it polls briefly
+// so a container whose runtime init process (e.g. runc init) has not finished
+// execve yet is not mistaken for one created without NRI.
+func WaitForRestoreProxy(ctx context.Context, pid int, spec *specs.Spec) error {
+	err := CheckRestoreProxy(pid)
+	if err == nil || !specUsesRestoreProxy(spec) || errors.Is(err, os.ErrNotExist) || ctx.Err() != nil {
+		return err
+	}
+
+	deadline := time.NewTimer(restoreProxyStartupTimeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(restoreProxyPollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return err
+		case <-deadline.C:
+			return CheckRestoreProxy(pid)
+		case <-ticker.C:
+			err = CheckRestoreProxy(pid)
+			if err == nil || errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
 }
 
 func inspectRestore(
@@ -710,7 +754,7 @@ func inspectRestore(
 	}
 	log.V(1).Info("Resolved placeholder container", "pid", placeholderPID)
 	if !req.WithoutProxy {
-		if err := CheckRestoreProxy(placeholderPID); err != nil {
+		if err := WaitForRestoreProxy(ctx, placeholderPID, ociSpec); err != nil {
 			return nil, 0, err
 		}
 	}

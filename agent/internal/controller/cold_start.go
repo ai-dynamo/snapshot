@@ -40,8 +40,13 @@ func coldStartable(f *executor.RestoreFailure) bool {
 }
 
 // checkRestoreProxyFn checks that a host PID is the restore proxy, running as
-// PID 1 of its container. Tests replace it.
+// PID 1 of its container, without waiting. Tests replace it.
 var checkRestoreProxyFn = executor.CheckRestoreProxy
+
+// waitForRestoreProxyFn checks that a host PID is the restore proxy, waiting
+// briefly for the runtime init process to finish execve when the container's
+// OCI spec configures the proxy. Tests replace it.
+var waitForRestoreProxyFn = executor.WaitForRestoreProxy
 
 // coldStartTarget returns the host PID of PID 1 in the destination container,
 // when the agent can still ask that process for a cold start: the container
@@ -51,11 +56,11 @@ var checkRestoreProxyFn = executor.CheckRestoreProxy
 // container, and the proxy is then gone or replaced. Only the proxy reads the
 // cold-start file, so a file written to any other PID 1 does nothing.
 func (op *restoreOperation) coldStartTarget(ctx context.Context) (int, error) {
-	hostPID, _, err := op.controller.runtime.ResolveContainer(ctx, op.containerID)
+	hostPID, ociSpec, err := op.controller.runtime.ResolveContainer(ctx, op.containerID)
 	if err != nil {
 		return 0, fmt.Errorf("find the PID 1 of container %s: %w", op.containerID, err)
 	}
-	if err := checkRestoreProxyFn(hostPID); err != nil {
+	if err := waitForRestoreProxyFn(ctx, hostPID, ociSpec); err != nil {
 		return 0, err
 	}
 	return hostPID, nil
