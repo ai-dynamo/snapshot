@@ -25,7 +25,7 @@ import re
 import uuid
 from pathlib import Path
 
-from snapshot_benchmarks.schema import RunResult
+from snapshot_benchmarks.schema import CompareResult, RunResult
 
 DEFAULT_RESULTS_ROOT = Path(__file__).resolve().parents[1] / "results"
 
@@ -50,6 +50,16 @@ def write_result(result: RunResult, directory: Path) -> Path:
         # here would be exactly the failure mode this filename scheme exists
         # to prevent, so a same-run_id collision must be a loud error, not a
         # quiet clobber.
+        raise FileExistsError(f"refusing to overwrite existing result file: {path}")
+    path.write_text(json.dumps(result.to_json_dict(), indent=2, sort_keys=False) + "\n")
+    return path
+
+
+def write_compare_result(result: CompareResult, directory: Path) -> Path:
+    """Writes a `compare` result. The `compare` part of the name keeps it
+    apart from a `run` result of the same model, as `mode` does there."""
+    path = directory / f"{_slug(result.model.label)}-compare-{result.run_id}.json"
+    if path.exists():
         raise FileExistsError(f"refusing to overwrite existing result file: {path}")
     path.write_text(json.dumps(result.to_json_dict(), indent=2, sort_keys=False) + "\n")
     return path

@@ -24,7 +24,7 @@ from unittest.mock import patch, Mock
 
 from kubernetes import client
 
-from snapshot_benchmarks import cli, measurement, report, run
+from snapshot_benchmarks import cli, measurement, metadata, report, run
 from snapshot_benchmarks.engines import ModelSpec
 from snapshot_benchmarks.schema import AgentLogPhases, BenchmarkEnvironment, GpuIdentity
 from snapshot_benchmarks.timing import restore_metrics
@@ -968,6 +968,49 @@ class BenchmarkTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "CustomStorage"):
                 measurement.checkpoint_measurement(
                     config(), "gpu-node", "uid", "content", Path(tmp)
+                )
+            warnings = []
+            self.assertEqual(
+                measurement.checkpoint_measurement(
+                    config(), "gpu-node", "uid", "content", Path(tmp), warnings=warnings
+                ),
+                (12, 1.2),
+            )
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("CustomStorage", warnings[0])
+
+    def test_agent_log_phases_name_the_agent_container(self):
+        line = (
+            'Restore timing summary {"pod":"workloads/restored","snapshot":"snap",'
+            '"restore":{"duration":"8.5s","phases":{"criu_restore":"4.4s"}}}'
+        )
+        cfg = SimpleNamespace(
+            snapshot_e2e_config=lambda: None,
+            snapshot_namespace="snapshot",
+            workload_namespace="workloads",
+        )
+        with (
+            patch.object(run.lifecycle, "checkpoint_agent_pod", return_value="agent-pod"),
+            patch.object(run.k8s, "pod_logs", return_value=line) as pod_logs,
+        ):
+            phases = run._collect_agent_log_phases(
+                cfg, "node", restore_name="restored", snapshot_name="snap"
+            )
+        self.assertEqual(pod_logs.call_args.kwargs["container"], "agent")
+        self.assertEqual((phases.duration, phases.criu_restore), (8.5, 4.4))
+
+    def test_engine_version_ignores_probe_errors(self):
+        for output, expected in (
+            ("log line\n0.35.0\n", "0.35.0"),
+            ("Traceback\nPackageNotFoundError: No package metadata", None),
+            ("", None),
+        ):
+            with (
+                self.subTest(output=output),
+                patch.object(metadata.k8s, "exec_command", return_value=output),
+            ):
+                self.assertEqual(
+                    metadata.engine_version("ns", "pod", "main", "probe"), expected
                 )
 
     def test_checkpoint_inventory_uses_available_agent_tools(self):

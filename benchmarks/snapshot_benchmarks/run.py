@@ -690,7 +690,11 @@ def _collect_agent_log_phases(
     snapshot_cfg = cfg.snapshot_e2e_config()
     try:
         agent_pod = lifecycle.checkpoint_agent_pod(snapshot_cfg, restore_node)
-        log_text = k8s.pod_logs(cfg.snapshot_namespace, agent_pod, tail_lines=2000)
+        # The agent pod has two containers, and the API rejects a log request
+        # that names none.
+        log_text = k8s.pod_logs(
+            cfg.snapshot_namespace, agent_pod, tail_lines=2000, container="agent"
+        )
         restore_pod_key = f"{cfg.workload_namespace}/{restore_name}"
         return logs.parse_agent_log_phases(
             log_text,

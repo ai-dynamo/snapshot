@@ -124,6 +124,69 @@ uv run --project benchmarks python -m snapshot_benchmarks report \
   --results-dir benchmarks/results/<invocation> --out tables.md
 ```
 
+## Comparing Cold Start With Restore
+
+The `compare` command starts one vLLM replica two ways and names the faster
+one. It runs a real cold start with the stock `vllm serve` command. It then
+restores the same model from a snapshot. Use it to decide whether Snapshot
+helps your model on your cluster.
+
+`compare` needs vLLM 0.35.0 or later. It uses the checkpoint routes of the
+engine. It runs the stock `vllm serve` command, with no `app.py`. It does not
+need a work PVC.
+
+The command does these steps:
+
+1. It chooses a source node and a measured node. To choose them yourself, pass
+   `--node` for the source node and `--restore-node` for the measured node.
+2. It starts the cold-start Pod on the measured node. This Pod runs the
+   command that you run without Snapshot.
+3. It starts a source Pod, creates a `PodSnapshot`, and waits until it is
+   `Ready`.
+4. It restores a Pod from the snapshot on the measured node.
+5. It prints the faster option and the reason.
+
+Before each measured start, a short Pod on the measured node pulls the engine
+image and clears the node page cache. This needs the same permissions as
+`run`. `--no-drop-page-cache` skips the cache step.
+
+The clock starts when the tool first sees the Pod scheduled. It stops at the
+first correct answer. An answer is correct when the reply to a fixed prompt
+contains the expected text. The tool polls about four times a second through a
+port-forward, so the stop time can be late by one poll. The clock includes
+container start. Restore times from `compare` are therefore higher than the
+restore times from `run` and the
+[published results](../overview/performance.md).
+
+Each count is 1 by default. To measure more starts, set `--cold-start-count`
+and `--restore-count`. The report shows the mean and the sample standard
+deviation when a count is greater than 1.
+
+These options change what `compare` measures and keeps:
+
+| Option | Meaning |
+| --- | --- |
+| `--options` | Comma-separated starts to measure: `cold-start,restore` (default), `cold-start`, or `restore`. Cold starts always run before restores. With one option, the report names no faster option. |
+| `--toleration` | Adds `key=value:effect` to every Pod. Repeat it for more tolerations. Use it when the GPU nodes have a taint. |
+| `--runtime-class-name` | Sets the RuntimeClass of the server Pods. The default is `nvidia`. Use an empty string when the cluster has no such class. |
+| `--keep` | Skips the final cleanup. The snapshot, its content, the ConfigMap, and a failed Pod stay. The tool still deletes each Pod after its attempt. |
+| `--timeout` | Seconds to wait for each stage. It does not limit the whole run. The default is 1800. |
+
+To write the manifests without Kubernetes calls, add `--dry-run`:
+
+```bash
+uv run --project benchmarks python -m snapshot_benchmarks compare \
+  --context "$BENCHMARK_CONTEXT" --namespace "$WORKLOAD_NAMESPACE" \
+  --snapshot-namespace "$SNAPSHOT_NAMESPACE" --release "$SNAPSHOT_RELEASE" \
+  --pvc-name "$CHECKPOINT_PVC" --model-pvc "$MODEL_PVC" \
+  --engine vllm --model /hf-cache/Qwen3-0.6B --model-label Qwen3-0.6B \
+  --image "$ENGINE_IMAGE" --tp 1 --dry-run
+```
+
+Run the same command without `--dry-run` to measure. The `report` command
+reads the result file and shows the comparison table, the checkpoint time, the
+nodes, the recommendation, and any warnings.
+
 ## Workload Options
 
 | Flag | Meaning |
@@ -289,6 +352,10 @@ The runner attempts to delete its pods, ConfigMap, PodSnapshot and PodSnapshotCo
 after the run. Failed runs keep local evidence. If deletion fails, resources can remain;
 the runner saves `cleanup-errors.json`, raises `CleanupError` and stops the sweep. Use `--keep` to keep resources for debugging. The runner
 still removes earlier restore pods to free GPUs for the next attempt.
+
+If the final cleanup of `compare` fails after the measurements finish, the tool keeps
+the result file for `report`, prints the error and exits with code 1. `compare` does
+not wait for Snapshot to delete the snapshot files.
 
 Compiler caches stay on the work PVC under the run ID. Logs and results are saved
 locally. The runner does not delete model files or PVCs.

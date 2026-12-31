@@ -20,7 +20,7 @@ import yaml
 
 from snapshot_e2e import k8s
 
-from snapshot_benchmarks import metadata, report, results
+from snapshot_benchmarks import compare, metadata, report, results, servers
 from snapshot_benchmarks.engines import ModelSpec
 from snapshot_benchmarks.engines.vllm import VLLMEngine
 from snapshot_benchmarks.engines.sglang import SGLangEngine
@@ -29,6 +29,7 @@ from snapshot_benchmarks.workload import app_configmap, instrument_pod
 from snapshot_benchmarks.measurement import save
 from snapshot_benchmarks import run
 from snapshot_benchmarks.run import BenchmarkConfig, CleanupError, run_benchmark
+from snapshot_benchmarks.schema import CompareResult
 
 ENGINES = {"vllm": VLLMEngine(), "sglang": SGLangEngine(), "trtllm": TRTLLMEngine()}
 
@@ -297,6 +298,113 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     return 0
 
 
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
+    return number
+
+
+def _parse_options(value: str) -> tuple[str, ...]:
+    options = tuple(item.strip() for item in value.split(","))
+    try:
+        compare.CompareConfig(
+            "ns", "ns", "release", "pvc", None, "context", "models", options=options
+        )
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    return options
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    base = k8s.E2EConfig.from_env()
+    namespace = args.namespace or base.namespace
+    cfg = compare.CompareConfig(
+        workload_namespace=namespace,
+        snapshot_namespace=args.snapshot_namespace or namespace,
+        release=args.release or base.release,
+        pvc_name=args.pvc_name or base.pvc_name,
+        kubeconfig=base.kubeconfig,
+        context=args.context,
+        model_pvc=args.model_pvc,
+        drop_page_cache=not args.no_drop_page_cache,
+        cold_start_count=args.cold_start_count,
+        restore_count=args.restore_count,
+        options=args.options,
+        source_node=args.node,
+        measured_node=args.restore_node,
+        runtime_class_name=args.runtime_class_name,
+    )
+    server = servers.SERVERS[args.engine]
+    if args.model:
+        model = ModelSpec(
+            label=args.model_label or Path(args.model).name,
+            hf_id_or_path=args.model,
+        )
+    else:
+        models = {m.label: m for m in _load_models(Path(args.models))}
+        if args.model_label not in models:
+            print(
+                f"error: {args.model_label!r} not found in {args.models}",
+                file=sys.stderr,
+            )
+            print(f"available: {sorted(models)}", file=sys.stderr)
+            return 2
+        model = models[args.model_label]
+    extra = json.loads(args.engine_args)
+    if not isinstance(extra, dict):
+        raise ValueError("engine-args must be a JSON object")
+    model = dataclasses.replace(
+        model,
+        tp=args.tp if args.tp is not None else model.tp,
+        ep=args.ep if args.ep is not None else model.ep,
+        engine_args={**model.engine_args, **extra},
+    )
+    out_dir = results.invocation_dir(Path(args.output_dir), git_sha=run._git_sha())
+    if args.dry_run:
+        folder = out_dir / uuid.uuid4().hex[:12]
+        compare.render_dry_run(
+            cfg,
+            server,
+            model,
+            image=args.image,
+            folder=folder,
+            image_pull_policy=args.image_pull_policy,
+            tolerations=args.toleration,
+        )
+        print(f"Rendered compare manifests into {folder}; no Kubernetes calls")
+        return 0
+
+    def write_and_print(result: CompareResult) -> None:
+        path = results.write_compare_result(result, out_dir)
+        print(f"wrote {path}")
+        if result.recommendation is None:
+            print("No recommendation: fewer than two options were measured.")
+        else:
+            print(f"Recommendation: {result.recommendation.option}. {result.recommendation.reason}")
+
+    try:
+        compare.run_compare(
+            cfg,
+            server,
+            model,
+            image=args.image,
+            image_pull_policy=args.image_pull_policy,
+            tolerations=args.toleration,
+            keep=args.keep,
+            timeout=args.timeout,
+            evidence_dir=out_dir,
+            on_result=write_and_print,
+        )
+    except CleanupError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     text = report.render(results.load_results(Path(args.results_dir)))
     if args.out:
@@ -439,6 +547,101 @@ def build_parser() -> argparse.ArgumentParser:
             action="store_true",
             help="Write manifests without contacting Kubernetes",
         )
+
+    compare_parser = subparsers.add_parser(
+        "compare",
+        help="Time a cold start and a restore of a stock server and name the faster one.",
+    )
+    _add_cluster_args(compare_parser)
+    compare_parser.add_argument(
+        "--engine", choices=sorted(servers.SERVERS), default="vllm"
+    )
+    compare_parser.add_argument(
+        "--model", help="Cached model ID or local directory under /hf-cache"
+    )
+    compare_parser.add_argument(
+        "--model-label", help='e.g. "Qwen3 0.6B", must match models.yaml'
+    )
+    compare_parser.add_argument(
+        "--models", default=str(Path(__file__).resolve().parents[1] / "models.yaml")
+    )
+    compare_parser.add_argument(
+        "--image", required=True, help="Engine image with vLLM 0.35.0 or later"
+    )
+    compare_parser.add_argument(
+        "--image-pull-policy", default=None, choices=["Always", "IfNotPresent", "Never"]
+    )
+    compare_parser.add_argument(
+        "--toleration",
+        action="append",
+        type=_parse_toleration,
+        default=[],
+        metavar="KEY=VALUE:EFFECT",
+        help="Add a toleration to every pod (repeatable).",
+    )
+    compare_parser.add_argument(
+        "--runtime-class-name",
+        default="nvidia",
+        help="RuntimeClass of the server pods. Set it to an empty string on a "
+        "cluster that has no such class (default: %(default)s)",
+    )
+    compare_parser.add_argument("--tp", type=int, help="Tensor-parallel GPU count")
+    compare_parser.add_argument(
+        "--ep", type=int, help="Expert parallelism within the TP GPUs"
+    )
+    compare_parser.add_argument(
+        "--engine-args", default="{}", help="Engine arguments as JSON"
+    )
+    compare_parser.add_argument(
+        "--model-pvc", required=True, help="Read-only, pre-populated model volume"
+    )
+    compare_parser.add_argument(
+        "--options",
+        type=_parse_options,
+        default=compare.OPTIONS,
+        help="Comma-separated start options to measure (default: cold-start,restore)",
+    )
+    compare_parser.add_argument(
+        "--cold-start-count", type=_positive_int, default=1,
+        help="Cold starts to measure (default: %(default)s)",
+    )
+    compare_parser.add_argument(
+        "--restore-count", type=_positive_int, default=1,
+        help="Restores to measure (default: %(default)s)",
+    )
+    compare_parser.add_argument(
+        "--node", help="Source node. The tool chooses one when not set."
+    )
+    compare_parser.add_argument(
+        "--restore-node",
+        help="Measured node for the cold starts and restores. The tool chooses "
+        "one when not set.",
+    )
+    compare_parser.add_argument(
+        "--no-drop-page-cache",
+        action="store_true",
+        help="Skip node page-cache eviction before each measured start",
+    )
+    compare_parser.add_argument(
+        "--keep",
+        action="store_true",
+        help="Skip the final cleanup: keep the snapshot and any failed pod.",
+    )
+    compare_parser.add_argument(
+        "--timeout",
+        type=int,
+        default=compare.DEFAULT_TIMEOUT,
+        help="Seconds to wait for each stage (default: %(default)ss)",
+    )
+    compare_parser.add_argument(
+        "--output-dir", default=str(results.DEFAULT_RESULTS_ROOT)
+    )
+    compare_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Write manifests without contacting Kubernetes",
+    )
+    compare_parser.set_defaults(func=cmd_compare)
 
     report_parser = subparsers.add_parser(
         "report",

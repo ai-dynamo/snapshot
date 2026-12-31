@@ -14,6 +14,8 @@ so checkpoint size is measured by a regular-file inventory on the node — see
 
 from __future__ import annotations
 
+import re
+
 from kubernetes import client
 from kubernetes.client import ApiException
 
@@ -60,7 +62,8 @@ def engine_version(namespace: str, pod: str, container: str, probe_command: str)
     except Exception:  # noqa: BLE001 - exec-over-websocket fails in many untyped ways; best-effort
         return None
     version = output.strip().splitlines()[-1].strip() if output.strip() else ""
-    return version or None
+    # The exec output includes stderr, so a failed probe ends in an error message.
+    return version if re.fullmatch(r"v?\d\S*", version) else None
 
 
 def storage_backend(namespace: str, pvc_name: str) -> tuple[str | None, str | None]:

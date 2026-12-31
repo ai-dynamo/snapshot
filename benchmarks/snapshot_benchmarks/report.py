@@ -110,6 +110,142 @@ def _cold_phases(measured):
 
 
 def render(results: list[dict]) -> str:
+    """Renders run results and `compare` results. Run results render as they
+    always did; compare results follow as their own section."""
+    compare = [r for r in results if r.get("kind") == "compare"]
+    if compare:
+        runs = [r for r in results if r.get("kind") != "compare"]
+        compare = [_normalize_compare(r) for r in compare]
+        if not runs:
+            return "# Snapshot benchmark results\n\n" + _render_compare(compare)
+        return _render_runs(runs) + "\n" + _render_compare(compare)
+    return _render_runs(results)
+
+
+SUPPORTED_COMPARE_SCHEMA_VERSIONS = (1,)
+
+
+def _normalize_compare(result: dict) -> dict:
+    """Same check as `_normalize_result`, for the `compare` result schema."""
+    version = result.get("schema_version")
+    if type(version) is int and version in SUPPORTED_COMPARE_SCHEMA_VERSIONS:
+        return result
+    run_id = result.get("run_id", "<unknown>")
+    label = (result.get("model") or {}).get("label", "<unknown>")
+    raise ValueError(
+        f"unsupported schema_version {version!r} in compare result "
+        f"run_id={run_id!r} model={label!r} -- report.py only renders compare "
+        f"schema_version {SUPPORTED_COMPARE_SCHEMA_VERSIONS}"
+    )
+
+
+def _mean_of(attempts: list[dict], key: str) -> float | None:
+    values = [a[key] for a in attempts if a.get(key) is not None]
+    return mean(values) if values else None
+
+
+def _render_compare(results: list[dict]) -> str:
+    f = lambda value: "-" if value is None else f"{value:.2f}"
+    rows = []
+    for r in results:
+        model, engine = r["model"], r["engine"]
+        topology = f"TP{model['tp']}"
+        if model["ep"] > 1:
+            topology = f"{topology}/EP{model['ep']}"
+        for option in r["options"]:
+            attempts = option["attempts"]
+            total = f(option.get("mean_seconds"))
+            if option.get("stddev_seconds") is not None:
+                total += " ± " + f(option["stddev_seconds"])
+            elif option.get("count", len(attempts)) > 1:
+                total += " ± -"
+            rows.append(
+                [
+                    model["label"],
+                    engine["name"],
+                    topology,
+                    option["name"],
+                    option.get("count", len(attempts)),
+                    total,
+                    f(_mean_of(attempts, "container_started_seconds")),
+                    f(_mean_of(attempts, "ready_seconds")),
+                    f(_mean_of(attempts, "total_seconds")),
+                ]
+            )
+    text = "## Cold start and restore, measured the same way (s)\n\n"
+    text += _table(
+        [
+            "Model",
+            "Engine",
+            "Parallelism",
+            "Option",
+            "Runs",
+            "Total (mean ± SD)",
+            "To container start",
+            "To Ready",
+            "To first answer",
+        ],
+        rows,
+    )
+    text += (
+        "\n\nThe clock starts when the tool first sees the pod scheduled. It "
+        "stops at the first correct answer: the reply to a fixed prompt must "
+        "contain the expected text. The tool polls about four times a second "
+        "through a port-forward, so the stop time can be late by one poll. The "
+        "clock includes container start. Restore times here are higher than "
+        "restore times from `run`. Columns show the mean over the runs that "
+        "saw the event; - means no run saw it.\n"
+    )
+    for r in results:
+        text += _render_compare_details(r, f)
+    return text
+
+
+def _render_compare_details(r: dict, f) -> str:
+    model, engine, nodes = r["model"], r["engine"], r["nodes"]
+    text = f"\n### {model['label']} ({engine['name']}, run {r['run_id']})\n\n"
+    lines = [
+        f"- Source node: {nodes['source']}",
+        f"- Measured node: {nodes['measured']} (chosen by {nodes['chosen_by']})",
+        f"- Weights: {_fmt_bytes(model.get('reported_weights_bytes'))}",
+    ]
+    checkpoint = r.get("checkpoint")
+    if checkpoint:
+        lines.append(
+            f"- Checkpoint: {f(checkpoint.get('agent_seconds'))} s in the agent, "
+            f"{f(checkpoint.get('wall_seconds'))} s wall, "
+            f"{_fmt_bytes(checkpoint.get('snapshot_bytes'))}"
+        )
+    text += "\n".join(lines) + "\n"
+    restore = next((o for o in r["options"] if o["name"] == "restore"), None)
+    phases = [
+        a["agent_phases"]
+        for a in (restore or {}).get("attempts", [])
+        if a.get("agent_phases")
+    ]
+    if phases:
+        keys = (
+            "agent_setup_approx",
+            "criu_restore_approx",
+            "cuda_restore_approx",
+            "duration",
+        )
+        text += "\nThe restore time in the node agent (s, mean over runs):\n\n"
+        text += _table(
+            ["Agent setup / rootfs", "CRIU restore", "CUDA restore", "Agent total"],
+            [[f(_mean_of(phases, k)) for k in keys]],
+        )
+        text += "\n"
+    recommendation = r.get("recommendation")
+    if recommendation:
+        text += f"\nRecommendation: {recommendation['option']}. {recommendation['reason']}\n"
+    warnings = r.get("warnings") or []
+    if warnings:
+        text += "\nWarnings:\n\n" + "\n".join(f"- {w}" for w in warnings) + "\n"
+    return text
+
+
+def _render_runs(results: list[dict]) -> str:
     if not results:
         return "no results found\n"
     results = [_normalize_result(r) for r in results]
