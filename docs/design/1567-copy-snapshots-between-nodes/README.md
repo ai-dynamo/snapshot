@@ -32,8 +32,6 @@ Tracking issue: [#1567](https://github.com/ai-dynamo/snapshot/issues/1567).
   - [Dependencies](#dependencies)
   - [Test Plan](#test-plan)
   - [Graduation Criteria](#graduation-criteria)
-- [Open Questions](#open-questions)
-- [Alternatives](#alternatives)
 <!-- /toc -->
 
 ## Summary
@@ -150,9 +148,11 @@ source as follows.
 
 Every store grant, including a retry, counts toward `maxStoreFills` across all
 stores. The operator counts each grant before considering the next node,
-even before the receiver reports `Filling`. If the grant write times out,
-it reads the object before granting another download. When the limit is
-reached, store downloads wait. Node transfers can still start.
+even before the receiver reports `Filling`. If a store grant write times out,
+the operator reads the node's cache object before granting another download.
+Kubernetes may still apply the first grant after that read. Both nodes may
+then download the same snapshot. Once the operator sees that all store slots
+are in use, it waits for a slot to open. Node transfers can still start.
 
 For a node transfer, the operator first writes the destination node in
 `spec.send` on the sender's `SnapshotNodeCache`. Once that write succeeds, it
@@ -189,7 +189,7 @@ sequenceDiagram
     participant R as node-d agent
     S->>B: Allow node-d to read the copy
     R->>P: Fetch the copy from node-b
-    P->>B: Connect and authenticate
+    P->>B: Connect and check the grant
     B-->>P: Send the file list and files
     P-->>R: Report staged size
     R->>P: Commit the copy
@@ -207,7 +207,7 @@ sequenceDiagram
 3. **Connect.** PageBroker on `node-d` connects to the address in
    `spec.source`. The grant on `node-b` may still be arriving. Connection
    and setup have one minute within the Phase 1 fill timeout. The PageBrokers
-   authenticate each other and check the grant before sending data.
+   check the grant before sharing file names, buffers, or data.
 4. **List the files.** Both PageBrokers use `spec.snapshots[].contentUID`
    to locate the copy. Before looking up the directory, PageBroker on `node-b`
    takes a read lease. It lists each requested container's files, sizes, and
@@ -262,10 +262,11 @@ final attempt uses the store.
   [Phase 1 heartbeat rules][fill-queue] apply to the receiver's grant.
   During a node transfer, the receiver sends heartbeats independently of
   store access. An idle sender sends none.
-- **Either node loses its selection.** The coordinator clears both sides of
-  the grant. The sender stops accepting connections and drains active work.
-  The receiver cancels the fill when it sees the withdrawal. If it already
-  published the copy, it follows Phase 1 removal rules.
+- **Either node loses its selection.** The coordinator revokes the grant on
+  both nodes. The sender stops accepting connections and drains active work.
+  The receiver cancels an unfinished copy when it sees the withdrawal. If it
+  already published the copy and its own selection remains, it keeps the copy
+  and reports `Ready`. If its selection ended, it follows Phase 1 removal.
 
 [phase-1-retries]: https://github.com/ai-dynamo/snapshot/blob/82c7fd9911631ad65ae61e843cfca332a05f56e1/docs/design/1048-node-cache-preheat/README.md#fill
 [phase-1-recovery]: https://github.com/ai-dynamo/snapshot/blob/82c7fd9911631ad65ae61e843cfca332a05f56e1/docs/design/1048-node-cache-preheat/README.md#failure-and-recovery
@@ -414,7 +415,7 @@ first. Always retain the full sender name.
 #### PageBroker Requests
 
 The sender agent installs or revokes a permission by grant UID over its
-local PageBroker socket. Installation supplies the receiver identity,
+local PageBroker socket. Installation supplies the receiver node name,
 content UID, and resolved artifact UID. Revoking an old grant cannot
 cancel a newer transfer.
 
@@ -441,7 +442,9 @@ A listener failure leaves local restores and store fills available.
 ### Upgrade and Rollback
 
 1. Install the extended CRD. Upgrade the operator, agents, and PageBrokers
-   with the feature off. Then enable it. Existing managed copies can send.
+   with the feature off. Then enable it. Existing nodes can serve their
+   managed copies. Until their agents report listener addresses, these nodes
+   can receive store grants. Several may download the same snapshot.
 2. If peers cannot agree on the transfer protocol, fail the attempt before
    exchanging files. Apply the normal retry rules.
 3. To disable the feature, stop new node grants and withdraw existing pairs.
@@ -452,13 +455,13 @@ A listener failure leaves local restores and store fills available.
 
 ### Security
 
-- Both PageBrokers must authenticate the peer and match its identity to the
-  authorized node before sharing file names, buffers, or data. A node name
-  or grant UID alone cannot prove identity. A replacement Node with the
-  same name must not inherit access.
-- The listener serves only the transfer protocol. The sender checks the
-  receiver, content UID, and grant UID against its installed permission.
-  The receiver verifies the sender against its source.
+- Enable node transfers only where access to the PageBroker listener and
+  transfer network is limited to trusted peers. PageBroker trusts the node
+  name each peer reports.
+- The listener serves only the transfer protocol. Before sharing file names,
+  buffers, or data, the sender checks the receiver name, content UID, and
+  grant UID against its active grant. The receiver checks the sender name
+  against its source.
 - The sender resolves the requested content locally. The receiver chooses
   destination paths. Reject duplicate or unexpected entries, links, special
   files, and paths outside the copy. Bound file counts, path lengths, and
@@ -466,8 +469,8 @@ A listener failure leaves local restores and store fills available.
 - Restrict remote access to the authorized buffers. Revoke access before
   reusing them. Keep credentials and buffer addresses out of Kubernetes
   objects, events, and logs. Only PageBroker writes the cache.
-- Authentication does not encrypt the payload. Security approval of peer
-  identity and the network carrying process memory is required before alpha.
+- Before alpha, obtain security approval for trusting peers on the transfer
+  network and sending unencrypted process memory over it.
 
 ### Performance and Scalability
 
@@ -495,7 +498,7 @@ two coordinator writes to the Phase 1 flow to set and clear `spec.send`.
   failed sender during retries.
 - The cache controller emits Phase 1 events on its node cache object.
   Include the sender in `CopyReady` and `CopyFailed` when known. Report
-  connection or authentication failures without exposing credentials.
+  connection failures and grant mismatches without exposing credentials.
 
 ### Dependencies
 
@@ -505,57 +508,32 @@ two coordinator writes to the Phase 1 flow to set and clear `spec.send`.
   Add the UCX plugin and its runtime dependencies, including the RDMA
   libraries. Keep POSIX support for local storage.
 - Participating nodes need InfiniBand connectivity, device access from
-  PageBroker, and an approved way to authenticate peers.
+  PageBroker, and a transfer network restricted to trusted peers.
 
 ### Test Plan
 
-**Coordinator and API tests**
+**Unit.** Operator tests check that one store grant starts the first copy
+and that node transfers can start while store slots are full. After a lost
+write reply or restart, the operator keeps matching grants and clears stale
+permissions. The API-server test checks that a full node cache object with
+both grants fits the size limit.
 
-- Start four healthy nodes with two free store slots. Delay the first
-  `Filling` report. Verify one Store grant, then three node transfers.
-  A node transfer can start with all store slots in use.
-- Restart during the initial wait. Verify that a negative report ends the
-  wait immediately and a missing report falls back after five minutes.
-- Lose the reply to each grant write and restart between writes. Recover
-  matching pairs, release orphans, and preserve newer grants.
-- Restart after replacing the failed sender in the API example. Verify
-  that `node-b` gets its attempt. After a second failure, fill all store
-  slots. Verify that fallback waits for both backoff and a free slot.
-- Extend the Phase 1 API-server test to store 500 selections and 500 status
-  rows with maximum names, escaped messages, and both grants. Verify status
-  updates, readback, and grant removal. Reject invalid source combinations.
+Agent and PageBroker tests reject requests with the wrong receiver name,
+content UID, or grant UID. They also reject unsafe file lists. On restart
+or withdrawal, active reads finish before cleanup. If only the sender loses
+its selection at Commit, the receiver keeps its published copy as `Ready`.
+A node that sends and receives at the same time stays within one buffer limit.
 
-**Cache controller and PageBroker tests**
+**End to end.** Run these scenarios with both PVC and S3 stores.
 
-- With either source, recover a matching managed destination without
-  starting a transfer. Verify the release order for a Node grant.
-- Report a listener and serve an authorized reader without an incoming grant.
-- Use a node source while the store is unavailable. Compare the resulting
-  files, sizes, and modes with a Store fill. For an import, verify both peers use the
-  local directory and preserve the source UID in the manifest.
-- Reject an unauthenticated peer, a replacement Node with the same name,
-  a stale grant, a second concurrent request, and an unsafe file list.
-- Leave a stale address on a Ready Node. Verify bounded setup and one
-  charged failure. Restart each peer during transfer. Recover a published
-  copy or charge an interruption once. Verify that the receiver uses a
-  fresh grant for the next node attempt. Stop after three charged failures.
-- Withdraw each peer during transfer and race withdrawal with Commit.
-  Verify lease protection, release of buffers after drain, and accounting
-  for a published copy until removal completes.
-- Refuse an oversized copy before moving payload data. Check disk headroom
-  separately. Run a send and a receive concurrently within one buffer limit.
-
-**End-to-end tests on PVC and S3 stores**
-
-- Run the four-node example, then select a fifth node. Verify one store
-  download and a successful restore on every node.
-- Stop a sender. Verify retry from another sender and fallback to the store
-  when no other sender is available.
-- Check a missing card and a busy port. Verify store fills and local
-  restores still work. Disable the feature during a transfer and verify
-  that both grants clear, buffers drain, and Phase 1 behavior resumes.
-- Measure disk-to-disk fills from a node and from the store. Repeat with a
-  concurrent restore and report its latency.
+- Fill four nodes, then add a fifth. Check that the store serves one download
+  and that each node restores from its local copy.
+- Stop a sender. Check that the receiver tries another eligible sender or
+  uses the store when none is free.
+- A node with an unavailable listener can still fill from the store and
+  restore locally. Disabling node transfers during a copy clears both grants.
+- Measure disk-to-disk fill time from a node and from the store. Repeat with
+  a concurrent restore and record its latency.
 
 ### Graduation Criteria
 
@@ -566,22 +544,3 @@ two coordinator writes to the Phase 1 flow to set and clear `spec.send`.
   store types. Document the measured effect on concurrent restores.
 - **GA** requires sustained operation at the documented concurrency and
   capacity limits without leaked grants, buffers, or read leases.
-
-## Open Questions
-
-- Which authentication mechanism binds each peer to the current Node
-  identity? How will installations provision and rotate credentials?
-- Which device mappings does PageBroker need on supported clusters? Verify
-  that automatic selection stays on InfiniBand when `devices` is unset.
-- What buffer sizes and count sustain throughput while preserving memory
-  for restores? Measure both directions together.
-
-## Alternatives
-
-- Omitting `spec.send` saves two writes per transfer. The sender would need
-  another way to check which receiver may read the copy.
-- File digests can detect damage that a size check misses. A shared design
-  for both sources can address integrity separately without changing the
-  Phase 1 disk format in this proposal.
-- Raising the store limit lets more nodes download at once. It increases
-  store load and still transfers the same data repeatedly.
