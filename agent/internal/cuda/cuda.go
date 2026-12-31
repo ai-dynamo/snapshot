@@ -401,21 +401,74 @@ func parseNvidiaSmiGPUs(output string) compat.GPUInfo {
 		if line == "" {
 			continue
 		}
-		fields := strings.SplitN(line, ",", 3)
-		uuid := nvidiaSmiValue(fields[0])
-		if uuid == "" {
+		device, driverVersion, ok := parseNvidiaSmiGPURow(line)
+		if !ok {
 			continue
 		}
-		device := compat.GPUDevice{UUID: uuid}
-		if len(fields) == 3 {
-			device.ProductName = nvidiaSmiValue(fields[1])
-			if driverVersion := nvidiaSmiValue(fields[2]); driverVersion != "" {
-				env.DriverVersion = driverVersion
-			}
+		if driverVersion != "" {
+			env.DriverVersion = driverVersion
 		}
 		env.Devices = append(env.Devices, device)
 	}
 	return env
+}
+
+// parseNvidiaSmiGPURow reads one unquoted CSV row nvidia-smi writes,
+// "uuid,name,driver_version". It reports false for a row with no UUID, which
+// contributes nothing: the device map is built from UUIDs.
+func parseNvidiaSmiGPURow(line string) (compat.GPUDevice, string, bool) {
+	fields := strings.SplitN(line, ",", 3)
+	uuid := nvidiaSmiValue(fields[0])
+	if uuid == "" {
+		return compat.GPUDevice{}, "", false
+	}
+	device := compat.GPUDevice{UUID: uuid}
+	var driverVersion string
+	if len(fields) == 3 {
+		device.ProductName = nvidiaSmiValue(fields[1])
+		driverVersion = nvidiaSmiValue(fields[2])
+	}
+	return device, driverVersion, true
+}
+
+// gpuListing is one nvidia-smi --query-gpu=index,uuid,name,driver_version
+// listing, keyed by host index and by UUID so a selection resolves against it
+// in memory. UUID keys are uppercased: nvidia-smi spells UUIDs in upper hex,
+// and a selection may spell them in lower hex.
+type gpuListing struct {
+	driverVersion string
+	byIndex       map[uint32]compat.GPUDevice
+	byUUID        map[string]compat.GPUDevice
+}
+
+// parseNvidiaSmiGPUList reads the indexed CSV listing nvidia-smi writes, one
+// row per GPU: "index,uuid,name,driver_version". A row with no UUID contributes
+// nothing, as in parseNvidiaSmiGPUs; a row whose index does not parse still
+// answers a UUID selection.
+func parseNvidiaSmiGPUList(output string) gpuListing {
+	listing := gpuListing{
+		byIndex: map[uint32]compat.GPUDevice{},
+		byUUID:  map[string]compat.GPUDevice{},
+	}
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		index, rest, _ := strings.Cut(line, ",")
+		device, driverVersion, ok := parseNvidiaSmiGPURow(rest)
+		if !ok {
+			continue
+		}
+		if driverVersion != "" {
+			listing.driverVersion = driverVersion
+		}
+		if n, err := strconv.ParseUint(strings.TrimSpace(index), 10, 32); err == nil {
+			listing.byIndex[uint32(n)] = device
+		}
+		listing.byUUID[strings.ToUpper(device.UUID)] = device
+	}
+	return listing
 }
 
 func nvidiaSmiValue(value string) string {
@@ -459,7 +512,7 @@ func DiscoverGPUs(ctx context.Context, clientset kubernetes.Interface, podName, 
 			// container visibility; never substitute host/allocation UUIDs.
 			return listInBusOrder(visible)
 		}
-		selected, err := resolveSelectedGPUs(ctx, *value)
+		selected, err := resolveSelectedGPUs(ctx, *value, visible)
 		if err != nil {
 			return selected, err
 		}

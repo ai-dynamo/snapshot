@@ -36,13 +36,13 @@ func TestResolveVisibleGPUsPreservesCompatibilityMetadata(t *testing.T) {
 	const uuid = "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 	dir := t.TempDir()
 	script := "#!/bin/sh\ncase \"$*\" in\n" +
-		"*uuid,name,driver_version*) echo '" + uuid + ", NVIDIA B200, 595.58.03';;\n" +
+		"*uuid,name,driver_version*) echo '7, " + uuid + ", NVIDIA B200, 595.58.03';;\n" +
 		"*) echo '" + uuid + "';;\nesac\n"
 	if err := os.WriteFile(filepath.Join(dir, "nvidia-smi"), []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	got, err := resolveSelectedGPUs(context.Background(), "7")
+	got, err := resolveSelectedGPUs(context.Background(), "7", nil)
 	want := compat.GPUInfo{
 		DriverVersion: "595.58.03",
 		Devices:       []compat.GPUDevice{{UUID: uuid, ProductName: "NVIDIA B200"}},
@@ -80,7 +80,7 @@ func TestSelectionLookupHonorsDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	if _, err := resolveSelectedGPUs(ctx, "0"); err == nil {
+	if _, err := resolveSelectedGPUs(ctx, "0", nil); err == nil {
 		t.Fatal("stalled lookup succeeded")
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
@@ -137,29 +137,209 @@ func TestResolveVisibleDevices(t *testing.T) {
 	dir := t.TempDir()
 	const a = "GPU-11111111-1111-1111-1111-111111111111"
 	const b = "GPU-22222222-2222-2222-2222-222222222222"
-	script := "#!/bin/sh\ncase \"$2\" in\n0|" + a + ") echo " + a + ";;\n2|" + b + ") echo " + b + ";;\n*) exit 1;;\nesac\n"
+	calls := filepath.Join(dir, "calls")
+	// The fake answers the one listing query and records every run, so the
+	// test can count nvidia-smi runs per selection.
+	script := "#!/bin/sh\necho call >> " + calls + "\ncase \"$1\" in\n" +
+		"--query-gpu=index,uuid,name,driver_version) printf '%s\\n' '0, " + a + ", NVIDIA B200, 595.58.03' '2, " + b + ", NVIDIA B200, 595.58.03';;\n" +
+		"*) exit 1;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(dir, "nvidia-smi"), []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
+	// A UUID-only list resolves against the container's listing, not nvidia-smi.
+	visible := func() (VisibleGPUs, error) {
+		return VisibleGPUs{GPUs: compat.GPUInfo{
+			DriverVersion: "595.58.03",
+			Devices: []compat.GPUDevice{
+				{UUID: a, ProductName: "NVIDIA B200"},
+				{UUID: b, ProductName: "NVIDIA B200"},
+			},
+		}}, nil
+	}
 	for _, tc := range []struct {
-		value   string
-		want    []string
-		wantErr bool
+		value     string
+		want      []string
+		wantErr   string
+		wantCalls int
 	}{
-		{"0,2", []string{a, b}, false},
-		{b + "," + a, []string{b, a}, false},
-		{"0," + a, nil, true},
-		{"MIG-invalid", nil, true},
+		{"0,2", []string{a, b}, "", 1},
+		{b + "," + a, []string{b, a}, "", 0},
+		{"0," + a, []string{a}, "invalid or duplicate resolved GPU UUID", 1},
+		{"0,7", []string{a}, `selection "7" did not resolve one GPU`, 1},
+		{"0,MIG-invalid", []string{a}, `unsupported NVIDIA_VISIBLE_DEVICES selection "MIG-invalid"`, 1},
+		{"MIG-invalid", nil, `unsupported NVIDIA_VISIBLE_DEVICES selection "MIG-invalid"`, 0},
+		{"7", nil, `selection "7" did not resolve one GPU`, 1},
 	} {
 		t.Run(tc.value, func(t *testing.T) {
-			gpus, err := resolveSelectedGPUs(context.Background(), tc.value)
+			if err := os.WriteFile(calls, nil, 0644); err != nil {
+				t.Fatal(err)
+			}
+			gpus, err := resolveSelectedGPUs(context.Background(), tc.value, visible)
 			got := GPUUUIDs(gpus)
-			if (err != nil) != tc.wantErr {
+			if tc.wantErr == "" && err != nil {
 				t.Fatalf("error = %v", err)
 			}
-			if !tc.wantErr && !reflect.DeepEqual(got, tc.want) {
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("error = %v, want %q", err, tc.wantErr)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("UUIDs = %v, want %v", got, tc.want)
+			}
+			recorded, err := os.ReadFile(calls)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if calls := strings.Count(string(recorded), "call"); calls != tc.wantCalls {
+				t.Fatalf("nvidia-smi ran %d times, want %d", calls, tc.wantCalls)
+			}
+		})
+	}
+}
+
+// A UUID-only list resolves against the container's listing, matching
+// case-insensitively and taking the listing's spelling, model and driver
+// version. A UUID the container does not list passes through as named, so
+// describeGPUs can refuse it; a failing container listing fails the lookup.
+func TestResolveSelectedGPUsUUIDsUseVisibleListing(t *testing.T) {
+	const upper = "GPU-AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
+	const lower = "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	const missing = "GPU-99999999-9999-9999-9999-999999999999"
+	dir := t.TempDir()
+	calls := filepath.Join(dir, "calls")
+	if err := os.WriteFile(filepath.Join(dir, "nvidia-smi"),
+		[]byte("#!/bin/sh\necho call >> "+calls+"\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	visible := func() (VisibleGPUs, error) {
+		return VisibleGPUs{GPUs: compat.GPUInfo{
+			DriverVersion: "595.58.03",
+			Devices: []compat.GPUDevice{
+				{UUID: upper, ProductName: "NVIDIA B200"},
+			},
+		}}, nil
+	}
+
+	got, err := resolveSelectedGPUs(context.Background(), lower, visible)
+	want := compat.GPUInfo{
+		DriverVersion: "595.58.03",
+		Devices:       []compat.GPUDevice{{UUID: upper, ProductName: "NVIDIA B200"}},
+	}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("GPUs = %#v, %v; want %#v", got, err, want)
+	}
+
+	// A UUID the container does not list passes through as named.
+	got, err = resolveSelectedGPUs(context.Background(), missing, visible)
+	want = compat.GPUInfo{
+		DriverVersion: "595.58.03",
+		Devices:       []compat.GPUDevice{{UUID: missing}},
+	}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("GPUs = %#v, %v; want %#v", got, err, want)
+	}
+
+	// The same GPU twice, spelled differently, is still a duplicate.
+	if _, err := resolveSelectedGPUs(context.Background(), lower+","+upper, visible); err == nil ||
+		!strings.Contains(err.Error(), "invalid or duplicate resolved GPU UUID") {
+		t.Fatalf("error = %v, want a duplicate refusal", err)
+	}
+
+	// A failing container listing fails the lookup, and nvidia-smi never ran.
+	broken := func() (VisibleGPUs, error) { return VisibleGPUs{}, errors.New("no procfs") }
+	if _, err := resolveSelectedGPUs(context.Background(), lower, broken); err == nil ||
+		!strings.Contains(err.Error(), "list selected GPUs in bus order: no procfs") {
+		t.Fatalf("error = %v, want the container listing failure", err)
+	}
+	if recorded, err := os.ReadFile(calls); err == nil && len(recorded) != 0 {
+		t.Fatalf("nvidia-smi ran for a UUID-only list")
+	}
+}
+
+func TestParseNvidiaSmiGPUList(t *testing.T) {
+	const a = "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	const b = "GPU-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	tests := []struct {
+		name   string
+		output string
+		want   gpuListing
+	}{
+		{
+			name:   "two GPUs on one driver",
+			output: "0, " + a + ", NVIDIA A100-SXM4-40GB, 580.65.06\n1, " + b + ", NVIDIA A100-SXM4-40GB, 580.65.06\n",
+			want: gpuListing{
+				driverVersion: "580.65.06",
+				byIndex: map[uint32]compat.GPUDevice{
+					0: {UUID: a, ProductName: "NVIDIA A100-SXM4-40GB"},
+					1: {UUID: b, ProductName: "NVIDIA A100-SXM4-40GB"},
+				},
+				byUUID: map[string]compat.GPUDevice{
+					strings.ToUpper(a): {UUID: a, ProductName: "NVIDIA A100-SXM4-40GB"},
+					strings.ToUpper(b): {UUID: b, ProductName: "NVIDIA A100-SXM4-40GB"},
+				},
+			},
+		},
+		{
+			name:   "a row without a model still reports its GPU",
+			output: "0, " + a + "\n1, " + b + ", NVIDIA H100 80GB HBM3, 580.65.06\n",
+			want: gpuListing{
+				driverVersion: "580.65.06",
+				byIndex: map[uint32]compat.GPUDevice{
+					0: {UUID: a},
+					1: {UUID: b, ProductName: "NVIDIA H100 80GB HBM3"},
+				},
+				byUUID: map[string]compat.GPUDevice{
+					strings.ToUpper(a): {UUID: a},
+					strings.ToUpper(b): {UUID: b, ProductName: "NVIDIA H100 80GB HBM3"},
+				},
+			},
+		},
+		{
+			name:   "blank lines and rows without UUIDs are not GPUs",
+			output: "\n\n0, , NVIDIA L4, 580.65.06\n1, " + a + ", NVIDIA L4, 580.65.06\n\n",
+			want: gpuListing{
+				driverVersion: "580.65.06",
+				byIndex:       map[uint32]compat.GPUDevice{1: {UUID: a, ProductName: "NVIDIA L4"}},
+				byUUID:        map[string]compat.GPUDevice{strings.ToUpper(a): {UUID: a, ProductName: "NVIDIA L4"}},
+			},
+		},
+		{
+			name:   "unsupported values are unknown",
+			output: "0, N/A, NVIDIA L4, 580.65.06\n1, " + a + ", N/A, N/A\n2, " + b + ", [Not Supported], Not Supported\n",
+			want: gpuListing{
+				byIndex: map[uint32]compat.GPUDevice{
+					1: {UUID: a},
+					2: {UUID: b},
+				},
+				byUUID: map[string]compat.GPUDevice{
+					strings.ToUpper(a): {UUID: a},
+					strings.ToUpper(b): {UUID: b},
+				},
+			},
+		},
+		{
+			name:   "a row without a numeric index still answers a UUID selection",
+			output: "x, " + a + ", NVIDIA L4, 580.65.06\n",
+			want: gpuListing{
+				driverVersion: "580.65.06",
+				byIndex:       map[uint32]compat.GPUDevice{},
+				byUUID:        map[string]compat.GPUDevice{strings.ToUpper(a): {UUID: a, ProductName: "NVIDIA L4"}},
+			},
+		},
+		{
+			name:   "a node with no GPUs reports nothing",
+			output: "\n",
+			want: gpuListing{
+				byIndex: map[uint32]compat.GPUDevice{},
+				byUUID:  map[string]compat.GPUDevice{},
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseNvidiaSmiGPUList(tc.output); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("parseNvidiaSmiGPUList() = %#v, want %#v", got, tc.want)
 			}
 		})
 	}
@@ -1174,7 +1354,7 @@ func TestDiscoverGPUsListSelectedGPUsInBusOrder(t *testing.T) {
 	const a = "GPU-11111111-1111-1111-1111-111111111111"
 	const b = "GPU-22222222-2222-2222-2222-222222222222"
 	dir := t.TempDir()
-	script := "#!/bin/sh\ncase \"$2\" in\n0) echo '" + a + ", NVIDIA B200, 595.58.03';;\n2) echo '" + b + ", NVIDIA B200, 595.58.03';;\n*) exit 1;;\nesac\n"
+	script := "#!/bin/sh\ncase \"$1\" in\n--query-gpu=index,uuid,name,driver_version) printf '%s\\n' '0, " + a + ", NVIDIA B200, 595.58.03' '2, " + b + ", NVIDIA B200, 595.58.03';;\n*) exit 1;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(dir, "nvidia-smi"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1193,6 +1373,56 @@ func TestDiscoverGPUsListSelectedGPUsInBusOrder(t *testing.T) {
 	}
 	if uuids := GPUUUIDs(got); !reflect.DeepEqual(uuids, []string{a, b}) {
 		t.Fatalf("UUIDs = %v, want bus order [%s %s]", uuids, a, b)
+	}
+}
+
+// A UUID-only selection resolves against the container's listing and returns
+// promptly while a fake nvidia-smi that sleeps 30 s is on PATH: the restore
+// must not wait on NVML for a selection the container listing already answers.
+func TestDiscoverGPUsUUIDOnlySelectionSkipsNvidiaSMI(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "nvidia-smi"), []byte("#!/bin/sh\nexec sleep 30\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	visible := func() (VisibleGPUs, error) {
+		return VisibleGPUs{GPUs: compat.GPUInfo{
+			DriverVersion: "580.65.06",
+			Devices:       []compat.GPUDevice{{UUID: "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", ProductName: "NVIDIA L4"}},
+		}}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	got, err := DiscoverGPUs(ctx, nil, "", "", "",
+		[]string{"NVIDIA_VISIBLE_DEVICES=GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}, visible, logr.Discard())
+	if err != nil {
+		t.Fatalf("DiscoverGPUs: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("UUID-only selection waited on nvidia-smi: %s", elapsed)
+	}
+	want := compat.GPUInfo{
+		DriverVersion: "580.65.06",
+		Devices:       []compat.GPUDevice{{UUID: "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", ProductName: "NVIDIA L4"}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("DiscoverGPUs() = %#v, want %#v", got, want)
+	}
+}
+
+// A UUID the container does not list is refused, as before, by describeGPUs.
+func TestDiscoverGPUsRefusesSelectedUUIDOutsideVisibleListing(t *testing.T) {
+	visible := func() (VisibleGPUs, error) {
+		return VisibleGPUs{GPUs: compat.GPUInfo{
+			DriverVersion: "580.65.06",
+			Devices:       []compat.GPUDevice{{UUID: "GPU-a", ProductName: "NVIDIA L4"}},
+		}}, nil
+	}
+	_, err := DiscoverGPUs(context.Background(), nil, "", "", "",
+		[]string{"NVIDIA_VISIBLE_DEVICES=GPU-99999999-9999-9999-9999-999999999999"}, visible, logr.Discard())
+	if err == nil || !strings.Contains(err.Error(), "container does not list allocated GPUs") {
+		t.Fatalf("DiscoverGPUs error = %v, want a container listing refusal", err)
 	}
 }
 
