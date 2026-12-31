@@ -25,7 +25,7 @@ void
 Transaction::set_state(State state)
 {
   state_ = state;
-  if ((state == State::COMMITTED || state == State::ABORTED) && gpu_operation) {
+  if (IsTerminal() && gpu_operation) {
     gpu_operation->target_descriptors.clear();
   }
   ReleaseAbortedDestination();
@@ -41,6 +41,13 @@ void
 Transaction::set_descriptor(Descriptor descriptor)
 {
   descriptor_ = std::move(descriptor);
+}
+
+void
+Transaction::ReleaseRestoreReader()
+{
+  if (auto* restore = std::get_if<RestoreTransactionDescriptor>(&descriptor_))
+    restore->ReleaseReader();
 }
 
 bool
@@ -62,11 +69,7 @@ Transaction::HasPendingCleanup() const
 bool
 Transaction::CanRetainTerminal() const
 {
-  if (terminal_retained_)
-    return false;
-  if (state_ != State::COMMITTED && state_ != State::ABORTED)
-    return false;
-  return !HasPendingCleanup();
+  return !terminal_retained_ && IsTerminal() && !HasPendingCleanup();
 }
 
 bool
@@ -81,8 +84,7 @@ Transaction::retain_terminal()
 bool
 Transaction::expired(std::chrono::steady_clock::time_point now) const
 {
-  return deadline_ != Cancellation::Clock::time_point::max() &&
-         state_ != State::COMMITTED && state_ != State::ABORTED &&
+  return !IsTerminal() && deadline_ != Cancellation::Clock::time_point::max() &&
          (transfer_expired_ || now >= deadline_);
 }
 
@@ -211,7 +213,7 @@ Transaction::RemoveStaging(const Path& directory)
   ReleaseReservation();
   transfer_directory_.clear();
   ReleaseAbortedDestination();
-  if (state_ == State::COMMITTED || state_ == State::ABORTED)
+  if (IsTerminal())
     TryClearDescriptor();
 }
 

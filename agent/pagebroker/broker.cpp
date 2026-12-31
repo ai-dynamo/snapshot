@@ -40,7 +40,8 @@ Reply(const Request& request)
 {
   Response response;
   response.set_request_id(request.request_id());
-  response.set_transaction_id(request.transaction_id());
+  if (request.has_transaction_id())
+    response.set_transaction_id(request.transaction_id());
   return response;
 }
 
@@ -61,6 +62,10 @@ NodeCacheFillFailureCode(const std::exception& error)
   const auto* system_error = dynamic_cast<const std::system_error*>(&error);
   if (system_error && system_error->code() == std::errc::no_space_on_device)
     return Failure::INSUFFICIENT_STORAGE;
+  // A cleanup, an Abort or a shutdown stopped the fill. The caller can retry it.
+  const auto* stopped = dynamic_cast<const CancellationError*>(&error);
+  if (stopped && stopped->reason != CancellationError::Reason::DEADLINE_EXCEEDED)
+    return Failure::UNAVAILABLE;
   return TransferFailureCode(error);
 }
 
@@ -171,6 +176,7 @@ TryAbortTransactionLocked(Transaction& transaction, std::unique_lock<std::mutex>
     }
     operation->artifact.reset();
   }
+  transaction.ReleaseRestoreReader();
   transaction.CleanupTransfer(cleanup_error);
   if (cleanup_error)
     return false;
@@ -310,11 +316,10 @@ Broker::Broker(Path staging_root, Path storage_root, gpu::GpuEnginePtr gpu_engin
     std::optional<S3Config> config, std::chrono::seconds lifetime, model_streamer::settings::Options model_streamer,
     Path node_cache_root, Path filesystem_store_root, unsigned request_store_transactions)
     : staging_root_(fs::weakly_canonical(std::move(staging_root))),
-      node_cache_(filesystem_storage::CanonicalPath(node_cache_root)),
+      startup_store_(config && !config->store_id.empty()),
+      node_cache_(node_cache_root, startup_store_ ? filesystem_store_root : storage_root, staging_root_),
       gpu_engine_(std::move(gpu_engine))
 {
-  // A configuration with no store ID holds only the limits of the stores that requests name.
-  startup_store_ = config && !config->store_id.empty();
   lifetime_ = startup_store_ ? config->transaction_lifetime : lifetime;
   if (startup_store_) {
     resources_ = std::make_shared<TransactionResources>(config->staging_bytes, config->active_transactions);
@@ -337,6 +342,7 @@ Broker::Broker(Path staging_root, Path storage_root, gpu::GpuEnginePtr gpu_engin
   filesystem_storage::RemoveStaging(staging_root_ / kCheckpointStagingDirectory);
   fs::create_directories(staging_root_ / kRestoreStagingDirectory);
   fs::create_directories(staging_root_ / kCheckpointStagingDirectory);
+  node_cache_.CleanupOnStartup();
 }
 
 Broker::~Broker()
@@ -373,7 +379,7 @@ Broker::ReapExpiredTransactions(std::chrono::steady_clock::time_point now)
     std::unique_lock transaction_lock(transaction->mutex(), std::try_to_lock);
     if (!transaction_lock.owns_lock())
       continue;
-    if (transaction->state() == Transaction::State::COMMITTED || transaction->state() == Transaction::State::ABORTED) {
+    if (transaction->IsTerminal()) {
       // Retry missed retention and failed cleanup even without new requests.
       std::error_code error;
       transaction->CleanupTransfer(error);
@@ -396,13 +402,17 @@ Broker::ReapExpiredTransactions(std::chrono::steady_clock::time_point now)
 }
 
 Broker::TransactionHandle
-Broker::CreateOrGetTransaction(const std::string& transaction_id)
+Broker::CreateOrGetTransaction(const std::string& transaction_id, Transaction::Kind kind)
 {
   std::lock_guard lock(transactions_mutex_);
   if (stopping_)
     throw TransferError(Failure::UNAVAILABLE, "PageBroker is shutting down");
-  auto [iterator, inserted] = transactions_.try_emplace(transaction_id, std::make_shared<Transaction>());
-  return iterator->second;
+  const auto existing = transactions_.find(transaction_id);
+  if (existing != transactions_.end())
+    return existing->second;
+  auto transaction = std::make_shared<Transaction>(kind);
+  transactions_.emplace(transaction_id, transaction);
+  return transaction;
 }
 
 Broker::TransactionHandle
@@ -530,16 +540,22 @@ Broker::Engine(const IOEngine& engine) const
 }
 
 Response
-Broker::HandleRequest(const Request& request)
+Broker::HandleRequest(const Request& request, const std::function<void()>& check_cancelled)
 {
-  if (request.has_capabilities() && !request.request_id().empty()) {
+  if (request.request_id().empty())
+    return Fail(request, Failure::INVALID_REQUEST, "request ID is required");
+  if (request.has_capabilities()) {
     auto response = Reply(request);
     response.mutable_capabilities()->set_custom_storage_available(gpu_engine_ && gpu_engine_->Available());
     return response;
   }
-  if (!request.has_request_id() || request.request_id().empty() || !request.has_transaction_id() ||
-      !IsSafePathComponent(request.transaction_id()))
-    return Fail(request, Failure::INVALID_REQUEST, "request and transaction IDs are required");
+  const bool request_only = request.has_probe_node_cache_copy() || request.has_inspect_node_cache_copy() ||
+      request.has_delete_node_cache_copy() || request.has_abort_tracked_node_cache_fills() ||
+      request.has_reset_node_cache();
+  if (request_only && request.request_broker_pidfd())
+    return Fail(request, Failure::INVALID_REQUEST, "cache request does not return a broker pidfd");
+  if (!request_only && !IsSafePathComponent(request.transaction_id()))
+    return Fail(request, Failure::INVALID_REQUEST, "transaction ID is required");
 
   Response response;
   try {
@@ -558,7 +574,38 @@ Broker::HandleRequest(const Request& request)
         response = Metadata(request);
         break;
       case Request::kFillNodeCache:
-        response = FillNodeCache(request);
+        response = FillNodeCache(request, check_cancelled);
+        break;
+      case Request::kProbeNodeCacheCopy: {
+        const auto& probe = request.probe_node_cache_copy();
+        auto reader = cache_access_.AcquireRead(probe.artifact_uid());
+        response = Reply(request);
+        response.mutable_probe_node_cache_copy_complete()->set_state(
+            node_cache_.ProbeCopy(probe.artifact_uid(), probe.container_name()));
+        break;
+      }
+      case Request::kInspectNodeCacheCopy: {
+        const auto& uid = request.inspect_node_cache_copy().artifact_uid();
+        auto reader = cache_access_.AcquireRead(uid);
+        response = Reply(request);
+        *response.mutable_inspect_node_cache_copy_complete() = node_cache_.InspectCopy(uid, check_cancelled);
+        break;
+      }
+      case Request::kResetNodeCache: {
+        if (request.has_transaction_id())
+          throw std::invalid_argument("reset does not accept a transaction ID");
+        auto reset = cache_access_.AcquireReset();
+        check_cancelled();
+        node_cache_.Reset();
+        response = Reply(request);
+        response.mutable_reset_node_cache_complete();
+        break;
+      }
+      case Request::kDeleteNodeCacheCopy:
+        response = DeleteNodeCacheCopy(request, check_cancelled);
+        break;
+      case Request::kAbortTrackedNodeCacheFills:
+        response = AbortTrackedNodeCacheFills(request);
         break;
       case Request::kPrepareStagedCheckpoint:
         response = PrepareCheckpoint(request);
@@ -580,8 +627,10 @@ Broker::HandleRequest(const Request& request)
   catch (const std::exception& error) {
     response = Fail(request, TransferFailureCode(error), error.what());
   }
-  RetainTerminalTransaction(request.transaction_id());
-  ReapTerminalTransactions(std::chrono::steady_clock::now());
+  if (!request_only) {
+    RetainTerminalTransaction(request.transaction_id());
+    ReapTerminalTransactions(std::chrono::steady_clock::now());
+  }
   return response;
 }
 
@@ -609,12 +658,10 @@ Broker::Metadata(const Request& request)
   if (storage.has_filesystem()) {
     const auto& engine = FilesystemArtifactEngine();
     const auto artifact = operation.has_target() ? engine.ResolveArtifactTarget(operation.target()) : operation.artifact();
-    engine.ValidateArtifact(artifact);
     return StageRestore(request, filesystem_storage::ArtifactDirectory(artifact), engine, &artifact);
   }
   const auto& engine = ArtifactEngine();
   const auto artifact = operation.has_target() ? engine.ResolveArtifactTarget(operation.target()) : operation.artifact();
-  engine.ValidateArtifact(artifact, storage);
   return StageRestore(request, storage, engine, &artifact);
 }
 
@@ -626,7 +673,6 @@ Broker::DirectRestore(const Request& request)
     if (!input.artifact().storage().has_filesystem())
       throw std::invalid_argument("direct restore requires a publication in a filesystem store");
     const auto& engine = FilesystemArtifactEngine(input.has_io_engine() ? &input.io_engine() : nullptr);
-    engine.ValidateArtifact(input.artifact());
     return StageRestore(request, filesystem_storage::ArtifactDirectory(input.artifact()), engine, &input.artifact());
   }
   const auto& source = RequireFilesystemSource(input.source());
@@ -650,12 +696,10 @@ Broker::Restore(const Request& request)
   const auto& operation = request.staged_restore();
   if (operation.has_artifact() && operation.artifact().storage().has_filesystem()) {
     const auto& engine = FilesystemArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
-    engine.ValidateArtifact(operation.artifact());
     return StageRestore(request, filesystem_storage::ArtifactDirectory(operation.artifact()), engine, &operation.artifact());
   }
   if (operation.has_artifact()) {
     const auto& engine = ArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
-    engine.ValidateArtifact(operation.artifact(), operation.artifact().storage());
     return StageRestore(request, operation.artifact().storage(), engine, &operation.artifact());
   }
   const auto& source = RequireFilesystemSource(operation.source());
@@ -663,17 +707,58 @@ Broker::Restore(const Request& request)
   return StageRestore(request, source, engine);
 }
 
+std::unique_ptr<NodeCacheCopyAccess>
+Broker::AcquireCacheReader(const StorageBackend& source) const
+{
+  const auto uid = node_cache_.CopyUidOf(source);
+  if (uid.empty())
+    return {};
+  auto reader = cache_access_.AcquireRead(uid);
+  node_cache_.CheckNoDetachedCopy(uid);
+  return reader;
+}
+
+// Prepares every source and returns their total size. Fails with the size
+// limit when the total exceeds the room that the request allows.
+PreparedFill
+Broker::PrepareNodeCacheSources(const v1::FillNodeCacheRequest& fill, const TransferEngine& engine,
+    const Cancellation& cancellation) const
+{
+  PreparedFill result;
+  result.sources.reserve(fill.sources_size());
+  for (const auto& source : fill.sources()) {
+    cancellation.ThrowIfCancelled();
+    const auto& artifact = source.artifact();
+    const auto& storage = artifact.storage();
+    const auto location = storage.has_s3() ? storage : filesystem_storage::ArtifactDirectory(artifact);
+    // Hold an overlapping cache copy before validation checks its manifest.
+    auto reader = AcquireCacheReader(location);
+    cancellation.ThrowIfCancelled();
+    engine.ValidateArtifact(artifact, storage);
+    cancellation.ThrowIfCancelled();
+    auto prepared = engine.PrepareRestore(location, cancellation, &artifact, InventoryScope::FullPublication);
+    cancellation.ThrowIfCancelled();
+    const auto publication_bytes = prepared.inventory.size_bytes();
+    if (publication_bytes > fill.free_bytes() - result.size_bytes)
+      throw TransferError(Failure::NODE_CACHE_SIZE_LIMIT, "node cache size limit exceeded");
+    result.size_bytes += publication_bytes;
+    result.sources.push_back({source.container_name(), std::move(reader), std::move(prepared)});
+  }
+  return result;
+}
+
 Response
-Broker::FillNodeCache(const Request& request)
+Broker::FillNodeCache(const Request& request, const std::function<void()>& check_cancelled)
 {
   const auto& fill = request.fill_node_cache();
   if (!node_cache_.enabled())
     throw std::invalid_argument("node cache root is required");
   const bool is_s3 = NodeCache::ValidateFill(fill) == StorageBackend::kS3;
 
-  const Path fill_directory = node_cache_.FillDirectory(fill.content_uid(), request.transaction_id());
-  const Path final_directory = node_cache_.CopyDirectory(fill.content_uid());
-  auto transaction = CreateOrGetTransaction(request.transaction_id());
+  auto access = cache_access_.AcquireFill();
+  check_cancelled();
+  const Path fill_directory = node_cache_.FillDirectory(fill.artifact_uid(), request.transaction_id());
+  auto transaction = CreateOrGetTransaction(request.transaction_id(), Transaction::Kind::NodeCacheFill);
   // Hold the transaction lock throughout staging to prevent concurrent
   // commit or cleanup. Abort signals cancellation before acquiring this lock.
   std::lock_guard lock(transaction->mutex());
@@ -681,24 +766,30 @@ Broker::FillNodeCache(const Request& request)
     return Fail(request, Failure::TRANSACTION_CONFLICT, "node cache fill transaction conflicts");
 
   try {
-    if (node_cache_.CopyExists(fill.content_uid()))
-      return RejectBeforeOwnership(request, transaction, Failure::NODE_CACHE_COPY_EXISTS, "node cache copy already exists");
+    {
+      auto reader = cache_access_.AcquireRead(fill.artifact_uid());
+      node_cache_.CheckFillAvailable(fill.artifact_uid());
+    }
 
     const auto timeout = fill.transaction_timeout_seconds();
     transaction->PrepareNodeCacheFill(is_s3 ? ResourcesFor(fill.sources(0).artifact().storage(), false) : nullptr,
         timeout == 0 ? lifetime_ : std::chrono::seconds(timeout));
     transaction->set_state(Transaction::State::PREPARING);
     const auto& engine = is_s3 ? ArtifactEngine() : FilesystemArtifactEngine();
-    const auto size_bytes = node_cache_.StageFill(fill, engine, *transaction, fill_directory);
+    auto prepared = PrepareNodeCacheSources(fill, engine, transaction->cancellation());
+    const auto size_bytes = prepared.size_bytes;
+    transaction->set_descriptor(NodeCacheFillDescriptor{fill_directory, fill.artifact_uid(), std::move(access)});
+    node_cache_.StageFill(std::move(prepared), engine, *transaction, fill_directory);
 
     auto response = Reply(request);
     response.mutable_node_cache_fill_staged()->set_size_bytes(size_bytes);
-    transaction->set_descriptor(NodeCacheFillDescriptor{fill_directory, final_directory});
     transaction->set_state(Transaction::State::STAGED);
     return response;
   }
   catch (const std::exception& error) {
     const auto code = NodeCacheFillFailureCode(error);
+    // Map invalid arguments to INVALID_REQUEST until the transaction owns
+    // the fill directory. After that, report STORAGE_ERROR and abort staging.
     if (!transaction->OwnsDirectory(fill_directory)) {
       const auto failure = dynamic_cast<const std::invalid_argument*>(&error) ? Failure::INVALID_REQUEST : code;
       return RejectBeforeOwnership(request, transaction, failure, error.what());
@@ -708,9 +799,69 @@ Broker::FillNodeCache(const Request& request)
 }
 
 Response
+Broker::DeleteNodeCacheCopy(const Request& request, const std::function<void()>& check_cancelled)
+{
+  const auto& uid = request.delete_node_cache_copy().artifact_uid();
+  if (!node_cache_.enabled())
+    throw std::invalid_argument("node cache root is required");
+
+  auto response = Reply(request);
+  response.mutable_delete_node_cache_copy_complete();
+  auto removal = cache_access_.AcquireRemove(uid);
+  check_cancelled();
+  node_cache_.DeleteCopy(uid);
+  return response;
+}
+
+Response
+Broker::AbortTrackedNodeCacheFills(const Request& request)
+{
+  auto response = Reply(request);
+  response.mutable_abort_tracked_node_cache_fills_complete();
+  if (!node_cache_.enabled())
+    return response;
+
+  auto fills = TransactionSnapshot();
+  std::erase_if(fills, [](const auto& entry) { return !entry.second->IsNodeCacheFill(); });
+
+  // Signal every fill before waiting on any transaction lock.
+  for (const auto& [id, transaction] : fills)
+    transaction->CancelWork();
+  std::error_code first_error;
+  bool pending = false;
+  for (const auto& [id, transaction] : fills) {
+    std::unique_lock lock(transaction->mutex());
+    if (transaction->state() == Transaction::State::COMMITTED)
+      continue;
+    std::error_code error;
+    if (transaction->IsTerminal())
+      transaction->CleanupTransfer(error);
+    else if (!TryAbortTransactionLocked(*transaction, lock, AbortWait::NoWait, error) && !error) {
+      pending = true;
+      continue;
+    }
+    if (error) {
+      if (!first_error)
+        first_error = error;
+      continue;
+    }
+    EraseTransaction(id, transaction);
+  }
+  if (first_error)
+    return Fail(request, Failure::STORAGE_ERROR, "remove node cache fill: " + first_error.message());
+  if (pending)
+    return Fail(request, Failure::UNAVAILABLE, "node cache fill cancellation pending");
+  return response;
+}
+
+Response
 Broker::StageRestore(const Request& request, const StorageBackend& source, const TransferEngine& engine,
       const PublishedArtifact* artifact)
 {
+  // Validation can open the manifest, so it needs the same protection as staging.
+  auto node_cache_reader = AcquireCacheReader(source);
+  if (artifact)
+    engine.ValidateArtifact(*artifact, artifact->storage());
   const Path restore_root = staging_root_ / kRestoreStagingDirectory;
   const bool direct = request.has_direct_restore();
   const auto mode = direct ? TransferMode::Direct : TransferMode::Staged;
@@ -755,7 +906,8 @@ Broker::StageRestore(const Request& request, const StorageBackend& source, const
     if (staging_reserved)
       ReleaseStaging(bytes);
     staging_reserved = false;
-    transaction->set_descriptor(RestoreTransactionDescriptor(access.staging_directory, std::move(access.source)));
+    transaction->set_descriptor(RestoreTransactionDescriptor(access.staging_directory, std::move(access.source),
+        std::move(node_cache_reader)));
     transaction->set_state(Transaction::State::STAGED);
   }
   catch (const std::exception& error) {
@@ -909,12 +1061,14 @@ Broker::Commit(const Request& request)
   }
 
   if (const auto* restore = std::get_if<RestoreTransactionDescriptor>(&transaction->descriptor())) {
+    transaction->ReleaseRestoreReader();
     return CleanupRestore(request, *transaction, *restore);
   }
 
   if (const auto* fill = std::get_if<NodeCacheFillDescriptor>(&transaction->descriptor())) {
     // A process crash leaves the complete copy staged or published.
     try {
+      auto publication = cache_access_.AcquirePublish(fill->artifact_uid);
       node_cache_.PublishFill(*transaction, *fill);
     }
     catch (const std::exception& error) {

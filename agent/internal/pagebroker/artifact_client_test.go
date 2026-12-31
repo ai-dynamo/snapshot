@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -164,7 +165,7 @@ func TestFillNodeCacheReturnsSize(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
 				want := &FillNodeCacheRequest{
-					ContentUid: "content-1", Sources: sources, FreeBytes: 64, TransactionTimeoutSeconds: tc.seconds,
+					ArtifactUid: "content-1", Sources: sources, FreeBytes: 64, TransactionTimeoutSeconds: tc.seconds,
 				}
 				if request.GetTransactionId() != "fill" || !proto.Equal(request.GetFillNodeCache(), want) {
 					return fmt.Errorf("unexpected fill request: %v", request)
@@ -183,22 +184,95 @@ func TestFillNodeCacheReturnsSize(t *testing.T) {
 
 func TestFillNodeCacheValidatesBeforeRequest(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		contentUID string
-		sources    []*NodeCacheSource
-		timeout    time.Duration
-		wantError  string
+		name        string
+		artifactUID string
+		sources     []*NodeCacheSource
+		timeout     time.Duration
+		wantError   string
 	}{
-		{name: "missing content UID", sources: []*NodeCacheSource{{}}, wantError: "requires a content UID and sources"},
-		{name: "missing sources", contentUID: "content-1", wantError: "requires a content UID and sources"},
-		{name: "negative timeout", contentUID: "content-1", sources: []*NodeCacheSource{{}}, timeout: -time.Second, wantError: "must be nonnegative"},
-		{name: "large timeout", contentUID: "content-1", sources: []*NodeCacheSource{{}}, timeout: 1 << 62, wantError: "exceeds the protocol limit"},
+		{name: "missing content UID", sources: []*NodeCacheSource{{}}, wantError: "requires an artifact UID and sources"},
+		{name: "missing sources", artifactUID: "content-1", wantError: "requires an artifact UID and sources"},
+		{name: "negative timeout", artifactUID: "content-1", sources: []*NodeCacheSource{{}}, timeout: -time.Second, wantError: "must be nonnegative"},
+		{name: "large timeout", artifactUID: "content-1", sources: []*NodeCacheSource{{}}, timeout: 1 << 62, wantError: "exceeds the protocol limit"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var client Client
-			_, err := client.FillNodeCache(t.Context(), "fill", tc.contentUID, tc.sources, 0, tc.timeout)
+			_, err := client.FillNodeCache(t.Context(), "fill", tc.artifactUID, tc.sources, 0, tc.timeout)
 			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 				t.Fatalf("FillNodeCache error = %v, want %q", err, tc.wantError)
+			}
+		})
+	}
+}
+
+func TestNodeCacheMaintenanceRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		want  isRequest_Command
+		reply isResponse_Result
+		call  func(Client, context.Context) error
+	}{
+		{
+			name:  "delete",
+			want:  &Request_DeleteNodeCacheCopy{DeleteNodeCacheCopy: &DeleteNodeCacheCopyRequest{ArtifactUid: "content-1"}},
+			reply: &Response_DeleteNodeCacheCopyComplete{DeleteNodeCacheCopyComplete: &DeleteNodeCacheCopyComplete{}},
+			call:  func(c Client, ctx context.Context) error { return c.DeleteNodeCacheCopy(ctx, "content-1") },
+		},
+		{
+			name:  "reset",
+			want:  &Request_ResetNodeCache{ResetNodeCache: &ResetNodeCacheRequest{}},
+			reply: &Response_ResetNodeCacheComplete{ResetNodeCacheComplete: &ResetNodeCacheComplete{}},
+			call:  func(c Client, ctx context.Context) error { return c.ResetNodeCache(ctx) },
+		},
+		{
+			name:  "clean",
+			want:  &Request_AbortTrackedNodeCacheFills{AbortTrackedNodeCacheFills: &AbortTrackedNodeCacheFillsRequest{}},
+			reply: &Response_AbortTrackedNodeCacheFillsComplete{AbortTrackedNodeCacheFillsComplete: &AbortTrackedNodeCacheFillsComplete{}},
+			call:  func(c Client, ctx context.Context) error { return c.AbortTrackedNodeCacheFills(ctx) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
+				want := &Request{RequestId: request.RequestId, Command: tc.want}
+				if request.GetRequestId() == "" || !proto.Equal(request, want) {
+					return fmt.Errorf("unexpected cache maintenance request: %v", request)
+				}
+				return sendResponse(connection, replyFor(request, tc.reply))
+			})
+			if err := tc.call(client, t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestNodeCacheFailuresRemainTyped(t *testing.T) {
+	for _, tc := range []struct {
+		code Failure_Code
+		call func(Client, context.Context) error
+	}{
+		{Failure_NODE_CACHE_COPY_IN_USE, func(c Client, ctx context.Context) error {
+			return c.DeleteNodeCacheCopy(ctx, "content-1")
+		}},
+		{Failure_INSUFFICIENT_STORAGE, func(c Client, ctx context.Context) error {
+			_, err := c.FillNodeCache(ctx, "tx", "content-1", []*NodeCacheSource{{ContainerName: "main", Artifact: testPublication()}}, 0, 0)
+			return err
+		}},
+		{Failure_NODE_CACHE_SIZE_LIMIT, func(c Client, ctx context.Context) error {
+			sources := []*NodeCacheSource{{ContainerName: "main", Artifact: testPublication()}}
+			_, err := c.FillNodeCache(ctx, "tx", "content-1", sources, 0, 0)
+			return err
+		}},
+	} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
+				return sendResponse(connection, replyFor(request, &Response_Failure{
+					Failure: &Failure{Code: tc.code.Enum()},
+				}))
+			})
+			var failure *FailureError
+			if err := tc.call(client, t.Context()); !errors.As(err, &failure) || failure.Code() != tc.code {
+				t.Fatalf("node cache error = %v, want %v", err, tc.code)
 			}
 		})
 	}
@@ -287,7 +361,7 @@ func TestStorageFailuresRemainTypedAndAreNotRetried(t *testing.T) {
 func TestOversizedFailureMessageKeepsCode(t *testing.T) {
 	for _, code := range []Failure_Code{Failure_STORE_MISMATCH, Failure_ACCESS_DENIED, Failure_STORAGE_UNAVAILABLE,
 		Failure_ARTIFACT_NOT_FOUND, Failure_ARTIFACT_CORRUPT, Failure_UNSUPPORTED_ARTIFACT,
-		Failure_OUTCOME_UNKNOWN, Failure_TRANSACTION_EXPIRED, Failure_NODE_CACHE_SIZE_LIMIT, Failure_NODE_CACHE_COPY_EXISTS} {
+		Failure_OUTCOME_UNKNOWN, Failure_TRANSACTION_EXPIRED, Failure_NODE_CACHE_SIZE_LIMIT, Failure_NODE_CACHE_COPY_IN_USE, Failure_NODE_CACHE_COPY_EXISTS} {
 		message := strings.Repeat("x", maxFailureMessageSize+1)
 		calls := 0
 		client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
@@ -645,6 +719,93 @@ func TestGPUArtifactCheckpointIsDirectOnlyInAFilesystemStore(t *testing.T) {
 				t.Fatalf("image directory = %q, want %q", got, directory)
 			}
 		})
+	}
+}
+
+func TestNodeCacheInspectionStates(t *testing.T) {
+	for _, tc := range []struct {
+		state NodeCacheCopyState
+		size  uint64
+		valid bool
+	}{
+		{NodeCacheCopyState_MANAGED, 12, true},
+		{NodeCacheCopyState_MANAGED, 1 << 63, false},
+		{NodeCacheCopyState_ABSENT, 0, true},
+		{NodeCacheCopyState_UNMANAGED, 0, true},
+		{NodeCacheCopyState_DELETION_PENDING, 0, true},
+		{NodeCacheCopyState_ABSENT, 1, false},
+		{NodeCacheCopyState_PRESENT, 0, false},
+		{0, 0, false},
+		{999, 0, false},
+	} {
+		client := artifactTestServer(t, func(conn net.Conn, req *Request) error {
+			if req.GetRequestId() == "" || req.TransactionId != nil || req.GetInspectNodeCacheCopy().GetArtifactUid() != "uid" {
+				return fmt.Errorf("unexpected inspection request: %v", req)
+			}
+			return sendResponse(conn, replyFor(req, &Response_InspectNodeCacheCopyComplete{InspectNodeCacheCopyComplete: &InspectNodeCacheCopyComplete{State: tc.state, SizeBytes: tc.size}}))
+		})
+		result, err := client.InspectNodeCacheCopy(t.Context(), "uid")
+		if (err == nil) != tc.valid || tc.valid && (result.State != tc.state || result.SizeBytes != tc.size) {
+			t.Errorf("state %v, size %d: %v, %v", tc.state, tc.size, result, err)
+		}
+	}
+}
+
+func TestNodeCacheInspectionPreservesCorruptionFailure(t *testing.T) {
+	client := artifactTestServer(t, func(conn net.Conn, req *Request) error {
+		failure := &Failure{Code: Failure_ARTIFACT_CORRUPT.Enum(), Message: proto.String("invalid cache copy layout")}
+		return sendResponse(conn, replyFor(req, &Response_Failure{Failure: failure}))
+	})
+	result, err := client.InspectNodeCacheCopy(t.Context(), "uid")
+	var failure *FailureError
+	if result != nil || !errors.As(err, &failure) || failure.Code() != Failure_ARTIFACT_CORRUPT {
+		t.Fatalf("corrupt copy inspection returned %v, %v", result, err)
+	}
+}
+
+func TestNodeCacheInspectionRejectsUnexpectedDescriptor(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "unexpected")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := artifactTestServer(t, func(conn net.Conn, req *Request) error {
+		msg, err := proto.Marshal(replyFor(req, &Response_InspectNodeCacheCopyComplete{InspectNodeCacheCopyComplete: &InspectNodeCacheCopyComplete{State: NodeCacheCopyState_MANAGED}}))
+		if err != nil {
+			return err
+		}
+		return writeRequest(conn.(*net.UnixConn), msg, []*os.File{file})
+	})
+	if _, err = client.InspectNodeCacheCopy(t.Context(), "uid"); err == nil || !strings.Contains(err.Error(), "unexpected PageBroker response descriptors") {
+		t.Errorf("expected descriptor rejection, got %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if path, _ := os.Readlink("/proc/self/fd/" + entry.Name()); path == file.Name() {
+			t.Errorf("leaked descriptor %s", entry.Name())
+		}
+	}
+}
+
+func TestNodeCacheProbeStates(t *testing.T) {
+	for _, state := range []NodeCacheCopyState{NodeCacheCopyState_ABSENT, NodeCacheCopyState_DELETION_PENDING, NodeCacheCopyState_PRESENT, NodeCacheCopyState_UNMANAGED, NodeCacheCopyState_MANAGED, 0} {
+		client := artifactTestServer(t, func(conn net.Conn, req *Request) error {
+			probe := req.GetProbeNodeCacheCopy()
+			if req.GetRequestId() == "" || req.TransactionId != nil || probe.GetContainerName() != "main" || probe.GetArtifactUid() != "uid" {
+				return fmt.Errorf("unexpected probe request: %v", req)
+			}
+			return sendResponse(conn, replyFor(req, &Response_ProbeNodeCacheCopyComplete{ProbeNodeCacheCopyComplete: &ProbeNodeCacheCopyComplete{State: state}}))
+		})
+		result, err := client.ProbeNodeCacheCopy(t.Context(), "uid", "main")
+		allowed := state == NodeCacheCopyState_ABSENT || state == NodeCacheCopyState_DELETION_PENDING || state == NodeCacheCopyState_PRESENT
+		if (err == nil) != allowed || allowed && result.State != state {
+			t.Fatalf("state %v: %v, %v", state, result, err)
+		}
 	}
 }
 
