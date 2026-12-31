@@ -1911,6 +1911,7 @@ def create_ready_source(
     hooks_server: bool = False,
     release_dir: bool = False,
     extra_memory_mb: int | None = None,
+    bounded: bool = False,
 ) -> tuple[object, str]:
     pod = snap.source_pod(
         config=config,
@@ -1922,8 +1923,9 @@ def create_ready_source(
         hooks_server=hooks_server,
         extra_memory_mb=extra_memory_mb,
     )
-    k8s.create_pod(snap.add_release_dir(pod) if release_dir else pod)
-    pod = snap.wait_for_pod_ready(config.namespace, run.source_pod)
+    k8s.create_pod(snap.add_release_dir(pod) if release_dir else pod,
+                   **({"request_timeout": k8s.REQUEST_TIMEOUT} if bounded else {}))
+    pod = snap.wait_for_pod_ready(config.namespace, run.source_pod, **({"bounded": True} if bounded else {}))
     snap.wait_for_file(config.namespace, run.source_pod, snap.SOURCE_READY)
     return pod, pod.spec.node_name
 

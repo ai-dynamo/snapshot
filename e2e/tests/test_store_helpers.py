@@ -167,14 +167,16 @@ def test_the_cpu_store_job_requires_every_store_test() -> None:
     assert required == {name for file in files for name in function_names(tests / file)}
 
 
-def test_the_s3_job_requires_tests_that_exist() -> None:
-    script = step_script(WORKFLOWS / "e2e.yaml", "e2e-s3-stores", "Run snapshot store tests over S3")
+@pytest.mark.parametrize("manual", [False, True])
+def test_the_s3_job_requires_tests_that_exist(manual) -> None:
+    name = "Qualify all snapshot store tests over S3" if manual else "Run snapshot store tests over S3"
+    script = step_script(WORKFLOWS / "e2e.yaml", "e2e-s3-stores", name)
     required = set(re.search(r'REQUIRED_TESTS="([^"]+)"', script).group(1).split(","))
-
-    assert required == {
+    store_cases = {
         "test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore",
         "test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows",
     }
+    assert store_cases <= required
     assert required <= defined_tests()
 
 
@@ -429,3 +431,118 @@ def test_s3_objects_returns_the_keys_that_the_client_lists(monkeypatch) -> None:
     ]
     monkeypatch.setattr(stores, "s3_store_exec", lambda config, script, *args: "")
     assert stores.s3_objects(CONFIG, "bucket", "prefix") == []
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_a_null_value_can_reset_defaults_without_losing_the_installed_chart(chart_env, monkeypatch, reset):
+    setup.record_installed_chart("ns", "snapshot", "oci://r/snapshot", "1.2.3")
+    calls = []
+    monkeypatch.setattr(setup, "run", lambda command, **kwargs: calls.append(command))
+    stores.helm_set_values(CONFIG, ["storage.nodeCache.maxSize=null"], reset_then_reuse_values=reset)
+    command, = calls
+    assert command[:4] == ["helm", "upgrade", "snapshot", "oci://r/snapshot"]
+    assert command[command.index("--version") + 1] == "1.2.3"
+    assert ("--reset-then-reuse-values" in command) == reset
+    assert ("--reuse-values" in command) != reset
+    assert command[-2:] == ["--set", "storage.nodeCache.maxSize=null"]
+
+
+
+def test_a_byte_quantity_reaches_helm_as_a_string(chart_env, monkeypatch):
+    calls = []
+    monkeypatch.setattr(setup, "run", lambda command, **kwargs: calls.append(command))
+    stores.helm_set_values(CONFIG, ["storage.nodeCache.enabled=true"],
+                          string_assignments=["storage.nodeCache.maxSize=1119337"])
+    command, = calls
+    assert command[-4:] == ["--set", "storage.nodeCache.enabled=true",
+                            "--set-string", "storage.nodeCache.maxSize=1119337"]
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+@pytest.mark.parametrize("source_absent", [False, True])
+def test_store_restore_keeps_prepare_start_and_completion_checks(monkeypatch, bounded, source_absent):
+    import test_snapshot_stores as cases
+    from snapshot_e2e import lifecycle as snap
+
+    run = snap.TestRun("run", "job", "snapshot", "source", "restore", "image", "source-token", "restore-token")
+    saved = cases.Checkpoint(run, {"metadata": {"uid": "content"}}, "node", 7)
+    calls = []
+    created = SimpleNamespace(metadata=SimpleNamespace(uid="restore-uid"))
+    def delete(**kwargs):
+        calls.append(("delete", kwargs))
+        if source_absent:
+            raise cases.ApiException(status=404)
+    def read(**kwargs):
+        calls.append(("read", kwargs))
+        if kwargs["name"] == "source":
+            raise cases.ApiException(status=404)
+        return created
+    def create(**kwargs):
+        calls.append(("create", kwargs))
+        body = kwargs["body"]
+        assert body["metadata"]["name"] == "restore" and body["metadata"]["namespace"] == "ns"
+        assert body["metadata"]["labels"] == run.labels
+        assert body["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchFields"][0]["values"] == ["target"]
+        assert any(env["value"] == "restore-token" for env in body["spec"]["containers"][0]["env"])
+        return created
+    monkeypatch.setattr(k8s.client, "CoreV1Api", lambda: SimpleNamespace(
+        delete_namespaced_pod=delete, read_namespaced_pod=read, create_namespaced_pod=create))
+    def condition(namespace, name, status, reason, **kwargs):
+        assert (namespace, name, status, reason) == ("ns", "restore", "True", "RestoreSucceeded")
+        assert kwargs["uid"] == "restore-uid"
+        calls.append(("condition", kwargs))
+    monkeypatch.setattr(snap, "wait_for_restored_condition", condition)
+    monkeypatch.setattr(snap, "wait_for_pod_ready", lambda *a, **kw: calls.append(("ready", kw)))
+    monkeypatch.setattr(snap, "assert_restored_state", lambda *a, **kw: calls.append(("state", kw)))
+    owner = snap.OwnedPod("ns", "restore", run.labels) if bounded else None
+    cases.restore(CONFIG, saved, node="target", owner=owner)
+    assert [name for name, _ in calls] == ["delete", "read", "create", "condition", "ready", "state", "read"]
+    state = next(options for name, options in calls if name == "state")
+    assert state["source_token"] == "source-token" and state["restore_token"] == "restore-token"
+    assert state["checkpoint_observations"] == 7 and state["gpu"] is False
+    for name, options in calls:
+        if name in {"delete", "read", "create"}:
+            assert options.get("_request_timeout") == ((5, 20) if bounded else None)
+    if owner is not None:
+        assert owner.uid == "restore-uid"
+
+
+@pytest.mark.parametrize("reason", ["RestoreFailed", "RestoreIncompatible", "RestorePartiallySucceeded", None])
+def test_store_restore_completion_rejects_terminal_failure(monkeypatch, reason):
+    import test_snapshot_stores as cases
+    from snapshot_e2e import lifecycle as snap
+    run = snap.TestRun("run", "job", "snapshot", "source", "restore", "image", "source-token", "restore-token")
+    saved = cases.Checkpoint(run, {"metadata": {"uid": "content"}}, "node", 7)
+    conditions = [] if reason is None else [SimpleNamespace(type=snap.RESTORED_CONDITION,
+                                                           status="False", reason=reason, message="failed")]
+    pod = SimpleNamespace(metadata=SimpleNamespace(uid="ours"),
+                          status=SimpleNamespace(phase="Failed" if reason is None else "Running", conditions=conditions))
+    monkeypatch.setattr(k8s.client, "CoreV1Api", lambda: SimpleNamespace(read_namespaced_pod=lambda **kw: pod))
+    monkeypatch.setattr(snap, "assert_restored_state", lambda *a, **kw: pytest.fail("must reject before state inspection"))
+    with pytest.raises(AssertionError, match="terminal|ended"):
+        cases.finish_restore(CONFIG, saved, uid="ours", bounded=True)
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_cache_checkpoint_bounds_source_creation_without_changing_other_callers(monkeypatch, bounded):
+    import test_snapshot_stores as cases
+    from snapshot_e2e import lifecycle as snap
+    run = snap.TestRun("run", "job", "snapshot", "source", "restore", "image", "source-token", "restore-token")
+    calls = []
+    source = SimpleNamespace(metadata=SimpleNamespace(uid="source-uid"), spec=SimpleNamespace(node_name="node"))
+    def create(**kwargs):
+        calls.append(kwargs)
+        return source
+    monkeypatch.setattr(k8s.client, "CoreV1Api", lambda: SimpleNamespace(create_namespaced_pod=create))
+    def ready(namespace, name, **kwargs):
+        assert kwargs == ({"bounded": True} if bounded else {})
+        return source
+    monkeypatch.setattr(snap, "wait_for_pod_ready", ready)
+    monkeypatch.setattr(snap, "wait_for_file", lambda *a: None)
+    monkeypatch.setattr(snap, "wait_for_state_observations", lambda *a, **kw: 7)
+    monkeypatch.setattr(snap, "create_podsnapshot", lambda *a, **kw: None)
+    monkeypatch.setattr(snap, "wait_for_snapshot_ready", lambda *a: ({}, {"metadata": {"uid": "content"}}))
+    saved = cases.checkpoint(CONFIG, run, bounded=bounded)
+    assert saved.node == "node" and saved.observations == 7
+    assert len(calls) == 1
+    assert calls[0].get("_request_timeout") == ((5, 20) if bounded else None)

@@ -141,9 +141,10 @@ def without_checkpoint_claim(pod: dict[str, Any]) -> dict[str, Any]:
     return pod
 
 
-def take_snapshot(config: k8s.E2EConfig, run: snap.TestRun, store: Store) -> Checkpoint:
-    k8s.create_pod(without_checkpoint_claim(snap.source_pod(config=config, run=run, gpu=False)))
-    source = snap.wait_for_pod_ready(config.namespace, run.source_pod)
+def take_snapshot(config: k8s.E2EConfig, run: snap.TestRun, store: Store, *, bounded: bool = False) -> Checkpoint:
+    k8s.create_pod(without_checkpoint_claim(snap.source_pod(config=config, run=run, gpu=False)),
+                   **({"request_timeout": k8s.REQUEST_TIMEOUT} if bounded else {}))
+    source = snap.wait_for_pod_ready(config.namespace, run.source_pod, **({"bounded": True} if bounded else {}))
     snap.wait_for_file(config.namespace, run.source_pod, snap.SOURCE_READY)
     observations = snap.wait_for_state_observations(
         config.namespace, run.source_pod, run.source_token, gpu=False, minimum=2
@@ -159,14 +160,15 @@ def take_snapshot(config: k8s.E2EConfig, run: snap.TestRun, store: Store) -> Che
     return Checkpoint(run, content, source.spec.node_name, observations)
 
 
-def stored_files(config: k8s.E2EConfig, store: Store, node: str) -> set[str]:
+def stored_files(config: k8s.E2EConfig, store: Store, node: str, *, bounded: bool = False) -> set[str]:
     """The files that the store holds."""
     if store.pvc is None:
-        return set(stores.s3_objects(config, store.s3_bucket, store.s3_prefix))
+        return set(stores.s3_objects(config, store.s3_bucket, store.s3_prefix,
+                                     **({"request_timeout": k8s.REQUEST_TIMEOUT} if bounded else {})))
     directory = stores.store_directory(config, store.pvc)
     output = k8s.exec_payload(
         config.namespace,
-        snap.checkpoint_agent_pod(config, node),
+        snap.checkpoint_agent_pod(config, node, **({"request_timeout": k8s.REQUEST_TIMEOUT} if bounded else {})),
         f"cd {shlex.quote(directory)} && find . -type f",
         container=snap.AGENT_CONTAINER,
     )
@@ -174,7 +176,7 @@ def stored_files(config: k8s.E2EConfig, store: Store, node: str) -> set[str]:
 
 
 def restore_in_namespace(
-    config: k8s.E2EConfig, saved: Checkpoint, namespace: str, *, node: str
+    config: k8s.E2EConfig, saved: Checkpoint, namespace: str, *, node: str, owner: snap.OwnedPod | None = None
 ) -> None:
     """Restores from the PodSnapshot of the run's name in the namespace, and checks the state."""
     run = saved.run
@@ -184,9 +186,14 @@ def restore_in_namespace(
         gpu=False,
         source_node=node,
     )
-    k8s.create_pod(without_checkpoint_claim(pod))
-    snap.wait_for_restored_condition(namespace, run.restore_pod, "True", "RestoreSucceeded")
-    snap.wait_for_pod_ready(namespace, run.restore_pod, timeout=300)
+    body = without_checkpoint_claim(pod)
+    if owner is None:
+        k8s.create_pod(body)
+    else:
+        owner.create(body)
+    options = {"bounded": True, "uid": owner.uid} if owner is not None else {}
+    snap.wait_for_restored_condition(namespace, run.restore_pod, "True", "RestoreSucceeded", **options)
+    snap.wait_for_pod_ready(namespace, run.restore_pod, timeout=300, **options)
     snap.assert_restored_state(
         namespace,
         run.restore_pod,
@@ -194,23 +201,23 @@ def restore_in_namespace(
         restore_token=run.restore_token,
         checkpoint_observations=saved.observations,
         gpu=False,
+        **({"timeout": 60} if owner is not None else {}),
     )
 
 
-def import_and_restore(
-    config: k8s.E2EConfig, run: snap.TestRun, imports: Imports, store: Store
-) -> None:
-    """Imports a snapshot that only the store holds, and restores it in another namespace."""
-    api = client.CustomObjectsApi()
-    saved = take_snapshot(config, run, store)
+def import_snapshot(
+    config: k8s.E2EConfig, run: snap.TestRun, imports: Imports, store: Store, *, bounded: bool = False
+) -> tuple[Checkpoint, str, dict[str, Any], str, set[str]]:
+    """Bind retained data in the allowed namespace after deleting the source snapshot."""
+    saved = take_snapshot(config, run, store, **({"bounded": True} if bounded else {}))
     artifacts = saved.content["status"]["storage"]["artifacts"]
     assert [item["containerName"] for item in artifacts] == [snap.CONTAINER]
 
     # The cluster forgets the snapshot. The store keeps the data.
-    k8s.delete_pod(config.namespace, run.source_pod)
-    snap.wait_for_pod_deleted(config.namespace, run.source_pod)
+    k8s.delete_pod(config.namespace, run.source_pod, **({"request_timeout": k8s.REQUEST_TIMEOUT} if bounded else {}))
+    snap.wait_for_pod_deleted(config.namespace, run.source_pod, **({"bounded": True} if bounded else {}))
     delete_snapshot_and_content(config, saved)
-    before = stored_files(config, store, saved.node)
+    before = stored_files(config, store, saved.node, **({"bounded": True} if bounded else {}))
     assert any(saved.uid in path for path in before), "the store did not keep the snapshot"
 
     user_namespace = imports.namespace("user")
@@ -232,6 +239,18 @@ def import_and_restore(
     sharing.create_podsnapshot_from(user_namespace, run.snapshot_name, shared)
     _, bound = snap.wait_for_snapshot_ready(user_namespace, run.snapshot_name)
     assert bound["metadata"]["name"] == content_name
+
+    return saved, user_namespace, bound, shared, before
+
+
+def import_and_restore(
+    config: k8s.E2EConfig, run: snap.TestRun, imports: Imports, store: Store
+) -> None:
+    """Imports a snapshot that only the store holds, and restores it in another namespace."""
+    api = client.CustomObjectsApi()
+    saved, user_namespace, bound, shared, before = import_snapshot(config, run, imports, store)
+    content_name = bound["metadata"]["name"]
+    imported_uid = bound["metadata"]["uid"]
 
     # The namespace that took the snapshot has no grant, so it waits.
     sharing.create_podsnapshot_from(config.namespace, run.snapshot_name, shared)

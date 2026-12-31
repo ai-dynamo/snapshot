@@ -324,12 +324,13 @@ def hold_path(
         time.sleep(interval)
 
 
-def agent_nodes(config: k8s.E2EConfig) -> list[str]:
-    pods = k8s.list_snapshot_pods(config.namespace, config.release, "snapshot-agent")
+def agent_nodes(config: k8s.E2EConfig, *, request_timeout=None) -> list[str]:
+    pods = k8s.list_snapshot_pods(config.namespace, config.release, "snapshot-agent",
+                                  **({"request_timeout": request_timeout} if request_timeout is not None else {}))
     return sorted({pod.spec.node_name for pod in pods if pod.spec.node_name})
 
 
-def workload_nodes(config: k8s.E2EConfig) -> list[str]:
+def workload_nodes(config: k8s.E2EConfig, *, request_timeout=None) -> list[str]:
     """The agent nodes that a workload pod can run on.
 
     A workload pod carries the node selector of `workload_scheduling`, so a node that the selector
@@ -339,9 +340,10 @@ def workload_nodes(config: k8s.E2EConfig) -> list[str]:
     label_selector = ",".join(f"{key}={value}" for key, value in selector.items()) or None
     allowed = {
         node.metadata.name
-        for node in client.CoreV1Api().list_node(label_selector=label_selector).items
+        for node in client.CoreV1Api().list_node(label_selector=label_selector,
+                                                   **({"_request_timeout": request_timeout} if request_timeout is not None else {})).items
     }
-    return [name for name in agent_nodes(config) if name in allowed]
+    return [name for name in agent_nodes(config, **({"request_timeout": request_timeout} if request_timeout is not None else {})) if name in allowed]
 
 
 def helm_set_values_command(
@@ -350,6 +352,8 @@ def helm_set_values_command(
     *,
     chart: str | None = None,
     chart_version: str | None = None,
+    reset_then_reuse_values: bool = False,
+    string_assignments: list[str] | None = None,
 ) -> list[str]:
     """The upgrade command: the given chart, else the chart that setup installed."""
     if chart is None:
@@ -366,7 +370,7 @@ def helm_set_values_command(
         chart,
         "--namespace",
         config.namespace,
-        "--reuse-values",
+        "--reset-then-reuse-values" if reset_then_reuse_values else "--reuse-values",
         "--timeout",
         os.environ.get("SNAPSHOT_E2E_HELM_TIMEOUT", setup.DEFAULT_HELM_TIMEOUT),
     ]
@@ -374,6 +378,8 @@ def helm_set_values_command(
         command += ["--version", chart_version]
     for assignment in assignments:
         command += ["--set", assignment]
+    for assignment in string_assignments or []:
+        command += ["--set-string", assignment]
     return command
 
 
@@ -383,10 +389,13 @@ def helm_set_values(
     *,
     chart: str | None = None,
     chart_version: str | None = None,
+    reset_then_reuse_values: bool = False,
+    string_assignments: list[str] | None = None,
 ) -> None:
     """Changes chart values of the installed release and keeps all others."""
     command = helm_set_values_command(
-        config, assignments, chart=chart, chart_version=chart_version
+        config, assignments, chart=chart, chart_version=chart_version,
+        reset_then_reuse_values=reset_then_reuse_values, string_assignments=string_assignments,
     )
     env = os.environ.copy()
     if config.kubeconfig:
@@ -394,15 +403,17 @@ def helm_set_values(
     setup.run(command, env=env)
 
 
-def wait_for_operator_rollout(config: k8s.E2EConfig, timeout: int = 180) -> None:
+def wait_for_operator_rollout(config: k8s.E2EConfig, timeout: int = 180, *, request_timeout=None) -> None:
     selector = k8s.snapshot_selector(config.release, "operator")
 
     def rolled_out() -> bool | None:
         deployments = client.AppsV1Api().list_namespaced_deployment(
-            config.namespace, label_selector=selector
+            config.namespace, label_selector=selector,
+            **({"_request_timeout": request_timeout} if request_timeout is not None else {})
         ).items
         pods = client.CoreV1Api().list_namespaced_pod(
-            config.namespace, label_selector=selector
+            config.namespace, label_selector=selector,
+            **({"_request_timeout": request_timeout} if request_timeout is not None else {})
         ).items
         if len(deployments) != 1:
             return None
@@ -431,9 +442,10 @@ MINIO_ALIAS = (
 )
 
 
-def s3_store_pod(config: k8s.E2EConfig) -> str:
+def s3_store_pod(config: k8s.E2EConfig, *, request_timeout=None) -> str:
     pods = client.CoreV1Api().list_namespaced_pod(
-        config.namespace, label_selector=S3_STORE_LABEL
+        config.namespace, label_selector=S3_STORE_LABEL,
+        **({"_request_timeout": request_timeout} if request_timeout is not None else {})
     ).items
     for pod in pods:
         if pod.status.phase == "Running":
@@ -441,14 +453,14 @@ def s3_store_pod(config: k8s.E2EConfig) -> str:
     raise LookupError(f"no running S3 store pod in {config.namespace}")
 
 
-def s3_store_exec(config: k8s.E2EConfig, script: str, *args: str) -> str:
+def s3_store_exec(config: k8s.E2EConfig, script: str, *args: str, request_timeout=None) -> str:
     """Runs a shell script in the S3 store pod, with the alias `e2e` for its client set.
 
     The arguments are $1, $2 and so on, so a value never becomes part of the script.
     """
     return k8s.exec_argv(
         config.namespace,
-        s3_store_pod(config),
+        s3_store_pod(config, **({"request_timeout": request_timeout} if request_timeout is not None else {})),
         ["/bin/sh", "-c", f"set -e; {MINIO_ALIAS}; {script}", "sh", *args],
         container=S3_STORE_CONTAINER,
     )
@@ -471,10 +483,11 @@ def remove_s3_account(config: k8s.E2EConfig, user: str) -> None:
     s3_store_exec(config, f'{MINIO_CLIENT} admin user rm e2e "$1" >/dev/null || true', user)
 
 
-def s3_objects(config: k8s.E2EConfig, bucket: str, prefix: str) -> list[str]:
+def s3_objects(config: k8s.E2EConfig, bucket: str, prefix: str, *, request_timeout=None) -> list[str]:
     """The keys below the prefix of a bucket of the S3 store."""
     output = s3_store_exec(
-        config, f'{MINIO_CLIENT} ls --recursive "e2e/$1/$2" 2>/dev/null || true', bucket, prefix
+        config, f'{MINIO_CLIENT} ls --recursive "e2e/$1/$2" 2>/dev/null || true', bucket, prefix,
+        **({"request_timeout": request_timeout} if request_timeout is not None else {})
     )
     return [line.split()[-1] for line in output.splitlines() if line.strip()]
 

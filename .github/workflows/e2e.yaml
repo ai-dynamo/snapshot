@@ -207,7 +207,7 @@ jobs:
   e2e-s3-stores:
     name: Run Snapshot store e2e tests over S3 in vCluster
     runs-on: prod-deploy-tester-v1
-    # The suite's own 40 minutes plus waiting for a suite slot.
+    # Allow up to 60 minutes for the full suite plus the wait for a suite slot.
     timeout-minutes: 245
     env:
       HOST_NAMESPACE: snapshot-e2e-s3-${{ github.run_id }}-${{ github.run_attempt }}
@@ -224,6 +224,7 @@ jobs:
       # A second claim, listed in the chart, for the snapshot store tests.
       SNAPSHOT_E2E_MULTI_STORE: "true"
       SNAPSHOT_E2E_STORAGE: s3
+      SNAPSHOT_E2E_DISPOSABLE_RELEASE: "true"
       SNAPSHOT_E2E_MODE: vcluster
       SNAPSHOT_E2E_AVOID_MIG: "true"
       SNAPSHOT_E2E_VCLUSTER_K8S_VERSION: v1.32.13
@@ -354,14 +355,38 @@ jobs:
           uv run --locked --project e2e pytest e2e/tests -m environment -vv
 
       - name: Run snapshot store tests over S3
+        if: ${{ github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
         timeout-minutes: 40
         run: |
           set -euo pipefail
-          # The cases this job exists to prove: a skip would leave it green
-          # while it tested no store.
-          SNAPSHOT_E2E_REQUIRED_TESTS="test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore,test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows" \
+          # Every selected case must run; a skip must fail the job.
+          SNAPSHOT_E2E_REQUIRED_TESTS="test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore,test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows,test_the_last_policy_removes_an_s3_node_cache_copy,test_imported_s3_snapshots_use_the_local_content_directory,test_an_s3_fill_and_a_store_restore_on_one_node_both_succeed" \
             uv run --locked --project e2e pytest e2e/tests/test_snapshot_stores_s3.py \
-            e2e/tests/test_shared_snapshot_import_s3.py -vv -s \
+            e2e/tests/test_shared_snapshot_import_s3.py \
+            e2e/tests/test_node_cache_policy.py::test_the_last_policy_removes_an_s3_node_cache_copy \
+            e2e/tests/test_node_cache_policy.py::test_imported_s3_snapshots_use_the_local_content_directory \
+            e2e/tests/test_node_cache_policy.py::test_an_s3_fill_and_a_store_restore_on_one_node_both_succeed \
+            -vv -s --durations=0 \
+            --junitxml="${RUNNER_TEMP}/s3-stores-e2e-junit.xml"
+
+      - name: Qualify all snapshot store tests over S3
+        if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          # Every selected case must run; a skip must fail the job.
+          SNAPSHOT_E2E_REQUIRED_TESTS="test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore,test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows,test_the_last_policy_removes_an_s3_node_cache_copy,test_imported_s3_snapshots_use_the_local_content_directory,test_an_s3_fill_and_a_store_restore_on_one_node_both_succeed,test_an_s3_node_cache_copy_survives_disable_and_refills_after_object_reset,test_a_deleted_s3_copy_is_missing_and_restores_read_the_store,test_an_s3_copy_withdrawn_during_its_fill_is_gone_after_an_agent_restart,test_a_manual_s3_copy_is_cleared_before_the_first_fill,test_an_s3_copy_over_the_size_limit_fails_and_the_other_copy_stays" \
+            uv run --locked --project e2e pytest e2e/tests/test_snapshot_stores_s3.py \
+            e2e/tests/test_shared_snapshot_import_s3.py \
+            e2e/tests/test_node_cache_policy.py::test_the_last_policy_removes_an_s3_node_cache_copy \
+            e2e/tests/test_node_cache_policy.py::test_imported_s3_snapshots_use_the_local_content_directory \
+            e2e/tests/test_node_cache_policy.py::test_an_s3_fill_and_a_store_restore_on_one_node_both_succeed \
+            e2e/tests/test_node_cache_policy.py::test_an_s3_node_cache_copy_survives_disable_and_refills_after_object_reset \
+            e2e/tests/test_node_cache_policy.py::test_a_deleted_s3_copy_is_missing_and_restores_read_the_store \
+            e2e/tests/test_node_cache_policy.py::test_an_s3_copy_withdrawn_during_its_fill_is_gone_after_an_agent_restart \
+            e2e/tests/test_node_cache_policy.py::test_a_manual_s3_copy_is_cleared_before_the_first_fill \
+            e2e/tests/test_node_cache_policy.py::test_an_s3_copy_over_the_size_limit_fails_and_the_other_copy_stays \
+            -vv -s --durations=0 \
             --junitxml="${RUNNER_TEMP}/s3-stores-e2e-junit.xml"
 
       - name: Collect S3 store diagnostics

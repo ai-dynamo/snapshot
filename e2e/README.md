@@ -6,7 +6,7 @@ end-to-end checks against a Kubernetes cluster.
 ## Requirements
 
 - `uv`
-- `kubectl` and `helm`
+- `kubectl` and Helm with `--reset-then-reuse-values` (provided by the pinned toolchain)
 - For CI/vCluster mode: `vcluster`
 - A GPU Kubernetes cluster with `RuntimeClass/nvidia`, GPU Operator `26.3.0+`,
   MIG disabled on the target GPU nodes, kernel-mode driver `580+`, CUDA
@@ -29,6 +29,84 @@ the installer does not set itself, such as image repositories for images that
 were built locally rather than published. Assignments reach `helm --set`
 unchanged and follow its syntax, so a literal comma in a value has to be
 escaped as `\,`.
+
+## Policy-managed node cache tests
+
+Run one suite at a time. These tests change Helm settings and node labels,
+restart agents and delete test-owned objects. Use a disposable cluster with
+the candidate CRDs, chart and images installed together. Use the installer
+that records the chart. Each node needs its own cache filesystem. The
+fixture configures the release once for the module. Each test starts only
+when the cluster has no cache policy and no managed copy. The fixture saves
+the original values in memory and creates a unique cache root. It never logs
+the saved values.
+
+On a prepared single-node CPU cluster with a PVC, run the serial cases.
+
+```bash
+export SNAPSHOT_E2E_DISPOSABLE_RELEASE=true SNAPSHOT_E2E_STORAGE=pvc SNAPSHOT_E2E_CPU_ONLY=true
+uv run --locked --project e2e pytest e2e/tests/test_node_cache_policy.py -m "cpu and serial" -vv
+```
+
+For two-node CPU tests, install with `storage.nodeCache.enabled=false`.
+Set `SNAPSHOT_E2E_K3D_CLUSTER` to the actual disposable k3d cluster name.
+The pause helper verifies the node names before it wraps CRIU.
+
+```bash
+export SNAPSHOT_E2E_DISPOSABLE_RELEASE=true SNAPSHOT_E2E_STORAGE=pvc SNAPSHOT_E2E_CPU_ONLY=true
+export SNAPSHOT_E2E_POD_GROUPS=true SNAPSHOT_E2E_PAUSE_CRIU=true
+uv run --locked --project e2e pytest e2e/tests/test_node_cache_policy.py -m pod_group -vv
+```
+
+For S3, use a separate shell and the multi-store installation with MinIO
+from the S3 workflow. The import test needs a named store with `Retain`.
+Inspection Pods mount only the local cache. A PR runs the last-policy,
+imported-copy, and fill-with-restore cases. Nightly and manual runs include
+all eight S3 cache cases, with the capacity case last.
+
+```bash
+export SNAPSHOT_E2E_DISPOSABLE_RELEASE=true SNAPSHOT_E2E_STORAGE=s3 SNAPSHOT_E2E_MULTI_STORE=true
+uv run --locked --project e2e pytest \
+  e2e/tests/test_node_cache_policy.py::test_the_last_policy_removes_an_s3_node_cache_copy \
+  e2e/tests/test_node_cache_policy.py::test_an_s3_node_cache_copy_survives_disable_and_refills_after_object_reset \
+  e2e/tests/test_node_cache_policy.py::test_a_deleted_s3_copy_is_missing_and_restores_read_the_store \
+  e2e/tests/test_node_cache_policy.py::test_an_s3_copy_withdrawn_during_its_fill_is_gone_after_an_agent_restart \
+  e2e/tests/test_node_cache_policy.py::test_an_s3_fill_and_a_store_restore_on_one_node_both_succeed \
+  e2e/tests/test_node_cache_policy.py::test_a_manual_s3_copy_is_cleared_before_the_first_fill \
+  e2e/tests/test_node_cache_policy.py::test_imported_s3_snapshots_use_the_local_content_directory \
+  e2e/tests/test_node_cache_policy.py::test_an_s3_copy_over_the_size_limit_fails_and_the_other_copy_stays -vv
+```
+
+The two-node cases change node labels and observe Store grants through
+release. An empty directory on one node blocks the first fill. The other node
+uses the slot before the first gets a fresh grant and restores from its copy.
+The tests also pause a reader during removal and check the source of a
+second restore with and without reselection. They create both restore Pods
+before releasing CRIU, then check each restored application after release. Each restore must recover the
+application state and report the expected source for that Pod UID.
+The workflows fail on skipped or deselected required cases.
+
+JUnit records the observed withdrawal timing. A fill can finish before
+withdrawal. The S3 case checks a store restore and a fill but cannot force
+overlap or exhaust the broker's local slots. Component tests cover late
+grant writes, restart during removal, reselection before removal confirmation
+and forced S3 contention. Collection alone does not exercise a cluster.
+
+Cleanup releases CRIU before it deletes restore Pods. It deletes the helper and
+restore Pods only by the UID that it created. It restores management if
+necessary, withdraws policies, and checks that the managed files are gone.
+It cleans run-owned residue and restores labels. After the module, it rolls
+back Helm and verifies the original settings. If the runner is killed, tear
+down that disposable cluster. Never erase another cache to recover a test.
+
+Cache tests opt into bounded Pod requests for setup, restores, restart, and
+cleanup. Other suites keep their request defaults. Connection and read time are
+bounded separately. Waits inside the CRIU gate share one deadline. Exec streams
+bound socket read inactivity after they connect. The installed Kubernetes SDK
+does not pass the per-call timeout to the WebSocket handshake. That handshake,
+DNS resolution, and credential refresh, transport retries, and a peer that
+continually sends a partial frame can outlast a polling deadline. The job
+timeout remains the final bound for those transport limits.
 
 ## Modes
 
@@ -139,9 +217,11 @@ the chart values this cluster needs (k3s keeps containerd outside the
 conventional paths, and a single node has to fit the workload pods) in the
 newline-separated form `SNAPSHOT_E2E_HELM_SET` accepts.
 
-Those values also turn on the node cache (`storage.nodeCache`), with a node
-directory the script bind-mounts into the cluster. The node cache tests place
-and remove their copies there, and skip on an install without the setting.
+The single-node job starts with the manual node cache enabled on the directory
+that k3d bind-mounts into the node. The existing manual-copy tests use that
+directory. The two-node workflow overrides caching to off at installation;
+policy tests then enable their own node-local directories. The shared checkpoint
+PV is separate from these cache directories.
 
 `make cpu-e2e` runs the whole sequence on a linux/amd64 Docker host — build,
 cluster, install, tests — and deletes the cluster afterwards:

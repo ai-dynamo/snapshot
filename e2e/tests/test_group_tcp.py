@@ -55,7 +55,7 @@ def leftovers(binary: Path) -> list[str]:
 def test_pause_installs_the_gate_and_restores_the_binary(criu: Path) -> None:
     agent = group_tcp.Agent("ns", "agent")
     with agent.pause_criu():
-        assert criu.read_text() != ORIGINAL
+        assert "-le 900 " in criu.read_text()
         assert (criu.parent / "criu.original").read_text() == ORIGINAL
     assert criu.read_text() == ORIGINAL
     assert leftovers(criu) == []
@@ -73,7 +73,7 @@ def test_pause_cleans_up_an_install_that_stopped_after_the_backup_link(criu: Pat
     # The next pause is not blocked by a stale backup.
     (criu.parent / "fail-install").unlink()
     with agent.pause_criu():
-        assert criu.read_text() != ORIGINAL
+        assert "-le 900 " in criu.read_text()
     assert criu.read_text() == ORIGINAL
     assert leftovers(criu) == []
 
@@ -86,3 +86,31 @@ def test_pause_leaves_another_pauses_backup_alone(criu: Path) -> None:
             pytest.fail("the pause started over another pause's backup")
     assert backup.read_text() == "another pause's backup\n"
     assert criu.read_text() == ORIGINAL
+
+@pytest.mark.parametrize("seconds", [0, -1, 1.5, True])
+def test_pause_requires_a_positive_integer_lifetime(criu, seconds):
+    with pytest.raises(ValueError):
+        with group_tcp.Agent("ns", "agent").pause_criu(lifetime_seconds=seconds):
+            pytest.fail("installed an invalid gate")
+    assert criu.read_text() == ORIGINAL
+
+
+def test_pause_uses_requested_lifetime_and_cleans_up_after_a_failed_observation(criu):
+    with pytest.raises(RuntimeError, match="observation failed"):
+        with group_tcp.Agent("ns", "agent").pause_criu(lifetime_seconds=300):
+            assert "-le 3000 " in criu.read_text()
+            raise RuntimeError("observation failed")
+    assert criu.read_text() == ORIGINAL
+    assert leftovers(criu) == []
+
+
+def test_gate_cleanup_failure_preserves_the_observation_error(monkeypatch):
+    def shell(self, script, *args, **kwargs):
+        if script.startswith('rm -f "$1.wrapper"'):
+            raise RuntimeError("cleanup unavailable")
+        return ""
+    monkeypatch.setattr(group_tcp.Agent, "shell", shell)
+    with pytest.raises(ValueError, match="observation failed") as error:
+        with group_tcp.Agent("ns", "agent").pause_criu():
+            raise ValueError("observation failed")
+    assert "cleanup unavailable" in error.value.__notes__[0]

@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import sys
+from dataclasses import dataclass
 import time
 import uuid
 from datetime import datetime, timezone
@@ -67,10 +69,17 @@ class LifecycleTimeoutError(AssertionError, TimeoutError):
     """A lifecycle wait exhausted its budget before the awaited state appeared."""
 
 
-def wait_for_pod_deleted(namespace: str, name: str, timeout: int = 180) -> None:
+def _read_restore_pod(namespace, name, *, bounded=False, deadline=None, uid=None):
+    options = {"request_timeout": k8s.api_timeout(deadline)} if bounded else {}
+    if uid is not None:
+        options["expected_uid"] = uid
+    return k8s.read_pod(namespace, name, **options)
+
+
+def wait_for_pod_deleted(namespace: str, name: str, timeout: int = 180, *, bounded=False, deadline=None) -> None:
     def gone() -> bool | None:
         try:
-            k8s.read_pod(namespace, name)
+            _read_restore_pod(namespace, name, bounded=bounded, deadline=deadline)
         except ApiException as exc:
             if exc.status == 404:
                 return True
@@ -79,12 +88,12 @@ def wait_for_pod_deleted(namespace: str, name: str, timeout: int = 180) -> None:
 
     def detail() -> str:
         try:
-            pod = k8s.read_pod(namespace, name)
+            pod = _read_restore_pod(namespace, name, bounded=bounded, deadline=deadline)
         except ApiException as exc:
             return f"api_error={k8s.api_error_detail(exc)}"
         return f"phase={pod.status.phase} node={pod.spec.node_name or '<none>'}"
 
-    wait_for(f"pod {namespace}/{name} deleted", gone, timeout, detail=detail)
+    wait_for(f"pod {namespace}/{name} deleted", gone, time_left(deadline, timeout, "Pod wait"), detail=detail)
 
 
 def create_podsnapshot(
@@ -266,9 +275,9 @@ def wait_for_container_running(
     )
 
 
-def wait_for_pod_ready(namespace: str, name: str, timeout: int = 600) -> client.V1Pod:
+def wait_for_pod_ready(namespace: str, name: str, timeout: int = 600, *, bounded=False, deadline=None, uid=None) -> client.V1Pod:
     def ready() -> client.V1Pod | None:
-        pod = k8s.read_pod(namespace, name)
+        pod = _read_restore_pod(namespace, name, bounded=bounded, deadline=deadline, uid=uid)
         if k8s.pod_containers_ready(pod):
             return pod
         if pod.status.phase in TERMINAL_POD_PHASES:
@@ -279,12 +288,12 @@ def wait_for_pod_ready(namespace: str, name: str, timeout: int = 600) -> client.
 
     def detail() -> str:
         try:
-            pod = k8s.read_pod(namespace, name)
+            pod = _read_restore_pod(namespace, name, bounded=bounded, deadline=deadline, uid=uid)
         except ApiException as exc:
             return f"api_error={k8s.api_error_detail(exc)}"
         return k8s.pod_readiness_detail(pod)
 
-    return wait_for(f"pod {namespace}/{name} Ready", ready, timeout, detail=detail)
+    return wait_for(f"pod {namespace}/{name} Ready", ready, time_left(deadline, timeout, "Pod wait"), detail=detail)
 
 
 def container_exit_code(pod: Any, container: str) -> int | None:
@@ -820,23 +829,29 @@ def wait_for_restored_condition(
     status: str,
     reason: str,
     timeout: int = 600,
+    *,
+    bounded=False,
+    deadline=None,
+    uid=None,
 ) -> client.V1Pod:
     def check() -> client.V1Pod | None:
-        pod = k8s.read_pod(namespace, pod_name)
+        pod = _read_restore_pod(namespace, pod_name, bounded=bounded, deadline=deadline, uid=uid)
         restored = pod_condition(pod, RESTORED_CONDITION)
         if restored and restored.status == status and restored.reason == reason:
             return pod
-        terminal_reasons = {"RestoreSucceeded", "RestorePartiallySucceeded", "RestoreFailed"}
+        terminal_reasons = {"RestoreSucceeded", "RestorePartiallySucceeded", "RestoreFailed", "RestoreIncompatible"}
         if restored and restored.reason in terminal_reasons and restored.reason != reason:
             raise AssertionError(
                 f"restore reached unexpected terminal condition for "
                 f"{namespace}/{pod_name}: {restored.reason}: {restored.message}"
             )
+        if pod.status.phase in TERMINAL_POD_PHASES:
+            raise AssertionError(f"restore Pod {namespace}/{pod_name} ended before the expected condition")
         return None
 
     def detail() -> str:
         try:
-            pod = k8s.read_pod(namespace, pod_name)
+            pod = _read_restore_pod(namespace, pod_name, bounded=bounded, deadline=deadline, uid=uid)
         except ApiException as exc:
             return f"api_error={k8s.api_error_detail(exc)}"
         restored = pod_condition(pod, RESTORED_CONDITION)
@@ -845,7 +860,7 @@ def wait_for_restored_condition(
     return wait_for(
         f"nvidia.com/Restored={status}/{reason} on {namespace}/{pod_name}",
         check,
-        timeout,
+        time_left(deadline, timeout, "restore condition"),
         detail=detail,
     )
 
@@ -1269,13 +1284,14 @@ def cluster_id() -> str:
 NODE_CACHE_VOLUME = "node-cache"
 
 
-def node_cache_host_path(config: k8s.E2EConfig) -> str | None:
+def node_cache_host_path(config: k8s.E2EConfig, *, request_timeout=None) -> str | None:
     """The node directory the chart mounts as the node cache, or None when off.
 
     Read from the agent DaemonSet, so a test follows the install it runs against.
     """
     for daemonset in k8s.list_snapshot_daemonsets(
-        config.namespace, config.release, "snapshot-agent"
+        config.namespace, config.release, "snapshot-agent",
+        **({"request_timeout": request_timeout} if request_timeout is not None else {})
     ):
         for volume in daemonset.spec.template.spec.volumes or []:
             if volume.name == NODE_CACHE_VOLUME and volume.host_path:
@@ -1283,40 +1299,52 @@ def node_cache_host_path(config: k8s.E2EConfig) -> str | None:
     return None
 
 
-def _node_cache_pod_spec(
-    config: k8s.E2EConfig, run: TestRun, node: str, script: str, host_path: str, name: str
-) -> dict:
-    """Pod that runs ``script`` on ``node`` with the store and the node cache mounted."""
-    return {
-        "apiVersion": "v1",
-        "kind": "Pod",
-        "metadata": {"name": name, "namespace": config.namespace, "labels": run.labels},
-        "spec": {
-            "nodeName": node,
-            "restartPolicy": "Never",
-            "containers": [
-                {
-                    "name": "copy",
-                    "image": run.image,
-                    "imagePullPolicy": "IfNotPresent",
-                    "command": ["/bin/bash", "-ec", script],
-                    # Checkpoint files belong to root and keep their modes.
-                    "securityContext": {"runAsUser": 0},
-                    "volumeMounts": [
-                        {"name": "store", "mountPath": "/store", "readOnly": True},
-                        {"name": "local", "mountPath": "/local"},
-                    ],
-                }
-            ],
-            "volumes": [
-                {
-                    "name": "store",
-                    "persistentVolumeClaim": {"claimName": config.pvc_name},
-                },
-                {"name": "local", "hostPath": {"path": host_path, "type": "Directory"}},
-            ],
-        },
-    }
+def time_left(deadline: float | None, limit: int, step: str) -> float:
+    if deadline is None:
+        return limit
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise LifecycleTimeoutError(f"deadline expired before {step}")
+    return min(limit, left)
+
+
+@dataclass
+class OwnedPod:
+    """Remember the created UID so cleanup cannot delete a replacement Pod."""
+
+    namespace: str
+    name: str
+    labels: dict[str, str]
+    uid: str | None = None
+
+    def create(self, body: dict, *, deadline: float | None = None) -> str:
+        assert body["metadata"]["name"] == self.name and body["metadata"]["namespace"] == self.namespace
+        assert self.labels and all(body["metadata"].get("labels", {}).get(k) == v for k, v in self.labels.items())
+        self.uid = k8s.create_pod(body, request_timeout=k8s.api_timeout(deadline)).metadata.uid
+        return self.uid
+
+    def delete(self, *, deadline: float | None = None) -> None:
+        core = client.CoreV1Api()
+        try:
+            pod = core.read_namespaced_pod(self.name, self.namespace, _request_timeout=k8s.api_timeout(deadline))
+            meta = pod.metadata
+            if not self.labels or any((meta.labels or {}).get(k) != v for k, v in self.labels.items()):
+                raise AssertionError(f"refusing to delete Pod {self.name} owned by another run")
+            if self.uid and self.uid != meta.uid:
+                raise AssertionError(f"refusing to delete replacement Pod {self.name}")
+            # A create can succeed even if its reply was lost.
+            self.uid = meta.uid
+            core.delete_namespaced_pod(
+                self.name, self.namespace,
+                body=client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=self.uid)),
+                _request_timeout=k8s.api_timeout(deadline),
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                return
+            raise
+        wait_for_pod_deleted(self.namespace, self.name, time_left(deadline, 180, "inspection Pod deletion"),
+                             bounded=True, deadline=deadline)
 
 
 def run_node_cache_pod(
@@ -1326,31 +1354,61 @@ def run_node_cache_pod(
     script: str,
     *,
     timeout: int = 180,
+    deadline: float | None = None,
+    owner: OwnedPod | None = None,
+    mount_store: bool = True,
+    expected_root: str | None = None,
 ) -> None:
-    """Run a script on ``node``, as the administrator in the storage guide does.
-
-    The store is mounted read-only at /store and the node cache at /local.
-    """
-    host_path = node_cache_host_path(config)
+    """Run a cache helper. Only PVC installations can mount the store."""
+    host_path = node_cache_host_path(config, request_timeout=k8s.api_timeout(deadline))
+    if expected_root is not None and host_path != expected_root:
+        raise AssertionError("inspection refuses a different cache root")
     if host_path is None:
         raise AssertionError("the node cache is not enabled in this install")
-    name = f"{run.suffix}-copy"
-    k8s.create_pod(_node_cache_pod_spec(config, run, node, script, host_path, name))
+    owner = owner or OwnedPod(config.namespace, f"{run.suffix}-copy", run.labels)
+    mounts = [{"name": "local", "mountPath": "/local"}]
+    volumes = [{"name": "local", "hostPath": {"path": host_path, "type": "Directory"}}]
+    if mount_store:
+        mounts.append({"name": "store", "mountPath": "/store", "readOnly": True})
+        volumes.append({"name": "store", "persistentVolumeClaim": {"claimName": config.pvc_name}})
+    body = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": owner.name, "namespace": config.namespace, "labels": run.labels},
+        "spec": {
+            "nodeName": node,
+            "restartPolicy": "Never",
+            "containers": [{
+                "name": "copy",
+                "image": run.image,
+                "imagePullPolicy": "IfNotPresent",
+                "command": ["/bin/bash", "-ec", script],
+                "securityContext": {"runAsUser": 0},
+                "volumeMounts": mounts,
+            }],
+            "volumes": volumes,
+        },
+    }
 
     def finished() -> str | None:
-        phase = k8s.read_pod(config.namespace, name).status.phase
-        return phase if phase in TERMINAL_POD_PHASES else None
+        pod = k8s.read_pod(owner.namespace, owner.name, request_timeout=k8s.api_timeout(deadline))
+        assert pod.metadata.uid == owner.uid, f"cache helper {owner.name} was replaced"
+        return pod.status.phase if pod.status.phase in TERMINAL_POD_PHASES else None
 
     try:
-        phase = wait_for(f"node cache pod {config.namespace}/{name}", finished, timeout)
+        owner.create(body, deadline=deadline)
+        step = f"node cache pod {config.namespace}/{owner.name}"
+        phase = wait_for(step, finished, time_left(deadline, timeout, step), poll_interval=1)
         if phase != "Succeeded":
-            raise AssertionError(
-                f"node cache pod {name} ended {phase}: "
-                f"{k8s.pod_logs(config.namespace, name)}"
-            )
+            raise AssertionError(f"{step} ended {phase}: {k8s.pod_logs(config.namespace, owner.name, request_timeout=k8s.api_timeout(deadline))}")
     finally:
-        if k8s.delete_pod(config.namespace, name):
-            wait_for_pod_deleted(config.namespace, name)
+        primary = sys.exception()
+        try:
+            owner.delete(deadline=deadline)
+        except Exception as cleanup:
+            if primary is None:
+                raise
+            primary.add_note(f"cache Pod cleanup also failed: {cleanup}")
 
 
 def place_node_cache_copy(
@@ -1360,6 +1418,8 @@ def place_node_cache_copy(
     content_uid: str,
     *,
     manifest_content_uid: str | None = None,
+    owner: OwnedPod | None = None,
+    expected_root: str | None = None,
 ) -> None:
     """Place a copy of one checkpoint in the node cache, as the guide says to.
 
@@ -1382,7 +1442,7 @@ def place_node_cache_copy(
         # -T fails instead of moving the copy into one that is already there.
         f"mv -T {shlex.quote(incoming)} {shlex.quote(parent)}/{CONTAINER}",
     ]
-    run_node_cache_pod(config, run, node, " && ".join(steps))
+    run_node_cache_pod(config, run, node, " && ".join(steps), owner=owner, expected_root=expected_root)
 
 
 def remove_node_cache_copy(
@@ -1473,11 +1533,12 @@ def host_monitoring_agents(config: k8s.E2EConfig, node: str) -> str:
     )
 
 
-def checkpoint_agent_pod(config: k8s.E2EConfig, node: str) -> str:
+def checkpoint_agent_pod(config: k8s.E2EConfig, node: str, *, request_timeout=None) -> str:
     agents = [
         pod
         for pod in k8s.list_snapshot_pods(
-            config.namespace, config.release, "snapshot-agent"
+            config.namespace, config.release, "snapshot-agent",
+            **({"request_timeout": request_timeout} if request_timeout is not None else {})
         )
         if pod.spec.node_name == node
     ]
@@ -1494,23 +1555,24 @@ PROXY_REGISTERED_LOG = "Registered with the container runtime"
 PROXY_FALLBACK_LOG = "Restoring without the restore proxy"
 
 
-def restart_agent(config: k8s.E2EConfig, node: str, timeout: int = 300) -> None:
+def restart_agent(config: k8s.E2EConfig, node: str, timeout: int = 300, *, request_timeout=None) -> None:
     """Delete the agent pod on node, and wait until its replacement has started.
 
     The wait ends when the new agent logs whether its restore proxy registered,
     so a container created next gets the proxy where the node supports it.
     """
+    options = {"request_timeout": request_timeout} if request_timeout is not None else {}
     old = [
         pod.metadata.uid
-        for pod in k8s.list_snapshot_pods(config.namespace, config.release, "snapshot-agent")
+        for pod in k8s.list_snapshot_pods(config.namespace, config.release, "snapshot-agent", **options)
         if pod.spec.node_name == node
     ]
-    k8s.delete_pod(config.namespace, checkpoint_agent_pod(config, node))
+    k8s.delete_pod(config.namespace, checkpoint_agent_pod(config, node, **options), **options)
 
     def started() -> bool | None:
         agents = [
             pod
-            for pod in k8s.list_snapshot_pods(config.namespace, config.release, "snapshot-agent")
+            for pod in k8s.list_snapshot_pods(config.namespace, config.release, "snapshot-agent", **options)
             if pod.spec.node_name == node
         ]
         if len(agents) != 1 or agents[0].metadata.uid in old:
@@ -1519,7 +1581,7 @@ def restart_agent(config: k8s.E2EConfig, node: str, timeout: int = 300) -> None:
         statuses = agent.status.container_statuses or []
         if agent.status.phase != "Running" or not statuses or not all(s.ready for s in statuses):
             return None
-        log = k8s.pod_logs(config.namespace, agent.metadata.name, tail_lines=None, container=AGENT_CONTAINER)
+        log = k8s.pod_logs(config.namespace, agent.metadata.name, tail_lines=None, container=AGENT_CONTAINER, **options)
         return True if PROXY_REGISTERED_LOG in log or PROXY_FALLBACK_LOG in log else None
 
     wait_for(f"the snapshot agent on node {node} to start again", started, timeout)
@@ -1557,6 +1619,7 @@ def assert_restored_state(
     proxy: bool = True,
     # TODO: Temporary until no upgrade test starts from a release before v0.4.0.
     restore_done: str | None = None,
+    timeout: float | None = None,
 ) -> str:
     """Check the restored workload's state, inside the restored container.
 
@@ -1611,7 +1674,10 @@ def assert_restored_state(
     test "$after" -gt "$before"
     echo {success_marker}
     """
-    output = k8s.exec_command(namespace, pod, command, container=container)
+    if timeout is None:
+        output = k8s.exec_command(namespace, pod, command, container=container)
+    else:
+        output = k8s.exec_argv(namespace, pod, ["/bin/bash", "-lc", command], container=container, timeout=timeout)
     # The preloaded Kubernetes exec stream returns output even when the remote
     # shell exits nonzero. Only this final marker proves every assertion ran.
     assert success_marker in output.splitlines(), (
@@ -1748,12 +1814,14 @@ def print_snapshot_controller_logs(config: k8s.E2EConfig) -> None:
             )
 
 
-def cleanup(config: k8s.E2EConfig, run: TestRun) -> None:
+def cleanup(config: k8s.E2EConfig, run: TestRun, *, bounded: bool = False) -> None:
     api = client.CustomObjectsApi()
+    options = {"request_timeout": k8s.REQUEST_TIMEOUT} if bounded else {}
+    api_options = {"_request_timeout": k8s.REQUEST_TIMEOUT} if bounded else {}
     for pod_name in (run.restore_pod, run.source_pod):
-        if k8s.delete_pod(config.namespace, pod_name):
+        if k8s.delete_pod(config.namespace, pod_name, **options):
             try:
-                wait_for_pod_deleted(config.namespace, pod_name)
+                wait_for_pod_deleted(config.namespace, pod_name, **({"bounded": True} if bounded else {}))
             except AssertionError as exc:
                 print(f"cleanup warning: {exc}")
     try:
@@ -1763,12 +1831,13 @@ def cleanup(config: k8s.E2EConfig, run: TestRun) -> None:
             config.namespace,
             PODSNAPSHOTS,
             run.snapshot_name,
+            **api_options,
         )
     except ApiException as exc:
         if exc.status != 404:
             raise
 
-    contents = api.list_cluster_custom_object(GROUP, VERSION, PODSNAPSHOTCONTENTS)
+    contents = api.list_cluster_custom_object(GROUP, VERSION, PODSNAPSHOTCONTENTS, **api_options)
     for item in contents.get("items", []):
         ref = item.get("spec", {}).get("snapshotRef", {})
         if ref.get("namespace") == config.namespace and ref.get("name") == run.snapshot_name:
@@ -1778,6 +1847,7 @@ def cleanup(config: k8s.E2EConfig, run: TestRun) -> None:
                     VERSION,
                     PODSNAPSHOTCONTENTS,
                     item["metadata"]["name"],
+                    **api_options,
                 )
             except ApiException as exc:
                 if exc.status != 404:
