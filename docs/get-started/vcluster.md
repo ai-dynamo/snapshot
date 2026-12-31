@@ -40,7 +40,7 @@ waits for the node agent to write a file when the restore completes.
 The path to that file depends on the release.
 
 ```bash
-git clone --branch v0.3.2 --depth 1 https://github.com/ai-dynamo/snapshot.git
+git clone --branch v0.4.1 --depth 1 https://github.com/ai-dynamo/snapshot.git
 cd snapshot
 ```
 
@@ -101,7 +101,7 @@ the vCluster.
 RWX_CLASS='<storage-class>'
 helm install snapshot oci://ghcr.io/ai-dynamo/snapshot/snapshot \
   --kubeconfig "${RUN_DIR:?}/kubeconfig" \
-  --version 0.3.2 --namespace snapshot --create-namespace \
+  --version 0.4.1 --namespace snapshot --create-namespace \
   --set-string daemonset.nriHostNamespace="${HOST_NAMESPACE:?}" \
   --set-string storage.pvc.storageClass="$RWX_CLASS" \
   --set storage.pvc.size=64Gi --wait --timeout 15m
@@ -113,12 +113,12 @@ Check that the operator and node agent Pods are ready and `snapshot-pvc` is
 
 ## 4. Checkpoint and Restore the Replica
 
-In v0.3.2, the examples are in `docs/guides`. Create a workload namespace
+In v0.4.1, the examples are in `docs/using-snapshot`. Create a workload namespace
 and a model cache. The local patch requests 10 GiB for this small model
 and leaves the example file unchanged.
 
 ```bash
-cd docs/guides
+cd docs/using-snapshot
 export WORKLOAD_NAMESPACE=vllm-demo
 kubectl create namespace "$WORKLOAD_NAMESPACE"
 kubectl patch --local --filename model-cache-pvc.yaml --type merge \
@@ -140,7 +140,7 @@ generated after it resumed.
 
 ```bash
 kubectl exec --namespace "$WORKLOAD_NAMESPACE" deployment/vllm-1gpu-restored \
-  -- cat /snapshot-control/vllm-restore-ready
+  -- cat /tmp/vllm-restore-ready
 ```
 
 ## 5. Clean Up
