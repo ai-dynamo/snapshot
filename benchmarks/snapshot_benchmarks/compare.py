@@ -946,6 +946,11 @@ def run_compare(
                 "Copying weights from a replica needs two GPU nodes: one for the "
                 "running replica and one for the measured start"
             )
+        if cfg.uses_modelexpress:
+            rdma_nodes = [choice.measured]
+            if FROM_REPLICA_OPTIONS & set(cfg.options):
+                rdma_nodes.append(choice.source)
+            nodes.check_resource(cfg.rdma_resource, rdma_nodes)
         result.environment = metadata.collect_environment(
             pvc_namespace=cfg.snapshot_namespace,
             pvc_name=None,

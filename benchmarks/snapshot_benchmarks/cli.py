@@ -341,6 +341,13 @@ def cmd_compare(args: argparse.Namespace) -> int:
         modelexpress_server=args.modelexpress_server,
         rdma_resource=args.rdma_resource,
     )
+    if cfg.uses_modelexpress and not cfg.rdma_resource:
+        print(
+            "error: the ModelExpress options need RDMA; name the RDMA resource "
+            "of your nodes with --rdma-resource",
+            file=sys.stderr,
+        )
+        return 2
     server = servers.SERVERS[args.engine]
     if args.model:
         model = ModelSpec(
@@ -600,7 +607,7 @@ def build_parser() -> argparse.ArgumentParser:
     compare_parser.add_argument(
         "--rdma-resource",
         help="Resource name of the RDMA devices that the Pods request to copy "
-        "weights, e.g. rdma/shared_ib. Without it, no Pod requests one.",
+        "weights, e.g. rdma/shared_ib. Required for the weights-from options.",
     )
     compare_parser.add_argument("--tp", type=int, help="Tensor-parallel GPU count")
     compare_parser.add_argument(

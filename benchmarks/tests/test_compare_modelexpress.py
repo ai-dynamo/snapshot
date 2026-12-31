@@ -221,6 +221,27 @@ class ManifestTests(unittest.TestCase):
 
 
 class RunTests(unittest.TestCase):
+    def test_nodes_without_the_rdma_resource_stop_the_run(self):
+        for options, checked in (
+            ((FROM_FILES,), ["node-b"]),
+            ((COLD_FROM_REPLICA,), ["node-b", "node-a"]),
+        ):
+            with (
+                self.subTest(options=options),
+                tempfile.TemporaryDirectory() as tmp,
+                modelexpress_cluster() as mocks,
+            ):
+                mocks["nodes.check_resource"].side_effect = RuntimeError("no rdma/shared_ib")
+                with self.assertRaisesRegex(RuntimeError, "no rdma/shared_ib"):
+                    run(mocks, tmp, config(options=options, rdma_resource="rdma/shared_ib"))
+                mocks["nodes.check_resource"].assert_called_once_with("rdma/shared_ib", checked)
+                self.assertEqual(mocks["events"], [])
+
+    def test_stock_options_do_not_check_for_rdma(self):
+        with tempfile.TemporaryDirectory() as tmp, modelexpress_cluster() as mocks:
+            run(mocks, tmp, config())
+            mocks["nodes.check_resource"].assert_not_called()
+
     def test_all_options_in_order(self):
         with tempfile.TemporaryDirectory() as tmp, modelexpress_cluster() as mocks:
             result = run(mocks, tmp, config(options=compare.OPTIONS))
@@ -405,6 +426,21 @@ class CliTests(unittest.TestCase):
         args = cli.build_parser().parse_args(BASE_ARGS)
         self.assertEqual(args.modelexpress_server, "modelexpress.modelexpress:8001")
         self.assertIsNone(args.rdma_resource)
+
+    def test_modelexpress_options_need_an_rdma_resource(self):
+        for option in sorted(compare.NO_WEIGHTS_OPTIONS | compare.FROM_REPLICA_OPTIONS):
+            stderr = io.StringIO()
+            with (
+                self.subTest(option=option),
+                tempfile.TemporaryDirectory() as tmp,
+                contextlib.redirect_stderr(stderr),
+                patch("snapshot_benchmarks.compare.run_compare") as run_compare,
+            ):
+                code = cli.main(BASE_ARGS + ["--output-dir", tmp, "--options", option])
+                self.assertEqual(code, 2)
+                self.assertIn("--rdma-resource", stderr.getvalue())
+                run_compare.assert_not_called()
+                self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_dry_run_writes_every_manifest(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):

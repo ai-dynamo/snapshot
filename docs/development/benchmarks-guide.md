@@ -223,7 +223,7 @@ running replica, or from the model files. These options measure that:
 | `cold-start-weights-from-replica` | A cold start next to a running replica | The running replica |
 | `restore-weights-from-replica` | A restore of a snapshot without weights, next to a running replica | The running replica |
 
-Before you use them:
+These options need RDMA between the GPU nodes. Before you use them:
 
 1. Install the ModelExpress server and build the engine image with the
    ModelExpress client, as
@@ -232,8 +232,8 @@ Before you use them:
 2. If the server has another address than `modelexpress.modelexpress:8001`,
    pass it with `--modelexpress-server`.
 3. Pass the name of your cluster's RDMA resource with `--rdma-resource`, for
-   example `rdma/shared_ib`. Without it, the copy can use a slower network, and
-   the result does not show what ModelExpress can do.
+   example `rdma/shared_ib`. The tool stops with an error when the flag is
+   missing or a node that needs the resource does not offer it.
 
 ```bash
 uv run --project benchmarks python -m snapshot_benchmarks compare \
@@ -243,16 +243,6 @@ uv run --project benchmarks python -m snapshot_benchmarks compare \
   --engine vllm --model /hf-cache/Qwen3-0.6B --model-label Qwen3-0.6B \
   --image "$VLLM_MODELEXPRESS_IMAGE" --rdma-resource rdma/shared_ib \
   --options cold-start,restore,restore-weights-from-files,restore-weights-from-replica
-```
-
-On a cluster without RDMA, the copy after a restore can fail to connect. To use
-only TCP, set these variables in the `env` of the model in your `--models` file,
-and select the model with `--model-label`:
-
-```yaml
-env:
-  UCX_TLS: tcp,cuda_copy
-  NIXL_UCX_TLS: tcp,cuda_copy
 ```
 
 The options that copy from a replica need two GPU nodes. The running replica

@@ -316,6 +316,7 @@ def cluster(choice=NodeChoice("node-a", "node-b", "tool")):
         "load_config": None,
         "_git_sha": "abc1234",
         "nodes.choose_nodes": choice,
+        "nodes.check_resource": None,
         "compare_workload.prepare_configmap": lambda ns, name: manifest(name),
         "compare_workload.build_prepare_pod": lambda model, *, name, node, **kw: manifest(
             name,

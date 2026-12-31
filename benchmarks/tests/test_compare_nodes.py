@@ -9,7 +9,7 @@ from unittest.mock import patch
 from kubernetes import client
 
 from snapshot_benchmarks import nodes
-from snapshot_benchmarks.nodes import NO_PAIR_WARNING, NodeChoice, choose_nodes
+from snapshot_benchmarks.nodes import NO_PAIR_WARNING, NodeChoice, check_resource, choose_nodes
 
 H100 = {
     "nvidia.com/gpu.product": "NVIDIA-H100-80GB-HBM3",
@@ -86,6 +86,25 @@ def cluster(node_list, workload_pods=(), agent_nodes=None, unready_agents=()):
 def choose(**kwargs):
     kwargs.setdefault("gpus", 1)
     return choose_nodes(snapshot_namespace="snapshot", release="snapshot", **kwargs)
+
+
+class CheckResourceTest(unittest.TestCase):
+    def check(self, allocatable):
+        def read_node(name):
+            return client.V1Node(status=client.V1NodeStatus(allocatable=allocatable[name]))
+
+        api = SimpleNamespace(read_node=read_node)
+        with patch.object(nodes.client, "CoreV1Api", return_value=api):
+            check_resource("rdma/shared_ib", list(allocatable))
+
+    def test_every_node_offers_it(self):
+        self.check({"a": {"rdma/shared_ib": "63"}, "b": {"rdma/shared_ib": "1k"}})
+
+    def test_names_each_node_that_does_not(self):
+        with self.assertRaisesRegex(RuntimeError, "rdma/shared_ib.*: b, c, d$"):
+            self.check(
+                {"a": {"rdma/shared_ib": "63"}, "b": {"rdma/shared_ib": "0"}, "c": {}, "d": None}
+            )
 
 
 class ChooseNodesTest(unittest.TestCase):
