@@ -203,6 +203,12 @@ spec:
             # proxy PID 1 in restore containers.
             - name: nri
               mountPath: /var/run/nri
+            # Where the agent publishes the multi-GPU libraries for the runtime
+            # to bind into opted-in containers. mountPath matches the node path
+            # so the plugin hands the runtime a source it can resolve;
+            # CuInterposeNodeDir in agent/internal/nri/cuinterpose.go repeats it.
+            - name: cuinterpose
+              mountPath: /var/lib/snapshot/cuinterpose
             # The node's securityfs, read-only. CRIU looks here to find the
             # node's LSM: with it, a checkpoint records each process's
             # AppArmor label, which a restore into a labeled container needs.
@@ -445,6 +451,14 @@ spec:
         - name: nri
           hostPath:
             path: /var/run/nri
+            type: DirectoryOrCreate
+        # The published multi-GPU payload. It is outside every Pod's volumes on
+        # purpose: the runtime resolves the bind source on the node after the
+        # plugin returns, so a workload that could rename a component of this
+        # path would choose what gets mounted.
+        - name: cuinterpose
+          hostPath:
+            path: /var/lib/snapshot/cuinterpose
             type: DirectoryOrCreate
         # Securityfs. sysfs always has the directory; where securityfs is not
         # mounted it is empty, and CRIU records no labels.

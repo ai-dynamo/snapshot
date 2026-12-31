@@ -134,9 +134,14 @@ spec:
             {{- if not (kindIs "invalid" (.Values.operator).checkpointCompletionGrace) }}
             - {{ printf "--checkpoint-completion-grace=%v" .Values.operator.checkpointCompletionGrace | quote }}
             {{- end }}
-            # CuInterpose libraries for opted-in workloads.
+            {{- /* A --reuse-values upgrade from a chart without the value leaves it unset. */}}
+            {{- $multiGpuPreparation := .Values.config.checkpoint.multiGpuPreparation | default "agent" }}
+            - {{ printf "--multi-gpu-preparation=%s" $multiGpuPreparation | quote }}
+            {{- if eq $multiGpuPreparation "initContainer" }}
+            # The init container copies the multi-GPU libraries from the agent image.
             - {{ printf "--cuinterpose-image=%s" (include "snapshot.agentImage" .) | quote }}
             - {{ printf "--cuinterpose-image-pull-policy=%s" .Values.image.agent.pullPolicy | quote }}
+            {{- end }}
             - {{ printf "--source-pod-seccomp-profile=%s" (ternary "profiles/block-iouring.json" "" .Values.seccomp.applyToSourcePods) | quote }}
             - --snapshot-storage-config=/etc/snapshot/storage.yaml
             - {{ printf "--default-snapshot-store=%s" .Values.storage.defaultStoreName | quote }}
