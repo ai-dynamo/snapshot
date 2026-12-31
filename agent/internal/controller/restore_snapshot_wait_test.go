@@ -1253,3 +1253,286 @@ func TestSnapshotWaitTimeoutPreservesHistoricalRecordForBackingOffDestination(t 
 		"engine-1": "engine-1-cur",
 	}, record)
 }
+
+func TestSnapshotWaitTimeoutFinalizesNeverPolicyAfterAgentRestart(t *testing.T) {
+	started := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+
+	t.Run("RestartPolicyNever with running sidecar writes RestoreFailed after restart", func(t *testing.T) {
+		pod := restorePod(map[string]string{
+			podcontract.RestoreFromAnnotation:         "snapshot-a",
+			podcontract.RestoreContainerMapAnnotation: "main=main",
+		})
+		pod.Spec.RestartPolicy = corev1.RestartPolicyNever
+		pod.Status.Phase = corev1.PodRunning
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name:        "main",
+				ContainerID: "containerd://main-id",
+				State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(started)}},
+			},
+			{
+				Name:        "sidecar",
+				ContainerID: "containerd://sidecar-id",
+				State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(started)}},
+			},
+		}
+
+		// First agent kills main at the deadline, but status apply fails before
+		// the agent restarts and loses in-memory restoreCompletions.
+		w1 := makeTestController(t, pod)
+		w1.config.Restore.SnapshotWaitSeconds = 60
+		w1.nowFn = func() time.Time { return started.Add(60 * time.Second) }
+		rec1 := attachWaitStopRecorders(w1, map[string]int{"main-id": 4242, "sidecar-id": 9999})
+		w1.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+			if action.(clientgotesting.PatchAction).GetSubresource() == "status" {
+				return true, nil, errors.New("temporary apiserver timeout")
+			}
+			return false, nil, nil
+		})
+
+		processQueuedRestorePod(t, w1, pod)
+		assert.Equal(t, []string{podcontract.RestoreFailedFile}, rec1.sentinels[4242])
+		assert.Equal(t, []syscall.Signal{syscall.SIGKILL}, rec1.signals[4242])
+		assert.Empty(t, rec1.sentinels[9999])
+		assert.Empty(t, rec1.signals[9999])
+
+		live, err := w1.clientset.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Nil(t, restoredPodCondition(live), "status write failed before agent restart")
+
+		// Main is now Terminated (RestartPolicyNever) while sidecar keeps the Pod Running.
+		live.Status.Phase = corev1.PodRunning
+		live.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name:        "main",
+				ContainerID: "containerd://main-id",
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ContainerID: "containerd://main-id",
+						ExitCode:    137,
+						StartedAt:   metav1.NewTime(started),
+						FinishedAt:  metav1.NewTime(started.Add(60 * time.Second)),
+					},
+				},
+			},
+			{
+				Name:        "sidecar",
+				ContainerID: "containerd://sidecar-id",
+				State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(started)}},
+			},
+		}
+
+		// Simulate agent restart with a fresh controller (empty restoreCompletions).
+		w2 := makeTestController(t, live)
+		w2.config.Restore.SnapshotWaitSeconds = 60
+		w2.nowFn = func() time.Time { return started.Add(75 * time.Second) }
+		rec2 := attachWaitStopRecorders(w2, map[string]int{"sidecar-id": 9999})
+
+		processQueuedRestorePod(t, w2, live)
+		assert.Empty(t, rec2.sentinels)
+		assert.Empty(t, rec2.signals)
+
+		after, err := w2.clientset.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		cond := restoredPodCondition(after)
+		require.NotNil(t, cond)
+		assert.Equal(t, corev1.ConditionFalse, cond.Status)
+		assert.Equal(t, podcontract.RestoreReasonFailed, cond.Reason)
+		assert.Contains(t, cond.Message, "Stopped waiting for the snapshot after 75s (limit 60s, config.restore.snapshotWaitSeconds)")
+
+		record, ok := podcontract.RestoreContainerIDsFromAnnotations(after.Annotations)
+		require.True(t, ok)
+		assert.Equal(t, map[string]string{"main": "main-id"}, record)
+
+		event := eventForReason(w2.clientset.(*fake.Clientset), podcontract.RestoreReasonFailed)
+		require.NotNil(t, event)
+		assert.Equal(t, corev1.EventTypeWarning, event.Type)
+	})
+
+	t.Run("RestartPolicyNever with restored sibling writes RestorePartiallySucceeded without killing sibling", func(t *testing.T) {
+		restoredAt := started.Add(-4 * time.Hour)
+		pod := multiRestorePod()
+		pod.Spec.RestartPolicy = corev1.RestartPolicyNever
+		pod.Status.Phase = corev1.PodRunning
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name:        "engine-0",
+				ContainerID: "containerd://engine-0-restored",
+				State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(restoredAt)}},
+			},
+			{
+				Name:        "engine-1",
+				ContainerID: "containerd://engine-1-id",
+				State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(started)}},
+			},
+		}
+		snapshot, _ := readySnapshotObjects()
+		snapshot.Status.Conditions = nil
+		snapshot.Status.BoundPodSnapshotContentName = nil
+
+		// First agent stops engine-1 at the deadline while leaving engine-0 running,
+		// then status apply fails before the agent restarts.
+		w1 := makeTestController(t, pod, snapshot)
+		w1.config.Restore.SnapshotWaitSeconds = 60
+		w1.nowFn = func() time.Time { return started.Add(60 * time.Second) }
+		rec1 := attachWaitStopRecorders(w1, map[string]int{
+			"engine-0-restored": 100,
+			"engine-1-id":       200,
+		})
+		w1.restoreSentinelExistsFn = func(pid int, name string) (bool, error) {
+			return pid == 100 && name == podcontract.RestoreCompleteFile, nil
+		}
+		w1.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+			if action.(clientgotesting.PatchAction).GetSubresource() == "status" {
+				return true, nil, errors.New("temporary apiserver timeout")
+			}
+			return false, nil, nil
+		})
+
+		processQueuedRestorePod(t, w1, pod)
+		assert.Empty(t, rec1.sentinels[100], "healthy restored sibling must never be touched")
+		assert.Empty(t, rec1.signals[100])
+		assert.Equal(t, []string{podcontract.RestoreFailedFile}, rec1.sentinels[200])
+		assert.Equal(t, []syscall.Signal{syscall.SIGKILL}, rec1.signals[200])
+
+		live, err := w1.clientset.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Nil(t, restoredPodCondition(live))
+
+		// engine-1 is now Terminated while engine-0 remains Running and restored.
+		live.Status.Phase = corev1.PodRunning
+		live.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name:        "engine-0",
+				ContainerID: "containerd://engine-0-restored",
+				State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(restoredAt)}},
+			},
+			{
+				Name:        "engine-1",
+				ContainerID: "containerd://engine-1-id",
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ContainerID: "containerd://engine-1-id",
+						ExitCode:    137,
+						StartedAt:   metav1.NewTime(started),
+						FinishedAt:  metav1.NewTime(started.Add(60 * time.Second)),
+					},
+				},
+			},
+		}
+
+		// Simulate agent restart with a fresh controller.
+		w2 := makeTestController(t, live, snapshot)
+		w2.config.Restore.SnapshotWaitSeconds = 60
+		w2.nowFn = func() time.Time { return started.Add(80 * time.Second) }
+		rec2 := attachWaitStopRecorders(w2, map[string]int{"engine-0-restored": 100})
+		w2.restoreSentinelExistsFn = func(pid int, name string) (bool, error) {
+			return pid == 100 && name == podcontract.RestoreCompleteFile, nil
+		}
+
+		processQueuedRestorePod(t, w2, live)
+		assert.Empty(t, rec2.sentinels[100], "healthy restored sibling must not receive restore-failed")
+		assert.Empty(t, rec2.signals[100], "healthy restored sibling must not receive SIGKILL")
+
+		after, err := w2.clientset.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		cond := restoredPodCondition(after)
+		require.NotNil(t, cond)
+		assert.Equal(t, corev1.ConditionFalse, cond.Status)
+		assert.Equal(t, podcontract.RestoreReasonPartiallySucceeded, cond.Reason)
+		assert.Contains(t, cond.Message, "Stopped waiting for the snapshot after 80s (limit 60s, config.restore.snapshotWaitSeconds)")
+
+		record, ok := podcontract.RestoreContainerIDsFromAnnotations(after.Annotations)
+		require.True(t, ok)
+		assert.Equal(t, map[string]string{
+			"engine-0": "engine-0-restored",
+			"engine-1": "engine-1-id",
+		}, record)
+
+		event := eventForReason(w2.clientset.(*fake.Clientset), podcontract.RestoreReasonPartiallySucceeded)
+		require.NotNil(t, event)
+		assert.Equal(t, corev1.EventTypeWarning, event.Type)
+	})
+
+	t.Run("RestartPolicyAlways with Terminated destination does not finalize early", func(t *testing.T) {
+		pod := restorePod(map[string]string{
+			podcontract.RestoreFromAnnotation:         "snapshot-a",
+			podcontract.RestoreContainerMapAnnotation: "main=main",
+		})
+		pod.Spec.RestartPolicy = corev1.RestartPolicyAlways
+		pod.Status.Phase = corev1.PodRunning
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name:        "main",
+				ContainerID: "containerd://main-id",
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ContainerID: "containerd://main-id",
+						ExitCode:    137,
+						StartedAt:   metav1.NewTime(started),
+						FinishedAt:  metav1.NewTime(started.Add(60 * time.Second)),
+					},
+				},
+			},
+			{
+				Name:        "sidecar",
+				ContainerID: "containerd://sidecar-id",
+				State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(started)}},
+			},
+		}
+
+		w := makeTestController(t, pod)
+		w.config.Restore.SnapshotWaitSeconds = 60
+		w.nowFn = func() time.Time { return started.Add(90 * time.Second) }
+		rec := attachWaitStopRecorders(w, map[string]int{"sidecar-id": 9999})
+
+		requeue := w.reconcileRestorePod(t.Context(), pod)
+
+		assert.True(t, requeue)
+		assert.Empty(t, rec.sentinels)
+		assert.Empty(t, rec.signals)
+		assert.Contains(t, string(lastPodStatusApply(t, w).GetPatch()), `"reason":"SnapshotPending"`)
+		assert.False(t, sawEventReason(w.clientset.(*fake.Clientset), podcontract.RestoreReasonFailed))
+	})
+
+	t.Run("RestartPolicyNever destination terminated before wait limit does not finalize early", func(t *testing.T) {
+		pod := restorePod(map[string]string{
+			podcontract.RestoreFromAnnotation:         "snapshot-a",
+			podcontract.RestoreContainerMapAnnotation: "main=main",
+		})
+		pod.Spec.RestartPolicy = corev1.RestartPolicyNever
+		pod.Status.Phase = corev1.PodRunning
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name:        "main",
+				ContainerID: "containerd://main-id",
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ContainerID: "containerd://main-id",
+						ExitCode:    1,
+						StartedAt:   metav1.NewTime(started),
+						FinishedAt:  metav1.NewTime(started.Add(10 * time.Second)),
+					},
+				},
+			},
+			{
+				Name:        "sidecar",
+				ContainerID: "containerd://sidecar-id",
+				State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(started)}},
+			},
+		}
+
+		w := makeTestController(t, pod)
+		w.config.Restore.SnapshotWaitSeconds = 60
+		w.nowFn = func() time.Time { return started.Add(30 * time.Second) }
+		rec := attachWaitStopRecorders(w, map[string]int{"sidecar-id": 9999})
+
+		requeue := w.reconcileRestorePod(t.Context(), pod)
+
+		assert.True(t, requeue)
+		assert.Empty(t, rec.sentinels)
+		assert.Empty(t, rec.signals)
+		assert.Contains(t, string(lastPodStatusApply(t, w).GetPatch()), `"reason":"SnapshotPending"`)
+		assert.False(t, sawEventReason(w.clientset.(*fake.Clientset), podcontract.RestoreReasonFailed))
+	})
+}

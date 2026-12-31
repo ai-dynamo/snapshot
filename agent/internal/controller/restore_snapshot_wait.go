@@ -31,10 +31,12 @@ type snapshotWaitTarget struct {
 // snapshotWaitClassification partitions a restore Pod's destination containers
 // before enforcing config.restore.snapshotWaitSeconds.
 type snapshotWaitClassification struct {
-	waiting         []snapshotWaitTarget
-	restoredCount   int
-	hasNeverStarted bool
-	record          map[string]string
+	waiting                   []snapshotWaitTarget
+	restoredCount             int
+	hasNeverStarted           bool
+	terminatedUnrestoredCount int
+	earliestTerminatedStart   time.Time
+	record                    map[string]string
 }
 
 // checkSnapshotWaitTimeout enforces config.restore.snapshotWaitSeconds while a
@@ -69,11 +71,21 @@ func (w *NodeController) checkSnapshotWaitTimeout(ctx context.Context, pod *core
 		return true, true
 	}
 
+	now := w.nowFn()
 	startedAt := earliestSnapshotWaitStart(classified.waiting)
 	if startedAt.IsZero() {
-		return false, false
+		// Under restartPolicy: Never, kubelet does not restart a destination
+		// container after timeout stops it. If finishRestore failed to persist
+		// the terminal condition and the agent restarted (losing in-memory
+		// restoreCompletions), finalize once the earliest terminated
+		// destination's wait window has elapsed.
+		if len(classified.waiting) == 0 && !classified.hasNeverStarted && classified.terminatedUnrestoredCount > 0 &&
+			!classified.earliestTerminatedStart.IsZero() && !now.Before(classified.earliestTerminatedStart.Add(limit)) {
+			startedAt = classified.earliestTerminatedStart
+		} else {
+			return false, false
+		}
 	}
-	now := w.nowFn()
 	if remaining := startedAt.Add(limit).Sub(now); remaining > 0 {
 		w.restoreQueue.AddAfter(client.ObjectKeyFromObject(pod), remaining)
 		return false, false
@@ -132,6 +144,9 @@ func (w *NodeController) checkSnapshotWaitTimeout(ctx context.Context, pod *core
 //   - Previously recorded container IDs for non-running (e.g. CrashLoopBackOff)
 //     containers are preserved in record.
 //   - Destinations that have never started yet defer terminal completion.
+//   - Under restartPolicy: Never, terminated unrestored destinations are
+//     counted with their earliest StartedAt so a terminal condition can still
+//     be finalized after an agent restart.
 //   - Transient runtime/sentinel errors abort the pass without killing or
 //     finishing.
 func (w *NodeController) classifySnapshotWaitTargets(
@@ -193,11 +208,18 @@ func (w *NodeController) classifySnapshotWaitTargets(
 		// Keep the terminated container's ID if one was observed (e.g., an
 		// earlier destination ended while waiting on an unstarted sibling).
 		if status != nil {
-			if cid := snapshotruntime.StripCRIScheme(status.ContainerID); cid != "" {
+			cid := snapshotruntime.StripCRIScheme(status.ContainerID)
+			if cid == "" && status.State.Terminated != nil {
+				cid = snapshotruntime.StripCRIScheme(status.State.Terminated.ContainerID)
+			}
+			if cid != "" {
 				result.record[destination] = cid
-			} else if status.State.Terminated != nil {
-				if cid := snapshotruntime.StripCRIScheme(status.State.Terminated.ContainerID); cid != "" {
-					result.record[destination] = cid
+			}
+			if pod.Spec.RestartPolicy == corev1.RestartPolicyNever && status.State.Terminated != nil {
+				result.terminatedUnrestoredCount++
+				if startedAt := status.State.Terminated.StartedAt.Time; !startedAt.IsZero() &&
+					(result.earliestTerminatedStart.IsZero() || startedAt.Before(result.earliestTerminatedStart)) {
+					result.earliestTerminatedStart = startedAt
 				}
 			}
 		}
