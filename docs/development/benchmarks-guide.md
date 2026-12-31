@@ -228,9 +228,20 @@ weight backup. TRT-LLM uses its KV sleep/wakeup RPC.
 
 ### First Successful Inference Response
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a98825d614e93e618e335bb4fcc86da00cd96e7fbb1716ec013424626f75a159 -->
+
 To measure the first HTTP response, add `--first-response --repetitions 3` to
 the `run` command. This measures the first complete, non-streaming response for
 cold and restored workloads, rather than time to first token.
+
+Omit `--keep` when `--repetitions` is greater than 1. The
+[`run` command](../../benchmarks/snapshot_benchmarks/cli.py) continues after a
+failed first-response run and exits with status 1 if any repetition fails. A
+cleanup failure stops the sequence immediately.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 The cold listener uses `--timeout` as its response deadline. If no successful
 response arrives, the cold workload fails before it signals checkpoint readiness.
@@ -257,10 +268,22 @@ HTTP durations use the client's monotonic clock inside the workload container
 and exclude exec setup. Intervals using Kubernetes timestamps have second
 precision and cross-clock uncertainty.
 
-Reports include partial runs and count failed and timed-out samples. Medians
-exclude failed or missing observations. Saved samples include HTTP attempts even
-when a later metadata read fails. An exec failure before the final JSON marker
-can prevent completed attempts from being saved.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:92bed7615f4d1cda7d9b1c3b1e8e6ef65668368b1136c617f038af6451505297 -->
+
+The [report](../../benchmarks/snapshot_benchmarks/report.py) includes partial
+runs and shows measured, passed, and attempted sample counts for each path.
+The attempted count includes failed and timed-out samples. The median measures
+time from Pod creation to the first successful response. It uses only passed
+samples with a valid interval. The report divides the cold median by the restore
+median when it can calculate a ratio.
+
+Saved samples include HTTP attempts even when a later metadata read fails.
+An exec failure before the final JSON marker can prevent completed attempts from
+being saved.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Reports reject comparison ratios when runtime identities or cache controls are
 missing or differ. Runs with different controls or instrumentation modes
