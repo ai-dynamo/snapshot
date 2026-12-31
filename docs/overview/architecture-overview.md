@@ -118,9 +118,20 @@ From a ready pod to a stored artifact:
    (kernel, image digest, driver, GPU models), and the operator mirrors `Ready`
    onto the `PodSnapshot`.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:1b60aa0a7c1f6b4f541e3ee24781e804e74aac7d1f63de3ffb64783aff7b97d5 -->
+
+When TCP preservation is enabled for a pod group, the
+[node agents hold eligible TCP streams](../../agent/internal/executor/checkpoint.go#L795)
+before any member starts its CRIU dump. See
+[Holding the Source Container's Traffic](../troubleshooting/checkpoints.md#holding-the-source-containers-traffic).
+
 A failure at any step writes `Failed` with a reason, and the agent kills the
 CUDA-locked source process rather than leaving it hung. The artifact is never
 half-published: a failed transaction is aborted.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```mermaid
 sequenceDiagram
