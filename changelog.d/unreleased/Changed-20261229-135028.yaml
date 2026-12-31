@@ -1,0 +1,9 @@
+kind: Changed
+body: |-
+  A `PodSnapshot` now fails with `CheckpointResultTimeout` instead of
+  `SourcePodGone` when its source Pod failed or is being deleted and the node
+  agent published no result within `operator.checkpointCompletionGrace`.
+  `SourcePodGone` still occurs when the Pod records neither a container finish
+  time nor a deletion time, or when the node agent reports it. Update alerts and
+  scripts that match on `SourcePodGone` to match the new reason too.
+time: 2026-12-29T13:50:28Z

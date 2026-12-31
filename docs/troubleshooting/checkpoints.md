@@ -41,8 +41,12 @@ from another pod or the node, not against `localhost` inside the container: the
 agent sends the request from the node to the pod's IP. The wait has no deadline
 of its own, so a probe that never passes waits until you delete the
 `PodSnapshot`, or until the source Pod ends: it fails, exits or is deleted, or
-a `SnapshotJob`'s `activeDeadlineSeconds` stops it. The `PodSnapshot` then
-fails at most five minutes after the Pod ended.
+a `SnapshotJob`'s `activeDeadlineSeconds` stops it. The agent then usually fails
+the `PodSnapshot` at once, for example with `SourcePodGone`. If the agent
+reports no result for a Pod that failed or is being deleted, the `PodSnapshot`
+fails with `CheckpointResultTimeout` after `operator.checkpointCompletionGrace`
+(default `5m`). It does not wait if the Pod has no container finish time and no
+deletion time (`SourcePodGone`), or if the Pod is removed (`SourcePodNotFound`).
 
 If a `SnapshotJob` reports `DeadlineExceeded` and its message says the source
 Pod was last observed waiting to be scheduled, check the Pod's scheduling

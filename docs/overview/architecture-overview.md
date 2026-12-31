@@ -282,8 +282,9 @@ ambiguous:
   the work order instead of losing it. A checkpoint that committed before the
   agent died is recognized from the published snapshot and promoted to `Ready`.
 - Because the dump kills the source pod, a dead source is not by itself a
-  failure. The operator waits out a five-minute grace window and checks for a
-  committed snapshot before it attributes the pod's death to the checkpoint.
+  failure. The operator waits for the agent's result, five minutes by default,
+  before it fails the `PodSnapshot`. To change the wait, set
+  [`operator.checkpointCompletionGrace`](../reference/helm-values.md#operator).
 - A restore that already completed is detected from its sentinel rather than
   replayed through CRIU.
 - A failed checkpoint is retried against the workload it already suspended,
