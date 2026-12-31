@@ -41,6 +41,7 @@ type fakeCacheCall struct {
 }
 type fakeCacheBroker struct {
 	reset            func(context.Context) error
+	delete           func(context.Context, string) error
 	basePath         string
 	inspect          func(context.Context, string) (CopyStatus, error)
 	storeUnavailable bool
@@ -48,11 +49,12 @@ type fakeCacheBroker struct {
 	mu               sync.Mutex
 	history          []fakeCacheCall
 	inspections      []string
-	calls            chan fakeCacheCall
-	stage            func(context.Context, FillRequest) (uint64, error)
-	commit           func(context.Context, string) error
-	clean            func(context.Context) error
-	abort            func(context.Context) error
+
+	calls  chan fakeCacheCall
+	stage  func(context.Context, FillRequest) (uint64, error)
+	commit func(context.Context, string) error
+	clean  func(context.Context) error
+	abort  func(context.Context) error
 }
 
 func (b *fakeCacheBroker) record(call fakeCacheCall) {
@@ -336,6 +338,35 @@ func writeManagedCopy(t *testing.T, basePath, uid, manifestUID, container string
 
 func (b *fakeCacheBroker) StoreReady() bool { return !b.storeUnavailable }
 
+func (b *fakeCacheBroker) Delete(ctx context.Context, uid string) error {
+	b.record(fakeCacheCall{operation: "delete", uid: uid})
+	if b.delete != nil {
+		return b.delete(ctx, uid)
+	}
+	return errCacheCopyInUse
+}
+
+// retryCall explicitly advances retry eligibility. Plain call never moves time.
+func (h *cacheHarness) retryCall(operation string) fakeCacheCall {
+	h.t.Helper()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	// The first Delete can still be returning when the test releases its reader.
+	h.tick(time.Minute)
+	for {
+		select {
+		case call := <-h.broker.calls:
+			if call.operation == operation {
+				return call
+			}
+		case <-h.progress:
+			h.tick(time.Minute)
+		case <-timer.C:
+			h.t.Fatalf("expected retried broker %s", operation)
+		}
+	}
+}
+
 func cacheOperations(b *fakeCacheBroker) []string {
 	var result []string
 	for _, call := range b.recorded() {
@@ -397,13 +428,19 @@ func (b *fakeCacheBroker) Inspect(ctx context.Context, uid string) (CopyStatus, 
 // Translate existing test fixtures to broker replies. PageBroker tests own layout safety.
 func (b *fakeCacheBroker) fixture(uid string) (CopyStatus, error) {
 	root := filepath.Join(b.basePath, "artifacts", uid)
-	if _, err := os.Lstat(filepath.Join(b.basePath, ".delete", uid)); err == nil {
+	if gone, err := testutil.DirectoryAbsent(filepath.Join(b.basePath, ".delete", uid)); err != nil {
+		// PageBroker cannot establish the state of an unsafe cleanup path.
+		return CopyStatus{}, errCacheUnavailable
+	} else if !gone {
 		return CopyStatus{State: CopyRemoving}, nil
 	}
 	if _, err := os.Lstat(root); errors.Is(err, fs.ErrNotExist) {
 		return CopyStatus{State: CopyAbsent}, nil
 	}
 	if marker, err := os.Lstat(filepath.Join(root, ".snapshot-managed")); err != nil || !marker.Mode().IsRegular() || marker.Size() != 0 {
+		return CopyStatus{}, errCacheInvalidCopy
+	}
+	if children, err := os.ReadDir(root); err != nil || len(children) != 2 {
 		return CopyStatus{}, errCacheInvalidCopy
 	}
 	entries, err := os.ReadDir(filepath.Join(root, "containers"))

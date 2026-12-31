@@ -11,8 +11,9 @@ import (
 	"strings"
 	"time"
 
-	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"k8s.io/apimachinery/pkg/api/resource"
+
+	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
 // CheckpointBasePath is the fixed agent-side checkpoint mount. The privileged
@@ -60,6 +61,9 @@ func (c *AgentConfig) Validate() error {
 		return &ConfigError{Field: "storage.basePath", Message: fmt.Sprintf("storage.basePath must be %q", CheckpointBasePath)}
 	}
 	c.Storage.BasePath = basePath
+	if err := c.Storage.validateNodeCache(); err != nil {
+		return err
+	}
 	if err := c.Storage.validateClaimNames(); err != nil {
 		return err
 	}
@@ -101,7 +105,12 @@ type StorageSpec struct {
 
 	// NodeCacheEnabled turns on restores from the node cache, which is always
 	// mounted at NodeCacheBasePath.
-	NodeCacheEnabled bool `yaml:"nodeCacheEnabled"`
+	NodeCacheEnabled     bool    `yaml:"nodeCacheEnabled"`
+	NodeCacheMaxSize     *string `yaml:"nodeCacheMaxSize"`
+	NodeCacheFillTimeout string  `yaml:"nodeCacheFillTimeout"`
+	// Parsed once during startup validation; a nil size preserves manual mode.
+	NodeCacheSize    *resource.Quantity `yaml:"-"`
+	NodeCacheTimeout time.Duration      `yaml:"-"`
 
 	// ClaimName is the claim mounted at BasePath. Empty when no claim is
 	// mounted there.
@@ -126,6 +135,8 @@ func (s *StorageSpec) validateClaimNames() error {
 	return nil
 }
 
+const DefaultNodeCacheFillTimeout = 2 * time.Hour
+
 // WholeBytes rejects rounding and overflow before a quantity crosses the broker
 // boundary. Zero is valid for accounting, but cannot enable a cache.
 func WholeBytes(q resource.Quantity) (uint64, error) {
@@ -139,6 +150,30 @@ func WholeBytes(q resource.Quantity) (uint64, error) {
 		return 0, fmt.Errorf("size must be whole bytes")
 	}
 	return uint64(value), nil
+}
+
+func (s *StorageSpec) validateNodeCache() error {
+	s.NodeCacheSize = nil
+	s.NodeCacheTimeout = DefaultNodeCacheFillTimeout
+	if s.NodeCacheMaxSize != nil {
+		size, err := resource.ParseQuantity(*s.NodeCacheMaxSize)
+		if err != nil {
+			return &ConfigError{Field: "storage.nodeCacheMaxSize", Message: "must be a positive size in whole bytes"}
+		}
+		bytes, err := WholeBytes(size)
+		if err != nil || bytes == 0 {
+			return &ConfigError{Field: "storage.nodeCacheMaxSize", Message: "must be positive whole bytes within int64"}
+		}
+		s.NodeCacheSize = &size
+	}
+	if s.NodeCacheFillTimeout != "" {
+		timeout, err := time.ParseDuration(s.NodeCacheFillTimeout)
+		if err != nil || timeout <= 0 || timeout > time.Duration(math.MaxUint32)*time.Second {
+			return &ConfigError{Field: "storage.nodeCacheFillTimeout", Message: "must be a positive duration within uint32 seconds"}
+		}
+		s.NodeCacheTimeout = timeout
+	}
+	return nil
 }
 
 type PageBrokerSpec struct {

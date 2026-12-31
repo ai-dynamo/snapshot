@@ -103,7 +103,8 @@ data:
       {{- if (.Values.storage.nodeCache | default dict).enabled }}
       nodeCacheEnabled: true
       {{- if include "snapshot.nodeCacheManaged" . }}
-      {{- fail "storage.nodeCache.maxSize requires managed fills, which this chart does not support yet. Omit maxSize for manual copies." }}
+      nodeCacheMaxSize: {{ .Values.storage.nodeCache.maxSize | quote }}
+      nodeCacheFillTimeout: {{ include "snapshot.nodeCacheFillTimeout" . | quote }}
       {{- end }}
       {{- end }}
       {{- if eq .Values.storage.type "pvc" }}

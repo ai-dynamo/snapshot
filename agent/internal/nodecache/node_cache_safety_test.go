@@ -6,11 +6,15 @@ package nodecache
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
@@ -19,6 +23,60 @@ func readNodeCache(t *testing.T, h *cacheHarness) *snapshotv1alpha1.SnapshotNode
 	o := &snapshotv1alpha1.SnapshotNodeCache{}
 	require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, o))
 	return o
+}
+
+func TestCacheFullTableDefersFillUntilRemoval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+		a := obj.Spec.Snapshots[0]
+		b := a
+		b.ContentUID = "other"
+		b.ArtifactUID = "other"
+		b.ContentName = "other"
+		b.Name = "other"
+		obj.Spec.Snapshots = append(obj.Spec.Snapshots, b)
+		for i := 0; i < 499; i++ {
+			s := a
+			s.ContentUID = fmt.Sprintf("prev-%d", i)
+			s.ArtifactUID = s.ContentUID
+			s.Name = s.ContentUID
+			s.ContentName = s.ContentUID
+			if i > 0 {
+				obj.Spec.Snapshots = append(obj.Spec.Snapshots, s)
+			}
+			row := snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: s.ContentUID, Name: s.Name, Namespace: s.Namespace, State: snapshotv1alpha1.NodeCacheCopyReady, ArtifactUID: s.ContentUID, Size: resource.NewQuantity(1, resource.BinarySI)}
+			obj.Status.Snapshots = append(obj.Status.Snapshots, row)
+		}
+		var rejected atomic.Int32
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, o client.Object, p client.Patch, opts ...client.SubResourcePatchOption) error {
+			if len(o.(*snapshotv1alpha1.SnapshotNodeCache).Status.Snapshots) > 500 {
+				rejected.Add(1)
+				return errors.New("more than 500 rows")
+			}
+			return cl.SubResource(sub).Patch(ctx, o, p, opts...)
+		}})
+		other := content.DeepCopy()
+		other.Name = "other"
+		other.UID = "other"
+		other.ResourceVersion = ""
+		require.NoError(t, h.client.Create(context.Background(), other))
+		h.broker.delete = func(context.Context, string) error { return nil }
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		h.grant(1)
+		for range 3 {
+			h.tick(time.Minute)
+			synctest.Wait()
+		}
+		require.Zero(t, rejected.Load())
+		live := readNodeCache(t, h)
+		require.Len(t, live.Status.Snapshots, 500)
+		require.Nil(t, cacheRow(live, "prev-0"))
+		for _, uid := range []string{"other", "content-uid"} {
+			require.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, cacheRow(live, uid).State)
+		}
+	})
 }
 
 func TestCacheAbortFailurePreservesSizeRefusal(t *testing.T) {

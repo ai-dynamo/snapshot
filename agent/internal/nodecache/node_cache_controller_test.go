@@ -275,3 +275,32 @@ func TestNodeCacheIdleWaitDoesNotPollTheAPI(t *testing.T) {
 		})
 	}
 }
+
+func TestNodeCacheIdleRemovalDoesNotPollTheAPI(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheReadyFixture()
+		obj.Spec.Snapshots = nil
+		var gets atomic.Int64
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok {
+				gets.Add(1)
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		}})
+		h.broker.delete = func(context.Context, string) error { return errCacheCopyInUse }
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		h.call("delete")
+		before := gets.Load()
+		for elapsed := time.Second; elapsed < time.Minute; elapsed += time.Second {
+			h.clock.Step(time.Second)
+			synctest.Wait()
+		}
+		assert.Equal(t, before, gets.Load(), "deferred work must not trigger API polling")
+		h.clock.Step(time.Second)
+		synctest.Wait()
+		assert.Greater(t, gets.Load(), before, "work must retry at its deadline")
+		assert.Equal(t, []string{"clean", "delete", "delete"}, cacheOperations(h.broker))
+	})
+}

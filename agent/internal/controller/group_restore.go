@@ -692,7 +692,7 @@ func (w *groupRestorer) readRestoreMemberContent(ctx context.Context, m *restore
 	if m.mapping.Source != source {
 		return nil, nil, fmt.Errorf("the target maps container %q, but member %q checkpointed %q", m.mapping.Source, m.id, source)
 	}
-	return content, &restoreTarget{SnapshotName: content.Spec.PodSnapshotRef.Name, ContentUID: string(content.UID), SourceContainerName: source}, nil
+	return content, &restoreTarget{SnapshotName: content.Spec.PodSnapshotRef.Name, LocalContentUID: string(content.UID), ContentUID: string(content.UID), SourceContainerName: source}, nil
 }
 
 // outcomeFor gives restore failures one mapping to the Pod's reported outcome.
@@ -754,6 +754,7 @@ func (w *groupRestorer) runGroupRestore(ctx context.Context, target destination,
 	req := executor.RestoreRequest{
 		ContentUID:                  artifact.ContentUID,
 		BasePath:                    artifact.BasePath,
+		CacheContentUID:             artifact.CacheContentUID,
 		ContainerID:                 containerID,
 		StartedAt:                   time.Now(),
 		PodName:                     pod.Name,

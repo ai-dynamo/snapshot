@@ -42,6 +42,7 @@ type restoreArtifacts struct {
 	log     logr.Logger
 	// nodeCacheBasePath is where node cache copies are read. Empty when off.
 	nodeCacheBasePath string
+	nodeCacheAccess   localcopy.Access
 }
 
 // resolveRestoreArtifact returns the checkpoint a restore reads: a usable copy
@@ -69,13 +70,18 @@ func (w restoreArtifacts) resolveRestoreArtifact(
 // resolveNodeCacheArtifact looks for a copy in the node cache. It never fails
 // a restore: an absent or unusable copy is reported as a miss.
 func (w restoreArtifacts) resolveNodeCacheArtifact(podKey string, target *restoreTarget) (*restoreArtifact, string) {
-	copy, miss := localcopy.ForRestore(w.log, podKey, w.nodeCacheBasePath, target.ContentUID, target.SourceContainerName)
+	copy, miss := localcopy.ForRestore(w.log, podKey, w.nodeCacheBasePath, target.LocalContentUID, target.ContentUID, target.SourceContainerName, w.nodeCacheAccess)
 	if copy == nil {
 		return nil, miss
+	}
+	var cacheUID string
+	if w.nodeCacheAccess != nil {
+		cacheUID = target.LocalContentUID
 	}
 	return &restoreArtifact{
 		SnapshotName:        target.SnapshotName,
 		ContentUID:          target.ContentUID,
+		CacheContentUID:     cacheUID,
 		SourceContainerName: target.SourceContainerName,
 		Path:                copy.Path,
 		NodeCache:           true,

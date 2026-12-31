@@ -7,15 +7,45 @@ import (
 	"errors"
 	"os"
 
+	ktypes "k8s.io/apimachinery/pkg/types"
+
 	"github.com/go-logr/logr"
 )
 
+// Access supplies the current managed view and accepts observations of missing copies.
+type Access interface {
+	Lookup(contentUID string) Decision
+	ReportMissing(observed Decision)
+}
+
+// Decision is an immutable, comparable observation of one managed copy.
+type Decision struct {
+	ResourceVersion                      string
+	CacheUID                             ktypes.UID
+	ContentUID, ContentName, ArtifactUID string
+	Ready, Removing                      bool
+}
+
 // ForRestore looks for one local copy and returns a safe store-fallback reason.
-func ForRestore(log logr.Logger, podKey, basePath, uid, container string) (*Copy, string) {
+func ForRestore(log logr.Logger, podKey, basePath, contentUID, artifactUID, container string, access Access) (*Copy, string) {
 	if basePath == "" {
 		return nil, ""
 	}
-	copy, err := Read(basePath, uid, container)
+	var copy Copy
+	var err error
+	var decision Decision
+	if access != nil {
+		decision = access.Lookup(contentUID)
+		if decision.Removing {
+			return nil, "the copy on this node is being removed"
+		}
+		if !decision.Ready || decision.ContentUID != contentUID || decision.ArtifactUID != artifactUID {
+			return nil, "this node holds no copy"
+		}
+		copy, err = readManaged(basePath, contentUID, artifactUID, container)
+	} else {
+		copy, err = Read(basePath, artifactUID, container)
+	}
 	if err == nil {
 		return &copy, ""
 	}
@@ -28,6 +58,9 @@ func ForRestore(log logr.Logger, podKey, basePath, uid, container string) (*Copy
 		return nil, "the copy on this node has no readable manifest"
 	}
 	if errors.Is(err, os.ErrNotExist) {
+		if access != nil {
+			access.ReportMissing(decision)
+		}
 		return nil, "this node holds no copy"
 	}
 	log.Error(err, "Unable to inspect node cache copy; restoring from the snapshot store", "pod", podKey)

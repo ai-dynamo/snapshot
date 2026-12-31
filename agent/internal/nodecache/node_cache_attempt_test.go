@@ -295,6 +295,87 @@ func TestCacheUnreadableContentExhaustsFillRetries(t *testing.T) {
 	}
 }
 
+func TestCacheWithdrawalAfterContentReadFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, sourceUID string
+		present         bool
+	}{
+		{"native", "content-uid", true},
+		{"imported", "original-uid", true},
+		{"absent", "content-uid", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := pendingCacheFixture()
+				if tc.sourceUID != string(content.UID) {
+					obj.Spec.Snapshots[0].ArtifactUID = tc.sourceUID
+					content.Spec.Source = nil
+					content.Status.Storage.Artifacts[0].ArtifactHandle = "artifacts/" + tc.sourceUID + "/containers/main"
+				}
+				var recovered bool
+				h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, dst client.Object, opts ...client.GetOption) error {
+					if _, ok := dst.(*snapshotv1alpha1.PodSnapshotContent); ok && !recovered {
+						return errors.New("content API unavailable")
+					}
+					return cl.Get(ctx, key, dst, opts...)
+				}})
+				if tc.present {
+					writeManagedCopy(t, h.broker.basePath, "content-uid", tc.sourceUID, "main")
+				}
+				h.start()
+				h.call("clean")
+				synctest.Wait()
+				for _, delay := range []time.Duration{time.Minute, 5 * time.Minute} {
+					h.clock.Step(delay)
+					h.grant(0)
+					synctest.Wait()
+				}
+				require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+				require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyFailed)(readNodeCache(t, h)))
+
+				recovered = true
+				h = restartCacheHarness(t, h)
+				h.start()
+				h.call("clean")
+				synctest.Wait()
+				failed := cacheRow(readNodeCache(t, h), "content-uid")
+				require.NotNil(t, failed)
+				require.Equal(t, snapshotv1alpha1.NodeCacheCopyRetriesExhausted, failed.Reason)
+				require.EqualValues(t, 3, failed.Attempts)
+				require.Empty(t, failed.ArtifactUID)
+				require.False(t, h.controller.RestoreAccess().Lookup("content-uid").Ready)
+				release := holdCacheDelete(h)
+				h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
+					o.Spec.Source = nil
+					o.Spec.Snapshots = nil
+				})
+				synctest.Wait()
+				during := readNodeCache(t, h)
+				calls := h.broker.recorded()
+				close(release)
+				synctest.Wait()
+				require.Equal(t, []string{"content-uid"}, h.broker.inspected())
+				if tc.present {
+					require.Len(t, calls, 2)
+					require.Equal(t, "delete", calls[1].operation)
+					require.Equal(t, "content-uid", calls[1].uid)
+					removing := cacheRow(during, "content-uid")
+					require.NotNil(t, removing)
+					require.Equal(t, snapshotv1alpha1.NodeCacheCopyRemoving, removing.State)
+					require.Empty(t, removing.ArtifactUID)
+					require.Positive(t, during.Status.Used.Value())
+					require.Equal(t, removing.Size.Value(), during.Status.Used.Value())
+				} else {
+					require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+				}
+				settled := readNodeCache(t, h)
+				require.Empty(t, settled.Status.Snapshots)
+				require.True(t, settled.Status.Used.IsZero())
+			})
+		})
+	}
+}
+
 func TestCacheStageFailureExhaustsRetriesWithoutInspection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		obj, content := cacheFixture(true)
@@ -323,6 +404,7 @@ func TestCacheStageFailureExhaustsRetriesWithoutInspection(t *testing.T) {
 			require.True(t, row.LastFailureTime.Time.Equal(h.clock.Now()))
 			if delay == 0 {
 				require.Equal(t, snapshotv1alpha1.NodeCacheCopyFailed, row.State)
+				require.Empty(t, row.ArtifactUID)
 				require.Equal(t, snapshotv1alpha1.NodeCacheCopyRetriesExhausted, row.Reason)
 				break
 			}

@@ -24,8 +24,10 @@ import (
 )
 
 const (
-	eventCopyReady  = "CopyReady"
-	eventCopyFailed = "CopyFailed"
+	eventCopyRemoved = "CopyRemoved"
+	eventCopyMissing = "CopyMissing"
+	eventCopyReady   = "CopyReady"
+	eventCopyFailed  = "CopyFailed"
 )
 
 var (
@@ -40,6 +42,7 @@ var (
 	errCacheAccounting  = errors.New("node cache byte accounting is invalid")
 	errCacheInvalidCopy = localcopy.ErrInvalidCopy
 	errCacheLegacy      = errors.New("remote fill requires published artifacts")
+	errCacheCopyInUse   = errors.New("a restore is using the node cache copy")
 )
 
 // cacheSafeFailure returns the error that status and events may show.
@@ -175,12 +178,17 @@ func cacheRowsEqual(a, b *snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
 	return apiequality.Semantic.DeepEqual(left, right)
 }
 
-// cacheRowHoldsDirectory reports the rows that keep the UID of their directory.
-func cacheRowHoldsDirectory(row *snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
+// cacheRowRecordsSource reports the rows that keep their source UID.
+func cacheRowRecordsSource(row *snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
 	return row.State == snapshotv1alpha1.NodeCacheCopyReady ||
 		row.State == snapshotv1alpha1.NodeCacheCopyFilling ||
-		row.State == snapshotv1alpha1.NodeCacheCopyRemoving ||
 		row.Reason == snapshotv1alpha1.NodeCacheCopyMissing
+}
+
+// A failed attempt can leave a pre-existing managed copy on the node.
+func needsWithdrawalCheck(row *snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
+	return row.State == snapshotv1alpha1.NodeCacheCopyFailed &&
+		(row.Reason == snapshotv1alpha1.NodeCacheCopyMissing || row.Reason == snapshotv1alpha1.NodeCacheCopyRetriesExhausted)
 }
 
 // Native copies use the content UID as their source UID.
@@ -233,6 +241,18 @@ func cacheFreeBytes(obj *snapshotv1alpha1.SnapshotNodeCache, limit resource.Quan
 	return cacheWholeBytes(remaining)
 }
 
+// A concurrent fill can hide freed space in the total.
+func removalFinished(before, after *snapshotv1alpha1.SnapshotNodeCache) bool {
+	for i := range before.Status.Snapshots {
+		row := &before.Status.Snapshots[i]
+		if row.State == snapshotv1alpha1.NodeCacheCopyRemoving && cacheRow(after, row.ContentUID) == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// Update aliases and accounting. Only a state change resets the transition time.
 func (c *Controller) normalize(before, next *snapshotv1alpha1.SnapshotNodeCache, now time.Time) error {
 	if _, err := cacheWholeBytes(c.maxSize); err != nil {
 		return err
@@ -243,7 +263,7 @@ func (c *Controller) normalize(before, next *snapshotv1alpha1.SnapshotNodeCache,
 	}
 	limitChanged := before.Status.MaxSize != nil && before.Status.MaxSize.Cmp(c.maxSize) != 0
 	released := before.Status.Used != nil && used.Cmp(*before.Status.Used) < 0
-	if limitChanged || released {
+	if limitChanged || released || removalFinished(before, next) {
 		next.Status.Snapshots = slices.DeleteFunc(next.Status.Snapshots, func(row snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
 			return row.Reason == snapshotv1alpha1.NodeCacheCopySizeLimit
 		})
@@ -259,9 +279,11 @@ func (c *Controller) normalize(before, next *snapshotv1alpha1.SnapshotNodeCache,
 		if row.State != snapshotv1alpha1.NodeCacheCopyFailed {
 			row.Reason = ""
 		}
-		if cacheRowHoldsDirectory(row) {
+		// A withdrawn failed copy can enter Removing without a known source.
+		// Preserve the recorded UID, if any, until removal completes.
+		if cacheRowRecordsSource(row) {
 			row.ArtifactUID = cacheRowArtifactUID(row)
-		} else {
+		} else if row.State != snapshotv1alpha1.NodeCacheCopyRemoving {
 			row.ArtifactUID = ""
 		}
 		if selected := cacheSelection(next, row.ContentUID); selected != nil {
@@ -317,6 +339,12 @@ func (c *Controller) emitTransitions(ctx context.Context, before, after *snapsho
 	if c.events == nil {
 		return
 	}
+	for i := range before.Status.Snapshots {
+		old := &before.Status.Snapshots[i]
+		if old.State == snapshotv1alpha1.NodeCacheCopyRemoving && cacheRow(after, old.ContentUID) == nil {
+			c.emit(ctx, after, old, corev1.EventTypeNormal, eventCopyRemoved, "copy removed")
+		}
+	}
 	for i := range after.Status.Snapshots {
 		row := &after.Status.Snapshots[i]
 		old := cacheRow(before, row.ContentUID)
@@ -326,6 +354,8 @@ func (c *Controller) emitTransitions(ctx context.Context, before, after *snapsho
 		switch {
 		case old.State == snapshotv1alpha1.NodeCacheCopyFilling && row.State == snapshotv1alpha1.NodeCacheCopyReady:
 			c.emit(ctx, after, row, corev1.EventTypeNormal, eventCopyReady, "copy is ready")
+		case row.Reason == snapshotv1alpha1.NodeCacheCopyMissing && old.Reason != row.Reason:
+			c.emit(ctx, after, row, corev1.EventTypeWarning, eventCopyMissing, "a restore found no local copy")
 		case row.Reason == snapshotv1alpha1.NodeCacheCopySizeLimit && old.Reason != row.Reason:
 			c.emit(ctx, after, row, corev1.EventTypeWarning, eventCopyFailed,
 				fmt.Sprintf("size refused after %d failed attempts; no attempt consumed", row.Attempts))

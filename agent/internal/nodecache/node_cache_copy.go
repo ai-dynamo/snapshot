@@ -144,9 +144,14 @@ func cacheContentIdentity(content *snapshotv1alpha1.PodSnapshotContent) (string,
 func (c *Controller) nextInspection(next *snapshotv1alpha1.SnapshotNodeCache) *inspection {
 	for i := range next.Status.Snapshots {
 		row := &next.Status.Snapshots[i]
-		if row.State == snapshotv1alpha1.NodeCacheCopyFilling && !c.deferredInspection(row.ContentUID, resolveFill) {
-			return &inspection{purpose: resolveFill, uid: row.ContentUID, from: row.State, commitFailure: c.commitFailure,
-				artifactUID: cacheRowArtifactUID(row), snapshot: cacheSelection(next, row.ContentUID).DeepCopy()}
+		uid := row.ContentUID
+		if row.State == snapshotv1alpha1.NodeCacheCopyFilling && !c.deferredInspection(uid, resolveFill) {
+			return &inspection{purpose: resolveFill, uid: uid, from: row.State, commitFailure: c.commitFailure,
+				artifactUID: cacheRowArtifactUID(row), snapshot: cacheSelection(next, uid).DeepCopy()}
+		}
+		if needsWithdrawalCheck(row) && !c.deferredInspection(uid, recoverWithdrawnCopy) && cacheSelection(next, uid) == nil {
+			return &inspection{purpose: recoverWithdrawnCopy, uid: uid, from: row.State,
+				artifactUID: cacheRowArtifactUID(row), withdrawnRow: row.DeepCopy()}
 		}
 	}
 	return nil
@@ -163,6 +168,9 @@ func (target inspection) matches(row *snapshotv1alpha1.NodeCacheSnapshotStatus, 
 	}
 	if state != target.from {
 		return false
+	}
+	if target.purpose == recoverWithdrawnCopy {
+		return selected == nil && cacheRowsEqual(row, target.withdrawnRow)
 	}
 	if target.snapshot == nil || selected == nil {
 		// An interrupted fill can publish even after its selection is gone.
@@ -185,5 +193,30 @@ func (c *Controller) onCopyChecked(ctx context.Context, next *snapshotv1alpha1.S
 	if err != nil {
 		return
 	}
-	target.recoverFill(next, row, selected, found, now)
+	switch target.purpose {
+	case resolveFill:
+		target.recoverFill(next, row, selected, found, now)
+	case recoverWithdrawnCopy:
+		recoverWithdrawnDirectory(next, row, found)
+	}
+}
+
+// Only a managed copy can enter Removing.
+func recoverWithdrawnDirectory(next *snapshotv1alpha1.SnapshotNodeCache, row *snapshotv1alpha1.NodeCacheSnapshotStatus, found finding) {
+	switch found.State {
+	case CopyPresent:
+		removing := readyRow(*row, row.ArtifactUID, found.Size)
+		removing.State = snapshotv1alpha1.NodeCacheCopyRemoving
+		*row = removing
+	case CopyAbsent, CopyBlocked:
+		dropRow(next, row.ContentUID)
+	}
+}
+
+func markCopyMissing(row *snapshotv1alpha1.NodeCacheSnapshotStatus) {
+	row.State = snapshotv1alpha1.NodeCacheCopyFailed
+	row.Reason = snapshotv1alpha1.NodeCacheCopyMissing
+	row.ArtifactUID = cacheRowArtifactUID(row)
+	row.Size = nil
+	row.Message = "a restore found no local copy"
 }

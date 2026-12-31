@@ -248,6 +248,44 @@ func TestNodeCacheFailedFillLogsSafeReason(t *testing.T) {
 	assert.NotContains(t, text, "do-not-publish")
 }
 
+func TestNodeCacheDeleteLogsSafeReason(t *testing.T) {
+	obj, content := cacheReadyFixture()
+	obj.Spec.Snapshots = nil
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	var mu sync.Mutex
+	var output strings.Builder
+	failed := make(chan struct{}, 1)
+	logger := funcr.New(func(prefix, args string) {
+		mu.Lock()
+		output.WriteString(prefix + args)
+		mu.Unlock()
+		if strings.Contains(args, "delete/content-uid") {
+			select {
+			case failed <- struct{}{}:
+			default:
+			}
+		}
+	}, funcr.Options{})
+	h.parent = log.IntoContext(context.Background(), logger)
+	h.broker.delete = func(context.Context, string) error {
+		return errors.New("https://secret.invalid?credential=do-not-publish")
+	}
+	h.start()
+	select {
+	case <-failed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("delete failure was not logged")
+	}
+	h.stop()
+	mu.Lock()
+	text := output.String()
+	mu.Unlock()
+	assert.Contains(t, text, "Node cache operation failed")
+	assert.Contains(t, text, errCacheUnavailable.Error())
+	assert.NotContains(t, text, "secret.invalid")
+	assert.NotContains(t, text, "do-not-publish")
+}
+
 func TestNodeCacheStoppedFillLogsAtInfo(t *testing.T) {
 	for _, shutdown := range []bool{false, true} {
 		t.Run(fmt.Sprintf("shutdown-%t", shutdown), func(t *testing.T) {

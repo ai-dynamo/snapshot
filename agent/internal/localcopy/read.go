@@ -6,6 +6,8 @@ package localcopy
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
@@ -29,6 +31,26 @@ func Read(basePath, contentUID, container string) (Copy, error) {
 	if err != nil {
 		return Copy{}, err
 	}
+	return readManifest(path, contentUID, container)
+}
+
+// A managed restore must distinguish a missing directory from a dangling link.
+func readManaged(basePath, contentUID, artifactUID, container string) (Copy, error) {
+	path, err := nsmount.ResolveArtifactPath(basePath, contentUID, container)
+	if err != nil {
+		return Copy{}, err
+	}
+	absent, err := directoryAbsent(path, basePath)
+	if err != nil {
+		return Copy{}, err
+	}
+	if absent {
+		return Copy{}, os.ErrNotExist
+	}
+	return readManifest(path, artifactUID, container)
+}
+
+func readManifest(path, contentUID, container string) (Copy, error) {
 	manifest, err := types.ReadManifest(path)
 	copy := Copy{Path: path, Manifest: manifest}
 	if err != nil {
@@ -38,6 +60,33 @@ func Read(basePath, contentUID, container string) (Copy, error) {
 		return copy, ErrInvalidCopy
 	}
 	return copy, nil
+}
+
+func directoryAbsent(path, root string) (bool, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return false, ErrInvalidCopy
+	}
+	// Check each path prefix once, including the final directory.
+	for end := 1; end <= len(path); end++ {
+		if end < len(path) && path[end] != filepath.Separator {
+			continue
+		}
+		info, err := os.Lstat(path[:end])
+		if errors.Is(err, os.ErrNotExist) {
+			// A missing cache mount tells us nothing about this copy.
+			if end <= len(root) {
+				return false, errors.New("node cache root unavailable")
+			}
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return false, ErrInvalidCopy
+		}
+	}
+	return false, nil
 }
 
 // ImportedArtifact returns the one artifact that imported content records in
@@ -57,7 +106,7 @@ func ImportedArtifact(content *snapshotv1alpha1.PodSnapshotContent) (*snapshotv1
 	return published, nil
 }
 
-// ArtifactUID names the directory of the content that took the checkpoint.
+// ArtifactUID identifies the source recorded in the checkpoint manifest.
 func ArtifactUID(content *snapshotv1alpha1.PodSnapshotContent) (string, error) {
 	uid, _, err := ArtifactIdentity(content)
 	return uid, err
