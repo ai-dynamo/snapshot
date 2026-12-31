@@ -25,7 +25,11 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('issue-{0}', github.event.issue.number) }}
-  cancel-in-progress: true
+  # A newer run waits for the running one. A fork pull request gets two runs
+  # (opened, then edited by the review bot), and both start when a maintainer
+  # approves the workflows. Cancelling one left a red "cancelled" check on the
+  # pull request next to the one that passed.
+  cancel-in-progress: false
 
 permissions: {}
 
