@@ -127,7 +127,7 @@ class CompareConfig:
     # A SnapshotStore name. None selects the default store.
     snapshot_store: str | None = None
     modelexpress_server: str = modelexpress.DEFAULT_SERVER
-    rdma_resource: str | None = None
+    rdma_resource: str = modelexpress.DEFAULT_RDMA_RESOURCE
 
     def __post_init__(self):
         for name in ("cold_start_count", "restore_count"):

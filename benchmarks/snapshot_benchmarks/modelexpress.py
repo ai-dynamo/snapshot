@@ -14,6 +14,8 @@ from kubernetes.client import ApiException
 from snapshot_benchmarks.schema import WeightTransfer
 
 DEFAULT_SERVER = "modelexpress.modelexpress:8001"
+# The name in the vLLM ModelExpress guide. The cluster admin chooses the name.
+DEFAULT_RDMA_RESOURCE = "rdma/shared_ib"
 LOAD_FORMAT = "modelexpress"
 # Leaves out a UCX transport that stops the second and later copies from one
 # replica (openucx/ucx#11968). The vLLM guide sets the same value.

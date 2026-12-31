@@ -168,7 +168,7 @@ class ServerTests(unittest.TestCase):
 
 class ManifestTests(unittest.TestCase):
     def manifests(self, model=MODEL, **overrides):
-        cfg = config(options=compare.OPTIONS, rdma_resource="rdma/shared_ib", **overrides)
+        cfg = config(options=compare.OPTIONS, **overrides)
         common = dict(
             namespace="workloads", image="img", model_pvc="models", run_id="abc123"
         )
@@ -233,7 +233,7 @@ class RunTests(unittest.TestCase):
             ):
                 mocks["nodes.check_resource"].side_effect = RuntimeError("no rdma/shared_ib")
                 with self.assertRaisesRegex(RuntimeError, "no rdma/shared_ib"):
-                    run(mocks, tmp, config(options=options, rdma_resource="rdma/shared_ib"))
+                    run(mocks, tmp, config(options=options))
                 mocks["nodes.check_resource"].assert_called_once_with("rdma/shared_ib", checked)
                 self.assertEqual(mocks["events"], [])
 
@@ -425,29 +425,14 @@ class CliTests(unittest.TestCase):
     def test_flags_reach_the_config(self):
         args = cli.build_parser().parse_args(BASE_ARGS)
         self.assertEqual(args.modelexpress_server, "modelexpress.modelexpress:8001")
-        self.assertIsNone(args.rdma_resource)
-
-    def test_modelexpress_options_need_an_rdma_resource(self):
-        for option in sorted(compare.NO_WEIGHTS_OPTIONS | compare.FROM_REPLICA_OPTIONS):
-            stderr = io.StringIO()
-            with (
-                self.subTest(option=option),
-                tempfile.TemporaryDirectory() as tmp,
-                contextlib.redirect_stderr(stderr),
-                patch("snapshot_benchmarks.compare.run_compare") as run_compare,
-            ):
-                code = cli.main(BASE_ARGS + ["--output-dir", tmp, "--options", option])
-                self.assertEqual(code, 2)
-                self.assertIn("--rdma-resource", stderr.getvalue())
-                run_compare.assert_not_called()
-                self.assertEqual(list(Path(tmp).iterdir()), [])
+        self.assertEqual(args.rdma_resource, "rdma/shared_ib")
 
     def test_dry_run_writes_every_manifest(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             code = cli.main(
                 BASE_ARGS
                 + ["--dry-run", "--output-dir", tmp, "--options", ",".join(compare.OPTIONS)]
-                + ["--rdma-resource", "rdma/shared_ib", "--modelexpress-server", "mx.tools:9"]
+                + ["--rdma-resource", "rdma/ib", "--modelexpress-server", "mx.tools:9"]
             )
             self.assertEqual(code, 0)
             files = {p.name: json.loads(p.read_text()) for p in Path(tmp).rglob("*.json")}
@@ -463,4 +448,5 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("containers", files["podsnapshot-no-weights.json"]["spec"])
         replica = main_container(files["replica.json"])
         self.assertIn({"name": "MX_SERVER_ADDRESS", "value": "mx.tools:9"}, replica["env"])
-        self.assertEqual(replica["resources"]["limits"]["rdma/shared_ib"], "1")
+        self.assertEqual(replica["resources"]["limits"]["rdma/ib"], "1")
+        self.assertNotIn("rdma/shared_ib", replica["resources"]["limits"])

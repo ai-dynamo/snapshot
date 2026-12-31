@@ -231,9 +231,9 @@ These options need RDMA between the GPU nodes. Before you use them:
    describes. Pass that image with `--image`.
 2. If the server has another address than `modelexpress.modelexpress:8001`,
    pass it with `--modelexpress-server`.
-3. Pass the name of your cluster's RDMA resource with `--rdma-resource`, for
-   example `rdma/shared_ib`. The tool stops with an error when the flag is
-   missing or a node that needs the resource does not offer it.
+3. If your cluster's RDMA resource has another name than `rdma/shared_ib`,
+   pass it with `--rdma-resource`. The tool stops with an error when a node
+   that needs the resource does not offer it.
 
 ```bash
 uv run --project benchmarks python -m snapshot_benchmarks compare \
@@ -241,7 +241,7 @@ uv run --project benchmarks python -m snapshot_benchmarks compare \
   --snapshot-namespace "$SNAPSHOT_NAMESPACE" --release "$SNAPSHOT_RELEASE" \
   --model-pvc "$MODEL_PVC" \
   --engine vllm --model /hf-cache/Qwen3-0.6B --model-label Qwen3-0.6B \
-  --image "$VLLM_MODELEXPRESS_IMAGE" --rdma-resource rdma/shared_ib \
+  --image "$VLLM_MODELEXPRESS_IMAGE" \
   --options cold-start,restore,restore-weights-from-files,restore-weights-from-replica
 ```
 

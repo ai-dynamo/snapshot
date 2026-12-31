@@ -100,11 +100,23 @@ class CheckResourceTest(unittest.TestCase):
     def test_every_node_offers_it(self):
         self.check({"a": {"rdma/shared_ib": "63"}, "b": {"rdma/shared_ib": "1k"}})
 
-    def test_names_each_node_that_does_not(self):
-        with self.assertRaisesRegex(RuntimeError, "rdma/shared_ib.*: b, c, d$"):
+    def test_names_each_node_that_does_not_and_what_it_has(self):
+        with self.assertRaises(RuntimeError) as raised:
             self.check(
-                {"a": {"rdma/shared_ib": "63"}, "b": {"rdma/shared_ib": "0"}, "c": {}, "d": None}
+                {
+                    "a": {"rdma/shared_ib": "63"},
+                    "b": {"rdma/shared_ib": "0", "cpu": "8"},
+                    "c": {"rdma/ib": "8", "example.com/rdma_nic": "1", "rdma/off": "0"},
+                    "d": None,
+                }
             )
+        self.assertEqual(
+            str(raised.exception),
+            "The ModelExpress options need RDMA. No rdma/shared_ib on: "
+            "b (has no RDMA resource); c (has example.com/rdma_nic, rdma/ib); "
+            "d (has no RDMA resource). "
+            "If your cluster uses another name, pass it with --rdma-resource.",
+        )
 
 
 class ChooseNodesTest(unittest.TestCase):
