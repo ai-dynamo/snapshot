@@ -93,6 +93,9 @@ spec:
         {{- end }}
       affinity:
         {{- include "snapshot.agentAffinity" . | nindent 8 }}
+      {{- with .Values.daemonset.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
       {{- with .Values.daemonset.runtimeClassName }}
       # CUDA checkpoint/restore requires the nvidia container runtime. Left out
       # when empty, for nodes where that runtime is containerd's default.

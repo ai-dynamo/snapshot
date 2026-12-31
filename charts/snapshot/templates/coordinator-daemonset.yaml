@@ -39,6 +39,9 @@ spec:
       affinity:
         nodeAffinity:
           {{- include "snapshot.agentNodeAffinity" . | nindent 10 }}
+      {{- with .Values.coordinator.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
       {{- with .Values.daemonset.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

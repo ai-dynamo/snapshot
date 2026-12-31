@@ -45,6 +45,9 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with .Values.operator.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
       {{- if .Values.crdUpgrade.enabled }}
       initContainers:
         # Failing here is intentional: it stops the manager rather than let it

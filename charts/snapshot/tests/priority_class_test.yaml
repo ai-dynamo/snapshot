@@ -1,0 +1,140 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: snapshot priorityClassName
+templates:
+  - templates/daemonset.yaml
+  - templates/operator-deployment.yaml
+  - templates/coordinator-daemonset.yaml
+tests:
+  - it: omits priorityClassName by default on the agent DaemonSet
+    template: templates/daemonset.yaml
+    asserts:
+      - notExists:
+          path: spec.template.spec.priorityClassName
+
+  - it: renders priorityClassName on the agent DaemonSet when set
+    template: templates/daemonset.yaml
+    set:
+      daemonset.priorityClassName: system-node-critical
+    asserts:
+      - equal:
+          path: spec.template.spec.priorityClassName
+          value: system-node-critical
+
+  - it: omits priorityClassName on the agent DaemonSet when set to empty
+    template: templates/daemonset.yaml
+    set:
+      daemonset.priorityClassName: ""
+    asserts:
+      - notExists:
+          path: spec.template.spec.priorityClassName
+
+  - it: refuses a non-string daemonset.priorityClassName
+    template: templates/daemonset.yaml
+    set:
+      daemonset.priorityClassName: 123
+    asserts:
+      - failedTemplate:
+          errorPattern: "priorityClassName"
+
+  - it: omits priorityClassName by default on the operator Deployment
+    template: templates/operator-deployment.yaml
+    asserts:
+      - notExists:
+          path: spec.template.spec.priorityClassName
+
+  - it: renders priorityClassName on the operator Deployment when set
+    template: templates/operator-deployment.yaml
+    set:
+      operator.priorityClassName: system-cluster-critical
+    asserts:
+      - equal:
+          path: spec.template.spec.priorityClassName
+          value: system-cluster-critical
+
+  - it: omits priorityClassName on the operator Deployment when set to empty
+    template: templates/operator-deployment.yaml
+    set:
+      operator.priorityClassName: ""
+    asserts:
+      - notExists:
+          path: spec.template.spec.priorityClassName
+
+  - it: refuses a non-string operator.priorityClassName
+    template: templates/operator-deployment.yaml
+    set:
+      operator.priorityClassName: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "priorityClassName"
+
+  - it: omits priorityClassName by default on the coordinator DaemonSet
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+    asserts:
+      - notExists:
+          path: spec.template.spec.priorityClassName
+
+  - it: renders priorityClassName on the coordinator DaemonSet when set
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      coordinator.priorityClassName: system-node-critical
+    asserts:
+      - equal:
+          path: spec.template.spec.priorityClassName
+          value: system-node-critical
+
+  - it: omits priorityClassName on the coordinator DaemonSet when set to empty
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      coordinator.priorityClassName: ""
+    asserts:
+      - notExists:
+          path: spec.template.spec.priorityClassName
+
+  - it: refuses a non-string coordinator.priorityClassName
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      coordinator.priorityClassName: 123
+    asserts:
+      - failedTemplate:
+          errorPattern: "priorityClassName"
+
+  - it: keeps agent and coordinator priorityClassName independent
+    templates:
+      - templates/daemonset.yaml
+      - templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      daemonset.priorityClassName: agent-priority
+      coordinator.priorityClassName: coordinator-priority
+    asserts:
+      - equal:
+          path: spec.template.spec.priorityClassName
+          value: agent-priority
+        template: templates/daemonset.yaml
+      - equal:
+          path: spec.template.spec.priorityClassName
+          value: coordinator-priority
+        template: templates/coordinator-daemonset.yaml
+
+  - it: does not apply daemonset.priorityClassName to the coordinator DaemonSet
+    templates:
+      - templates/daemonset.yaml
+      - templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      daemonset.priorityClassName: system-node-critical
+    asserts:
+      - equal:
+          path: spec.template.spec.priorityClassName
+          value: system-node-critical
+        template: templates/daemonset.yaml
+      - notExists:
+          path: spec.template.spec.priorityClassName
+        template: templates/coordinator-daemonset.yaml

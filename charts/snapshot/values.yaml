@@ -71,6 +71,11 @@ operator:
   # Tolerations for the operator pod
   tolerations: []
 
+  # PriorityClass for the operator pod. Empty omits the field from the pod
+  # spec. Set to system-cluster-critical or another class name to protect the
+  # operator from preemption.
+  priorityClassName: ""
+
   artifactCleanup:
     # Frequency of pending finalizer recovery and authoritative orphan artifact scans.
     scanInterval: 10m
@@ -313,6 +318,10 @@ coordinator:
     limits:
       cpu: 1
       memory: 2Gi
+  # PriorityClass for the coordinator DaemonSet pods. Empty omits the field
+  # from the pod spec. Set to system-node-critical or another class name to
+  # protect coordinators from preemption.
+  priorityClassName: ""
   # The coordinator serves tls.crt and tls.key, and agents trust the CA bundle
   # ca.crt for serverName. By default the operator issues all three under a
   # private CA, in the release's namespace. To bring your own, for example from
@@ -355,6 +364,11 @@ daemonset:
   # Set to "" when the NVIDIA runtime is already containerd's default and no
   # such RuntimeClass exists; the field is then left out of the pod spec.
   runtimeClassName: nvidia
+
+  # PriorityClass for the agent DaemonSet pods. Empty omits the field from the
+  # pod spec. Set to system-node-critical or another class name to protect
+  # agents from preemption.
+  priorityClassName: ""
 
   # Resource limits and requests. CRIU writes its image into the
   # memory-backed PageBroker staging volume from this container, so
