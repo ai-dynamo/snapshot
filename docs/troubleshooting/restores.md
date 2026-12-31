@@ -246,8 +246,9 @@ CRIU logs this message when it cannot open `/dev/net/tun` for a TUN support
 check (`check_tun_netns_cr()`). The check does not stop a checkpoint or a
 restore, so the message can also appear when they succeed. A restore failure
 message can also quote it, with a note that the check did not stop the restore.
-The text after `CRIU RPC call returned:` is the first error that CRIU logged, not
-always the cause.
+The text after `CRIU RPC call returned:` is usually the first error that CRIU
+logged, which is not always the cause. If the call failed before CRIU replied, it
+is the error of the call itself, such as `EOF`, and is not in `restore.log`.
 
 ```text
 Error (criu/tun.c:85): tun: Unable to create tun: No such file or directory
