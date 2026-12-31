@@ -16,6 +16,10 @@ from snapshot_benchmarks.workload import CACHE_HELPER_IMAGE
 PAGE_CACHE_MARKER = "BENCHMARK_PAGE_CACHE "
 # The guide whose multi-GPU launcher delivery the source pod reuses.
 GUIDE_DIR = ROOT / "docs/using-snapshot/vllm"
+# The guide whose app.py takes a snapshot without the weights.
+NO_WEIGHTS_GUIDE_DIR = ROOT / "docs/using-snapshot/vllm-modelexpress"
+SOURCE_READY_FILE = "/tmp/snapshot-status/ready-for-snapshot"
+RESTORE_READY_FILE = "/tmp/vllm-restore-ready"
 # The same step that workload.instrument_pod runs before a measured cold start.
 DROP_PAGE_CACHE_SCRIPT = (
     "import json; from pathlib import Path; from page_cache import prepare; "
@@ -91,12 +95,13 @@ def build_cold_start_pod(
     image_pull_policy=None,
     tolerations=None,
     runtime_class_name="nvidia",
+    command=None,
 ):
     return _build(
         server,
         model,
         "cold-start.yaml",
-        server.cold_start_command(model),
+        command or server.cold_start_command(model),
         name=name,
         namespace=namespace,
         node=node,
@@ -179,6 +184,48 @@ def build_restore_pod(
     )
     pod["metadata"]["annotations"]["nvidia.com/restore-from"] = snapshot_name
     return pod
+
+
+def add_modelexpress(pod, server, model, *, environment, rdma_resource=None):
+    """Lets the Pod exchange weights with other replicas. `rdma_resource` is
+    the cluster's resource name for RDMA devices."""
+    main = next(
+        c for c in pod["spec"]["containers"] if c["name"] == server.container_name
+    )
+    for key, value in environment.items():
+        # The model's own settings win, for a cluster that needs others. The
+        # revision is never one of them: it keeps this run away from replicas
+        # that it did not start.
+        if key == "MX_MODEL_REVISION" or key not in (model.env or {}):
+            set_env(main, key, value)
+    if rdma_resource:
+        main["resources"]["limits"][rdma_resource] = "1"
+    return pod
+
+
+def use_guide_app(pod, server, configmap_name, ready_file):
+    """Runs the guide's app.py in place of the stock server. app.py reports its
+    state in files, so the readiness probe reads one."""
+    main = next(
+        c for c in pod["spec"]["containers"] if c["name"] == server.container_name
+    )
+    main["readinessProbe"] = dict(exec=dict(command=["cat", ready_file]), periodSeconds=1)
+    main["volumeMounts"].append(
+        dict(name="app", mountPath="/snapshot-app", readOnly=True)
+    )
+    pod["spec"]["volumes"].append(
+        dict(name="app", configMap=dict(name=configmap_name))
+    )
+    return pod
+
+
+def app_configmap(namespace, name):
+    return dict(
+        apiVersion="v1",
+        kind="ConfigMap",
+        metadata=dict(name=name, namespace=namespace),
+        data={"app.py": (NO_WEIGHTS_GUIDE_DIR / "app.py").read_text()},
+    )
 
 
 def build_prepare_pod(

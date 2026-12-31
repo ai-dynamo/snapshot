@@ -715,7 +715,8 @@ class RunCompareTests(unittest.TestCase):
             [
                 "schema_version", "kind", "run_id", "timestamp_utc", "git_sha",
                 "environment", "engine", "model", "nodes", "checkpoint",
-                "options", "recommendation", "warnings",
+                "checkpoint_without_weights", "options", "recommendation",
+                "next_replica_recommendation", "warnings",
             ],
         )
         self.assertEqual((data["schema_version"], data["kind"]), (1, "compare"))
@@ -742,7 +743,7 @@ class RunCompareTests(unittest.TestCase):
                 "index", "pod", "node", "total_seconds", "container_started_seconds",
                 "ready_seconds", "poll_round_trip_seconds", "poll_count",
                 "max_failed_poll_seconds", "answer",
-                "page_cache_dropped", "agent_phases",
+                "page_cache_dropped", "agent_phases", "weight_transfer",
             ],
         )
         self.assertIsNone(attempt["agent_phases"])
@@ -1009,7 +1010,7 @@ class CliTests(unittest.TestCase):
             code = cli.main(BASE_ARGS + ["--output-dir", tmp])
         self.assertEqual(code, 0)
         cfg = runner.call_args.args[0]
-        self.assertEqual((cfg.cold_start_count, cfg.restore_count, cfg.options), (1, 1, compare.OPTIONS))
+        self.assertEqual((cfg.cold_start_count, cfg.restore_count, cfg.options), (1, 1, compare.DEFAULT_OPTIONS))
         output = stdout.getvalue()
         self.assertIn("compare-abc123.json", output)
         self.assertIn("Recommendation: cold-start.", output)

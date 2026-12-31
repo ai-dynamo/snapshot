@@ -297,6 +297,15 @@ class CompareCheckpoint:
 
 
 @dataclass
+class WeightTransfer:
+    """Weights copied from a running replica, from the ModelExpress log."""
+
+    workers: int
+    bytes: int
+    seconds: float
+
+
+@dataclass
 class CompareAttempt:
     """One measured start. Unlike `RunResult`, these times come from the
     tool's own monotonic clock: `total_seconds` runs from the first read of
@@ -316,11 +325,12 @@ class CompareAttempt:
     answer: str | None = None
     page_cache_dropped: bool = False
     agent_phases: AgentLogPhases | None = None
+    weight_transfer: WeightTransfer | None = None
 
 
 @dataclass
 class CompareOption:
-    name: str  # "cold-start" | "restore"
+    name: str  # one of compare.OPTIONS
     command: list[str]
     attempts: list[CompareAttempt] = field(default_factory=list)
 
@@ -362,8 +372,13 @@ class CompareResult:
     nodes: CompareNodes | None  # None only in a failure before nodes were chosen
     git_sha: str | None = None
     checkpoint: CompareCheckpoint | None = None
+    checkpoint_without_weights: CompareCheckpoint | None = None
     options: list[CompareOption] = field(default_factory=list)
+    # The fastest option when no replica runs yet.
     recommendation: Recommendation | None = None
+    # The fastest option when a replica already runs. Set only when an option
+    # that copies weights from a replica was measured.
+    next_replica_recommendation: Recommendation | None = None
     warnings: list[str] = field(default_factory=list)
 
     kind = "compare"
@@ -380,8 +395,10 @@ class CompareResult:
             "model": _to_json_value(self.model),
             "nodes": _to_json_value(self.nodes),
             "checkpoint": _to_json_value(self.checkpoint),
+            "checkpoint_without_weights": _to_json_value(self.checkpoint_without_weights),
             "options": _to_json_value(self.options),
             "recommendation": _to_json_value(self.recommendation),
+            "next_replica_recommendation": _to_json_value(self.next_replica_recommendation),
             "warnings": list(self.warnings),
         }
 

@@ -221,20 +221,23 @@ def _render_compare_details(r: dict, f) -> str:
             f"- Snapshot store: {name} ({env['snapshot_store_type'].upper()})"
             + _on_storage_class(env.get("storage_class"))
         )
-    checkpoint = r.get("checkpoint")
-    if checkpoint:
-        lines.append(
-            f"- Checkpoint: {f(checkpoint.get('agent_seconds'))} s in the agent, "
-            f"{f(checkpoint.get('wall_seconds'))} s wall, "
-            f"{_fmt_bytes(checkpoint.get('snapshot_bytes'))}"
-        )
+    for key, label in (
+        ("checkpoint", "Checkpoint"),
+        ("checkpoint_without_weights", "Checkpoint without weights"),
+    ):
+        checkpoint = r.get(key)
+        if checkpoint:
+            lines.append(
+                f"- {label}: {f(checkpoint.get('agent_seconds'))} s in the agent, "
+                f"{f(checkpoint.get('wall_seconds'))} s wall, "
+                f"{_fmt_bytes(checkpoint.get('snapshot_bytes'))}"
+            )
     text += "\n".join(lines) + "\n"
-    restore = next((o for o in r["options"] if o["name"] == "restore"), None)
-    phases = [
-        a["agent_phases"]
-        for a in (restore or {}).get("attempts", [])
-        if a.get("agent_phases")
-    ]
+    phases = {}
+    for option in r["options"]:
+        found = [a["agent_phases"] for a in option["attempts"] if a.get("agent_phases")]
+        if found:
+            phases[option["name"]] = found
     if phases:
         keys = (
             "agent_setup_approx",
@@ -244,13 +247,37 @@ def _render_compare_details(r: dict, f) -> str:
         )
         text += "\nThe restore time in the node agent (s, mean over runs):\n\n"
         text += _table(
-            ["Agent setup / rootfs", "CRIU restore", "CUDA restore", "Agent total"],
-            [[f(_mean_of(phases, k)) for k in keys]],
+            [
+                "Option",
+                "Agent setup / rootfs",
+                "CRIU restore",
+                "CUDA restore",
+                "Agent total",
+            ],
+            [
+                [name] + [f(_mean_of(found, k)) for k in keys]
+                for name, found in phases.items()
+            ],
         )
+        text += "\n"
+    copies = []
+    for option in r["options"]:
+        found = [a["weight_transfer"] for a in option["attempts"] if a.get("weight_transfer")]
+        if found:
+            seconds = _mean_of(found, "seconds")
+            size = _mean_of(found, "bytes")
+            rate = size * 8 / 1e9 / seconds if seconds else None
+            copies.append([option["name"], _fmt_bytes(size), f(seconds), f(rate)])
+    if copies:
+        text += "\nThe weights copied from the running replica (mean over runs):\n\n"
+        text += _table(["Option", "Size", "Time (s)", "Rate (Gbit/s)"], copies)
         text += "\n"
     recommendation = r.get("recommendation")
     if recommendation:
         text += f"\nRecommendation: {recommendation['option']}. {recommendation['reason']}\n"
+    later = r.get("next_replica_recommendation")
+    if later:
+        text += f"\nWith a running replica: {later['option']}. {later['reason']}\n"
     warnings = r.get("warnings") or []
     if warnings:
         text += "\nWarnings:\n\n" + "\n".join(f"- {w}" for w in warnings) + "\n"
