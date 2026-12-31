@@ -165,46 +165,22 @@ PageBroker the sender's address so it can connect and fetch the files.
 
 ### Transfer
 
-The following diagram shows a successful fill from `node-b` to `node-d`.
-The operator checks the current selection and object version on each grant
-write. Either grant entry reserves the sender. A node can send one copy
-while it receives another.
+The coordinator authorizes `node-b` to send the copy, then assigns
+`node-b` as the source for `node-d`.
 
 ```mermaid
 sequenceDiagram
-    participant O as Coordinator
-    participant K as Kubernetes API
     participant S as Sender agent
     participant B as Sender PageBroker
     participant P as Receiver PageBroker
     participant R as Receiver agent
-    O->>K: Set spec.send on node-b
-    K-->>O: Confirm grant
-    O->>K: Set spec.source on node-d with the same grant UID
-    par Install permission
-        K-->>S: Send permission
-        S->>B: Authorize node-d for this copy
-    and Start fill
-        K-->>R: Node source
-        R->>K: Record Filling, source artifact UID and lastGrantUID
-        K-->>R: Confirm start
-        R->>P: Stage from node-b
-    end
-    P->>B: Connect and authenticate both peers
-    B->>B: Check grant and take read lease
-    B-->>P: File list, sizes, and modes
-    P->>P: Check containers and available space
-    B-->>P: Transfer files over InfiniBand
-    B->>B: Drain reads and release lease
-    P-->>R: Staged size
-    R->>P: Commit
-    P-->>R: Published
-    R->>K: Record Ready and size
-    K-->>O: Receiver is Ready
-    O->>K: Clear source on node-d
-    O->>K: Clear send permission on node-b
-    K-->>S: Permission withdrawn
-    S->>B: Revoke grant
+    S->>B: Allow node-d to read the copy
+    R->>P: Fetch the copy from node-b
+    P->>B: Connect and authenticate
+    B-->>P: Send the file list and files
+    P-->>R: Report staged size
+    R->>P: Commit the copy
+    P-->>R: Confirm publication
 ```
 
 1. The sender's cache controller checks the selection and the `Ready` row.
@@ -232,6 +208,10 @@ sequenceDiagram
    withdrawal. Only Commit publishes the copy in one rename. The cache
    controller records `Ready`, the artifact UID, and size together.
    A late reply for a previous grant cannot settle a newer attempt.
+
+The coordinator checks the current selection and object version on each grant
+write. Either grant entry reserves the sender. A node can send one copy
+while it receives another.
 
 At the end of the attempt, the operator clears the receiver's source before
 releasing the sender. It waits for any `Filling` entry to settle before
