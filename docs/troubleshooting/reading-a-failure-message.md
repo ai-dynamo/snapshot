@@ -68,10 +68,17 @@ For a checkpoint, take the node from the source pod instead.
 
 ## Get More Detail
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0c8635cd8cc6e9da8d49c2f9b057c57b225ff9a50b2b551b86593437b1c49eb5 -->
+
 Raise `daemonset.snapshotLogLevel` in the chart values when you need more than
-the error lines; it sets the level for the agent and for nsrestore. A restore
-that failed inside the placeholder also leaves nsrestore's stderr and the key
-lines of CRIU's `restore.log` in the agent log.
+the error lines; it sets the level for the agent and for nsrestore. The agent
+log includes nsrestore's stderr and can show key lines from the CRIU restore
+log. To keep and retrieve the full log, see
+[The Agent Log Has Only Part of the Restore Log](restores.md#the-agent-log-has-only-part-of-the-restore-log).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Next Steps
 
