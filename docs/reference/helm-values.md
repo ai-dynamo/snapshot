@@ -138,6 +138,7 @@ payload checksums.
 | `operator.nodeSelector` | `{}` | Node selector for the operator pod. |
 | `operator.affinity` | `{}` | Affinity rules for the operator pod. |
 | `operator.tolerations` | `[]` | Tolerations for the operator pod. |
+| `operator.priorityClassName` | `""` | PriorityClass for the operator pod, such as `system-cluster-critical`; `""` omits it. |
 | `operator.readinessProbe` | `initialDelaySeconds: 5`, `periodSeconds: 10`, `timeoutSeconds: 1`, `failureThreshold: 3` | Timing of the readiness probe on the manager's `/readyz` endpoint, port 8081. |
 | `operator.livenessProbe` | `initialDelaySeconds: 15`, `periodSeconds: 20`, `timeoutSeconds: 1`, `failureThreshold: 3` | Timing of the liveness probe on the manager's `/healthz` endpoint, port 8081. Kubernetes restarts the manager after `failureThreshold` failed probes in a row. |
 | `operator.serviceAccount.annotations` | `{}` | Annotations for the operator's service account, for example to bind a workload identity. Applied only with `rbac.create: true`, and a change does not restart the operator; see [Use Workload Identity for S3](../operate/configure-storage.md#use-workload-identity-for-s3). |
@@ -157,6 +158,7 @@ not necessarily the replica that reconciles.
 | `daemonset.tolerations` | `nvidia.com/gpu` and `dedicated` | Node tolerations for the agent and coordinator. The chart also gives both a toleration for all taints. |
 | `daemonset.affinity` | `{}` | The agent and coordinator share node affinity, including the supported architectures (amd64 and arm64) in each non-empty required term. Pod affinity and anti-affinity rules apply to the agent. To select only agent Pods, match `app.kubernetes.io/component: snapshot-agent`. Empty and null node selector terms match no nodes. |
 | `daemonset.runtimeClassName`   | `nvidia`                                | RuntimeClass for the agent pod; `""` omits it, for nodes where the NVIDIA runtime is containerd's default.                                |
+| `daemonset.priorityClassName`  | `""`                                    | PriorityClass for the agent pod, such as `system-node-critical`; `""` omits it.                                                           |
 | `daemonset.imagePullSecrets`   | `[]`                                    | Pull secrets for the image the agent and coordinator share. |
 | `seccomp.deploy`               | `true`                                  | Install the block-iouring seccomp profile (required for CRIU; on RHCOS 9.6+, set `false` and `seccomp.applyToSourcePods=false`).          |
 | `seccomp.applyToSourcePods`    | `true`                                  | Set the block-iouring seccomp profile on SnapshotJob source Pods; `false` sets none and keeps any profile the `podTemplate` sets itself. On OpenShift, see [Install on OpenShift](../get-started/installation.md#install-on-openshift). |
@@ -191,6 +193,7 @@ that the operator and agents support pod groups. See
 | `coordinator.port`                    | `4224`                                      | TLS port for agent connections on the coordinator Pod's IP. 1024 to 65535, except 4225, which is reserved for health probes. |
 | `coordinator.maxMemoryBytes`          | `1073741824`                                | Caps total data and control reservations separately. See [Coordinator Tuning](#coordinator-tuning). |
 | `coordinator.resources`               | 100m CPU / 128Mi request, 1 CPU / 2Gi limit | Coordinator resources. Go's soft limit is 90% of the memory limit, when set; see sizing below.             |
+| `coordinator.priorityClassName`       | `""`                                        | PriorityClass for the coordinator pod, such as `system-node-critical`; `""` omits it.                                              |
 | `coordinator.tls.serving.secretName`  | `""`                                        | Your own `kubernetes.io/tls` Secret with `tls.crt` and `tls.key`, in the release namespace. Empty: the operator issues one.        |
 | `coordinator.tls.trust.configMapName` | `""`                                        | Your own ConfigMap holding the CA bundle agents trust, in the release namespace.                                                   |
 | `coordinator.tls.trust.secretName`    | `""`                                        | Your own Secret holding that CA bundle, in the release namespace.                                                                  |

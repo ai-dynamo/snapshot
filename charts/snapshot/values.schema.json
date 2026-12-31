@@ -7,6 +7,9 @@
     "operator": {
       "type": "object",
       "properties": {
+        "priorityClassName": {
+          "type": "string"
+        },
         "checkpointCompletionGrace": {
           "type": ["string", "null"]
         },
@@ -212,6 +215,9 @@
         "resources": {
           "type": "object"
         },
+        "priorityClassName": {
+          "type": "string"
+        },
         "tls": {
           "type": "object",
           "additionalProperties": false,
@@ -247,6 +253,14 @@
               "type": "string"
             }
           }
+        }
+      }
+    },
+    "daemonset": {
+      "type": "object",
+      "properties": {
+        "priorityClassName": {
+          "type": "string"
         }
       }
     },

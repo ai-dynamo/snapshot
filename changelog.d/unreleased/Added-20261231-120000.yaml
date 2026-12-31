@@ -1,0 +1,6 @@
+kind: Added
+body: |-
+  `daemonset.priorityClassName`, `operator.priorityClassName`, and
+  `coordinator.priorityClassName` set the PriorityClass of the agent, operator,
+  and coordinator pods. All three are empty by default, which omits the field.
+time: 2026-12-31T12:00:00Z
