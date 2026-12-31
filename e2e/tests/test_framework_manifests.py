@@ -24,6 +24,9 @@ pull request, without a cluster:
 
 from __future__ import annotations
 
+import io
+import json
+import urllib.request
 from dataclasses import replace
 
 import pytest
@@ -173,6 +176,65 @@ def test_source_pod_is_ready_only_once_checkpointable(spec: frameworks.Framework
     # Ready == checkpointable: the test waits for pod readiness before creating
     # the PodSnapshot, which is only sound if readiness is gated on the file.
     assert main["readinessProbe"]["exec"]["command"] == ["cat", workloads.SOURCE_READY]
+
+
+@pytest.mark.workload
+def test_vllm_nightly_uses_native_checkpoint_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SNAPSHOT_E2E_RECIPE", "nightly")
+    monkeypatch.delenv("SNAPSHOT_E2E_RESTORE_PROXY", raising=False)
+    spec = frameworks.framework_spec("vllm")
+    assert spec.case_name == "vllm-nightly"
+    assert not spec.has_guide_program
+    assert spec.inference_api is frameworks.InferenceAPI.OPENAI
+
+    run = workloads.TestRun.new("nightly")
+    image = "vllm/vllm-openai:nightly@sha256:" + "a" * 64
+    source = fw.source_pod(config=CONFIG, run=run, spec=spec, image=image, model_cache=CACHE)
+    restore = fw.restore_pod(
+        config=CONFIG, run=run, spec=spec, source_node="n0", image=image, model_cache=CACHE
+    )
+    for pod in (source, restore):
+        main = fw.main_container(pod)
+        assert main["image"] == image
+        assert main["command"] == ["vllm", "serve"]
+        assert main["args"][0] == spec.model
+        assert {"--enable-sleep-mode", "--checkpoint-prepare-on-startup"} <= set(main["args"])
+        assert all("configMap" not in v for v in pod["spec"]["volumes"])
+        assert all(m["name"] != "app" for m in main["volumeMounts"])
+        assert fw.env_value(main, "HF_HUB_OFFLINE") == "1"
+    status = {"path": "/checkpoint/status", "port": "api"}
+    assert fw.main_container(source)["readinessProbe"]["httpGet"] == status
+    assert fw.main_container(restore)["readinessProbe"]["httpGet"]["path"] == "/health"
+    assert restore["spec"]["readinessGates"] == [{"conditionType": "nvidia.com/Restored"}]
+    container, = fw.podsnapshot_containers(spec)
+    assert container["name"] == frameworks.CONTAINER
+    assert container["checkpointReadinessProbe"]["httpGet"] == status
+    assert container["lifecycle"]["postRestore"]["httpPost"] == {
+        "path": "/checkpoint/restore", "port": "api",
+    }
+
+    monkeypatch.setenv("SNAPSHOT_E2E_RESTORE_PROXY", "false")
+    assert fw.main_container(pods(spec)[1])["command"] == workloads.INERT_COMMAND
+
+
+@pytest.mark.workload
+@pytest.mark.parametrize("digest", ["sha256:" + "a" * 64, None, "sha256:short"])
+def test_nightly_pins_the_docker_hub_digest(
+    monkeypatch: pytest.MonkeyPatch, digest: str | None,
+) -> None:
+    monkeypatch.setenv("SNAPSHOT_E2E_RECIPE", "nightly")
+    spec = frameworks.framework_spec("vllm")
+
+    def tag(url: str, *, timeout: int) -> io.BytesIO:
+        assert url == "https://hub.docker.com/v2/namespaces/vllm/repositories/vllm-openai/tags/nightly"
+        return io.BytesIO(json.dumps({"digest": digest}).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", tag)
+    if digest and len(digest) == 71:
+        assert frameworks.framework_image(spec) == f"vllm/vllm-openai:nightly@{digest}"
+    else:
+        with pytest.raises(ValueError, match="digest"):
+            frameworks.framework_image(spec)
 
 
 @pytest.mark.workload

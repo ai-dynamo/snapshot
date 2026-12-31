@@ -93,6 +93,7 @@ jobs:
             --expected-case tensorrt-llm \
             --expected-case triton \
             --expected-case vllm-s3 \
+            --expected-case vllm-nightly \
             --publish
 
       - name: Commit and push benchmark history
