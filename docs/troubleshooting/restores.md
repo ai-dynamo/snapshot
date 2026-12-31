@@ -30,8 +30,28 @@ several volumes shows them all in one message.
 kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.conditions[?(@.type=="nvidia.com/Restored")].message}'
 ```
 
-Add the volume to the restore Pod at the same `mountPath`. The volume's
-backing store can differ; only the path inside the container has to match.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:dd94f989f5c2efa262645b11b4d5ff27fad5706ead942a661fd1acb18303d319 -->
+
+Add the volume to the restore Pod at the same `mountPath`. For ordinary external
+mounts, the backing store can differ. Volumes under `/dev/shm` have additional
+requirements; see [Workload Contract](../reference/workload-contract.md#pod-requirements).
+
+## A Restore Fails on a Mount under `/dev/shm`
+
+A restore can fail with `expected a destination emptyDir under /dev/shm`,
+`missing tmpfs mount`, `tmpfs size mismatch`, or `unexpected mount` under
+`/dev/shm`. Snapshot checks these mounts before it changes the destination
+container. The message names the path and, for a size mismatch, both capacities.
+
+Compare the source and restore Pod volume specifications. For each saved volume,
+check its path, type, and capacity. Remove other mounts under `/dev/shm` from
+the restore container. If the workload needs a mount that the snapshot did not
+record, correct the source Pod and take a new snapshot. See the volume
+requirements in [Workload Contract](../reference/workload-contract.md#pod-requirements).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Restore Attempts Fail with `RestoreAttemptFailed`
 

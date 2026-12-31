@@ -254,6 +254,17 @@ directly under `/dev/shm`, such as `/dev/shm/prom`. Mount each volume once
 at the same path in both Pods. Do not use `subPath`, share the volume with
 other containers, or mount anything inside it.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:9e830fe9ae483c710d627c3c7b2cf6ad44cf2cfe770b0b2b11f52a7db03da826 -->
+
+Snapshot rejects any other mount under `/dev/shm` in the restore container,
+including Secret and projected volumes. This also applies when the snapshot
+records no volumes under `/dev/shm`. See the
+[mount validation source](../../agent/internal/runtime/native_tmpfs.go).
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 Restore requires the same effective tmpfs capacity on both Pods. Snapshot
 rejects a smaller or larger destination volume. For predictable restores
 across nodes, set the same explicit `emptyDir.sizeLimit` in both Pods.
