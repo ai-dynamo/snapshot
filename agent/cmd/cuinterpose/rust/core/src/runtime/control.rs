@@ -317,7 +317,11 @@ fn serve(
     let result = match request {
         ControlRequest::BeginCheckpoint(imports) => checkpoint::begin(&imports),
         ControlRequest::Inspect => checkpoint::inspect(),
-        ControlRequest::Execute(operation) => checkpoint::execute(&operation),
+        ControlRequest::Execute(operation) => checkpoint::execute(&operation, |error| {
+            // Try to report the cause before aborting. A core dump can outlast
+            // the coordinator's receive timeout.
+            let _ = refuse(&socket, namespace_pid, &format!("{operation}: {error}"));
+        }),
     };
     let loaded = load && result.is_ok();
     if let Err(error) = protocol::send(
