@@ -1,0 +1,11 @@
+kind: Added
+body: |-
+  `config.restore.snapshotWaitSeconds` (default `0`, unbounded) limits how long
+  a standalone restore waits for its `PodSnapshot` and bound
+  `PodSnapshotContent` to exist and become `Ready` before writing
+  `restore-failed`, stopping waiting destination containers, and failing the
+  restore with `RestoreFailed` (or `RestorePartiallySucceeded` if another
+  destination container is already restored). See
+  [Agent Config](docs/reference/helm-values.md#agent-config-config) and
+  [A Restore Stops Waiting for Its Snapshot](docs/troubleshooting/restores.md#a-restore-stops-waiting-for-its-snapshot).
+time: 2026-12-31T12:05:00Z

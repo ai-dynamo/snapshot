@@ -68,6 +68,35 @@ Look up the last failure's step under
 [Restore Fails at a Step](#restore-fails-at-a-step). Delete the Pod to restore
 again.
 
+## A Restore Stops Waiting for Its Snapshot
+
+The `config.restore.snapshotWaitSeconds` limit expired while the restore waited
+for its `PodSnapshot` or bound `PodSnapshotContent` to exist and become `Ready`,
+measured from when the earliest waiting destination container started. The agent
+wrote `restore-failed`, stopped the waiting destination containers, left any
+already-restored sibling containers running, and set `nvidia.com/Restored` to
+`False` with reason `RestoreFailed` (or `RestorePartiallySucceeded` when another
+destination container was already restored).
+
+```bash
+kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.conditions[?(@.type=="nvidia.com/Restored")].message}'
+kubectl get podsnapshot <name> -n <ns>
+kubectl get podsnapshotcontent
+```
+
+Check why the `PodSnapshot` or its bound `PodSnapshotContent` is missing or not
+`Ready`, or raise `config.restore.snapshotWaitSeconds` (set `0` to wait
+indefinitely). On a first wait without `nvidia.com/restore-container-map`, the
+agent cannot identify the destination containers when the `PodSnapshot` is
+missing. The same applies when a `PodSnapshot` from a `SharedSnapshot` has no
+bound `PodSnapshotContent` yet. In those cases, the limit cannot apply. During
+an in-progress restore after a container restart, the agent falls back to
+`nvidia.com/restore-container-ids` to identify the destination containers. If
+kubelet restarts a stopped destination container while no running destination
+container is already restored, the agent waits up to
+`config.restore.snapshotWaitSeconds` again from that container's start time and
+restores it once the snapshot exists and becomes `Ready`.
+
 ## A Restore Fails with `StoreUnavailable`
 
 The snapshot is bound to a `SnapshotStore`, and the agent on the restore Pod's

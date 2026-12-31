@@ -258,8 +258,9 @@ type restoreResult struct {
 }
 
 type restorePendingError struct {
-	reason  string
-	message string
+	reason             string
+	message            string
+	waitingForSnapshot bool
 }
 
 func (e *restorePendingError) Error() string {
@@ -1002,9 +1003,17 @@ func (w *NodeController) getPodSnapshotFromPod(ctx context.Context, pod *corev1.
 	if err := w.client.Get(ctx, key, snapshot); err != nil {
 		if apierrors.IsNotFound(err) {
 			if restoreInProgress(pod) {
-				return nil, fmt.Errorf("PodSnapshot %s disappeared while restore was in progress", key.String())
+				canWait, waitErr := w.canWaitForMissingSnapshot(ctx, pod, nil)
+				if waitErr != nil {
+					w.log.Error(waitErr, "Failed to verify whether any destination is restored while PodSnapshot is missing",
+						"pod", client.ObjectKeyFromObject(pod).String(), "snapshot", key.String())
+					return nil, newRestorePendingError("SnapshotPending", fmt.Sprintf("Waiting for PodSnapshot %s", key.String()))
+				}
+				if !canWait {
+					return nil, fmt.Errorf("PodSnapshot %s disappeared while restore was in progress", key.String())
+				}
 			}
-			return nil, newRestorePendingError("SnapshotPending", fmt.Sprintf("Waiting for PodSnapshot %s", key.String()))
+			return nil, newSnapshotWaitPendingError("SnapshotPending", fmt.Sprintf("Waiting for PodSnapshot %s", key.String()))
 		}
 		w.log.Error(err, "Failed to read PodSnapshot during restore preflight", "pod", client.ObjectKeyFromObject(pod).String(), "snapshot", key.String())
 		return nil, newRestorePendingError("SnapshotPending", fmt.Sprintf("Unable to read PodSnapshot %s; retrying", key.String()))
@@ -1027,7 +1036,7 @@ func validatePodSnapshotForRestore(snapshot *snapshotv1alpha1.PodSnapshot) error
 	}
 	if !snapshotv1alpha1.IsPodSnapshotSucceeded(snapshot) || snapshot.Status.BoundPodSnapshotContentName == nil ||
 		strings.TrimSpace(*snapshot.Status.BoundPodSnapshotContentName) == "" {
-		return newRestorePendingError("SnapshotPending", fmt.Sprintf("Waiting for PodSnapshot %s to become Ready", key.String()))
+		return newSnapshotWaitPendingError("SnapshotPending", fmt.Sprintf("Waiting for PodSnapshot %s to become Ready", key.String()))
 	}
 	return nil
 }
@@ -1038,9 +1047,17 @@ func (w *NodeController) getPodSnapshotContentFromSnapshot(ctx context.Context, 
 	if err := w.client.Get(ctx, client.ObjectKey{Name: contentName}, content); err != nil {
 		if apierrors.IsNotFound(err) {
 			if restoreInProgress(pod) {
-				return nil, fmt.Errorf("bound PodSnapshotContent %s disappeared while restore was in progress", contentName)
+				canWait, waitErr := w.canWaitForMissingSnapshot(ctx, pod, snapshot)
+				if waitErr != nil {
+					w.log.Error(waitErr, "Failed to verify whether any destination is restored while PodSnapshotContent is missing",
+						"pod", client.ObjectKeyFromObject(pod).String(), "content", contentName)
+					return nil, newRestorePendingError("ContentPending", fmt.Sprintf("Waiting for bound PodSnapshotContent %s", contentName))
+				}
+				if !canWait {
+					return nil, fmt.Errorf("bound PodSnapshotContent %s disappeared while restore was in progress", contentName)
+				}
 			}
-			return nil, newRestorePendingError("ContentPending", fmt.Sprintf("Waiting for bound PodSnapshotContent %s", contentName))
+			return nil, newSnapshotWaitPendingError("ContentPending", fmt.Sprintf("Waiting for bound PodSnapshotContent %s", contentName))
 		}
 		w.log.Error(err, "Failed to read PodSnapshotContent during restore preflight", "snapshot", client.ObjectKeyFromObject(snapshot).String(), "content", contentName)
 		return nil, newRestorePendingError("ContentPending", fmt.Sprintf("Unable to read bound PodSnapshotContent %s; retrying", contentName))
@@ -1067,7 +1084,7 @@ func validatePodSnapshotContentForRestore(content *snapshotv1alpha1.PodSnapshotC
 		return errors.New(message)
 	}
 	if !snapshotv1alpha1.IsPodSnapshotContentSucceeded(content) {
-		return newRestorePendingError("ContentPending", fmt.Sprintf("Waiting for PodSnapshotContent %s to become Ready", content.Name))
+		return newSnapshotWaitPendingError("ContentPending", fmt.Sprintf("Waiting for PodSnapshotContent %s to become Ready", content.Name))
 	}
 	return nil
 }
@@ -1773,23 +1790,33 @@ func (op *restoreOperation) completeRestore(ctx context.Context, restored execut
 // the placeholder, so the restore proxy stops waiting for a restore that will
 // not come even when the kill does not land. It is best effort: the kill must
 // happen whether or not the marker was written.
-func (op *restoreOperation) markRestoreFailed(placeholderHostPID int) {
-	if err := op.controller.writeRestoreSentinelFn(placeholderHostPID, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
-		op.log.Error(err, "Failed to write restore-failed sentinel")
+func (w *NodeController) markRestoreFailed(log logr.Logger, placeholderHostPID int) error {
+	if err := w.writeRestoreSentinelFn(placeholderHostPID, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
+		log.Error(err, "Failed to write restore-failed sentinel")
+		return err
 	}
+	return nil
 }
 
 // killPlaceholder kills the destination container's init process after
 // markRestoreFailed. The restore proxy exits by itself once it sees
 // restore-failed, so it may already be gone: that is the goal of the kill,
 // not an error.
-func (op *restoreOperation) killPlaceholder(placeholderHostPID int, reason string) error {
-	err := op.controller.sendSignalFn(op.log, placeholderHostPID, syscall.SIGKILL, reason)
+func (w *NodeController) killPlaceholder(log logr.Logger, placeholderHostPID int, reason string) error {
+	err := w.sendSignalFn(log, placeholderHostPID, syscall.SIGKILL, reason)
 	if errors.Is(err, syscall.ESRCH) {
-		op.log.V(1).Info("Placeholder already exited", "pid", placeholderHostPID)
+		log.V(1).Info("Placeholder already exited", "pid", placeholderHostPID)
 		return nil
 	}
 	return err
+}
+
+func (op *restoreOperation) markRestoreFailed(placeholderHostPID int) {
+	_ = op.controller.markRestoreFailed(op.log, placeholderHostPID)
+}
+
+func (op *restoreOperation) killPlaceholder(placeholderHostPID int, reason string) error {
+	return op.controller.killPlaceholder(op.log, placeholderHostPID, reason)
 }
 
 // applyRestoredCondition uses server-side apply against the status subresource.
@@ -2168,6 +2195,11 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 		// and a later outage starts a new one.
 		w.restoresWithoutStore.Delete(string(pod.UID))
 	}
+	if pending.waitingForSnapshot {
+		if requeue, handled := w.checkSnapshotWaitTimeout(ctx, pod, pending); handled {
+			return requeue
+		}
+	}
 
 	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
 	if restoreInProgress(pod) {
@@ -2437,4 +2469,8 @@ const artifactPendingReason = "ArtifactPending"
 
 func newRestorePendingError(reason, message string) error {
 	return &restorePendingError{reason: reason, message: message}
+}
+
+func newSnapshotWaitPendingError(reason, message string) error {
+	return &restorePendingError{reason: reason, message: message, waitingForSnapshot: true}
 }

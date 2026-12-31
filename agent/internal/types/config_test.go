@@ -147,6 +147,9 @@ func TestTimeoutsRejectValuesThatOverflowDuration(t *testing.T) {
 
 	restore := RestoreSpec{TimeoutSeconds: overflow}
 	require.Error(t, restore.Validate())
+
+	snapshotWait := RestoreSpec{TimeoutSeconds: 60, SnapshotWaitSeconds: overflow}
+	require.Error(t, snapshotWait.Validate())
 }
 
 func TestTimeoutsAcceptTheLargestRepresentableValue(t *testing.T) {
@@ -156,8 +159,9 @@ func TestTimeoutsAcceptTheLargestRepresentableValue(t *testing.T) {
 	checkpoint := CheckpointSpec{TimeoutSeconds: &limit}
 	require.NoError(t, checkpoint.Validate())
 
-	restore := RestoreSpec{TimeoutSeconds: limit}
+	restore := RestoreSpec{TimeoutSeconds: limit, SnapshotWaitSeconds: limit}
 	require.NoError(t, restore.Validate())
+	assert.Equal(t, time.Duration(limit)*time.Second, restore.SnapshotWait())
 }
 
 // Absent and explicit zero are different answers: zero asks for no retry, absent
@@ -235,6 +239,51 @@ func TestCheckpointSpecBoundsTheDefaultRetryLimit(t *testing.T) {
 		if !tc.valid && err == nil {
 			t.Errorf("defaultRetryLimit %d should not validate", tc.limit)
 		}
+	}
+}
+
+func TestRestoreSpecSnapshotWait(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		document string
+		want     time.Duration
+		wantErr  bool
+	}{
+		{
+			name:     "absent keeps waiting unbounded",
+			document: "restore:\n  timeoutSeconds: 60\n",
+			want:     0,
+		},
+		{
+			name:     "explicit zero keeps waiting unbounded",
+			document: "restore:\n  timeoutSeconds: 60\n  snapshotWaitSeconds: 0\n",
+			want:     0,
+		},
+		{
+			name:     "positive limit is honoured",
+			document: "restore:\n  timeoutSeconds: 60\n  snapshotWaitSeconds: 90\n",
+			want:     90 * time.Second,
+		},
+		{
+			name:     "negative limit is rejected",
+			document: "restore:\n  timeoutSeconds: 60\n  snapshotWaitSeconds: -1\n",
+			wantErr:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validAgentConfig()
+			require.NoError(t, yaml.Unmarshal([]byte(tc.document), cfg))
+			err := cfg.Validate()
+			if tc.wantErr {
+				var configErr *ConfigError
+				require.ErrorAs(t, err, &configErr)
+				assert.Equal(t, "restore.snapshotWaitSeconds", configErr.Field)
+				assert.Zero(t, cfg.Restore.SnapshotWait())
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cfg.Restore.SnapshotWait())
+		})
 	}
 }
 

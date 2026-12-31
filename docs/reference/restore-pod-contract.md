@@ -247,6 +247,19 @@ To restore that Pod, first correct the cause: the `PodSnapshot` that
 `nvidia.com/restore-from` names and its `PodSnapshotContent` must both exist.
 Then delete the Pod and create it again.
 
+When `config.restore.snapshotWaitSeconds` is greater than `0`, no running
+destination container is already restored, and the agent can identify the
+destination containers (from `nvidia.com/restore-container-map`, the
+`PodSnapshot`, or `nvidia.com/restore-container-ids`), a missing `PodSnapshot`
+or bound `PodSnapshotContent` keeps the restarted container on the bounded wait
+path instead of failing immediately: the agent waits up to
+`config.restore.snapshotWaitSeconds` from the new container's start time,
+restoring it if the snapshot exists and becomes `Ready` in time or stopping it
+again when the limit expires. While another running destination container is
+already restored, or when the destinations cannot be identified, a missing
+`PodSnapshot` or bound `PodSnapshotContent` still fails the restore
+immediately.
+
 A destination container is not restored again when a volume kept a file from
 the earlier container: its `lifecycle.postRestore` file, or, when a volume is
 mounted at `/tmp`, `restore-complete` or `restore-failed` in

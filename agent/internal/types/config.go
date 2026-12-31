@@ -229,6 +229,11 @@ type RestoreSpec struct {
 	// cluster admin who would otherwise be stuck annotating pods one by one.
 	SkipCompatCheck bool `yaml:"skipCompatCheck"`
 
+	// SnapshotWaitSeconds bounds how long a restore waits for its PodSnapshot
+	// and bound PodSnapshotContent to exist and become Ready, measured from
+	// when the earliest destination container started. Zero waits indefinitely.
+	SnapshotWaitSeconds int `yaml:"snapshotWaitSeconds"`
+
 	// PreserveLogs keeps a copy of each restore attempt's log on the node,
 	// under RestoreLogsBasePath, after the restore Pod is gone.
 	PreserveLogs PreserveLogsSpec `yaml:"preserveLogs"`
@@ -272,6 +277,15 @@ func (c *RestoreSpec) RestoreTimeout() time.Duration {
 	return time.Duration(c.TimeoutSeconds) * time.Second
 }
 
+// SnapshotWait returns the maximum time a restore waits for its snapshot to
+// exist and become Ready, or 0 when the wait is unbounded.
+func (c *RestoreSpec) SnapshotWait() time.Duration {
+	if c.SnapshotWaitSeconds <= 0 {
+		return 0
+	}
+	return time.Duration(c.SnapshotWaitSeconds) * time.Second
+}
+
 func (c *RestoreSpec) Validate() error {
 	if c.DefaultRetryLimit != nil && *c.DefaultRetryLimit < 0 {
 		return &ConfigError{Field: "restore.defaultRetryLimit", Message: "restore.defaultRetryLimit must not be negative"}
@@ -283,6 +297,15 @@ func (c *RestoreSpec) Validate() error {
 		return &ConfigError{
 			Field:   "restore.timeoutSeconds",
 			Message: fmt.Sprintf("restore.timeoutSeconds must not exceed %d", maxTimeoutSeconds),
+		}
+	}
+	if c.SnapshotWaitSeconds < 0 {
+		return &ConfigError{Field: "restore.snapshotWaitSeconds", Message: "restore.snapshotWaitSeconds must not be negative"}
+	}
+	if int64(c.SnapshotWaitSeconds) > maxTimeoutSeconds {
+		return &ConfigError{
+			Field:   "restore.snapshotWaitSeconds",
+			Message: fmt.Sprintf("restore.snapshotWaitSeconds must not exceed %d", maxTimeoutSeconds),
 		}
 	}
 	return c.PreserveLogs.Validate()
