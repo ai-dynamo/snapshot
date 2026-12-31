@@ -213,8 +213,6 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Verify the bundled tar on an older placeholder
-        env:
-          CACHE_REF_PREFIX: ghcr.io/ai-dynamo/snapshot/cache
         run: |
           set -euo pipefail
           cache_flags="$(hack/ci-cache-flags.sh read agent main)"

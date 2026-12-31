@@ -43,9 +43,11 @@ inputs:
     description: Branch whose layer cache is read, and written in write mode.
     required: true
   cache_ref_prefix:
-    description: Repository the layer cache tags live in.
+    description: >-
+      Repository the layer cache tags live in. Empty derives it from the
+      repository's owner; see hack/ci-cache-flags.sh.
     required: false
-    default: ghcr.io/ai-dynamo/snapshot/cache
+    default: ""
   cache_tag_suffix:
     description: Appended to every cache tag; see hack/ci-cache-flags.sh.
     required: false
