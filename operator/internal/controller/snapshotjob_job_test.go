@@ -151,6 +151,101 @@ func TestBuildSourceJobNonTargetArtifactContract(t *testing.T) {
 	}
 }
 
+func TestBuildSourceJobNonTargetArtifactCleanupDeadline(t *testing.T) {
+	tests := []struct {
+		name             string
+		jobDeadline      *int64
+		podDeadline      *int64
+		terminationGrace *int64
+		policy           *snapshotv1alpha1.NonTargetArtifactPolicy
+		wantPodDeadline  *int64
+	}{
+		{
+			name:        "cleanup reserves five percent after the default grace period",
+			jobDeadline: ptr.To(int64(3600)),
+			policy: &snapshotv1alpha1.NonTargetArtifactPolicy{
+				Containers: []string{"saver"}, OnFailure: snapshotv1alpha1.NonTargetArtifactCleanup,
+			},
+			wantPodDeadline: ptr.To(int64(3420)),
+		},
+		{
+			name:        "explicit retain keeps the full Pod budget",
+			jobDeadline: ptr.To(int64(3600)),
+			policy: &snapshotv1alpha1.NonTargetArtifactPolicy{
+				Containers: []string{"saver"}, OnFailure: snapshotv1alpha1.NonTargetArtifactRetain,
+			},
+		},
+		{name: "no declaration keeps the full Pod budget", jobDeadline: ptr.To(int64(3600))},
+		{
+			name: "missing Job deadline cannot derive a Pod deadline",
+			policy: &snapshotv1alpha1.NonTargetArtifactPolicy{
+				Containers: []string{"saver"}, OnFailure: snapshotv1alpha1.NonTargetArtifactCleanup,
+			},
+		},
+		{
+			name:        "margin shorter than default grace skips the optimization",
+			jobDeadline: ptr.To(int64(600)),
+			policy: &snapshotv1alpha1.NonTargetArtifactPolicy{
+				Containers: []string{"saver"}, OnFailure: snapshotv1alpha1.NonTargetArtifactCleanup,
+			},
+		},
+		{
+			name:             "margin equal to configured grace skips the optimization",
+			jobDeadline:      ptr.To(int64(600)),
+			terminationGrace: ptr.To(int64(30)),
+			policy: &snapshotv1alpha1.NonTargetArtifactPolicy{
+				Containers: []string{"saver"}, OnFailure: snapshotv1alpha1.NonTargetArtifactCleanup,
+			},
+		},
+		{
+			name:             "custom shorter grace enables the optimization",
+			jobDeadline:      ptr.To(int64(600)),
+			terminationGrace: ptr.To(int64(29)),
+			policy: &snapshotv1alpha1.NonTargetArtifactPolicy{
+				Containers: []string{"saver"}, OnFailure: snapshotv1alpha1.NonTargetArtifactCleanup,
+			},
+			wantPodDeadline: ptr.To(int64(570)),
+		},
+		{
+			name:             "short deadline whose margin rounds to zero is unchanged",
+			jobDeadline:      ptr.To(int64(19)),
+			terminationGrace: ptr.To(int64(0)),
+			policy: &snapshotv1alpha1.NonTargetArtifactPolicy{
+				Containers: []string{"saver"}, OnFailure: snapshotv1alpha1.NonTargetArtifactCleanup,
+			},
+		},
+		{
+			name:             "explicit Pod deadline remains caller owned",
+			jobDeadline:      ptr.To(int64(3600)),
+			podDeadline:      ptr.To(int64(1200)),
+			terminationGrace: ptr.To(int64(10)),
+			policy: &snapshotv1alpha1.NonTargetArtifactPolicy{
+				Containers: []string{"saver"}, OnFailure: snapshotv1alpha1.NonTargetArtifactCleanup,
+			},
+			wantPodDeadline: ptr.To(int64(1200)),
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			sj := minimalSnapshotJob()
+			sj.Spec.ActiveDeadlineSeconds = test.jobDeadline
+			sj.Spec.NonTargetArtifacts = test.policy
+			sj.Spec.PodTemplate.Spec.ActiveDeadlineSeconds = test.podDeadline
+			sj.Spec.PodTemplate.Spec.TerminationGracePeriodSeconds = test.terminationGrace
+			if test.policy != nil {
+				sj.Spec.PodTemplate.Spec.Containers = append(sj.Spec.PodTemplate.Spec.Containers,
+					corev1.Container{Name: "saver"})
+			}
+
+			job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
+			require.NoError(t, err)
+			assert.Equal(t, test.jobDeadline, job.Spec.ActiveDeadlineSeconds, "the Job keeps its full deadline")
+			assert.Equal(t, test.wantPodDeadline, job.Spec.Template.Spec.ActiveDeadlineSeconds)
+		})
+	}
+}
+
 func TestBuildSourceJob(t *testing.T) {
 	t.Run("wires identity, target, and options through to NewSourceJob", func(t *testing.T) {
 		sj := minimalSnapshotJob()

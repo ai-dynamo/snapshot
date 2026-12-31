@@ -37,6 +37,7 @@ func TestTrimPodForCacheKeepsWhatControllersRead(t *testing.T) {
 		},
 		Status: corev1.PodStatus{
 			Phase:  corev1.PodRunning,
+			Reason: "DeadlineExceeded",
 			PodIP:  "10.0.0.7",
 			PodIPs: []corev1.PodIP{{IP: "10.0.0.7"}},
 			HostIP: "192.168.0.1",
@@ -71,7 +72,8 @@ func TestTrimPodForCacheKeepsWhatControllersRead(t *testing.T) {
 		got.Spec.Volumes != nil {
 		t.Fatalf("spec = %+v, want only nodeName", got.Spec)
 	}
-	if got.Status.Phase != corev1.PodRunning || got.Status.PodIP != "10.0.0.7" || !containerReady(got, "main") ||
+	if got.Status.Phase != corev1.PodRunning || got.Status.Reason != "DeadlineExceeded" ||
+		got.Status.PodIP != "10.0.0.7" || !containerReady(got, "main") ||
 		len(got.Status.InitContainerStatuses) != 1 || got.Status.PodIPs != nil || got.Status.HostIP != "" {
 		t.Fatalf("status = %+v", got.Status)
 	}

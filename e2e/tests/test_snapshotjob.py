@@ -752,24 +752,47 @@ def test_snapshotjob_deadline_exceeded_when_helper_overruns(
 
 @pytest.mark.cpu
 @pytest.mark.snapshot_failure
-def test_snapshotjob_deadline_removed_pod_retains_non_target_artifacts(
+def test_snapshotjob_pod_deadline_reclaims_non_target_artifacts(
     config: k8s.E2EConfig,
     run: snap.TestRun,
 ) -> None:
-    # A Job deadline can remove its source Pod before maintenance observes
-    # terminal container statuses. The opt-in policy must fail closed in that
-    # case, even if the Job itself reports Failed.
+    # Cleanup opts this Job into a Pod deadline 5% shorter than the Job's. A
+    # 600-second Job budget leaves 30 seconds for Pod termination and controller
+    # observation before the Job deadline. The kubelet leaves the terminal Pod
+    # record and container statuses behind, so maintenance can prove every
+    # writer stopped and remove the attempt root.
+    agent: str | None = None
+    root: str | None = None
     try:
         name = run.snapshotjob_name
+        pod_template = workloads.snapshotjob_helper_pod_template(
+            config=config,
+            run=run,
+            helper_command=f"""set -euo pipefail
+root={shlex.quote(workloads.CHECKPOINT_DIR)}/$SNAPSHOT_NON_TARGET_ARTIFACT_SUBDIR
+mkdir -p "$root"
+printf proof > "$root/cleanup-e2e-marker"
+sleep infinity
+""",
+        )
+        # Keep this test's deadline calculation independent of the shared E2E
+        # template default.
+        pod_template["spec"]["terminationGracePeriodSeconds"] = 1
+        pod_template["spec"]["volumes"].append(
+            {
+                "name": "non-target-artifact-storage",
+                "persistentVolumeClaim": {"claimName": config.pvc_name},
+            }
+        )
+        helper = next(c for c in pod_template["spec"]["containers"] if c["name"] == "helper")
+        helper["volumeMounts"].append(
+            {"name": "non-target-artifact-storage", "mountPath": workloads.CHECKPOINT_DIR}
+        )
         created = snap.create_snapshotjob(
             config.namespace,
             name,
-            workloads.snapshotjob_helper_pod_template(
-                config=config,
-                run=run,
-                helper_command="sleep infinity",
-            ),
-            active_deadline_seconds=60,
+            pod_template,
+            active_deadline_seconds=600,
             non_target_artifacts={"containers": ["helper"], "onFailure": "Cleanup"},
         )
         uid = created["metadata"]["uid"]
@@ -779,9 +802,126 @@ def test_snapshotjob_deadline_removed_pod_retains_non_target_artifacts(
             return k8s.read_pod(config.namespace, source_name).spec.node_name
 
         node = snap.wait_for("source Pod node assignment", source_node, 120)
+        job = k8s.read_job(config.namespace, name)
+        assert job is not None
+        assert job.spec.active_deadline_seconds == 600
+        assert job.spec.template.spec.active_deadline_seconds == 570
+
+        agent = snap.checkpoint_agent_pod(config, node)
+        root = f"{snap.AGENT_CHECKPOINT_DIR}/non-target-artifacts/{uid}"
+        marker = f"{root}/cleanup-e2e-marker"
+
+        def marker_published() -> bool | None:
+            output = k8s.exec_command(
+                config.namespace,
+                agent,
+                f"if test -f {shlex.quote(marker)}; then printf published; fi",
+                container=snap.AGENT_CONTAINER,
+            )
+            return True if output == "published" else None
+
+        snap.wait_for("non-target artifact publication", marker_published, 120)
+        failed_snapshotjob = snap.wait_for_condition(
+            config.namespace,
+            name,
+            plural=snap.SNAPSHOTJOBS,
+            condition_type="Failed",
+            timeout=900,
+        )
+        assert snap.condition(failed_snapshotjob, "Failed")["reason"] == "DeadlineExceeded"
+
+        def source_job_failed() -> bool | None:
+            job = k8s.read_job(config.namespace, name)
+            if job and job.status and any(
+                c.type == "Failed" and c.status == "True"
+                for c in job.status.conditions or []
+            ):
+                return True
+            return None
+
+        snap.wait_for("terminal source Job", source_job_failed, 120)
+
+        def stopped_with_deadline_reason() -> bool | None:
+            pod = k8s.read_pod(config.namespace, source_name)
+            if pod.status.phase != "Failed" or pod.status.reason != "DeadlineExceeded":
+                return None
+            statuses = {s.name: s for s in pod.status.container_statuses or []}
+            if all(statuses.get(c.name) and statuses[c.name].state.terminated for c in pod.spec.containers):
+                return True
+            return None
+
+        snap.wait_for("retained terminal source Pod", stopped_with_deadline_reason, 120)
+
+        def artifacts_reclaimed() -> bool | None:
+            output = k8s.exec_command(
+                config.namespace, agent,
+                f"if test ! -e {shlex.quote(root)}; then printf reclaimed; fi",
+                container=snap.AGENT_CONTAINER,
+            )
+            return True if output == "reclaimed" else None
+
+        snap.wait_for("non-target artifact cleanup", artifacts_reclaimed, 120)
+    except Exception:
+        snap.debug_dump_snapshotjob(config, run)
+        if agent is not None and root is not None:
+            try:
+                # A failed assertion can precede controller reclamation. This
+                # test owns the UID-scoped root, so do not leak it on the
+                # shared PVC or let cleanup hide the original failure.
+                k8s.exec_command(
+                    config.namespace,
+                    agent,
+                    f"rm -rf -- {shlex.quote(root)}",
+                    container=snap.AGENT_CONTAINER,
+                )
+            except Exception:
+                pass
+        raise
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_failure
+def test_snapshotjob_deadline_removed_pod_retains_non_target_artifacts(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    # A 60-second Job budget reserves three seconds for cleanup evidence. Set
+    # the Pod grace period to the same value so the optimization is skipped and
+    # this test exercises the missing-Pod retain-and-warn boundary.
+    try:
+        name = run.snapshotjob_name
+        pod_template = workloads.snapshotjob_helper_pod_template(
+            config=config,
+            run=run,
+            helper_command="sleep infinity",
+        )
+        pod_template["spec"]["terminationGracePeriodSeconds"] = 3
+        created = snap.create_snapshotjob(
+            config.namespace,
+            name,
+            pod_template,
+            active_deadline_seconds=60,
+            non_target_artifacts={"containers": ["helper"], "onFailure": "Cleanup"},
+        )
+        uid = created["metadata"]["uid"]
+        source = snap.wait_for_job_source_pod(config.namespace, name)
+        source_name = source.metadata.name
+
+        def source_node() -> str | None:
+            return k8s.read_pod(config.namespace, source_name).spec.node_name
+
+        node = snap.wait_for("source Pod node assignment", source_node, 120)
+        job = k8s.read_job(config.namespace, name)
+        assert job is not None
+        assert job.spec.active_deadline_seconds == 60
+        assert job.spec.template.spec.active_deadline_seconds is None
+
         failed_job = snap.wait_for_condition(
-            config.namespace, name, plural=snap.SNAPSHOTJOBS,
-            condition_type="Failed", timeout=300,
+            config.namespace,
+            name,
+            plural=snap.SNAPSHOTJOBS,
+            condition_type="Failed",
+            timeout=300,
         )
         assert snap.condition(failed_job, "Failed")["reason"] == "DeadlineExceeded"
 
@@ -808,7 +948,10 @@ def test_snapshotjob_deadline_removed_pod_retains_non_target_artifacts(
             if pod.status.phase not in {"Failed", "Succeeded"}:
                 return None
             statuses = {s.name: s for s in pod.status.container_statuses or []}
-            if all(statuses.get(c.name) and statuses[c.name].state.terminated for c in pod.spec.containers):
+            if all(
+                statuses.get(c.name) and statuses[c.name].state.terminated
+                for c in pod.spec.containers
+            ):
                 return True
             return None
 
@@ -829,14 +972,16 @@ def test_snapshotjob_deadline_removed_pod_retains_non_target_artifacts(
         # is gone so the sweep cannot remove the root in the earlier safe phase.
         try:
             k8s.exec_command(
-                config.namespace, agent,
+                config.namespace,
+                agent,
                 f"mkdir -p {shlex.quote(root)} && printf proof > {shlex.quote(marker)}",
                 container=snap.AGENT_CONTAINER,
             )
 
             def retention_warning() -> bool | None:
                 if any(
-                    event.reason == "NonTargetArtifactsRetained" and event.involved_object.uid == uid
+                    event.reason == "NonTargetArtifactsRetained"
+                    and event.involved_object.uid == uid
                     for event in k8s.list_events(config.namespace)
                 ):
                     return True
@@ -847,7 +992,8 @@ def test_snapshotjob_deadline_removed_pod_retains_non_target_artifacts(
             # pass to prove the no-Pod policy preserves the bytes afterward.
             time.sleep(12)
             output = k8s.exec_command(
-                config.namespace, agent,
+                config.namespace,
+                agent,
                 f"test -f {shlex.quote(marker)} && printf retained",
                 container=snap.AGENT_CONTAINER,
             )
@@ -855,7 +1001,8 @@ def test_snapshotjob_deadline_removed_pod_retains_non_target_artifacts(
         finally:
             # This test owns the synthetic root; never leave it on the shared PVC.
             k8s.exec_command(
-                config.namespace, agent,
+                config.namespace,
+                agent,
                 f"rm -rf -- {shlex.quote(root)}",
                 container=snap.AGENT_CONTAINER,
             )

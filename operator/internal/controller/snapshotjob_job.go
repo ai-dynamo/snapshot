@@ -54,6 +54,7 @@ func buildSourceJob(sj *snapshotv1alpha1.SnapshotJob, seccompProfile string) (*b
 	if err := injectNonTargetArtifactContract(podTemplate, sj.Spec.NonTargetArtifacts, targetContainer, string(sj.UID)); err != nil {
 		return nil, err
 	}
+	applyNonTargetArtifactCleanupDeadline(podTemplate, sj)
 
 	return protocol.NewSourceJob(podTemplate, protocol.SourceJobOptions{
 		Namespace:             sj.Namespace,
@@ -66,6 +67,53 @@ func buildSourceJob(sj *snapshotv1alpha1.SnapshotJob, seccompProfile string) (*b
 
 		HasCheckpointReadinessProbe: hasCheckpointReadinessProbe(sj.Spec.PodSnapshotTemplate.Containers, targetContainer),
 	})
+}
+
+const defaultTerminationGracePeriodSeconds int64 = 30
+const nonTargetArtifactCleanupDeadlineDivisor int64 = 20 // Reserve at most 5% of the Job deadline.
+
+// applyNonTargetArtifactCleanupDeadline gives a cleanup-opted-in source Pod a
+// best-effort chance to finish before its owning Job reaches the same deadline
+// and deletes it. The retained terminal Pod can then prove that every writer
+// stopped. The Job keeps the caller's full deadline, and an explicit Pod
+// deadline remains caller-owned.
+func applyNonTargetArtifactCleanupDeadline(template *corev1.PodTemplateSpec, sj *snapshotv1alpha1.SnapshotJob) {
+	podDeadline, managed := operatorManagedCleanupPodDeadline(sj)
+	if managed {
+		template.Spec.ActiveDeadlineSeconds = &podDeadline
+	}
+}
+
+// operatorManagedCleanupPodDeadline deterministically identifies the deadline
+// that this operator owns. The same calculation gates failure reclassification,
+// so a caller-owned Pod deadline never changes SnapshotJob failure semantics.
+func operatorManagedCleanupPodDeadline(sj *snapshotv1alpha1.SnapshotJob) (int64, bool) {
+	policy := sj.Spec.NonTargetArtifacts
+	if policy == nil || policy.OnFailure != snapshotv1alpha1.NonTargetArtifactCleanup ||
+		sj.Spec.ActiveDeadlineSeconds == nil || sj.Spec.PodTemplate.Spec.ActiveDeadlineSeconds != nil {
+		return 0, false
+	}
+
+	jobDeadline := *sj.Spec.ActiveDeadlineSeconds
+	reserve := jobDeadline / nonTargetArtifactCleanupDeadlineDivisor
+	terminationGrace := defaultTerminationGracePeriodSeconds
+	if sj.Spec.PodTemplate.Spec.TerminationGracePeriodSeconds != nil {
+		terminationGrace = *sj.Spec.PodTemplate.Spec.TerminationGracePeriodSeconds
+	}
+	// Equality leaves no time for the kubelet to publish terminal status before
+	// the Job controller reaches its own deadline. This is still best effort:
+	// scheduling delay can consume any remaining margin.
+	if reserve <= terminationGrace {
+		return 0, false
+	}
+
+	return jobDeadline - reserve, true
+}
+
+func sourceJobHasOperatorManagedCleanupPodDeadline(sj *snapshotv1alpha1.SnapshotJob, job *batchv1.Job) bool {
+	expected, managed := operatorManagedCleanupPodDeadline(sj)
+	return managed && job.Spec.Template.Spec.ActiveDeadlineSeconds != nil &&
+		*job.Spec.Template.Spec.ActiveDeadlineSeconds == expected
 }
 
 // hasCheckpointReadinessProbe reports whether the target container's settings
