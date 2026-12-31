@@ -744,8 +744,15 @@ container:
 - Either memory limit lowered without lowering the cap with it, including small
   test clusters that only set the limits.
 
-To keep a specific staging size, raise **both** writers' memory limits above it
-rather than raising the cap alone. The cap follows whichever is smaller.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:20b4a1a6cf4153b067549366e7a1f52c2346a036a80507cf0b7f746ff752ccd7 -->
+
+To keep the configured staging size, raise only the memory limits that leave
+less than the required headroom. A limit with enough headroom can stay as it
+is. If only one memory limit is set, the chart uses that limit.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 The staging-space check (`INSUFFICIENT_STORAGE`) only rejects a transfer that
 would exceed `sizeLimit`; it does not guarantee protection from an OOM kill,
