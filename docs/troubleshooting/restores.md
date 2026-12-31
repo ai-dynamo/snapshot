@@ -246,6 +246,8 @@ CRIU logs this message when it cannot open `/dev/net/tun` for a TUN support
 check (`check_tun_netns_cr()`). The check does not stop a checkpoint or a
 restore, so the message can also appear when they succeed. A restore failure
 message can also quote it, with a note that the check did not stop the restore.
+The text after `CRIU RPC call returned:` is the first error that CRIU logged, not
+always the cause.
 
 ```text
 Error (criu/tun.c:85): tun: Unable to create tun: No such file or directory
@@ -258,6 +260,9 @@ To find the cause of a failed restore, do these steps:
 2. Find the error that stopped the restore, before the `Restoring FAILED.` line.
 3. Do not treat the message above as the cause.
 4. Correct the cause of the restore failure.
+
+If `restore.log` has no other error, the cause is not in this log. Read the agent
+log on the restore Pod's node from the start of the restore.
 
 This message alone does not mean that the Pod needs a `/dev/net/tun` mount.
 Other TUN errors can stop a restore.
