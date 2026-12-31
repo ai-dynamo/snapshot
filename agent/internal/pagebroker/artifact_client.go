@@ -6,6 +6,7 @@ package pagebroker
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -237,6 +238,41 @@ func (c Client) artifactMetadata(ctx context.Context, transactionID string, requ
 		return nil, fmt.Errorf("invalid PageBroker metadata response: %w", err)
 	}
 	return result, nil
+}
+
+// FillNodeCache stages the publications in the node cache and returns their
+// total size. Commit publishes the copy and Abort discards it.
+func (c Client) FillNodeCache(ctx context.Context, transactionID, contentUID string, sources []*NodeCacheSource, freeBytes uint64, timeout time.Duration) (uint64, error) {
+	if contentUID == "" || len(sources) == 0 {
+		return 0, fmt.Errorf("PageBroker node cache fill requires a content UID and sources")
+	}
+	if timeout < 0 {
+		return 0, fmt.Errorf("PageBroker node cache fill timeout must be nonnegative")
+	}
+	// Round up so a positive subsecond timeout never selects the broker default.
+	seconds := timeout / time.Second
+	if timeout%time.Second != 0 {
+		seconds++
+	}
+	if seconds > math.MaxUint32 {
+		return 0, fmt.Errorf("PageBroker node cache fill timeout exceeds the protocol limit")
+	}
+	response, err := c.request(ctx, transactionID, &Request_FillNodeCache{
+		FillNodeCache: &FillNodeCacheRequest{
+			ContentUid:                contentUID,
+			Sources:                   sources,
+			FreeBytes:                 freeBytes,
+			TransactionTimeoutSeconds: uint32(seconds),
+		},
+	})
+	if err != nil {
+		return 0, err
+	}
+	result := response.GetNodeCacheFillStaged()
+	if result == nil {
+		return 0, fmt.Errorf("unexpected PageBroker node cache fill response")
+	}
+	return result.GetSizeBytes(), nil
 }
 
 func validateArtifactTarget(target *ArtifactTarget) error {

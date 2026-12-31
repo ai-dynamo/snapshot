@@ -15,6 +15,12 @@
 namespace snapshot::pagebroker::filesystem_storage {
 using Path = std::filesystem::path;
 
+// Resolve a configured root and preserve an empty root for a disabled store or cache.
+Path CanonicalPath(const Path& path);
+
+// A failed query is a storage error, not a full disk.
+uintmax_t AvailableBytes(const Path& filesystem);
+
 // Returns an existing source directory beneath storage_root, rejecting symlink components.
 Path SourcePath(const StorageBackend& source, const Path& storage_root);
 
@@ -43,6 +49,9 @@ void RequirePublished(const StorageBackend& directory, const Path& storage_root)
 // Returns a destination beneath storage_root, rejecting symlink components.
 Path DestinationPath(const StorageBackend& destination, const Path& storage_root);
 
+// Accepts an existing real directory without changing its permissions.
+void EnsureDirectory(const Path& directory, std::filesystem::perms permissions);
+
 // Creates a new directory with permissions filtered by umask; parents must exist.
 // Any existing final entry, including a symlink, is a transaction conflict.
 void CreateDirectoryExclusive(const Path& directory, std::filesystem::perms permissions);
@@ -51,7 +60,11 @@ void CreateDirectoryExclusive(const Path& directory, std::filesystem::perms perm
 void RemoveStaging(const Path& directory);
 
 // Copies the planned files into staging and applies saved permissions.
-void StageRestore(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation = {});
+void StageRestore(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation = {},
+    bool sync_files = false);
+
+// Renames an entry, reporting a transaction conflict if the destination exists.
+void RenameWithoutOverwrite(const Path& from, const Path& to);
 
 // Scans a checkpoint tree into an inventory, enforcing the entry limit.
 CheckpointInventory BuildCheckpointInventory(
@@ -63,10 +76,10 @@ CheckpointInventory BuildCpuRestoreInventory(const Path& source, Cancellation ca
 // Opens a local directory without following its final symlink.
 FileDescriptor OpenDirectory(const Path& directory);
 
-// Retains the source descriptor and scans files only when staging is requested.
+// Retains the source descriptor and scans files for staged restores and full copies.
 // A metadata read takes the manifest alone and does not scan.
 PreparedRestore PrepareRestore(const StorageBackend& source, const Path& storage_root,
-    TransferMode mode, Cancellation cancellation = {}, bool metadata_only = false);
+    TransferMode mode, Cancellation cancellation = {}, InventoryScope scope = InventoryScope::Restore);
 
 // Returns local access, borrowing the original GPU source when one was prepared.
 RestoreAccess CompleteRestore(PreparedRestore preparation, const Path& destination);

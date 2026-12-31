@@ -3,7 +3,6 @@
 
 #include "broker.hpp"
 
-#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -52,6 +51,17 @@ Fail(const Request& request, Failure::Code code, const std::string& message)
   response.mutable_failure()->set_code(code);
   response.mutable_failure()->set_message(message);
   return response;
+}
+
+// A cache fill reports a full cache disk as INSUFFICIENT_STORAGE, so that
+// the agent can tell it from a storage failure. Restores keep STORAGE_ERROR.
+Failure::Code
+NodeCacheFillFailureCode(const std::exception& error)
+{
+  const auto* system_error = dynamic_cast<const std::system_error*>(&error);
+  if (system_error && system_error->code() == std::errc::no_space_on_device)
+    return Failure::INSUFFICIENT_STORAGE;
+  return TransferFailureCode(error);
 }
 
 // Builds the descriptor of a reply, without the S3 store and its credentials.
@@ -119,8 +129,12 @@ ValidateArtifactMetadata(const GetArtifactMetadataRequest& request)
 bool
 HasAvailableSpace(const Path& filesystem, uintmax_t required_bytes)
 {
-  struct statvfs stat {};
-  return statvfs(filesystem.c_str(), &stat) == 0 && uintmax_t(stat.f_bavail) * stat.f_frsize >= required_bytes;
+  try {
+    return filesystem_storage::AvailableBytes(filesystem) >= required_bytes;
+  }
+  catch (const std::system_error&) {
+    return false;
+  }
 }
 
 Path
@@ -295,7 +309,9 @@ class GpuCompletion {
 Broker::Broker(Path staging_root, Path storage_root, gpu::GpuEnginePtr gpu_engine,
     std::optional<S3Config> config, std::chrono::seconds lifetime, model_streamer::settings::Options model_streamer,
     Path node_cache_root, Path filesystem_store_root, unsigned request_store_transactions)
-    : staging_root_(fs::weakly_canonical(std::move(staging_root))), gpu_engine_(std::move(gpu_engine))
+    : staging_root_(fs::weakly_canonical(std::move(staging_root))),
+      node_cache_(filesystem_storage::CanonicalPath(node_cache_root)),
+      gpu_engine_(std::move(gpu_engine))
 {
   // A configuration with no store ID holds only the limits of the stores that requests name.
   startup_store_ = config && !config->store_id.empty();
@@ -306,10 +322,10 @@ Broker::Broker(Path staging_root, Path storage_root, gpu::GpuEnginePtr gpu_engin
     // An object store has no filesystem root of its own. The POSIX engine
     // serves the filesystem stores below filesystem_store_root and the
     // checkpoint copies in the node cache.
-    if (!filesystem_store_root.empty() || !node_cache_root.empty())
-      io_engines_.push_back(std::make_unique<PosixCopyEngine>(std::move(filesystem_store_root), std::move(node_cache_root)));
+    if (!filesystem_store_root.empty() || node_cache_.enabled())
+      io_engines_.push_back(std::make_unique<PosixCopyEngine>(filesystem_store_root, node_cache_.root()));
   } else {
-    io_engines_.push_back(std::make_unique<PosixCopyEngine>(std::move(storage_root), std::move(node_cache_root)));
+    io_engines_.push_back(std::make_unique<PosixCopyEngine>(storage_root, node_cache_.root()));
     // Requests that name their S3 storage share one admission limit. A limit of zero refuses them.
     const S3Config limits = config.value_or(S3Config{});
     request_store_resources_ = std::make_shared<TransactionResources>(limits.staging_bytes, request_store_transactions);
@@ -541,6 +557,9 @@ Broker::HandleRequest(const Request& request)
         ValidateArtifactMetadata(request.get_artifact_metadata());
         response = Metadata(request);
         break;
+      case Request::kFillNodeCache:
+        response = FillNodeCache(request);
+        break;
       case Request::kPrepareStagedCheckpoint:
         response = PrepareCheckpoint(request);
         break;
@@ -645,6 +664,50 @@ Broker::Restore(const Request& request)
 }
 
 Response
+Broker::FillNodeCache(const Request& request)
+{
+  const auto& fill = request.fill_node_cache();
+  if (!node_cache_.enabled())
+    throw std::invalid_argument("node cache root is required");
+  const bool is_s3 = NodeCache::ValidateFill(fill) == StorageBackend::kS3;
+
+  const Path fill_directory = node_cache_.FillDirectory(fill.content_uid(), request.transaction_id());
+  const Path final_directory = node_cache_.CopyDirectory(fill.content_uid());
+  auto transaction = CreateOrGetTransaction(request.transaction_id());
+  // Hold the transaction lock throughout staging to prevent concurrent
+  // commit or cleanup. Abort signals cancellation before acquiring this lock.
+  std::lock_guard lock(transaction->mutex());
+  if (transaction->state() != Transaction::State::NEW)
+    return Fail(request, Failure::TRANSACTION_CONFLICT, "node cache fill transaction conflicts");
+
+  try {
+    if (node_cache_.CopyExists(fill.content_uid()))
+      return RejectBeforeOwnership(request, transaction, Failure::NODE_CACHE_COPY_EXISTS, "node cache copy already exists");
+
+    const auto timeout = fill.transaction_timeout_seconds();
+    transaction->PrepareNodeCacheFill(is_s3 ? ResourcesFor(fill.sources(0).artifact().storage(), false) : nullptr,
+        timeout == 0 ? lifetime_ : std::chrono::seconds(timeout));
+    transaction->set_state(Transaction::State::PREPARING);
+    const auto& engine = is_s3 ? ArtifactEngine() : FilesystemArtifactEngine();
+    const auto size_bytes = node_cache_.StageFill(fill, engine, *transaction, fill_directory);
+
+    auto response = Reply(request);
+    response.mutable_node_cache_fill_staged()->set_size_bytes(size_bytes);
+    transaction->set_descriptor(NodeCacheFillDescriptor{fill_directory, final_directory});
+    transaction->set_state(Transaction::State::STAGED);
+    return response;
+  }
+  catch (const std::exception& error) {
+    const auto code = NodeCacheFillFailureCode(error);
+    if (!transaction->OwnsDirectory(fill_directory)) {
+      const auto failure = dynamic_cast<const std::invalid_argument*>(&error) ? Failure::INVALID_REQUEST : code;
+      return RejectBeforeOwnership(request, transaction, failure, error.what());
+    }
+    return AbortStaging(request, *transaction, fill_directory, TransferError(code, error.what()));
+  }
+}
+
+Response
 Broker::StageRestore(const Request& request, const StorageBackend& source, const TransferEngine& engine,
       const PublishedArtifact* artifact)
 {
@@ -664,11 +727,11 @@ Broker::StageRestore(const Request& request, const StorageBackend& source, const
   try {
     if (fs::exists(staging_directory) || (artifact && fs::is_symlink(staging_directory)))
       throw TransferError(Failure::TRANSACTION_CONFLICT, "restore transaction conflicts");
-    const bool metadata_only = request.has_get_artifact_metadata();
+    const auto scope = request.has_get_artifact_metadata() ? InventoryScope::Manifest : InventoryScope::Restore;
     transaction->PrepareTransfer(ResourcesFor(source, direct), 0, nullptr, lifetime_);
     transaction->set_state(Transaction::State::PREPARING);
     // Preparation can scan storage; it shares the transfer's deadline and cancellation.
-    auto prepared = engine.PrepareRestore(source, transaction->cancellation(), artifact, metadata_only, mode);
+    auto prepared = engine.PrepareRestore(source, transaction->cancellation(), artifact, scope, mode);
     transaction->cancellation().ThrowIfCancelled();
     source_prepared = true;
     bytes = prepared.inventory.size_bytes();
@@ -847,6 +910,22 @@ Broker::Commit(const Request& request)
 
   if (const auto* restore = std::get_if<RestoreTransactionDescriptor>(&transaction->descriptor())) {
     return CleanupRestore(request, *transaction, *restore);
+  }
+
+  if (const auto* fill = std::get_if<NodeCacheFillDescriptor>(&transaction->descriptor())) {
+    // A process crash leaves the complete copy staged or published.
+    try {
+      node_cache_.PublishFill(*transaction, *fill);
+    }
+    catch (const std::exception& error) {
+      return Fail(request, NodeCacheFillFailureCode(error), error.what());
+    }
+    // After the rename, cleanup only releases the S3 slot, if any.
+    std::error_code cleanup_error;
+    transaction->CleanupTransfer(cleanup_error);
+    (void)transaction->TryClearDescriptor();
+    transaction->set_state(Transaction::State::COMMITTED);
+    return CommitSucceeded(request);
   }
 
   const auto* checkpoint = std::get_if<CheckpointTransactionDescriptor>(&transaction->descriptor());

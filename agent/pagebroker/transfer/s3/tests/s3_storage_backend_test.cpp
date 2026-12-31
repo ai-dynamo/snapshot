@@ -53,7 +53,7 @@ TEST(S3StorageBackendTest, RejectsDirectRestoreBeforeRemoteIO)
   target.mutable_artifact()->set_artifact_uid("direct");
   target.mutable_artifact()->set_container_name("main");
   const auto artifact = backend.ResolveTarget(target);
-  EXPECT_THROW(backend.PrepareRestore(artifact, false, TransferMode::Direct, {}), std::invalid_argument);
+  EXPECT_THROW(backend.PrepareRestore(artifact, InventoryScope::Restore, TransferMode::Direct, {}), std::invalid_argument);
 }
 
 TEST(S3StorageBackendTest, BindsIdentityBeforeStorageIO)

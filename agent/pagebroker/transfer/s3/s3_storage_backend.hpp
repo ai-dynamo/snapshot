@@ -39,7 +39,7 @@ class S3StorageBackend {
   void CheckCheckpointDestination(const PublishedArtifact& storage, Cancellation cancellation) const;
 
   // Loads an artifact inventory for staging, rejecting direct mode before remote reads.
-  PreparedRestore PrepareRestore(const PublishedArtifact& storage, bool metadata_only,
+  PreparedRestore PrepareRestore(const PublishedArtifact& storage, InventoryScope scope,
       TransferMode mode, Cancellation cancellation) const;
 
   // Publishes payloads and the final index while retaining uncertain retry state.
@@ -51,8 +51,8 @@ class S3StorageBackend {
 
  private:
   // Parses the index and validates payload keys before assigning Model Streamer
-  // source URLs. metadata_only selects manifest.yaml with private staging modes.
-  CheckpointInventory LoadCheckpointInventory(const PublishedArtifact& storage, bool metadata_only, Cancellation cancellation) const;
+  // source URLs. InventoryScope::Manifest selects manifest.yaml with private staging modes.
+  CheckpointInventory LoadCheckpointInventory(const PublishedArtifact& storage, InventoryScope scope, Cancellation cancellation) const;
 
   // Uploads an inspected inventory and serializes its metadata without publishing it.
   // Keep the source immutable during upload. Save the returned index in the

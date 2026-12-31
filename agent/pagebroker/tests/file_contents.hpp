@@ -9,8 +9,18 @@
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <string>
 
 namespace snapshot::pagebroker::test {
+// Read a small fixture into memory. Use FilesEqual for large files.
+inline std::string
+Contents(const std::filesystem::path& path)
+{
+  std::ifstream input(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+}
+
 // Compare binary fixtures with bounded memory, independently of transfer metadata.
 inline ::testing::AssertionResult
 FilesEqual(const std::filesystem::path& expected, const std::filesystem::path& actual)

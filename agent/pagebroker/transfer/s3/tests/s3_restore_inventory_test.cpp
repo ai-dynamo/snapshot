@@ -53,11 +53,11 @@ class S3RestoreInventoryTest : public ::testing::Test {
     artifact.set_artifact_handle("artifacts/content/containers/main");
   }
 
-  PreparedRestore Prepare(bool metadata_only = false,
+  PreparedRestore Prepare(InventoryScope scope = InventoryScope::Restore,
       Cancellation cancellation = Cancellation(Cancellation::Clock::now() + std::chrono::seconds(5)))
   {
     index_bytes = index.dump();
-    return S3StorageBackend(config).PrepareRestore(artifact, metadata_only, TransferMode::Staged, cancellation);
+    return S3StorageBackend(config).PrepareRestore(artifact, scope, TransferMode::Staged, cancellation);
   }
 
   // Publishes a checkpoint of one file. The content UID equals the name of the
@@ -96,9 +96,18 @@ TEST_F(S3RestoreInventoryTest, PreparesFromTheIndexWithoutReadingPayloadObjects)
             "s3://test-bucket/artifacts/content/containers/main/data/manifest.yaml");
 }
 
+TEST_F(S3RestoreInventoryTest, CacheFillUsesTheCompleteIndexWithoutReadingPayloads)
+{
+  const auto prepared = Prepare(InventoryScope::FullPublication);
+  EXPECT_EQ(index_reads, 1u);
+  ASSERT_EQ(prepared.inventory.files.size(), 2u);
+  EXPECT_EQ(prepared.inventory.files[0].relative_path, "empty");
+  EXPECT_EQ(prepared.inventory.files[1].relative_path, "manifest.yaml");
+}
+
 TEST_F(S3RestoreInventoryTest, SelectsOnlyTheManifestForMetadata)
 {
-  const auto prepared = Prepare(true);
+  const auto prepared = Prepare(InventoryScope::Manifest);
   EXPECT_EQ(index_reads, 1u);
   ASSERT_EQ(prepared.inventory.files.size(), 1u);
   EXPECT_EQ(prepared.inventory.files.front().relative_path, "manifest.yaml");
@@ -122,7 +131,7 @@ TEST_F(S3RestoreInventoryTest, ObservesCancellationAfterReadingTheIndex)
 {
   Cancellation cancellation;
   cancel_after_read = &cancellation;
-  EXPECT_THROW(Prepare(false, cancellation), CancellationError);
+  EXPECT_THROW(Prepare(InventoryScope::Restore, cancellation), CancellationError);
   cancel_after_read = nullptr;
 }
 

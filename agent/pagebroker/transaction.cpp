@@ -3,6 +3,7 @@
 
 #include "transaction.hpp"
 
+#include <filesystem>
 #include <utility>
 
 #include "transfer/filesystem/filesystem_storage.hpp"
@@ -55,7 +56,7 @@ Transaction::TryClearDescriptor()
 bool
 Transaction::HasPendingCleanup() const
 {
-  return !transfer_directory_.empty() || (resources_ && !released_);
+  return OwnsAnyDirectory() || (resources_ && !released_);
 }
 
 bool
@@ -95,6 +96,20 @@ Transaction::~Transaction()
 }
 
 void
+Transaction::PrepareNodeCacheFill(
+    std::shared_ptr<TransactionResources> resources, std::chrono::steady_clock::duration lifetime)
+{
+  deadline_ = Cancellation::Clock::now() + lifetime;
+  if (!resources)
+    return;
+  std::lock_guard lock(resources->mutex);
+  if (resources->active >= resources->transaction_limit)
+    throw TransferError(Failure::UNAVAILABLE, "S3 transaction admission limit reached");
+  resources_ = std::move(resources);
+  ++resources_->active;
+}
+
+void
 Transaction::PrepareTransfer(std::shared_ptr<TransactionResources> resources, uintmax_t initial_bytes,
     const PublishedArtifact* artifact, std::chrono::steady_clock::duration lifetime, std::string origin)
 {
@@ -117,9 +132,24 @@ Transaction::PrepareTransfer(std::shared_ptr<TransactionResources> resources, ui
 }
 
 void
-Transaction::OwnDirectory(const Path& directory)
+Transaction::OwnDirectory(Path directory) noexcept
 {
-  transfer_directory_ = directory;
+  transfer_directory_ = std::move(directory);
+}
+
+void
+Transaction::RenameStaging(const Path& directory, const Path& destination)
+{
+  if (!OwnsDirectory(directory))
+    throw std::logic_error("transaction does not own the directory");
+  filesystem_storage::RenameWithoutOverwrite(directory, destination);
+  transfer_directory_.clear();
+}
+
+bool
+Transaction::OwnsDirectory(const Path& directory) const
+{
+  return !directory.empty() && transfer_directory_ == directory;
 }
 
 void

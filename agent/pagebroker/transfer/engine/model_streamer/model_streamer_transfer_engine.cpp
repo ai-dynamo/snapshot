@@ -7,6 +7,7 @@
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 
 #include "transfer/filesystem/filesystem_storage.hpp"
@@ -25,12 +26,12 @@ RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation)
   catch (const S3ResponseError&) {
     throw TransferError(Failure::ARTIFACT_CORRUPT, "invalid checkpoint object size");
   }
-  catch (const CancellationError& error) {
-    throw TransferError(TransferFailureCode(error), error.what());
+  catch (const CancellationError&) {
+    throw;
   }
   catch (const S3Error& error) {
     if (const auto reason = cancellation.Reason())
-      throw TransferError(TransferFailureCode(CancellationError(*reason)), "S3 checkpoint operation cancelled");
+      throw CancellationError(*reason);
     std::string message = "S3 checkpoint operation failed";
     if (error.credentials_unresolved)
       message.append(": ").append(S3Error::kCredentialsUnresolvedMessage);
@@ -41,9 +42,13 @@ RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation)
   catch (const std::invalid_argument&) {
     throw TransferError(Failure::INVALID_REQUEST, "invalid checkpoint request or source");
   }
-  catch (const std::exception&) {
-    throw TransferError(Failure::STORAGE_ERROR, "checkpoint storage operation failed");
+  catch (const std::system_error& error) {
+    if (error.code() == std::errc::no_space_on_device)
+      throw;
   }
+  catch (const std::exception&) {
+  }
+  throw TransferError(Failure::STORAGE_ERROR, "checkpoint storage operation failed");
 }
 
 // The S3 storage that the request names, or null for the startup store.
@@ -164,7 +169,7 @@ ModelStreamerTransferEngine::StageRestore(PreparedRestore preparation, const Pat
     if (!preparation.s3_connection)
       throw std::invalid_argument("S3 restore requires a prepared S3 store");
     const RunningRestore restore(*this, *preparation.s3_connection);
-    restore->Stage(preparation.inventory, destination, cancellation);
+    restore->Stage(preparation.inventory, destination, cancellation, preparation.sync_files);
     cancellation.ThrowIfCancelled();
     return {destination, destination, filesystem_storage::OpenDirectory(destination)};
   }
@@ -187,13 +192,13 @@ ModelStreamerTransferEngine::ValidateArtifact(const PublishedArtifact& artifact,
 
 PreparedRestore
 ModelStreamerTransferEngine::PrepareRestore(const StorageBackend& source, Cancellation cancellation,
-    const PublishedArtifact* artifact, bool metadata_only, TransferMode mode) const
+    const PublishedArtifact* artifact, InventoryScope scope, TransferMode mode) const
 {
   if (!artifact || source.has_filesystem())
     throw std::invalid_argument("S3 restore requires an artifact source");
   try {
     const auto backend = BackendFor(artifact->store_id(), StorageOf(source));
-    auto prepared = backend->PrepareRestore(*artifact, metadata_only, mode, cancellation);
+    auto prepared = backend->PrepareRestore(*artifact, scope, mode, cancellation);
     prepared.s3_connection = std::make_shared<const S3Connection>(backend->config().transfer.connection);
     return prepared;
   }
