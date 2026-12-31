@@ -35,6 +35,16 @@ Snapshot replaces the container's command with its restore proxy, as the
 application does not start from scratch. The proxy waits for the restore, then
 follows the restored process. The container ends when the restored process does.
 
+If the workload deleted files from the container image before the checkpoint,
+the node agent uses `deleted-files.json` to remove them from the destination
+container. The agent skips paths that match `config.overlay.exclusions` when
+it records deletions. It does not delete files on mounted volumes.
+
+If the workload removes an image directory and recreates it at the same path,
+the original files can reappear after restore. OverlayFS can hide those files
+with a single directory marker instead of recording individual deletions.
+Snapshot does not replay that marker.
+
 The restored pod also becomes Ready differently from the source pod. The source pod
 is Ready when the workload writes the `ready-for-snapshot` file. The restored pod is
 Ready when the framework writes its post-restore file, such as `vllm-restore-ready`

@@ -21,6 +21,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
@@ -95,6 +96,18 @@ func TestCaptureOverlayLogsFailuresThatLoseNoReferencedFile(t *testing.T) {
 	writeOverlayTestFile(t, checkpointDir, "rootfs-diff.tar/occupied", "")
 
 	require.NoError(t, captureOverlay(upperDir, types.OverlayManifest{}, checkpointDir, logr.Discard()))
+}
+
+func TestCaptureOverlayFailsWhenDeletionListCannotBeWritten(t *testing.T) {
+	upperDir, checkpointDir := t.TempDir(), t.TempDir()
+	err := unix.Mknod(filepath.Join(upperDir, "deleted"), unix.S_IFCHR, 0)
+	if errors.Is(err, unix.EPERM) {
+		t.Skipf("cannot create whiteout: %v", err)
+	}
+	require.NoError(t, err)
+	writeOverlayTestDump(t, checkpointDir, newOverlayTestRegFile(1, "/usr/lib/libc.so", overlayTestRootMount))
+	require.NoError(t, os.Mkdir(filepath.Join(checkpointDir, "deleted-files.json"), 0755))
+	require.ErrorContains(t, captureOverlay(upperDir, types.OverlayManifest{}, checkpointDir, logr.Discard()), "write deleted files")
 }
 
 // A full volume during the rootfs diff write fails the capture and names the

@@ -196,6 +196,25 @@ func TestFindWhiteoutFiles(t *testing.T) {
 		want  []string
 	}{
 		{
+			name: "kernel whiteouts keep their original relative paths",
+			setup: func(t *testing.T, dir string) {
+				t.Helper()
+				if err := os.Mkdir(filepath.Join(dir, "etc"), 0755); err != nil {
+					t.Fatal(err)
+				}
+				for _, name := range []string{"deleted", "etc/stale.lock"} {
+					makeWhiteout(t, dir, name)
+				}
+				if err := unix.Mknod(filepath.Join(dir, "null"), unix.S_IFCHR, int(unix.Mkdev(1, 3))); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("deleted", filepath.Join(dir, "link")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: []string{"deleted", "etc/stale.lock"},
+		},
+		{
 			name: "top-level .wh. file is an ordinary file",
 			setup: func(t *testing.T, dir string) {
 				t.Helper()
@@ -602,6 +621,51 @@ func TestApplyRootfsDiff(t *testing.T) {
 	})
 }
 
+func makeWhiteout(t *testing.T, dir, name string) {
+	t.Helper()
+	if err := unix.Mknod(filepath.Join(dir, name), unix.S_IFCHR, 0); err != nil {
+		if errors.Is(err, unix.EPERM) {
+			t.Skipf("cannot create whiteout: %v", err)
+		}
+		t.Fatal(err)
+	}
+}
+
+func TestCaptureOnlyArchivedWhiteouts(t *testing.T) {
+	upper, checkpoint := t.TempDir(), t.TempDir()
+	for _, name := range []string{"deleted", "ignore.pyc", "volume"} {
+		makeWhiteout(t, upper, name)
+	}
+	_, err := CaptureRootfsDiff(upper, checkpoint, RootfsDiffOptions{
+		Exclusions:     types.OverlaySettings{Exclusions: []string{"*.pyc"}},
+		BindMountDests: []string{"/volume"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CaptureDeletedFiles(upper, checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(checkpoint, deletedFilesFilename))
+	if err != nil || string(data) != `["deleted"]` {
+		t.Fatalf("deletions = %s, err = %v", data, err)
+	}
+}
+
+func TestRejectInvalidWhiteoutName(t *testing.T) {
+	upper, checkpoint := t.TempDir(), t.TempDir()
+	makeWhiteout(t, upper, "bad\xff")
+	if _, err := CaptureRootfsDiff(upper, checkpoint, RootfsDiffOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CaptureDeletedFiles(upper, checkpoint); err == nil {
+		t.Fatal("expected an invalid UTF-8 error")
+	}
+	if _, err := os.Stat(filepath.Join(checkpoint, deletedFilesFilename)); !os.IsNotExist(err) {
+		t.Fatal("published a lossy path")
+	}
+}
+
 func TestCaptureDeletedFiles(t *testing.T) {
 	t.Run(".wh. file in the upperdir is not captured", func(t *testing.T) {
 		upperDir := t.TempDir()
@@ -652,8 +716,106 @@ func TestCaptureDeletedFiles(t *testing.T) {
 	})
 }
 
+func TestRemoveRootfsEntryContinuesAfterChildError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read mode 000 directories")
+	}
+	root := t.TempDir()
+	old := filepath.Join(root, "old")
+	for _, name := range []string{"a", "b"} {
+		if err := os.MkdirAll(filepath.Join(old, name), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Block the first entry in filesystem order, which need not be alphabetical.
+	dir, err := os.Open(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := dir.Readdirnames(-1)
+	dir.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked := filepath.Join(old, names[0])
+	if err := os.Chmod(blocked, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(blocked, 0755)
+
+	parent, err := os.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	if err := removeRootfsEntry(int(parent.Fd()), "old"); !errors.Is(err, unix.EACCES) {
+		t.Fatalf("expected the first child error, got %v", err)
+	}
+	if _, err := os.Stat(blocked); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(old, names[1])); !os.IsNotExist(err) {
+		t.Fatal("accessible sibling was left behind")
+	}
+}
+
+func TestApplyDeletedFilesSkipsMountedVolume(t *testing.T) {
+	var root, shm unix.Stat_t
+	if err := unix.Stat("/", &root); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Stat("/dev/shm", &shm); err != nil || root.Dev == shm.Dev {
+		t.Skip("need a separate /dev/shm mount")
+	}
+	file, err := os.CreateTemp("/dev/shm", "snapshot-volume-*")
+	if err != nil {
+		t.Skipf("need writable shared memory: %v", err)
+	}
+	defer os.Remove(file.Name())
+	file.Close()
+	checkpoint := t.TempDir()
+	data, err := json.Marshal([]string{strings.TrimPrefix(file.Name(), "/")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(checkpoint, deletedFilesFilename), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ApplyDeletedFiles(checkpoint, "/", testr.New(t)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(file.Name()); err != nil {
+		t.Fatalf("mounted file was removed: %v", err)
+	}
+}
+
 func TestApplyDeletedFiles(t *testing.T) {
 	log := testr.New(t)
+
+	t.Run("directory deletion does not follow symlinks", func(t *testing.T) {
+		root, checkpoint := t.TempDir(), t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "old", "nested"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "keep"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../..", filepath.Join(root, "old", "nested", "link")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(checkpoint, deletedFilesFilename), []byte(`["old/nested/link/keep","old"]`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := ApplyDeletedFiles(checkpoint, root, log); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "keep")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "old")); !os.IsNotExist(err) {
+			t.Fatal("deleted directory remains")
+		}
+	})
 
 	t.Run("deletes listed files from target", func(t *testing.T) {
 		checkpointDir := t.TempDir()
@@ -684,7 +846,24 @@ func TestApplyDeletedFiles(t *testing.T) {
 
 	t.Run("deletes listed files when the target root is /", func(t *testing.T) {
 		checkpointDir := t.TempDir()
-		dir := t.TempDir()
+		// Replay does not follow symlinks, but TMPDIR itself may use one.
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// The fixture must be reachable from / without crossing a mount.
+		fd, err := unix.Openat2(unix.AT_FDCWD, dir, &unix.OpenHow{
+			Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+			Resolve: unix.RESOLVE_NO_XDEV,
+		})
+		if errors.Is(err, unix.EXDEV) {
+			t.Skip("temporary directory is on another mount; deletion replay stays on the destination root mount")
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		unix.Close(fd)
 
 		file := filepath.Join(dir, "stale.lock")
 		if err := os.WriteFile(file, []byte("data"), 0644); err != nil {
