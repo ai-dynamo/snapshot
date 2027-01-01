@@ -1,0 +1,7 @@
+kind: Fixed
+body: |-
+  A restore Pod container that cold started and then starts again is restored
+  again, and cold starts again if that restore fails or is refused. Before, its
+  restore proxy waited without end. See
+  [Cold start](docs/reference/restore-pod-contract.md#cold-start).
+time: 2027-01-01T04:23:06Z

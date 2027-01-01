@@ -12,7 +12,9 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/coldstartstatus"
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -238,6 +240,37 @@ type coldStartTask struct {
 // held reports whether the destination waits for a cold start.
 func (t coldStartTask) held() bool { return t.pid != 0 }
 
+// coldStartedEarlierReason is the result of a destination whose container runs
+// its own command after the cold start of an earlier pass.
+const coldStartedEarlierReason = "not restored again: it runs its own command after an earlier cold start"
+
+// coldStartedEarlier returns the cold start of a destination whose container
+// cold started in an earlier pass, when containerID is that container. Its PID
+// 1 is the command, or soon will be, so no restore goes into it. A pass runs
+// on such a Pod only after another destination started again.
+func coldStartedEarlier(pod *corev1.Pod, destination, containerID string) (coldStartTask, bool) {
+	status, err := coldstartstatus.Parse(pod)
+	entry, found := status[destination]
+	if err != nil || !found || entry.State == types.ColdStartEnded ||
+		entry.ContainerID != snapshotruntime.StripCRIScheme(containerID) {
+		return coldStartTask{}, false
+	}
+	return coldStartTask{containerID: entry.ContainerID, refused: entry.Refused, requested: true}, true
+}
+
+// coldStartRecord maps each destination that cold starts to its container. A
+// refused restore reaches no container, but a cold start does, so a container
+// that starts again later is restored again.
+func coldStartRecord(results []restoreResult) map[string]string {
+	record := map[string]string{}
+	for _, result := range results {
+		if result.coldStart.requested {
+			record[result.destination] = result.coldStart.containerID
+		}
+	}
+	return record
+}
+
 // startPassColdStarts starts the held cold starts once the pass is over. It runs
 // before the record, so the record sees the outcome.
 func (w *NodeController) startPassColdStarts(ctx context.Context, pod *corev1.Pod, results []restoreResult) {
@@ -272,7 +305,8 @@ func (w *NodeController) startColdStarts(ctx context.Context, pod *corev1.Pod, r
 }
 
 // recordColdStarts writes the held destinations on the Pod, before anything else
-// tells that they cold start. A destination that has an entry keeps it.
+// tells that they cold start. A destination that has an entry for the same
+// container keeps it.
 func (w *NodeController) recordColdStarts(ctx context.Context, pod *corev1.Pod, results []restoreResult) error {
 	entries := types.ColdStartStatus{}
 	for _, result := range results {
@@ -284,6 +318,9 @@ func (w *NodeController) recordColdStarts(ctx context.Context, pod *corev1.Pod, 
 				PodUID:      pod.UID,
 			}
 		}
+	}
+	if len(entries) == 0 {
+		return nil
 	}
 	return w.coldStartStatus.Record(ctx, pod, entries)
 }
@@ -374,7 +411,7 @@ func (w *NodeController) coldStartAfterRefusal(ctx context.Context, pod *corev1.
 	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
 	reason := compat.Reasons(incompatible.Mismatches)
 	results := make([]restoreResult, len(plan.mappings))
-	held := false
+	coldStarts := false
 	for i, mapping := range plan.mappings {
 		results[i] = restoreResult{destination: mapping.Destination, state: restoreResultIncompatible, reason: reason}
 		containerID, _ := w.resolveRestoreContainerID(ctx, pod, mapping.Destination, podKey)
@@ -382,13 +419,18 @@ func (w *NodeController) coldStartAfterRefusal(ctx context.Context, pod *corev1.
 			w.reportColdStartNotPossible(ctx, pod, mapping.Destination, "the container did not start")
 			continue
 		}
+		if earlier, ok := coldStartedEarlier(pod, mapping.Destination, containerID); ok {
+			results[i].coldStart = earlier
+			coldStarts = true
+			continue
+		}
 		op := w.newRestoreOperation(pod, plan, mapping.Destination, containerID, time.Now())
 		if hold := op.holdForColdStart(ctx, incompatible, false); hold != nil {
 			results[i].coldStart = hold.task()
-			held = true
+			coldStarts = true
 		}
 	}
-	if !held {
+	if !coldStarts {
 		return false, false
 	}
 	w.compatibility.logRestoreRefusal(pod, incompatible, reason)
@@ -399,8 +441,7 @@ func (w *NodeController) coldStartAfterRefusal(ctx context.Context, pod *corev1.
 	}
 	w.startColdStarts(ctx, pod, results)
 	verdict := tallyRestoreResults(results).withColdStart(base)
-	// A refused restore reached no container, so it records none, as refuseRestore does.
-	return w.finishRestore(ctx, pod, nil, verdict.status, verdict.reason, verdict.message) != nil, true
+	return w.finishRestore(ctx, pod, coldStartRecord(results), verdict.status, verdict.reason, verdict.message) != nil, true
 }
 
 // heldForColdStartError is the error of a destination held for a cold start. It

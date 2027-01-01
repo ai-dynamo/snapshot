@@ -835,7 +835,7 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 	// A Pod that cold started is out of the restore flow: its container runs its
 	// own command, or soon will. Finish its paperwork and stop, before the skip
 	// request, so that a skip request on it changes nothing.
-	if podColdStarted(pod) {
+	if w.coldStartKeepsPodOut(pod) {
 		requeue = w.finishColdStartedPod(ctx, pod)
 		return
 	}
@@ -1254,7 +1254,8 @@ type restoreTally struct {
 	incompatibilityReasons []string
 	// failureReasons holds "<destination>: <cause>" for each failed destination.
 	failureReasons []string
-	// coldStarted are the destinations held for a cold start.
+	// coldStarted are the destinations held for a cold start, or that cold
+	// started in an earlier pass.
 	coldStarted []string
 	// coldStartFailures are those whose cold start could not start.
 	coldStartFailures []coldStartFailure
@@ -1323,10 +1324,11 @@ func logWithStep(log logr.Logger, err error) logr.Logger {
 	return log
 }
 
-// tallyColdStart lists a result that is held to cold start, or whose cold start
-// failed. Most results are neither, and are not listed.
+// tallyColdStart lists a result that is held to cold start, or cold started in
+// an earlier pass, or whose cold start failed. Most results are none of these,
+// and are not listed.
 func (t *restoreTally) tallyColdStart(result restoreResult) {
-	if result.coldStart.held() {
+	if result.coldStart.held() || result.coldStart.requested {
 		t.coldStarted = append(t.coldStarted, result.destination)
 	}
 	if result.coldStart.failure != "" {
@@ -1453,6 +1455,10 @@ func (w *NodeController) restoreDestinationOnce(
 		return result
 	}
 	result.containerID = containerID
+	if earlier, ok := coldStartedEarlier(pod, destination, containerID); ok {
+		result.state, result.reason, result.coldStart = restoreResultFailed, coldStartedEarlierReason, earlier
+		return result
+	}
 	record, _ := podcontract.RestoreContainerIDsFromAnnotations(pod.Annotations)
 	reason, skip, err := w.notRestoredAgain(ctx, plan.postRestoreAction, record[destination], containerID)
 	if err == nil && !skip {

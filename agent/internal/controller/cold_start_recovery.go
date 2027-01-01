@@ -43,6 +43,22 @@ func podColdStarted(pod *corev1.Pod) bool {
 	return false
 }
 
+// coldStartKeepsPodOut reports a Pod that podColdStarted reports, unless a
+// destination runs a container other than the one in the Pod's record. Kubelet
+// started that container again, and its restore proxy waits for a restore, so
+// the Pod goes back into the restore flow. That pass leaves alone each
+// destination whose container runs its own command. A cold start record that
+// cannot be read keeps the Pod out.
+func (w *NodeController) coldStartKeepsPodOut(pod *corev1.Pod) bool {
+	if !podColdStarted(pod) {
+		return false
+	}
+	if _, err := coldstartstatus.Parse(pod); err != nil {
+		return true
+	}
+	return !w.coldStartedDestinationRestarted(pod)
+}
+
 // checkColdStartsAfterRestart finishes the check of the cold starts that an agent
 // restart cut off. For each destination that is still held, it reads the status
 // of the container the agent held, not the one that runs now:

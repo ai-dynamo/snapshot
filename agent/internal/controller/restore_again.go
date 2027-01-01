@@ -22,10 +22,11 @@ import (
 )
 
 // restartedDestinations lists the destinations of the Pod's ended restore that
-// run a container other than the one the restore ran in. The Pod cache can lag
-// the agent's own writes, so the record comes from memory, and from the Pod's
-// RestoreContainerIDsAnnotation only after an agent restart. A Pod without
-// the annotation was restored by an older agent and is left alone.
+// run a container other than the one the restore ran in, or cold started. The
+// Pod cache can lag the agent's own writes, so the record comes from memory,
+// and from the Pod's RestoreContainerIDsAnnotation only after an agent
+// restart. A Pod without the annotation was restored by an older agent and is
+// left alone.
 func (w *NodeController) restartedDestinations(pod *corev1.Pod) []string {
 	record, ok := w.restoreRecord(pod)
 	if !ok {
@@ -34,6 +35,26 @@ func (w *NodeController) restartedDestinations(pod *corev1.Pod) []string {
 		}
 		w.keepRestoreRecord(pod, record)
 	}
+	return startedAfter(pod, record)
+}
+
+// coldStartedDestinationRestarted reports whether a destination of a Pod that
+// cold started runs a container other than the one in the Pod's record. It
+// also checks a restore in progress, because the pass that restores such a
+// destination again runs while the Pod still has that record. It keeps
+// nothing in memory, so finishColdStartedPod still sees a Pod that this
+// process did not finish.
+func (w *NodeController) coldStartedDestinationRestarted(pod *corev1.Pod) bool {
+	record, ok := w.restoreRecord(pod)
+	if !ok {
+		record, ok = podcontract.RestoreContainerIDsFromAnnotations(pod.Annotations)
+	}
+	return ok && len(startedAfter(pod, record)) > 0
+}
+
+// startedAfter lists the destinations that run a container other than the one
+// record names for them.
+func startedAfter(pod *corev1.Pod, record map[string]string) []string {
 	var restarted []string
 	for destination, restoredIn := range record {
 		if running := restoreContainerIDFromStatus(pod, destination); running != "" && running != restoredIn {

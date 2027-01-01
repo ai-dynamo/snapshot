@@ -1422,3 +1422,254 @@ func TestSkipRequestOnAPodWhoseColdStatusCannotBeReadDoesNotRestore(t *testing.T
 	assert.Zero(t, *restoreCalls, "the agent does not restore into a container that it cannot tell about")
 	assert.Empty(t, h.kills, "the agent does not touch a container that it cannot tell about")
 }
+
+// coldStartedThenStarted is a Pod whose container "cold-started" runs its own
+// command after a cold start, and whose destination now runs running. Kubelet
+// started the destination again when running is another container. A Pod
+// refused by mismatches cold started after the refusal.
+func coldStartedThenStarted(t *testing.T, running string, mismatches ...compat.Mismatch) *holdHarness {
+	t.Helper()
+	h := newHoldHarness(t, string(podcontract.RestoreFailurePolicyColdStart), nil, mismatches...)
+	h.pod.Finalizers = []string{restorePodFinalizer}
+	h.pod.Annotations[podcontract.RestoreContainerIDsAnnotation] = "main=cold-started"
+	entry := h.heldEntry()
+	entry.State = types.ColdStartStarted
+	entry.ContainerID = "cold-started"
+	entry.Refused = len(mismatches) != 0
+	h.recorded(t, entry)
+	h.pod.Status.ContainerStatuses[0].ContainerID = "containerd://" + running
+	if running != entry.ContainerID {
+		h.pod.Status.ContainerStatuses[0].RestartCount = 1
+	}
+	reason := podcontract.RestoreReasonFailed
+	if entry.Refused {
+		reason = podcontract.RestoreReasonIncompatible
+	}
+	setPodCondition(&h.pod.Status, corev1.PodCondition{
+		Type:    corev1.PodConditionType(podcontract.RestoredCondition),
+		Status:  corev1.ConditionFalse,
+		Reason:  reason,
+		Message: restartedFallbackMessage,
+	})
+	h.seedPod(t)
+	return h
+}
+
+// reconcileLive runs the queue item again on the Pod as the API server has it.
+func (h *holdHarness) reconcileLive(t *testing.T) {
+	t.Helper()
+	h.pod = livePod(t, h.controller, h.pod)
+	h.reconcile(t)
+}
+
+// restoresInto makes each restore fail before it touches the container, and
+// returns the containers the agent restored into.
+func (h *holdHarness) restoresInto() *[]string {
+	var containers []string
+	h.controller.restoreFn = func(_ context.Context, _ snapshotruntime.Runtime, _ logr.Logger, request executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+		containers = append(containers, request.ContainerID)
+		return executor.RestoreResult{}, untouched(errors.New("artifact is missing"))
+	}
+	return &containers
+}
+
+func TestAColdStartedPodRestoresAContainerThatStartsAgain(t *testing.T) {
+	tests := map[string]struct {
+		running   string
+		wantAgain bool
+	}{
+		"the container started again":          {running: testContainerID, wantAgain: true},
+		"the container still runs its command": {running: "cold-started"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			h := coldStartedThenStarted(t, tt.running)
+			restoredInto := h.restoresInto()
+
+			h.reconcile(t)
+			h.reconcileLive(t)
+
+			if !tt.wantAgain {
+				assert.Empty(t, *restoredInto, "the agent must not restore into a container that runs its own command")
+				assert.Empty(t, h.events(t, restoreRepeatedReason))
+				assert.Empty(t, h.writes)
+				assert.Empty(t, h.kills)
+				return
+			}
+			assert.Len(t, h.events(t, restoreRepeatedReason), 1)
+			assert.Equal(t, []string{testContainerID}, *restoredInto, "the new container gets a new restore")
+			assert.Equal(t, []string{"4242 " + podcontract.ColdStartFile}, h.writes, "the new restore failed, so the new container cold starts")
+			assert.Empty(t, h.kills)
+			assert.Len(t, h.events(t, coldStartRequestedReason), 1)
+			live := livePod(t, h.controller, h.pod)
+			assert.Equal(t, "main="+testContainerID, live.Annotations[podcontract.RestoreContainerIDsAnnotation])
+			status, err := coldstartstatus.Parse(live)
+			require.NoError(t, err)
+			assert.Equal(t, types.ColdStartStatus{"main": h.heldEntry()}, status, "the record holds the new container")
+			condition := restoredPodCondition(live)
+			assert.Equal(t, podcontract.RestoreReasonFailed, condition.Reason)
+			assert.Contains(t, condition.Message, "Falling back to the container command.")
+		})
+	}
+}
+
+func TestARefusedColdStartedPodColdStartsAContainerThatStartsAgain(t *testing.T) {
+	h := coldStartedThenStarted(t, testContainerID, gpuCountMismatch)
+	restoredInto := h.restoresInto()
+
+	h.reconcile(t)
+	h.reconcileLive(t)
+
+	assert.Len(t, h.events(t, restoreRepeatedReason), 1)
+	assert.Empty(t, *restoredInto, "the node still refuses the restore")
+	assert.Equal(t, []string{"4242 " + podcontract.ColdStartFile}, h.writes)
+	assert.Empty(t, h.kills, "a refused destination keeps its placeholder")
+	live := livePod(t, h.controller, h.pod)
+	assert.Equal(t, "main="+testContainerID, live.Annotations[podcontract.RestoreContainerIDsAnnotation])
+	status, err := coldstartstatus.Parse(live)
+	require.NoError(t, err)
+	entry := h.heldEntry()
+	entry.Refused = true
+	assert.Equal(t, types.ColdStartStatus{"main": entry}, status)
+	condition := restoredPodCondition(live)
+	assert.Equal(t, podcontract.RestoreReasonIncompatible, condition.Reason)
+	assert.Contains(t, condition.Message, "Falling back to the container command.")
+}
+
+func TestARefusedPodRecordsOnlyAContainerThatColdStarts(t *testing.T) {
+	tests := map[string]struct {
+		policy     string
+		wantRecord string
+	}{
+		"the Pod asked for a cold start": {policy: string(podcontract.RestoreFailurePolicyColdStart), wantRecord: "main=" + testContainerID},
+		"the Pod did not ask":            {},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			h := newHoldHarness(t, tt.policy, nil, gpuCountMismatch)
+
+			h.reconcile(t)
+
+			live := livePod(t, h.controller, h.pod)
+			recorded, found := live.Annotations[podcontract.RestoreContainerIDsAnnotation]
+			require.True(t, found)
+			assert.Equal(t, tt.wantRecord, recorded, "only a container that cold started is restored again when it starts again")
+		})
+	}
+}
+
+// twoColdStartedDestinations gives the Pod a second destination, "engine",
+// whose container "engine-cold" still runs its own command after a cold start.
+// Its first destination, "main", cold started in "main-cold" and runs
+// testContainerID now. The plan restores both again.
+func twoColdStartedDestinations(t *testing.T, h *holdHarness, refused bool) *restorePlan {
+	t.Helper()
+	h.pod.Finalizers = []string{restorePodFinalizer}
+	h.pod.Spec.Containers = append(h.pod.Spec.Containers, corev1.Container{Name: "engine"})
+	h.pod.Status.ContainerStatuses = append(h.pod.Status.ContainerStatuses, runningContainerStatus("engine", "engine-cold"))
+	h.pod.Status.ContainerStatuses[0].RestartCount = 1
+	h.pod.Annotations[podcontract.RestoreContainerIDsAnnotation] = "engine=engine-cold,main=main-cold"
+	data, err := json.Marshal(types.ColdStartStatus{
+		"engine": {State: types.ColdStartStarted, ContainerID: "engine-cold", Refused: refused, PodUID: h.pod.UID},
+		"main":   {State: types.ColdStartStarted, ContainerID: "main-cold", Refused: refused, PodUID: h.pod.UID},
+	})
+	require.NoError(t, err)
+	h.pod.Annotations[coldstartstatus.Annotation] = string(data)
+	setRestoredCondition(h.pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress)
+	h.seedPod(t)
+	return &restorePlan{artifact: h.artifact, mappings: []podcontract.ContainerMapping{
+		{Source: gatedRestoreContainer, Destination: "engine"},
+		{Source: gatedRestoreContainer, Destination: "main"},
+	}}
+}
+
+// assertSiblingLeftAlone checks that "engine" still runs its command after the
+// pass, and that "main" cold starts again in its new container.
+func (h *holdHarness) assertSiblingLeftAlone(t *testing.T, wantReason string, refused bool) {
+	t.Helper()
+	assert.Equal(t, []string{"4242 " + podcontract.ColdStartFile}, h.writes, "only main is asked to cold start")
+	assert.Empty(t, h.kills)
+	assert.Len(t, h.events(t, coldStartRequestedReason), 1)
+	live := livePod(t, h.controller, h.pod)
+	assert.Equal(t, "engine=engine-cold,main="+testContainerID, live.Annotations[podcontract.RestoreContainerIDsAnnotation])
+	status, err := coldstartstatus.Parse(live)
+	require.NoError(t, err)
+	main := h.heldEntry()
+	main.Refused = refused
+	assert.Equal(t, types.ColdStartStatus{
+		"engine": {State: types.ColdStartStarted, ContainerID: "engine-cold", Refused: refused, PodUID: h.pod.UID},
+		"main":   main,
+	}, status)
+	condition := restoredPodCondition(live)
+	assert.Equal(t, wantReason, condition.Reason)
+	assert.Contains(t, condition.Message, "Falling back to the container command for engine, main.")
+}
+
+func TestARestoreAgainLeavesASiblingThatColdStarted(t *testing.T) {
+	h := newHoldHarness(t, string(podcontract.RestoreFailurePolicyColdStart), nil)
+	plan := twoColdStartedDestinations(t, h, false)
+	restoredInto := h.restoresInto()
+
+	h.controller.restorePodContainers(context.Background(), h.pod, plan, "inference/restore-worker")
+
+	assert.Equal(t, []string{testContainerID}, *restoredInto, "engine runs its own command, so only main is restored again")
+	h.assertSiblingLeftAlone(t, podcontract.RestoreReasonFailed, false)
+	assert.Contains(t, restoredPodCondition(livePod(t, h.controller, h.pod)).Message, "engine: "+coldStartedEarlierReason)
+}
+
+func TestARefusedRestoreAgainLeavesASiblingThatColdStarted(t *testing.T) {
+	h := newHoldHarness(t, string(podcontract.RestoreFailurePolicyColdStart), nil)
+	plan := twoColdStartedDestinations(t, h, true)
+	refusal := &preflightRefusalError{
+		incompatible: compat.NewIncompatibleError(compat.GateInspect, []compat.Mismatch{gpuCountMismatch}),
+		plan:         plan,
+	}
+
+	requeue, handled := h.controller.coldStartAfterRefusal(context.Background(), h.pod, refusal)
+
+	assert.True(t, handled)
+	assert.False(t, requeue)
+	h.assertSiblingLeftAlone(t, podcontract.RestoreReasonIncompatible, true)
+}
+
+func TestColdStartKeepsPodOutUntilADestinationStartsAgain(t *testing.T) {
+	tests := map[string]struct {
+		change func(*corev1.Pod)
+		// inMemory is the record this process keeps for the Pod, if any.
+		inMemory map[string]string
+		want     bool
+	}{
+		"the container runs its command": {
+			change: func(pod *corev1.Pod) { pod.Status.ContainerStatuses[0].ContainerID = "containerd://cold-started" },
+			want:   true,
+		},
+		"the container started again": {},
+		"the restore of the new container is in progress": {
+			change: func(pod *corev1.Pod) {
+				setRestoredCondition(pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress)
+			},
+		},
+		"the agent recorded the new container": {inMemory: map[string]string{"main": testContainerID}, want: true},
+		"the restore recorded no container yet": {
+			change: func(pod *corev1.Pod) { delete(pod.Annotations, podcontract.RestoreContainerIDsAnnotation) },
+			want:   true,
+		},
+		"the cold start record cannot be read": {
+			change: func(pod *corev1.Pod) { pod.Annotations[coldstartstatus.Annotation] = "not json" },
+			want:   true,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			h := coldStartedThenStarted(t, testContainerID)
+			if tt.change != nil {
+				tt.change(h.pod)
+			}
+			if tt.inMemory != nil {
+				h.controller.keepRestoreRecord(h.pod, tt.inMemory)
+			}
+
+			assert.Equal(t, tt.want, h.controller.coldStartKeepsPodOut(h.pod))
+		})
+	}
+}
