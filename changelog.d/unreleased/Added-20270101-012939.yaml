@@ -1,0 +1,8 @@
+kind: Added
+body: |-
+  Before GPU capture, the agent scans the source process tree for an open
+  io_uring file descriptor or a live io_uring mapping, which CRIU cannot
+  checkpoint, and fails the checkpoint naming the process and the seccomp
+  profile that blocks io_uring. See
+  [Pod Requirements](docs/reference/workload-contract.md#pod-requirements).
+time: 2027-01-01T01:29:39Z

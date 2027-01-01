@@ -1,0 +1,129 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package executor
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// ioUringAnonInode is how the kernel names an io_uring ring in both the
+// /proc/<pid>/fd symlink targets and the pathname field of /proc/<pid>/maps.
+const ioUringAnonInode = "anon_inode:[io_uring]"
+
+// checkIOUring rejects a source process tree that holds an io_uring ring,
+// which CRIU cannot dump. It runs before GPU capture so the checkpoint fails
+// before that work instead of at the CRIU dump. A ring shows up as an open
+// file descriptor, as a mapping, or both: closing the descriptor leaves the
+// mappings behind, and CRIU still fails on those, so both are checked. A
+// process that closed the descriptor and unmapped the ring passes, and the
+// absence of a seccomp profile alone is not a reason to reject.
+func checkIOUring(procRoot string, rootPID int) error {
+	for _, pid := range processTreePIDs(procRoot, rootPID) {
+		kind, err := ioUringKind(procRoot, pid)
+		if err != nil {
+			return err
+		}
+		if kind != "" {
+			return fmt.Errorf("process %d has %s: CRIU cannot checkpoint a process with an io_uring ring, "+
+				"so block io_uring on the source Pod with a seccomp profile such as profiles/block-iouring.json "+
+				"(see docs/reference/workload-contract.md, Pod Requirements) and restart the workload without a ring",
+				pid, kind)
+		}
+	}
+	return nil
+}
+
+// ioUringKind reports how pid holds an io_uring ring: an open file
+// descriptor, a live mapping, or "" for neither. A process that exits while
+// it is being scanned holds nothing.
+func ioUringKind(procRoot string, pid int) (string, error) {
+	dir := filepath.Join(procRoot, strconv.Itoa(pid))
+	fds, err := os.ReadDir(filepath.Join(dir, "fd"))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("inspect file descriptors of process %d: %w", pid, err)
+	}
+	for _, fd := range fds {
+		target, err := os.Readlink(filepath.Join(dir, "fd", fd.Name()))
+		if err != nil {
+			// The descriptor closed between listing and reading it.
+			continue
+		}
+		if target == ioUringAnonInode {
+			return "an open io_uring file descriptor", nil
+		}
+	}
+
+	maps, err := os.Open(filepath.Join(dir, "maps"))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("inspect memory mappings of process %d: %w", pid, err)
+	}
+	defer maps.Close()
+	scanner := bufio.NewScanner(maps)
+	for scanner.Scan() {
+		// The pathname is the sixth field; a mapping of a ring names the
+		// ring itself there.
+		fields := strings.Fields(scanner.Text())
+		if len(fields) >= 6 && strings.Join(fields[5:], " ") == ioUringAnonInode {
+			return "a live io_uring mapping", nil
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", fmt.Errorf("inspect memory mappings of process %d: %w", pid, err)
+	}
+	return "", nil
+}
+
+// processTreePIDs walks the process tree rooted at rootPID under procRoot,
+// root first, following the children of every thread. A process that has
+// already exited is left out.
+func processTreePIDs(procRoot string, rootPID int) []int {
+	if rootPID <= 0 {
+		return nil
+	}
+	queue := []int{rootPID}
+	seen := map[int]struct{}{}
+	var all []int
+	for len(queue) > 0 {
+		pid := queue[0]
+		queue = queue[1:]
+		if _, ok := seen[pid]; ok {
+			continue
+		}
+		seen[pid] = struct{}{}
+		dir := filepath.Join(procRoot, strconv.Itoa(pid))
+		if _, err := os.Stat(dir); err != nil {
+			continue
+		}
+		all = append(all, pid)
+		tasks, err := os.ReadDir(filepath.Join(dir, "task"))
+		if err != nil {
+			continue
+		}
+		for _, task := range tasks {
+			children, err := os.ReadFile(filepath.Join(dir, "task", task.Name(), "children"))
+			if err != nil {
+				continue
+			}
+			for _, child := range strings.Fields(string(children)) {
+				if childPID, err := strconv.Atoi(child); err == nil {
+					queue = append(queue, childPID)
+				}
+			}
+		}
+	}
+	return all
+}

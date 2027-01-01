@@ -1,0 +1,123 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package executor
+
+import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// writeProcProcess creates a fake /proc/<pid> with the given children, FD
+// symlink targets and maps contents.
+func writeProcProcess(t *testing.T, procRoot string, pid int, children []int, fdTargets []string, maps string) {
+	t.Helper()
+	dir := filepath.Join(procRoot, strconv.Itoa(pid))
+	if err := os.MkdirAll(filepath.Join(dir, "fd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "task", strconv.Itoa(pid)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	childText := make([]string, len(children))
+	for i, child := range children {
+		childText[i] = strconv.Itoa(child)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "task", strconv.Itoa(pid), "children"),
+		[]byte(strings.Join(childText, " ")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i, target := range fdTargets {
+		if err := os.Symlink(target, filepath.Join(dir, "fd", strconv.Itoa(i+3))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "maps"), []byte(maps), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const plainMaps = "00400000-0040c000 r--p 00000000 08:02 1234 /usr/bin/app\n" +
+	"7f0000000000-7f0000001000 rw-p 00000000 00:00 0 \n"
+
+const ioUringMaps = plainMaps +
+	"7f0000001000-7f0000002000 rw-s 00000000 00:0d 5678 anon_inode:[io_uring]\n"
+
+func TestCheckIOUring(t *testing.T) {
+	tests := []struct {
+		name    string
+		setup   func(t *testing.T, procRoot string)
+		wantErr string
+	}{
+		{
+			name: "no ring passes",
+			setup: func(t *testing.T, procRoot string) {
+				writeProcProcess(t, procRoot, 100, []int{101}, []string{"/dev/null", "socket:[42]"}, plainMaps)
+				writeProcProcess(t, procRoot, 101, nil, []string{"pipe:[43]"}, plainMaps)
+			},
+		},
+		{
+			name: "root open FD rejected",
+			setup: func(t *testing.T, procRoot string) {
+				writeProcProcess(t, procRoot, 100, nil, []string{"anon_inode:[io_uring]"}, plainMaps)
+			},
+			wantErr: "process 100 has an open io_uring file descriptor",
+		},
+		{
+			name: "root mapping with closed FD rejected",
+			setup: func(t *testing.T, procRoot string) {
+				writeProcProcess(t, procRoot, 100, nil, []string{"/dev/null"}, ioUringMaps)
+			},
+			wantErr: "process 100 has a live io_uring mapping",
+		},
+		{
+			name: "child only FD rejected with child PID",
+			setup: func(t *testing.T, procRoot string) {
+				writeProcProcess(t, procRoot, 100, []int{101}, []string{"/dev/null"}, plainMaps)
+				writeProcProcess(t, procRoot, 101, nil, []string{"anon_inode:[io_uring]"}, plainMaps)
+			},
+			wantErr: "process 101 has an open io_uring file descriptor",
+		},
+		{
+			name: "grandchild only mapping rejected with grandchild PID",
+			setup: func(t *testing.T, procRoot string) {
+				writeProcProcess(t, procRoot, 100, []int{101}, nil, plainMaps)
+				writeProcProcess(t, procRoot, 101, []int{102}, nil, plainMaps)
+				writeProcProcess(t, procRoot, 102, nil, nil, ioUringMaps)
+			},
+			wantErr: "process 102 has a live io_uring mapping",
+		},
+		{
+			name: "unrelated process outside tree ignored",
+			setup: func(t *testing.T, procRoot string) {
+				writeProcProcess(t, procRoot, 100, nil, nil, plainMaps)
+				writeProcProcess(t, procRoot, 999, nil, []string{"anon_inode:[io_uring]"}, ioUringMaps)
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			procRoot := t.TempDir()
+			tc.setup(t, procRoot)
+			err := checkIOUring(procRoot, 100)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("checkIOUring() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("checkIOUring() = nil, want error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("checkIOUring() = %q, want it to contain %q", err, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), "profiles/block-iouring.json") {
+				t.Fatalf("checkIOUring() = %q, want seccomp guidance naming profiles/block-iouring.json", err)
+			}
+		})
+	}
+}
