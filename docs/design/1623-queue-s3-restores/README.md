@@ -1,0 +1,219 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
+# SNEP-1623: Queue S3 restores in PageBroker
+
+<!-- toc -->
+- [Summary](#summary)
+- [Motivation](#motivation)
+  - [Goals](#goals)
+  - [Non-Goals](#non-goals)
+- [Proposal](#proposal)
+  - [User Stories (<em>Optional</em>)](#user-stories-optional)
+    - [Story 1 (<em>Optional</em>)](#story-1-optional)
+    - [Story 2 (<em>Optional</em>)](#story-2-optional)
+  - [Limitations, Risks, and Mitigations](#limitations-risks-and-mitigations)
+- [Design Details](#design-details)
+  - [API](#api)
+  - [Security](#security)
+  - [Configuration (<em>Optional</em>)](#configuration-optional)
+  - [Performance and Scalability (<em>Optional</em>)](#performance-and-scalability-optional)
+  - [Monitoring](#monitoring)
+  - [Test Plan](#test-plan)
+  - [Graduation Criteria](#graduation-criteria)
+- [Implementation History (<em>Optional</em>)](#implementation-history-optional)
+- [Alternatives (<em>Optional</em>)](#alternatives-optional)
+- [Appendix (<em>Optional</em>)](#appendix-optional)
+<!-- /toc -->
+
+## Summary
+
+PageBroker should queue an S3 restore that arrives while every restore
+transaction slot is in use, and start it in arrival order when a slot frees,
+instead of failing it. `Commit` and `Abort` must keep working while restores
+wait. This proposal covers #1623 and the older #198, which asks for the same
+queueing mechanism with tighter default limits, so the two are designed once
+rather than as competing policies.
+
+## Motivation
+
+Today a restore that reaches `pageBroker.s3.limits.activeTransactions`
+(default 8) is rejected with `INSUFFICIENT_STORAGE`, even when staging memory
+is available. With the default limit, ten restores starting together on one
+node fail the last two. #198 describes the same failure from the handler side:
+`maxConcurrentRequests` caps all Unix-socket handlers, so when the cap is
+reached the connection is closed and the caller fails, and the cap also counts
+short `Commit` and `Abort` requests that should never wait behind a restore.
+
+A bounded queue turns a spurious failure into a short wait, keeps the
+configured concurrency limit intact, and gives overload a defined answer
+instead of a dropped connection.
+
+### Goals
+
+- A restore that arrives while all transaction slots are in use waits in FIFO
+  order and starts when a slot frees (#1623).
+- One shared queueing mechanism serves both #1623 and #198, with the
+  concurrency limit and queue capacity as configuration, not two code paths.
+- `Commit` and `Abort` proceed while restores are copying or waiting.
+- Overload past the queue capacity fails fast with a distinct, retryable
+  error, never by closing the connection silently.
+- Cancellation, copy failure, and daemon shutdown release queued entries,
+  transaction slots, and staging reservations without leaks.
+
+### Non-Goals
+
+- Changing the staging byte budget (`stagingBytes`) or how a restore that does
+  not fit staging space is rejected.
+- Queueing captures or uploads. Only `StagedRestore` enters the queue.
+- Cross-node scheduling. The queue is per PageBroker daemon.
+- Priority or fairness classes between tenants. Arrival order only.
+
+## Proposal
+
+PageBroker admits `StagedRestore` requests through a bounded FIFO queue in
+front of the existing transaction slots:
+
+1. If a transaction slot is free, the restore starts immediately, as today.
+2. If every slot is in use and the queue has room, the request waits. It holds
+   no staging reservation and no transaction slot while waiting; both are
+   taken only when it leaves the queue and starts copying.
+3. If the queue is full, the request fails immediately with a new
+   `RESOURCE_EXHAUSTED` failure code, distinct from `INSUFFICIENT_STORAGE`
+   (which keeps meaning "does not fit staging space").
+
+`Commit` and `Abort` never enter the queue. Handler capacity for them is
+protected by keeping the queue small relative to `maxConcurrentRequests` and
+by the existing rule that `activeTransactions` stays below
+`maxConcurrentRequests`, so at least one handler remains available for
+finalization. Queued restores do occupy a handler while they wait, which is
+why queue capacity must be bounded with that cap in mind (see Configuration).
+
+### User Stories (*Optional*)
+
+#### Story 1 (*Optional*)
+
+Ten pods restore on one node with the default limit of 8. Eight start, two
+wait, and both complete without a retry loop in the caller.
+
+#### Story 2 (*Optional*)
+
+A restore is copying and another is queued. The first restore's caller sends
+`Abort`; it is processed at once, the slot frees, and the queued restore
+starts.
+
+### Limitations, Risks, and Mitigations
+
+- A queued restore waits with its connection open, so a long queue turns into
+  caller-visible latency and can hit caller deadlines. Mitigation: small
+  default queue, fail fast past capacity, and a queue-wait timeout after
+  which the request fails with `RESOURCE_EXHAUSTED` rather than hanging.
+- Queued handlers reduce capacity for `Commit` and `Abort`. Mitigation:
+  validate at startup that active slots plus queue capacity stay below
+  `maxConcurrentRequests`, reserving handler headroom for finalization.
+- Head-of-line blocking: a queued restore whose staging allocation then fails
+  must not stall the queue. Mitigation: on dequeue, if admission fails, fail
+  that request and immediately offer the slot to the next in line.
+
+## Design Details
+
+### API
+
+- New wire failure code `RESOURCE_EXHAUSTED` in the PageBroker protocol,
+  returned when the queue is full or a queued wait times out. It is retryable
+  after backoff, unlike `INSUFFICIENT_STORAGE`.
+- A queued transaction state so status and logs can distinguish waiting from
+  copying, and so cancellation can find and remove a waiting entry.
+- No change to `Commit`, `Abort`, or capture requests.
+
+### Security
+
+No new surface: the queue lives inside the daemon on the existing socket,
+holds no credentials beyond what the waiting request already carries, and
+drops them when the request ends, is cancelled, or times out, under the same
+rules as an active restore.
+
+### Configuration (*Optional*)
+
+Two knobs, both under the existing S3 limits, with defaults that satisfy both
+issues:
+
+| Limit | Proposed default | Notes |
+| --- | --- | --- |
+| `activeTransactions` | 8 (unchanged) | Concurrent restores, as today |
+| `queuedTransactions` | 1 | Restores allowed to wait |
+
+#198 proposed one staging copy at a time plus one waiting. #1623 keeps the
+configured concurrency (default 8) and queues the excess. This proposal keeps
+concurrency configurable through `activeTransactions`, so #198's policy is
+`activeTransactions: 1, queuedTransactions: 1` and #1623's is the default
+concurrency with a small queue. Whether the default queue should be 1 or
+larger, and whether the default concurrency should drop, are the main open
+questions for reviewers.
+
+Startup validation rejects a configuration where `activeTransactions` plus
+`queuedTransactions` reaches `maxConcurrentRequests`, preserving handler
+headroom for `Commit` and `Abort`.
+
+### Performance and Scalability (*Optional*)
+
+Queueing adds no copying work; it only defers admission. Memory held by a
+queued entry is the request itself, with no staging reservation until dequeue.
+Throughput is unchanged because concurrency is unchanged.
+
+### Monitoring
+
+Log queue admission, dequeue, timeout, and rejection with transaction ID and
+wait duration. Expose queue depth and wait time alongside the existing
+PageBroker metrics so operators can tell queueing delay from copy time.
+
+### Test Plan
+
+Broker tests that:
+
+- Fill every transaction slot, queue one more restore, then commit or abort an
+  active transaction and verify the queued restore starts.
+- Verify FIFO order with two queued restores.
+- Verify the restore past queue capacity receives `RESOURCE_EXHAUSTED`.
+- Verify `Commit` and `Abort` complete while a restore is copying and while
+  one is waiting.
+- Verify cancellation of a queued request, a copy failure after dequeue, and
+  daemon shutdown each release the queue entry, slot, and staging reservation.
+- Verify startup rejects slot plus queue capacity at or above
+  `maxConcurrentRequests`.
+
+### Graduation Criteria
+
+Alpha when the queue, `RESOURCE_EXHAUSTED`, and the tests above land behind
+the new limit with the default queue of 1. Beta after e2e restore runs show
+queued restores completing under contention without caller retries. GA when
+the defaults have soaked in a release with no queue-related incidents.
+
+## Implementation History (*Optional*)
+
+- #198 filed for bounded restore staging queueing.
+- #1623 filed for queueing S3 restores at the transaction limit; maintainers
+  asked for this SNEP covering both before implementation.
+
+## Alternatives (*Optional*)
+
+- Retry in the caller on `INSUFFICIENT_STORAGE`. Rejected: every caller needs
+  the same backoff logic, retries thunder, and the error does not distinguish
+  contention from a genuinely full staging area.
+- Raise `activeTransactions`. Rejected: the limit exists to bound staging
+  memory and copy contention; raising it trades a failure for resource
+  pressure and still fails at the new limit.
+- Unbounded queue. Rejected: waiting handlers exhaust
+  `maxConcurrentRequests` and block `Commit` and `Abort`, which is the #198
+  failure mode.
+
+## Appendix (*Optional*)
+
+Open questions for reviewers:
+
+1. Default `queuedTransactions`: 1, or scale with `activeTransactions`?
+2. Should the default `activeTransactions` stay 8, or move toward #198's
+   one-at-a-time staging?
+3. Queue-wait timeout value, and whether it reuses `transactionSeconds`.
