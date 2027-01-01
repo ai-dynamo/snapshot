@@ -59,7 +59,8 @@ instead of a dropped connection.
   concurrency limit and queue capacity as configuration, not two code paths.
 - `Commit` and `Abort` proceed while restores are copying or waiting.
 - Overload past the queue capacity fails fast with a distinct, retryable
-  error, never by closing the connection silently.
+  error. A connection that arrives past the handler cap is closed without
+  that error, and callers treat the close as the same retryable overload.
 - Cancellation, copy failure, and daemon shutdown release queued entries,
   transaction slots, and staging reservations without leaks.
 
@@ -76,27 +77,39 @@ instead of a dropped connection.
 PageBroker admits `StagedRestore` requests through a bounded FIFO queue in
 front of the existing transaction slots:
 
-1. If a transaction slot is free, the restore starts immediately, as today.
-2. If every slot is in use and the queue has room, the request waits. It holds
-   no staging reservation and no transaction slot while waiting; both are
-   taken only when it leaves the queue and starts copying.
+1. If a transaction slot is free and the queue is empty, the restore starts
+   immediately, as today. A new arrival never overtakes a queued restore:
+   when a slot frees, it goes to the head of the queue first.
+2. If every slot is in use, or a restore is already queued, and the queue has
+   room, the request waits. It holds no staging reservation and no
+   transaction slot while waiting; both are taken only when it leaves the
+   queue and starts copying.
 3. If the queue is full, the request fails immediately with a new
    `RESOURCE_EXHAUSTED` failure code, distinct from `INSUFFICIENT_STORAGE`
    (which keeps meaning "does not fit staging space").
 
-`Commit` and `Abort` never enter the queue. Handler capacity for them is
-protected by keeping the queue small relative to `maxConcurrentRequests` and
-by the existing rule that `activeTransactions` stays below
-`maxConcurrentRequests`, so at least one handler remains available for
-finalization. Queued restores do occupy a handler while they wait, which is
-why queue capacity must be bounded with that cap in mind (see Configuration).
+`Commit` and `Abort` never enter the queue. A named finalization reserve of
+at least one handler protects capacity for them against all non-finalization
+work, not restores alone. Captures, uploads, active restores, and queued
+restores are admitted only up to `maxConcurrentRequests` minus the
+finalization reserve non-finalization handlers in use, so they can
+never take the reserved handlers. A non-finalization request that arrives
+when only the reserve is free fails with `RESOURCE_EXHAUSTED`. A connection
+that arrives when every handler up to `maxConcurrentRequests` is in use is
+past the handler cap and is closed without `RESOURCE_EXHAUSTED`; callers
+treat that close and `RESOURCE_EXHAUSTED` as the same retryable overload and
+retry after backoff. Queued restores occupy a handler while they wait, which
+is why queue capacity must also be bounded with that cap in mind (see
+Configuration).
 
 ### User Stories (*Optional*)
 
 #### Story 1 (*Optional*)
 
-Ten pods restore on one node with the default limit of 8. Eight start, two
-wait, and both complete without a retry loop in the caller.
+Ten pods restore on one node with the defaults of 8 active transactions and
+1 queued transaction. Eight start, the ninth waits and then completes
+without a retry loop in the caller, and the tenth fails at once with
+retryable `RESOURCE_EXHAUSTED`.
 
 #### Story 2 (*Optional*)
 
@@ -110,9 +123,11 @@ starts.
   caller-visible latency and can hit caller deadlines. Mitigation: small
   default queue, fail fast past capacity, and a queue-wait timeout after
   which the request fails with `RESOURCE_EXHAUSTED` rather than hanging.
-- Queued handlers reduce capacity for `Commit` and `Abort`. Mitigation:
-  validate at startup that active slots plus queue capacity stay below
-  `maxConcurrentRequests`, reserving handler headroom for finalization.
+- Non-finalization handlers, queued restores included, can reduce capacity
+  for `Commit` and `Abort`. Mitigation: admit captures, uploads, and active
+  and queued restores only up to `maxConcurrentRequests` minus the
+  finalization reserve, and validate the configured slot and queue capacity
+  against the same bound at startup.
 - Head-of-line blocking: a queued restore whose staging allocation then fails
   must not stall the queue. Mitigation: on dequeue, if admission fails, fail
   that request and immediately offer the slot to the next in line.
@@ -122,11 +137,17 @@ starts.
 ### API
 
 - New wire failure code `RESOURCE_EXHAUSTED` in the PageBroker protocol,
-  returned when the queue is full or a queued wait times out. It is retryable
-  after backoff, unlike `INSUFFICIENT_STORAGE`.
+  returned when the queue is full, a queued wait times out, or a
+  non-finalization request arrives when only the finalization reserve is
+  free. `RESOURCE_EXHAUSTED` and `INSUFFICIENT_STORAGE` are both retryable
+  after backoff. The codes differ by cause, not by retryability: a transient
+  queue or handler limit, versus a restore that does not fit staging space.
+  A connection closed past the handler cap carries no code, and callers
+  treat it as the same retryable overload.
 - A queued transaction state so status and logs can distinguish waiting from
   copying, and so cancellation can find and remove a waiting entry.
-- No change to `Commit`, `Abort`, or capture requests.
+- No wire change to `Commit`, `Abort`, capture, or upload requests. Capture
+  and upload admission is subject to the finalization reserve above.
 
 ### Security
 
@@ -143,7 +164,7 @@ issues:
 | Limit | Proposed default | Notes |
 | --- | --- | --- |
 | `activeTransactions` | 8 (unchanged) | Concurrent restores, as today |
-| `queuedTransactions` | 1 | Restores allowed to wait |
+| `queuedTransactions` | 1 when headroom allows, else 0 | Restores allowed to wait |
 
 #198 proposed one staging copy at a time plus one waiting. #1623 keeps the
 configured concurrency (default 8) and queues the excess. This proposal keeps
@@ -153,9 +174,27 @@ concurrency with a small queue. Whether the default queue should be 1 or
 larger, and whether the default concurrency should drop, are the main open
 questions for reviewers.
 
-Startup validation rejects a configuration where `activeTransactions` plus
-`queuedTransactions` reaches `maxConcurrentRequests`, preserving handler
-headroom for `Commit` and `Abort`.
+The bound uses the effective `activeTransactions`: the configured value,
+except on PVC installs, where PageBroker runs with
+`min(activeTransactions, maxConcurrentRequests - 1)` when the configured
+value is higher. Available headroom is `maxConcurrentRequests` minus the
+finalization reserve minus the effective `activeTransactions`.
+
+When `queuedTransactions` is unset, it defaults to the smaller of 1 and the
+available headroom, clamped at zero, so the default is never negative and
+is 0 when there is no headroom. A configuration that is valid today still
+starts after upgrade: with `activeTransactions: 8` and
+`maxConcurrentRequests: 9`, the unset queue defaults to 0 and the queue
+stays off until the operator raises `maxConcurrentRequests`. PageBroker
+logs the effective `queuedTransactions` at startup, including an effective
+queue of 0, so a queue that is off by defaulting is visible.
+
+An explicit `queuedTransactions` that breaks the bound, where the effective
+`activeTransactions` plus `queuedTransactions` exceeds
+`maxConcurrentRequests` minus the finalization reserve, is rejected at
+startup. The same check runs in daemon startup validation and in Helm
+validation, using the same effective `activeTransactions`, so the two
+cannot disagree about a PVC install.
 
 ### Performance and Scalability (*Optional*)
 
@@ -175,14 +214,24 @@ Broker tests that:
 
 - Fill every transaction slot, queue one more restore, then commit or abort an
   active transaction and verify the queued restore starts.
-- Verify FIFO order with two queued restores.
-- Verify the restore past queue capacity receives `RESOURCE_EXHAUSTED`.
-- Verify `Commit` and `Abort` complete while a restore is copying and while
-  one is waiting.
+- Verify FIFO order with two queued restores, and that a restore arriving as
+  a slot frees starts immediately only when the queue is empty and otherwise
+  waits behind the queue head.
+- Verify the restore past queue capacity receives `RESOURCE_EXHAUSTED`, and
+  that `RESOURCE_EXHAUSTED` and `INSUFFICIENT_STORAGE` are both retryable
+  after backoff.
+- Verify captures and uploads cannot take the finalization reserve, and that
+  `Commit` and `Abort` complete while a restore is copying and while one is
+  waiting.
 - Verify cancellation of a queued request, a copy failure after dequeue, and
   daemon shutdown each release the queue entry, slot, and staging reservation.
-- Verify startup rejects slot plus queue capacity at or above
-  `maxConcurrentRequests`.
+- Verify an unset `queuedTransactions` defaults to the available headroom
+  clamped at zero, including `activeTransactions: 8` with
+  `maxConcurrentRequests: 9` starting with an effective, logged queue of 0
+  and the PVC effective `activeTransactions` case.
+- Verify daemon startup and Helm validation both reject an explicit
+  `queuedTransactions` that puts effective active slots plus queue above
+  `maxConcurrentRequests` minus the finalization reserve.
 
 ### Graduation Criteria
 
@@ -217,3 +266,4 @@ Open questions for reviewers:
 2. Should the default `activeTransactions` stay 8, or move toward #198's
    one-at-a-time staging?
 3. Queue-wait timeout value, and whether it reuses `transactionSeconds`.
+4. Finalization reserve size: one handler, or more?
