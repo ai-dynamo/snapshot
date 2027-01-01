@@ -88,19 +88,40 @@ front of the existing transaction slots:
    `RESOURCE_EXHAUSTED` failure code, distinct from `INSUFFICIENT_STORAGE`
    (which keeps meaning "does not fit staging space").
 
+A waiting handler watches its connection while the restore is queued. The
+caller sends nothing further on that connection, so a readable socket, a
+hangup, or an error while waiting means the caller has gone, for example
+because its deadline expired. The handler then removes the entry from the
+queue. Removal and dequeue take the same queue lock and move the entry out
+of the queued state, so exactly one of them wins: a cancelled entry never
+starts, and an entry already dequeued is no longer cancellable from the
+queue. When removal wins, the place in line passes to the next entry.
+
 `Commit` and `Abort` never enter the queue. A named finalization reserve of
 at least one handler protects capacity for them against all non-finalization
 work, not restores alone. Captures, uploads, active restores, and queued
 restores are admitted only up to `maxConcurrentRequests` minus the
 finalization reserve non-finalization handlers in use, so they can
-never take the reserved handlers. A non-finalization request that arrives
-when only the reserve is free fails with `RESOURCE_EXHAUSTED`. A connection
-that arrives when every handler up to `maxConcurrentRequests` is in use is
-past the handler cap and is closed without `RESOURCE_EXHAUSTED`; callers
-treat that close and `RESOURCE_EXHAUSTED` as the same retryable overload and
-retry after backoff. Queued restores occupy a handler while they wait, which
-is why queue capacity must also be bounded with that cap in mind (see
-Configuration).
+never take the reserved handlers.
+
+A connection is unclassified until the daemon has read its request, and the
+daemon starts a handler before that read today. Unclassified connections
+therefore count against the non-finalization bound. When that bound is full,
+a new connection may use a reserved handler only to classify itself, and it
+must do so within a short classification deadline (5 seconds from accept,
+well under the queue wait). If it classifies as `Commit` or `Abort`, it
+proceeds on the reserved handler. If it classifies as non-finalization
+work, it fails with `RESOURCE_EXHAUSTED`. If it stays silent past the
+deadline, the daemon closes it, so a silent connection can hold a reserved
+handler for at most the classification deadline and no more unclassified
+connections can be classifying than there are reserved handlers. A
+connection that arrives when every handler up to `maxConcurrentRequests`
+is in use is past the handler cap and is closed without
+`RESOURCE_EXHAUSTED`; callers treat that close and `RESOURCE_EXHAUSTED`
+as the same retryable overload and retry after backoff, subject to the
+capture rule in the API section. Queued restores occupy a handler while
+they wait, which is why queue capacity must also be bounded with that cap
+in mind (see Configuration).
 
 ### User Stories (*Optional*)
 
@@ -144,6 +165,21 @@ starts.
   queue or handler limit, versus a restore that does not fit staging space.
   A connection closed past the handler cap carries no code, and callers
   treat it as the same retryable overload.
+- The Go client must carry the new code through to callers:
+  `RESOURCE_EXHAUSTED` joins the `failureCode` allowlist in
+  `agent/internal/pagebroker/errors.go`, so it does not collapse to
+  `UNSPECIFIED`, and capture failure classification
+  (`classifyCaptureFailure`) treats it as a retryable overload, alongside
+  the existing pre-commit `INSUFFICIENT_STORAGE` case.
+- A handler-cap close reaches the Go client as a transport error with no
+  failure code, which capture classification treats as non-retryable today.
+  The client must distinguish a close that arrives before any response to
+  an admission request (preparing a checkpoint or a staged restore) from
+  other transport errors. Only that pre-response close is retryable
+  overload: no dump or restore work has started on the caller side, and a
+  transaction the broker created before the close expires uncommitted.
+  A transport error after admission, or during `Commit`, keeps today's
+  handling and is never retried on the assumption that work did not start.
 - A queued transaction state so status and logs can distinguish waiting from
   copying, and so cancellation can find and remove a waiting entry.
 - No wire change to `Commit`, `Abort`, capture, or upload requests. Capture
@@ -196,6 +232,20 @@ startup. The same check runs in daemon startup validation and in Helm
 validation, using the same effective `activeTransactions`, so the two
 cannot disagree about a PVC install.
 
+A reserve larger than one handler tightens the same bound, so it can reduce
+restore concurrency below the configured `activeTransactions`. With
+`maxConcurrentRequests: 16`, effective `activeTransactions: 15`, and a
+reserve of 3, only 13 non-finalization handlers are admitted and the
+fourteenth concurrent restore is rejected, even though the unset queue
+defaults to 0. The concurrency guarantee is therefore the smaller of the
+effective `activeTransactions` and `maxConcurrentRequests` minus the
+reserve. Preserving the full configured concurrency under a larger reserve
+requires raising `maxConcurrentRequests` to at least the effective
+`activeTransactions` plus `queuedTransactions` plus the reserve. PageBroker
+logs the effective concurrency and queue at startup whenever the bound
+reduces either, so the reduction is visible before an operator selects a
+reserve larger than one.
+
 ### Performance and Scalability (*Optional*)
 
 Queueing adds no copying work; it only defers admission. Memory held by a
@@ -223,6 +273,17 @@ Broker tests that:
 - Verify captures and uploads cannot take the finalization reserve, and that
   `Commit` and `Abort` complete while a restore is copying and while one is
   waiting.
+- Verify a silent unclassified connection cannot hold a reserved handler
+  past the classification deadline, that a non-finalization request
+  classifying on a reserved handler receives `RESOURCE_EXHAUSTED`, and that
+  `Commit` still proceeds once the deadline frees the handler.
+- Verify a caller that disconnects while queued is removed from the queue
+  and never starts, including when the disconnect races a dequeue, and that
+  the next queued restore takes its place.
+- Verify the Go client delivers `RESOURCE_EXHAUSTED` to callers with that
+  code, capture classification marks it retryable, and a pre-response
+  handler-cap close on an admission request is retryable while a transport
+  error after admission is not.
 - Verify cancellation of a queued request, a copy failure after dequeue, and
   daemon shutdown each release the queue entry, slot, and staging reservation.
 - Verify an unset `queuedTransactions` defaults to the available headroom
@@ -266,4 +327,6 @@ Open questions for reviewers:
 2. Should the default `activeTransactions` stay 8, or move toward #198's
    one-at-a-time staging?
 3. Queue-wait timeout value, and whether it reuses `transactionSeconds`.
-4. Finalization reserve size: one handler, or more?
+4. Finalization reserve size: one handler, or more, given that a larger
+   reserve reduces admitted concurrency unless `maxConcurrentRequests`
+   rises with it (see Configuration)?
