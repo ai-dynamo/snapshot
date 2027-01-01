@@ -58,10 +58,14 @@ func ioUringKind(procRoot string, pid int) (string, error) {
 		return "", fmt.Errorf("inspect file descriptors of process %d: %w", pid, err)
 	}
 	for _, fd := range fds {
-		target, err := os.Readlink(filepath.Join(dir, "fd", fd.Name()))
+		fdPath := filepath.Join(dir, "fd", fd.Name())
+		target, err := os.Readlink(fdPath)
 		if err != nil {
-			// The descriptor closed between listing and reading it.
-			continue
+			if errors.Is(err, fs.ErrNotExist) {
+				// The descriptor closed between listing and reading it.
+				continue
+			}
+			return "", fmt.Errorf("inspect file descriptor %s of process %d: %w", fdPath, pid, err)
 		}
 		if target == ioUringAnonInode {
 			return "an open io_uring file descriptor", nil
@@ -125,10 +129,19 @@ func processTreePIDs(procRoot string, rootPID int) ([]int, error) {
 			return nil, fmt.Errorf("inspect threads of process %d: %w", pid, err)
 		}
 		for _, task := range tasks {
-			children, err := os.ReadFile(filepath.Join(dir, "task", task.Name(), "children"))
+			taskDir := filepath.Join(dir, "task", task.Name())
+			children, err := os.ReadFile(filepath.Join(taskDir, "children"))
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
-					continue
+					// A missing children file on a live task (for
+					// example a kernel without CONFIG_PROC_CHILDREN)
+					// leaves descendants unenumerated, so only an
+					// exited task may be skipped.
+					if _, statErr := os.Stat(taskDir); errors.Is(statErr, fs.ErrNotExist) {
+						continue
+					} else if statErr != nil {
+						return nil, fmt.Errorf("inspect children of process %d thread %s: %w", pid, task.Name(), statErr)
+					}
 				}
 				return nil, fmt.Errorf("inspect children of process %d thread %s: %w", pid, task.Name(), err)
 			}

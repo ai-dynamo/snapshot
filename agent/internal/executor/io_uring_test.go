@@ -125,17 +125,56 @@ func TestCheckIOUring(t *testing.T) {
 // An inspection failure that is not a process exiting must fail the check:
 // silently skipping the process could hide a child holding a ring.
 func TestCheckIOUringPropagatesInspectionErrors(t *testing.T) {
-	procRoot := t.TempDir()
-	writeProcProcess(t, procRoot, 100, nil, nil, plainMaps)
-	children := filepath.Join(procRoot, "100", "task", "100", "children")
-	if err := os.Remove(children); err != nil {
-		t.Fatal(err)
+	tests := []struct {
+		name    string
+		breakIt func(t *testing.T, procRoot string)
+		wantErr string
+	}{
+		{
+			name: "children unreadable",
+			breakIt: func(t *testing.T, procRoot string) {
+				children := filepath.Join(procRoot, "100", "task", "100", "children")
+				if err := os.Remove(children); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(children, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "inspect children of process 100",
+		},
+		{
+			// A kernel without CONFIG_PROC_CHILDREN has no children
+			// file for a live task; descendants would go unchecked.
+			name: "children missing on a live task",
+			breakIt: func(t *testing.T, procRoot string) {
+				if err := os.Remove(filepath.Join(procRoot, "100", "task", "100", "children")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "inspect children of process 100",
+		},
+		{
+			// A regular file where a descriptor symlink belongs makes
+			// Readlink fail without the descriptor having closed.
+			name: "descriptor target unreadable",
+			breakIt: func(t *testing.T, procRoot string) {
+				if err := os.WriteFile(filepath.Join(procRoot, "100", "fd", "3"), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "inspect file descriptor",
+		},
 	}
-	if err := os.Mkdir(children, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	err := checkIOUring(procRoot, 100)
-	if err == nil || !strings.Contains(err.Error(), "inspect children of process 100") {
-		t.Fatalf("checkIOUring() = %v, want an inspect-children error", err)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			procRoot := t.TempDir()
+			writeProcProcess(t, procRoot, 100, nil, nil, plainMaps)
+			tc.breakIt(t, procRoot)
+			err := checkIOUring(procRoot, 100)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("checkIOUring() = %v, want an error containing %q", err, tc.wantErr)
+			}
+		})
 	}
 }
