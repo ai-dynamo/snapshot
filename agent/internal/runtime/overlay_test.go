@@ -258,6 +258,26 @@ func TestFindWhiteoutFiles(t *testing.T) {
 	}
 }
 
+func TestCheckUpperDirReadable(t *testing.T) {
+	populated := t.TempDir()
+	if err := os.WriteFile(filepath.Join(populated, "generated.txt"), nil, 0644); err != nil {
+		t.Fatalf("write upperdir file: %v", err)
+	}
+	if err := CheckUpperDirReadable(populated); err != nil {
+		t.Errorf("populated upperdir: %v", err)
+	}
+	if err := CheckUpperDirReadable(t.TempDir()); err != nil {
+		t.Errorf("empty upperdir: %v", err)
+	}
+	if err := CheckUpperDirReadable(filepath.Join(t.TempDir(), "unmounted")); err == nil {
+		t.Error("an upperdir the agent cannot see returned no error")
+	}
+	// A regular file opens, so only the listing can reject it.
+	if err := CheckUpperDirReadable(filepath.Join(populated, "generated.txt")); err == nil {
+		t.Error("an upperdir that opens but cannot be listed returned no error")
+	}
+}
+
 func TestCaptureRootfsDiff(t *testing.T) {
 	t.Run("writes valid archive atomically", func(t *testing.T) {
 		upperDir := t.TempDir()
