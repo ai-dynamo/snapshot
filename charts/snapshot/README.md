@@ -10,6 +10,7 @@ For installation, configuration, upgrade, and the full list of Helm values, see
 the [Snapshot documentation](../../docs/README.md).
 
 - [Installation](../../docs/get-started/installation.md)
+- [Configure Storage](../../docs/operate/configure-storage.md#single-node-node-local-stores)
 - [Helm Chart Values](../../docs/reference/helm-values.md)
 - [Upgrade](../../docs/operate/upgrade.md)
 
