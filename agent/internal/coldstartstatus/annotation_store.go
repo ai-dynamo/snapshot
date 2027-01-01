@@ -105,12 +105,14 @@ func (s *AnnotationStore) Load(pod *corev1.Pod) (types.ColdStartStatus, error) {
 	return maps.Clone(status), nil
 }
 
-// Record adds an entry for each destination that has none, and writes the
-// annotation when that changed it. An entry that exists keeps its state.
+// Record adds an entry for each destination, and writes the annotation when
+// that changed it. An entry for the same container keeps its state. An entry
+// for another container is replaced: kubelet started the destination again,
+// and the new container is the one held now.
 func (s *AnnotationStore) Record(ctx context.Context, pod *corev1.Pod, entries types.ColdStartStatus) error {
 	return s.update(ctx, pod, func(status types.ColdStartStatus) {
 		for destination, entry := range entries {
-			if _, found := status[destination]; !found {
+			if current, found := status[destination]; !found || current.ContainerID != entry.ContainerID {
 				status[destination] = entry
 			}
 		}

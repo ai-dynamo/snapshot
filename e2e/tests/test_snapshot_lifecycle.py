@@ -2558,6 +2558,134 @@ def test_refused_restore_starts_the_container_command_when_the_pod_asked_for_a_c
         raise
 
 
+def kill_pid_1_from_the_node(
+    config: k8s.E2EConfig, pod: str, node: str, container: str = snap.CONTAINER
+) -> None:
+    """Kill PID 1 of a container from its node, as the OOM killer does.
+
+    The kernel drops a signal that a container sends to its own PID 1 when that
+    process has no handler for it, and sleep has none. The node's agent shares
+    the host PID namespace, so it finds the process there and kills it.
+    """
+    pid_namespace = k8s.exec_command(
+        config.namespace, pod, "readlink /proc/1/ns/pid", container=container
+    ).strip()
+    assert re.fullmatch(r"pid:\[\d+\]", pid_namespace), pid_namespace
+    output = k8s.exec_command(
+        config.namespace,
+        snap.checkpoint_agent_pod(config, node),
+        f"""killed=0
+        for proc in /proc/[0-9]*; do
+          [ "$(readlink "$proc/ns/pid" 2>/dev/null)" = '{pid_namespace}' ] || continue
+          grep -Eq '^NSpid:.*[[:space:]]1$' "$proc/status" 2>/dev/null || continue
+          kill -KILL "${{proc#/proc/}}" && killed=$((killed + 1))
+        done
+        echo "killed=$killed"
+        """,
+        container=snap.AGENT_CONTAINER,
+    )
+    assert "killed=1" in output, output
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_failure
+def test_cold_started_container_that_starts_again_is_restored_again(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    """A container that starts again after a cold start gets a new restore.
+
+    Kubelet starts the container again with the restore proxy as PID 1, and the
+    proxy waits for the agent. The agent restores the new container. The node
+    refuses it again, so the new container cold starts too, and the Pod is
+    ready once its command runs.
+    """
+    if not snap.restore_proxy():
+        pytest.skip("a cold start needs the restore proxy")
+    try:
+        _, source_node, _ = create_valid_checkpoint(
+            config, run, gpu=False, memory_limit=CAPTURE_MEMORY_LIMIT
+        )
+        k8s.delete_pod(config.namespace, run.source_pod)
+        snap.wait_for_pod_deleted(config.namespace, run.source_pod)
+        restore = asking_for_cold_start(
+            snap.restore_pod(
+                config=config,
+                run=run,
+                gpu=False,
+                source_node=source_node,
+                memory_limit=SMALLER_MEMORY_LIMIT,
+            )
+        )
+        restore["spec"]["restartPolicy"] = "Always"
+        container = restore["spec"]["containers"][0]
+        # A cold start writes no restore-done, so the container is ready once
+        # the restore proxy is no longer its PID 1.
+        del container["startupProbe"]
+        container["readinessProbe"] = {
+            "exec": {"command": ["sh", "-c", f"! grep -q {RESTORE_PROXY_BINARY} /proc/1/cmdline"]},
+            "periodSeconds": 1,
+        }
+        k8s.create_pod(restore)
+        snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "False", "RestoreIncompatible"
+        )
+        wait_for_cold_start(config, run.restore_pod)
+        first = running_container_id(k8s.read_pod(config.namespace, run.restore_pod))
+        assert first is not None
+
+        kill_pid_1_from_the_node(config, run.restore_pod, source_node)
+
+        def started_again() -> str | None:
+            container_id = running_container_id(k8s.read_pod(config.namespace, run.restore_pod))
+            return container_id if container_id not in (None, first) else None
+
+        second = snap.wait_for(
+            f"container {snap.CONTAINER} of {run.restore_pod} to start again",
+            started_again,
+            timeout=300,
+            poll_interval=2,
+        )
+        snap.wait_for(
+            f"the agent to hold container {second} of {run.restore_pod} for a cold start",
+            lambda: True
+            if cold_start_status(config, run.restore_pod).get(snap.CONTAINER, {}).get("containerID")
+            == second
+            else None,
+            timeout=300,
+            poll_interval=2,
+        )
+        snap.wait_for(
+            f"{COLD_STARTED_COMMAND!r} to be PID 1 of the new container in {run.restore_pod}",
+            lambda: True
+            if cold_started_pid_1(pid_1_command(config, run.restore_pod))
+            else None,
+            timeout=90,
+            poll_interval=2,
+        )
+        snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=120)
+
+        pod = k8s.read_pod(config.namespace, run.restore_pod)
+        assert pod.status.container_statuses[0].restart_count == 1
+        assert running_container_id(pod) == second
+        assert snap.pod_condition(pod, snap.RESTORED_CONDITION).reason == "RestoreIncompatible"
+        assert restored_message(pod).endswith(f"{FALLBACK_SENTENCE}."), restored_message(pod)
+        assert snapshot_annotations(pod).get("nvidia.com/restore-container-ids") == (
+            f"{snap.CONTAINER}={second}"
+        )
+        assert_cold_start_recorded(config, run.restore_pod, [snap.CONTAINER], refused=True)
+        assert_restore_events(
+            config.namespace,
+            run.restore_pod,
+            {"RestoreIncompatible", "RestoreRepeated", "ColdStartRequested"},
+        )
+        assert restore_event_count(config.namespace, run.restore_pod, "ColdStartRequested") == 2
+        assert not snap.file_present(config.namespace, run.restore_pod, RESTORE_FAILED_FILE)
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
 @pytest.mark.cpu
 @pytest.mark.snapshot_failure
 def test_failed_restore_of_two_containers_cold_starts_both_when_the_pod_asked(

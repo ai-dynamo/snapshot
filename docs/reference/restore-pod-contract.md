@@ -236,8 +236,9 @@ Other destinations keep their restored processes, and their
 `lifecycle.postRestore` action runs again.
 
 When a restore ends, the agent records the container that each destination was
-restored in, in the `nvidia.com/restore-container-ids` annotation. After an
-agent restart, the agent reads it to find the containers that started again.
+restored or cold started in, in the `nvidia.com/restore-container-ids`
+annotation. After an agent restart, the agent reads it to find the containers
+that started again.
 Do not set or change it.
 
 A restore again reads the same `PodSnapshot` and its `PodSnapshotContent`. A
@@ -271,6 +272,12 @@ before `restore-complete` and `restore-failed`, so it wins over both. It removes
 the file, so a restarted container does not find it, then replaces itself with
 the command that follows the `--`, looked up in the container's `PATH`. That
 command is PID 1, with the environment and user the Pod spec gives.
+
+When a container that cold started starts again, the proxy is its PID 1 again.
+The agent restores the new container, as [Restoring Again](#restoring-again)
+describes. When that restore fails or the node refuses it, the new container can
+cold start too. A destination whose container still runs its own command is not
+restored again.
 
 A cold start runs exactly the command in the Pod spec, so on a node with the
 proxy it must be the real workload command. An inert placeholder such as

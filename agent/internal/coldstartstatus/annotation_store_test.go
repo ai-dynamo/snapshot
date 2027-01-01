@@ -136,6 +136,22 @@ func TestRecordKeepsTheEntryThatExists(t *testing.T) {
 	assert.Equal(t, types.ColdStartHeld, status["b"].State)
 }
 
+func TestRecordReplacesTheEntryOfAnotherContainer(t *testing.T) {
+	pod := newStorePod()
+	store, clientset := newTestStore(pod)
+	ctx := context.Background()
+	require.NoError(t, store.Record(ctx, pod, types.ColdStartStatus{"a": heldEntry(pod, "c")}))
+	require.NoError(t, store.Mark(ctx, pod, types.ColdStartStarted, "a"))
+
+	// Kubelet started the destination again, and a later pass holds the new container.
+	require.NoError(t, store.Record(ctx, pod, types.ColdStartStatus{"a": heldEntry(pod, "c2")}))
+
+	written := applies(clientset)
+	require.Len(t, written, 3)
+	_, status := appliedStatus(t, written[2])
+	assert.Equal(t, types.ColdStartStatus{"a": heldEntry(pod, "c2")}, status)
+}
+
 func TestMarkWritesOnlyWhatChanged(t *testing.T) {
 	pod := newStorePod()
 	store, clientset := newTestStore(pod)
