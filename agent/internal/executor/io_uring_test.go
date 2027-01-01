@@ -121,3 +121,21 @@ func TestCheckIOUring(t *testing.T) {
 		})
 	}
 }
+
+// An inspection failure that is not a process exiting must fail the check:
+// silently skipping the process could hide a child holding a ring.
+func TestCheckIOUringPropagatesInspectionErrors(t *testing.T) {
+	procRoot := t.TempDir()
+	writeProcProcess(t, procRoot, 100, nil, nil, plainMaps)
+	children := filepath.Join(procRoot, "100", "task", "100", "children")
+	if err := os.Remove(children); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(children, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := checkIOUring(procRoot, 100)
+	if err == nil || !strings.Contains(err.Error(), "inspect children of process 100") {
+		t.Fatalf("checkIOUring() = %v, want an inspect-children error", err)
+	}
+}

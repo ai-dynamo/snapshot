@@ -26,7 +26,11 @@ const ioUringAnonInode = "anon_inode:[io_uring]"
 // process that closed the descriptor and unmapped the ring passes, and the
 // absence of a seccomp profile alone is not a reason to reject.
 func checkIOUring(procRoot string, rootPID int) error {
-	for _, pid := range processTreePIDs(procRoot, rootPID) {
+	pids, err := processTreePIDs(procRoot, rootPID)
+	if err != nil {
+		return err
+	}
+	for _, pid := range pids {
 		kind, err := ioUringKind(procRoot, pid)
 		if err != nil {
 			return err
@@ -89,10 +93,11 @@ func ioUringKind(procRoot string, pid int) (string, error) {
 
 // processTreePIDs walks the process tree rooted at rootPID under procRoot,
 // root first, following the children of every thread. A process that has
-// already exited is left out.
-func processTreePIDs(procRoot string, rootPID int) []int {
+// already exited is left out. Any other inspection failure is returned:
+// silently skipping a live process could hide a child holding a ring.
+func processTreePIDs(procRoot string, rootPID int) ([]int, error) {
 	if rootPID <= 0 {
-		return nil
+		return nil, nil
 	}
 	queue := []int{rootPID}
 	seen := map[int]struct{}{}
@@ -106,17 +111,26 @@ func processTreePIDs(procRoot string, rootPID int) []int {
 		seen[pid] = struct{}{}
 		dir := filepath.Join(procRoot, strconv.Itoa(pid))
 		if _, err := os.Stat(dir); err != nil {
-			continue
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("inspect process %d: %w", pid, err)
 		}
 		all = append(all, pid)
 		tasks, err := os.ReadDir(filepath.Join(dir, "task"))
 		if err != nil {
-			continue
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("inspect threads of process %d: %w", pid, err)
 		}
 		for _, task := range tasks {
 			children, err := os.ReadFile(filepath.Join(dir, "task", task.Name(), "children"))
 			if err != nil {
-				continue
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				return nil, fmt.Errorf("inspect children of process %d thread %s: %w", pid, task.Name(), err)
 			}
 			for _, child := range strings.Fields(string(children)) {
 				if childPID, err := strconv.Atoi(child); err == nil {
@@ -125,5 +139,5 @@ func processTreePIDs(procRoot string, rootPID int) []int {
 			}
 		}
 	}
-	return all
+	return all, nil
 }
