@@ -388,6 +388,14 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 		}
 	}
 
+	// CRIU cannot dump a process holding an io_uring ring. Reject it here,
+	// before GPU capture does work the dump would throw away, and outside
+	// captureCheckpoint so the rejection is not wrapped as a source that
+	// needs recovery: nothing has touched the source yet.
+	if err := checkIOUring(hostProcPath, state.PID); err != nil {
+		return result, failStep(StepInspectSource, err)
+	}
+
 	captureTimings, err := captureCheckpointFunc(ctx, criuOpts, &cfg.CRIU, data, state, tmpDir, cudaJobFile, log, gpu, req, checkProcesses)
 	if captureTimings != nil {
 		result.DumpRetries = captureTimings.DumpRetries

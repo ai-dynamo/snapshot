@@ -228,7 +228,11 @@ fields are:
 - the `snapshot-control` `emptyDir`, mounted at `/snapshot-control` with `subPath`
   equal to the container name, and `SNAPSHOT_CONTROL_DIR` set to that mount;
 - a seccomp profile that blocks io_uring (`profiles/block-iouring.json`), which
-  CRIU cannot checkpoint (see [Security](../get-started/installation.md#allow-the-privileged-node-agent)); and
+  CRIU cannot checkpoint (see [Security](../get-started/installation.md#allow-the-privileged-node-agent)).
+  Before GPU capture, the agent scans the source process tree for an open
+  io_uring file descriptor or a live io_uring mapping and fails the checkpoint
+  naming the process, so a workload that opened a ring without the profile is
+  rejected before capture instead of at the CRIU dump; and
 - without a `checkpointReadinessProbe`, a readiness gate on
   `/tmp/snapshot-status/ready-for-snapshot`, so the pod reports Ready only once
   it is safe to checkpoint. With one, the probe decides when to checkpoint, and
