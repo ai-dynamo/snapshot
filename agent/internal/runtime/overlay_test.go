@@ -281,6 +281,9 @@ func TestCaptureRootfsDiff(t *testing.T) {
 		if info.Size() == 0 {
 			t.Fatal("rootfs diff should not be empty")
 		}
+		if got.SizeBytes != info.Size() {
+			t.Fatalf("got SizeBytes %d, want the archive size %d", got.SizeBytes, info.Size())
+		}
 		matches, err := filepath.Glob(filepath.Join(checkpointDir, rootfsDiffFilename+".*.tmp"))
 		if err != nil {
 			t.Fatalf("glob temp files: %v", err)
@@ -290,7 +293,8 @@ func TestCaptureRootfsDiff(t *testing.T) {
 		}
 
 		targetRoot := t.TempDir()
-		if err := ApplyRootfsDiff(checkpointDir, targetRoot, testBundle(t), testr.New(t)); err != nil {
+		recorded := &types.RootfsDiffManifest{Captured: true, SizeBytes: got.SizeBytes}
+		if err := ApplyRootfsDiff(checkpointDir, targetRoot, testBundle(t), recorded, testr.New(t)); err != nil {
 			t.Fatalf("ApplyRootfsDiff: %v", err)
 		}
 		data, err := os.ReadFile(filepath.Join(targetRoot, "generated.txt"))
@@ -326,7 +330,7 @@ func TestCaptureRootfsDiff(t *testing.T) {
 			t.Fatalf("CaptureRootfsDiff: %v", err)
 		}
 		targetRoot := t.TempDir()
-		if err := ApplyRootfsDiff(checkpointDir, targetRoot, testBundle(t), testr.New(t)); err != nil {
+		if err := ApplyRootfsDiff(checkpointDir, targetRoot, testBundle(t), nil, testr.New(t)); err != nil {
 			t.Fatalf("ApplyRootfsDiff: %v", err)
 		}
 		for _, rel := range []string{"tmp/snapshot-status", "run/app/resume"} {
@@ -397,7 +401,7 @@ func TestCaptureRootfsDiff(t *testing.T) {
 		}
 
 		targetRoot := t.TempDir()
-		if err := ApplyRootfsDiff(checkpointDir, targetRoot, testBundle(t), testr.New(t)); err != nil {
+		if err := ApplyRootfsDiff(checkpointDir, targetRoot, testBundle(t), nil, testr.New(t)); err != nil {
 			t.Fatalf("ApplyRootfsDiff: %v", err)
 		}
 		for rel, want := range map[string]string{
@@ -445,7 +449,7 @@ func TestCaptureRootfsDiff(t *testing.T) {
 			t.Errorf("Kept = %q, want %q", diff.Kept, want)
 		}
 		targetRoot := t.TempDir()
-		if err := ApplyRootfsDiff(checkpointDir, targetRoot, testBundle(t), testr.New(t)); err != nil {
+		if err := ApplyRootfsDiff(checkpointDir, targetRoot, testBundle(t), nil, testr.New(t)); err != nil {
 			t.Fatalf("ApplyRootfsDiff: %v", err)
 		}
 		for rel, want := range map[string]string{"needed.txt": "kept", "other\nneeded.txt": "archived"} {
@@ -553,7 +557,7 @@ func TestApplyRootfsDiff(t *testing.T) {
 			t.Fatalf("write corrupt rootfs diff: %v", err)
 		}
 		bundle := testBundle(t)
-		err := ApplyRootfsDiff(checkpointDir, t.TempDir(), bundle, testr.New(t))
+		err := ApplyRootfsDiff(checkpointDir, t.TempDir(), bundle, nil, testr.New(t))
 		if err == nil || !strings.Contains(err.Error(), "tar extract failed: exit status") {
 			t.Fatalf("ApplyRootfsDiff(corrupt) = %v, want the exit status", err)
 		}
@@ -563,7 +567,7 @@ func TestApplyRootfsDiff(t *testing.T) {
 	})
 
 	t.Run("missing archive is no-op", func(t *testing.T) {
-		if err := ApplyRootfsDiff(t.TempDir(), t.TempDir(), testBundle(t), testr.New(t)); err != nil {
+		if err := ApplyRootfsDiff(t.TempDir(), t.TempDir(), testBundle(t), nil, testr.New(t)); err != nil {
 			t.Fatalf("ApplyRootfsDiff: %v", err)
 		}
 	})
@@ -573,7 +577,7 @@ func TestApplyRootfsDiff(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(checkpointDir, rootfsDiffFilename), nil, 0644); err != nil {
 			t.Fatalf("write empty rootfs diff: %v", err)
 		}
-		if err := ApplyRootfsDiff(checkpointDir, t.TempDir(), testBundle(t), testr.New(t)); err != nil {
+		if err := ApplyRootfsDiff(checkpointDir, t.TempDir(), testBundle(t), nil, testr.New(t)); err != nil {
 			t.Fatalf("ApplyRootfsDiff: %v", err)
 		}
 	})
@@ -583,8 +587,47 @@ func TestApplyRootfsDiff(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(checkpointDir, rootfsDiffFilename), []byte("not a tar archive"), 0644); err != nil {
 			t.Fatalf("write invalid rootfs diff: %v", err)
 		}
-		if err := ApplyRootfsDiff(checkpointDir, t.TempDir(), testBundle(t), testr.New(t)); err == nil {
+		if err := ApplyRootfsDiff(checkpointDir, t.TempDir(), testBundle(t), nil, testr.New(t)); err == nil {
 			t.Fatal("ApplyRootfsDiff should fail for invalid non-empty archive")
+		}
+	})
+
+	t.Run("recorded captured diff missing fails", func(t *testing.T) {
+		recorded := &types.RootfsDiffManifest{Captured: true, SizeBytes: 10240}
+		err := ApplyRootfsDiff(t.TempDir(), t.TempDir(), testBundle(t), recorded, testr.New(t))
+		if err == nil || !strings.Contains(err.Error(), "records a captured rootfs diff of 10240 bytes") || !strings.Contains(err.Error(), "is missing") {
+			t.Fatalf("ApplyRootfsDiff(recorded, missing) = %v, want a missing captured diff error", err)
+		}
+	})
+
+	t.Run("recorded captured diff empty fails", func(t *testing.T) {
+		checkpointDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(checkpointDir, rootfsDiffFilename), nil, 0644); err != nil {
+			t.Fatalf("write empty rootfs diff: %v", err)
+		}
+		recorded := &types.RootfsDiffManifest{Captured: true, SizeBytes: 10240}
+		err := ApplyRootfsDiff(checkpointDir, t.TempDir(), testBundle(t), recorded, testr.New(t))
+		if err == nil || !strings.Contains(err.Error(), "is empty") {
+			t.Fatalf("ApplyRootfsDiff(recorded, empty) = %v, want an empty captured diff error", err)
+		}
+	})
+
+	t.Run("recorded captured diff wrong size fails", func(t *testing.T) {
+		checkpointDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(checkpointDir, rootfsDiffFilename), []byte("short"), 0644); err != nil {
+			t.Fatalf("write rootfs diff: %v", err)
+		}
+		recorded := &types.RootfsDiffManifest{Captured: true, SizeBytes: 10240}
+		err := ApplyRootfsDiff(checkpointDir, t.TempDir(), testBundle(t), recorded, testr.New(t))
+		if err == nil || !strings.Contains(err.Error(), "is 5 bytes") {
+			t.Fatalf("ApplyRootfsDiff(recorded, wrong size) = %v, want a size mismatch error", err)
+		}
+	})
+
+	t.Run("recorded not captured is no-op", func(t *testing.T) {
+		recorded := &types.RootfsDiffManifest{Captured: false}
+		if err := ApplyRootfsDiff(t.TempDir(), t.TempDir(), testBundle(t), recorded, testr.New(t)); err != nil {
+			t.Fatalf("ApplyRootfsDiff(not captured): %v", err)
 		}
 	})
 
@@ -596,7 +639,7 @@ func TestApplyRootfsDiff(t *testing.T) {
 			t.Fatalf("create temp file: %v", err)
 		}
 		f.Close()
-		if err := ApplyRootfsDiff(f.Name(), t.TempDir(), testBundle(t), testr.New(t)); err == nil {
+		if err := ApplyRootfsDiff(f.Name(), t.TempDir(), testBundle(t), nil, testr.New(t)); err == nil {
 			t.Fatal("ApplyRootfsDiff should propagate non-ENOENT stat error")
 		}
 	})
@@ -741,6 +784,17 @@ func TestApplyDeletedFiles(t *testing.T) {
 		}
 	})
 
+	t.Run("invalid deleted-files.json fails", func(t *testing.T) {
+		checkpointDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(checkpointDir, deletedFilesFilename), []byte("not json"), 0644); err != nil {
+			t.Fatalf("write deleted-files.json: %v", err)
+		}
+		err := ApplyDeletedFiles(checkpointDir, t.TempDir(), log)
+		if err == nil || !strings.Contains(err.Error(), "failed to parse deleted files") {
+			t.Fatalf("ApplyDeletedFiles(invalid) = %v, want a parse error", err)
+		}
+	})
+
 	t.Run("path traversal entry is skipped", func(t *testing.T) {
 		checkpointDir := t.TempDir()
 		targetRoot := t.TempDir()
@@ -848,7 +902,7 @@ func TestRootfsDiffPreservesCapabilities(t *testing.T) {
 	if _, err := CaptureRootfsDiff(upperDir, checkpointDir, RootfsDiffOptions{}); err != nil {
 		t.Fatalf("CaptureRootfsDiff: %v", err)
 	}
-	if err := ApplyRootfsDiff(checkpointDir, targetRoot, testBundle(t), testr.New(t)); err != nil {
+	if err := ApplyRootfsDiff(checkpointDir, targetRoot, testBundle(t), nil, testr.New(t)); err != nil {
 		t.Fatalf("ApplyRootfsDiff: %v", err)
 	}
 

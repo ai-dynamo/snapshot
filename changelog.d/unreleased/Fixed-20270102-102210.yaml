@@ -1,0 +1,7 @@
+kind: Fixed
+body: |-
+  A restore now fails when the snapshot manifest records a captured rootfs
+  diff but `rootfs-diff.tar` is missing, empty, or a different size, and
+  when `deleted-files.json` cannot be read or parsed. Before, both cases
+  restored with files silently missing or brought back.
+time: 2027-01-02T10:22:10Z

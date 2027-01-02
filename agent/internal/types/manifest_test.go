@@ -68,6 +68,7 @@ func TestManifestRoundTrip(t *testing.T) {
 			UpperDir:       "/var/lib/containerd/upper",
 			ExternalPaths:  []string{"/proc/acpi"},
 			BindMountDests: []string{"/data"},
+			RootfsDiff:     &RootfsDiffManifest{Captured: true, SizeBytes: 10240},
 		},
 		NewHostManifest("5.15.0-1071-aws", []string{"avx2", "avx512f", "sse2"}),
 	)
@@ -124,6 +125,9 @@ func TestManifestRoundTrip(t *testing.T) {
 	}
 	if len(loaded.Overlay.BindMountDests) != 1 || loaded.Overlay.BindMountDests[0] != "/data" {
 		t.Errorf("Overlay.BindMountDests = %v", loaded.Overlay.BindMountDests)
+	}
+	if loaded.Overlay.RootfsDiff == nil || !loaded.Overlay.RootfsDiff.Captured || loaded.Overlay.RootfsDiff.SizeBytes != 10240 {
+		t.Errorf("Overlay.RootfsDiff = %#v, want captured 10240 bytes", loaded.Overlay.RootfsDiff)
 	}
 	if len(loaded.CUDA.PIDs) != 2 || loaded.CUDA.PIDs[0] != 42 {
 		t.Errorf("CUDA.PIDs = %v", loaded.CUDA.PIDs)

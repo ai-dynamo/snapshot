@@ -76,6 +76,8 @@ type RootfsDiffOptions struct {
 type RootfsDiff struct {
 	// Path is the published archive.
 	Path string
+	// SizeBytes is the size of the published archive.
+	SizeBytes int64
 	// Kept lists the Keep paths that the exclusions left out and that were
 	// appended to the archive.
 	Kept []string
@@ -168,6 +170,7 @@ func writeRootfsDiff(upperDir, checkpointDir string, opts RootfsDiffOptions, kee
 	if info.Size() == 0 {
 		return RootfsDiff{}, fmt.Errorf("tar produced empty rootfs diff")
 	}
+	diff.SizeBytes = info.Size()
 
 	if err := os.Rename(tmpPath, rootfsDiffPath); err != nil {
 		return RootfsDiff{}, fmt.Errorf("failed to publish rootfs diff: %w", err)
@@ -370,13 +373,28 @@ func restoreTarCmd(bundleDir string, args ...string) (*exec.Cmd, error) {
 
 // ApplyRootfsDiff extracts rootfs-diff.tar into the target root.
 //
+// recorded is what the checkpoint manifest says about the diff. When it says
+// a diff was captured, a missing, empty, or wrong-size archive fails the
+// restore: the files the container wrote are gone, and restoring without
+// them would report success on a filesystem the workload never had. When it
+// says nothing was captured, there is nothing to apply. A nil recorded is a
+// manifest from before this was recorded, and keeps the old behaviour: a
+// missing or empty archive is a no-op.
+//
 // tar reads the archive one 1 MiB record at a time. On NFS that leaves one read
 // in flight per round trip, so prefetchRootfsDiff reads ahead in parallel and
 // tar finds the archive in the page cache.
-func ApplyRootfsDiff(checkpointPath, targetRoot, bundleDir string, log logr.Logger) error {
+func ApplyRootfsDiff(checkpointPath, targetRoot, bundleDir string, recorded *types.RootfsDiffManifest, log logr.Logger) error {
+	if recorded != nil && !recorded.Captured {
+		log.V(1).Info("No rootfs diff was captured, skipping")
+		return nil
+	}
 	rootfsDiffPath := filepath.Join(checkpointPath, rootfsDiffFilename)
 	archive, err := os.Open(rootfsDiffPath)
 	if os.IsNotExist(err) {
+		if recorded != nil {
+			return fmt.Errorf("checkpoint manifest records a captured rootfs diff of %d bytes, but %s is missing", recorded.SizeBytes, rootfsDiffFilename)
+		}
 		log.V(1).Info("No rootfs-diff.tar, skipping")
 		return nil
 	}
@@ -389,8 +407,14 @@ func ApplyRootfsDiff(checkpointPath, targetRoot, bundleDir string, log logr.Logg
 		return fmt.Errorf("failed to stat rootfs diff: %w", err)
 	}
 	if info.Size() == 0 {
+		if recorded != nil {
+			return fmt.Errorf("checkpoint manifest records a captured rootfs diff of %d bytes, but %s is empty", recorded.SizeBytes, rootfsDiffFilename)
+		}
 		log.V(1).Info("rootfs-diff.tar is empty, skipping")
 		return nil
+	}
+	if recorded != nil && recorded.SizeBytes > 0 && info.Size() != recorded.SizeBytes {
+		return fmt.Errorf("checkpoint manifest records a captured rootfs diff of %d bytes, but %s is %d bytes", recorded.SizeBytes, rootfsDiffFilename, info.Size())
 	}
 
 	// --skip-old-files: silently skip files that already exist in the restore target.
@@ -483,18 +507,18 @@ func ApplyDeletedFiles(checkpointPath, targetRoot string, log logr.Logger) error
 		target := filepath.Join(targetRoot, f)
 		targetAbs, err := filepath.Abs(target)
 		if err != nil || (targetAbs != targetRootAbs && !strings.HasPrefix(targetAbs, targetRootPrefix)) {
-			log.V(1).Info("Skipping out-of-root deleted file entry", "entry", f)
+			log.Info("Skipping out-of-root deleted file entry", "entry", f)
 			continue
 		}
 		// Lstat, so a listed symlink whose target is also gone is still removed.
 		if _, err := os.Lstat(target); os.IsNotExist(err) {
 			continue
 		} else if err != nil {
-			log.V(1).Info("Could not stat deleted file target", "path", target, "error", err)
+			log.Error(err, "Could not stat deleted file target", "path", target)
 			continue
 		}
 		if err := os.RemoveAll(target); err != nil {
-			log.V(1).Info("Could not delete file", "path", target, "error", err)
+			log.Error(err, "Could not delete file", "path", target)
 			continue
 		}
 		count++
