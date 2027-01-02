@@ -115,15 +115,19 @@ that check does not stop the copy. That matches the daemon today: only
 GPU connections have a hangup watcher, while a staged restore runs inside
 `HandleRequest` on its connection thread with nothing cancelling the copy
 when the caller goes away. The copy runs to completion, or until an
-`Abort` for the transaction arrives or the transaction expires, and the
-transaction slot and staging reservation stay held for that whole time.
-Queue capacity and wait-time expectations must assume that hold: a queued
-restore behind a disconnected caller's active copy waits for the copy,
-the `Abort`, or expiry, exactly as it waits behind a connected caller,
-and the queue-wait timeout is what bounds that wait. So a caller that
-disconnects while queued never starts a copy, and a caller that
-disconnects after the copy-start check leaves a copy that finishes or is
-aborted or expires, with no slot freed early.
+`Abort` for the transaction arrives or the transaction expires. After a
+successful copy the transaction stays `STAGED` and keeps its transaction
+slot and configured staging reservation until `Commit`, `Abort`, or
+expiry cleans up the staging directory; only the separate filesystem
+reservation is released after copying. Queue capacity and wait-time
+expectations must assume that hold: a queued restore behind a
+disconnected caller's active copy waits until `Commit`, `Abort`, or
+expiry cleans up the staging directory, exactly as it waits behind a
+connected caller, and the queue-wait timeout is what bounds that wait.
+So a caller that disconnects while queued never starts a copy, and a
+caller that disconnects after the copy-start check leaves a copy that
+finishes or is aborted or expires, with no slot freed at copy
+completion.
 
 `Commit` and `Abort` never enter the queue. A named finalization reserve of
 at least one handler protects capacity for them against all non-finalization
@@ -195,12 +199,15 @@ starts.
 - Head-of-line blocking: a queued restore whose staging allocation then fails
   must not stall the queue. Mitigation: on dequeue, if admission fails, fail
   that request and immediately offer the slot to the next in line.
-- A caller that disconnects after its copy starts leaves the copy running
-  and its slot and staging reservation held until the copy finishes, an
-  `Abort` arrives, or the transaction expires, so queued restores behind
-  it wait that long. Mitigation: the queue-wait timeout bounds the wait,
-  and callers that abandon a restore send `Abort`. A disconnect watcher
-  for active staged restores would release the slot sooner, but it is
+- A caller that disconnects after its copy starts leaves the copy
+  running. After a successful copy the transaction stays `STAGED` and
+  keeps its slot and configured staging reservation until `Commit`,
+  `Abort`, or expiry cleans up the staging directory; only the separate
+  filesystem reservation is released after copying, so queued restores
+  behind it wait that long. Mitigation: the queue-wait timeout bounds
+  the wait, and callers that abandon a restore send `Abort`. A disconnect
+  watcher for active staged restores would release the slot sooner, but
+  it is
   separate work, not part of this proposal.
 
 ## Design Details
@@ -382,9 +389,12 @@ Broker tests that:
   is released with retryable `RESOURCE_EXHAUSTED` when the entry is
   removed, without a second copy starting.
 - Verify a caller that disconnects after the copy-start check does not
-  stop the copy: the slot and staging reservation stay held, a queued
-  restore behind it does not start early, and the slot frees when the
-  copy finishes or an `Abort` or expiry ends the transaction.
+  stop the copy: after a successful copy the transaction stays `STAGED`
+  and keeps its slot and configured staging reservation, a queued
+  restore behind it does not start at copy completion, and the slot
+  frees only when `Commit`, `Abort`, or expiry cleans up the staging
+  directory. Verify only the separate filesystem reservation is
+  released after copying.
 - Verify the Go client delivers `RESOURCE_EXHAUSTED` to callers with that
   code, capture classification marks it retryable, and a pre-response
   handler-cap close on an admission request is retryable while a transport
