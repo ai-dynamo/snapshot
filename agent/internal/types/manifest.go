@@ -206,6 +206,23 @@ type OverlayManifest struct {
 	UpperDir       string          `yaml:"upperDir,omitempty"`
 	ExternalPaths  []string        `yaml:"externalPaths,omitempty"`
 	BindMountDests []string        `yaml:"bindMountDests,omitempty"`
+	// RootfsDiff records whether the overlay rootfs diff was captured, so a
+	// restore can tell "nothing to capture" from a captured diff that was
+	// lost. Nil in a manifest written before this was recorded: such a
+	// snapshot keeps the old restore behaviour, where a missing diff is a
+	// no-op.
+	RootfsDiff *RootfsDiffManifest `yaml:"rootfsDiff,omitempty"`
+}
+
+// RootfsDiffManifest records the rootfs diff a checkpoint captured.
+type RootfsDiffManifest struct {
+	// Captured is true when rootfs-diff.tar was published in the snapshot.
+	// It is false when there was no overlay upperdir to capture, or when the
+	// best-effort capture failed and the checkpoint continued without it.
+	Captured bool `yaml:"captured"`
+	// SizeBytes is the size of the published rootfs-diff.tar. A restore
+	// fails when a captured diff is missing, empty, or a different size.
+	SizeBytes int64 `yaml:"sizeBytes,omitempty"`
 }
 
 func NewOverlayManifest(exclusions OverlaySettings, upperDir string, ociSpec *specs.Spec) OverlayManifest {

@@ -41,7 +41,7 @@ func TestCaptureOverlayFailsWhenTheDumpCannotBeRead(t *testing.T) {
 	writeOverlayTestDump(t, checkpointDir)
 	require.NoError(t, os.WriteFile(filepath.Join(checkpointDir, "files.img"), []byte("not a CRIU image"), 0o600))
 
-	err := captureOverlay(upperDir, types.OverlayManifest{}, checkpointDir, logr.Discard())
+	err := captureOverlay(upperDir, &types.OverlayManifest{}, checkpointDir, logr.Discard())
 	require.ErrorContains(t, err, "read the files the dump references")
 	require.ErrorContains(t, err, "files.img")
 	assert.NoFileExists(t, filepath.Join(checkpointDir, "rootfs-diff.tar"))
@@ -59,10 +59,16 @@ func TestCaptureOverlayKeepsOnlyRootMountFiles(t *testing.T) {
 		newOverlayTestRegFile(2, "/root/.triton/cache/K/cuda_utils.so", overlayTestRootMount),
 	)
 
-	err := captureOverlay(upperDir, types.OverlayManifest{
+	overlay := &types.OverlayManifest{
 		Exclusions: types.OverlaySettings{Exclusions: []string{"/cache", "*/.triton/cache"}},
-	}, checkpointDir, logr.Discard())
+	}
+	require.NoError(t, captureOverlay(upperDir, overlay, checkpointDir, logr.Discard()))
+
+	info, err := os.Stat(filepath.Join(checkpointDir, "rootfs-diff.tar"))
 	require.NoError(t, err)
+	require.NotNil(t, overlay.RootfsDiff)
+	assert.True(t, overlay.RootfsDiff.Captured)
+	assert.Equal(t, info.Size(), overlay.RootfsDiff.SizeBytes)
 
 	members := overlayTestArchiveMembers(t, filepath.Join(checkpointDir, "rootfs-diff.tar"))
 	assert.Contains(t, members, "./root/.triton/cache/K/cuda_utils.so")
@@ -80,7 +86,7 @@ func TestCaptureOverlayFailsWhenAReferencedFileMayBeMissing(t *testing.T) {
 	// A non-empty directory at the archive's final path fails the publish.
 	writeOverlayTestFile(t, checkpointDir, "rootfs-diff.tar/occupied", "")
 
-	err := captureOverlay(upperDir, types.OverlayManifest{}, checkpointDir, logr.Discard())
+	err := captureOverlay(upperDir, &types.OverlayManifest{}, checkpointDir, logr.Discard())
 	require.ErrorIs(t, err, snapshotruntime.ErrKeptFilesMissing)
 }
 
@@ -94,7 +100,10 @@ func TestCaptureOverlayLogsFailuresThatLoseNoReferencedFile(t *testing.T) {
 		newOverlayTestRegFile(1, "/usr/lib/x86_64-linux-gnu/libc.so.6", overlayTestRootMount))
 	writeOverlayTestFile(t, checkpointDir, "rootfs-diff.tar/occupied", "")
 
-	require.NoError(t, captureOverlay(upperDir, types.OverlayManifest{}, checkpointDir, logr.Discard()))
+	overlay := &types.OverlayManifest{}
+	require.NoError(t, captureOverlay(upperDir, overlay, checkpointDir, logr.Discard()))
+	require.NotNil(t, overlay.RootfsDiff)
+	assert.False(t, overlay.RootfsDiff.Captured)
 }
 
 // A full volume during the rootfs diff write fails the capture and names the
@@ -116,7 +125,7 @@ func TestCaptureOverlayFailsWhenTheVolumeIsFull(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(bin, "tar"), []byte(script), 0o755))
 			t.Setenv("PATH", bin)
 
-			err := captureOverlay(upperDir, types.OverlayManifest{}, checkpointDir, logr.Discard())
+			err := captureOverlay(upperDir, &types.OverlayManifest{}, checkpointDir, logr.Discard())
 			var full *DumpSpaceError
 			require.ErrorAs(t, err, &full)
 			assert.Equal(t, checkpointDir, full.Dir)

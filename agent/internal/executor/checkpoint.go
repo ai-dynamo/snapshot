@@ -1009,10 +1009,19 @@ func dumpCheckpoint(
 
 	if state.UpperDir != "" {
 		overlayCaptureStart := time.Now()
-		if err := captureOverlay(state.UpperDir, data.Overlay, checkpointDir, log); err != nil {
+		if err := captureOverlay(state.UpperDir, &data.Overlay, checkpointDir, log); err != nil {
 			return failStep(StepCaptureOverlay, err)
 		}
 		timings.OverlayCaptureDuration = time.Since(overlayCaptureStart)
+	} else {
+		data.Overlay.RootfsDiff = &types.RootfsDiffManifest{Captured: false}
+	}
+	// The manifest written before the overlay capture cannot say whether a
+	// rootfs diff was captured. Write it again so the published manifest
+	// records the outcome, and a restore can tell a lost diff from a
+	// checkpoint that never had one.
+	if err := types.WriteManifest(checkpointDir, data); err != nil {
+		return failStep(StepUpdateManifest, err)
 	}
 
 	return nil
@@ -1028,7 +1037,7 @@ func dumpCheckpoint(
 // cannot be read, since restore decodes the same images, and a rootfs diff
 // that may lack a referenced upperdir file, which restore reopens. A full
 // volume is fatal too: it would publish a checkpoint without its file changes.
-func captureOverlay(upperDir string, overlay types.OverlayManifest, checkpointDir string, log logr.Logger) error {
+func captureOverlay(upperDir string, overlay *types.OverlayManifest, checkpointDir string, log logr.Logger) error {
 	referenced, err := criu.ReadReferencedPaths(checkpointDir)
 	if err != nil {
 		return fmt.Errorf("read the files the dump references: %w", err)
@@ -1046,9 +1055,13 @@ func captureOverlay(upperDir string, overlay types.OverlayManifest, checkpointDi
 	}
 	if err != nil {
 		log.Error(err, "Failed to capture rootfs diff")
-	} else if len(diff.Kept) > 0 {
-		log.Info("Kept referenced files matched by rootfs exclusions",
-			"count", len(diff.Kept), "bytes", diff.KeptBytes, "paths", diff.Kept[:min(len(diff.Kept), 20)])
+		overlay.RootfsDiff = &types.RootfsDiffManifest{Captured: false}
+	} else {
+		overlay.RootfsDiff = &types.RootfsDiffManifest{Captured: true, SizeBytes: diff.SizeBytes}
+		if len(diff.Kept) > 0 {
+			log.Info("Kept referenced files matched by rootfs exclusions",
+				"count", len(diff.Kept), "bytes", diff.KeptBytes, "paths", diff.Kept[:min(len(diff.Kept), 20)])
+		}
 	}
 	if _, err := snapshotruntime.CaptureDeletedFiles(upperDir, checkpointDir); err != nil {
 		if IsOutOfSpace(err) {
