@@ -4,10 +4,14 @@
 package executor
 
 import (
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -178,3 +182,29 @@ func TestCheckIOUringPropagatesInspectionErrors(t *testing.T) {
 		})
 	}
 }
+
+// A process that exits and is reaped while its maps file is open makes the
+// read fail with ESRCH. That is process exit, not an inspection failure, so
+// it must not reject the checkpoint. A permission error on a live process
+// still fails the check.
+func TestIOUringMappedProcessExit(t *testing.T) {
+	mapped, err := ioUringMapped(&failingReader{err: fmt.Errorf("read maps: %w", syscall.ESRCH)})
+	if mapped || !processExited(err) {
+		t.Fatalf("ioUringMapped() = %v, %v; want false and an exited-process error", mapped, err)
+	}
+	if !processExited(fmt.Errorf("open maps: %w", syscall.ESRCH)) {
+		t.Fatal("processExited() = false for ESRCH on open, want true")
+	}
+
+	mapped, err = ioUringMapped(&failingReader{err: fs.ErrPermission})
+	if mapped || err == nil || processExited(err) {
+		t.Fatalf("ioUringMapped() = %v, %v; want false and a fatal inspection error", mapped, err)
+	}
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("ioUringMapped() error = %v, want it to wrap ErrPermission", err)
+	}
+}
+
+type failingReader struct{ err error }
+
+func (r *failingReader) Read([]byte) (int, error) { return 0, r.err }

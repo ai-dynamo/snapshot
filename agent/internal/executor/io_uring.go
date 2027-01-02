@@ -7,11 +7,13 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // ioUringAnonInode is how the kernel names an io_uring ring in both the
@@ -74,25 +76,48 @@ func ioUringKind(procRoot string, pid int) (string, error) {
 
 	maps, err := os.Open(filepath.Join(dir, "maps"))
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		if processExited(err) {
 			return "", nil
 		}
 		return "", fmt.Errorf("inspect memory mappings of process %d: %w", pid, err)
 	}
 	defer maps.Close()
+	mapped, err := ioUringMapped(maps)
+	if err != nil {
+		if processExited(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("inspect memory mappings of process %d: %w", pid, err)
+	}
+	if mapped {
+		return "a live io_uring mapping", nil
+	}
+	return "", nil
+}
+
+// processExited reports whether err means the process being inspected is
+// gone. Opening or reading /proc/<pid>/maps for a process that exited and
+// was reaped during inspection returns ESRCH, not ENOENT, when the kernel
+// cannot obtain the task.
+func processExited(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+}
+
+// ioUringMapped reports whether maps names an io_uring ring.
+func ioUringMapped(maps io.Reader) (bool, error) {
 	scanner := bufio.NewScanner(maps)
 	for scanner.Scan() {
 		// The pathname is the sixth field; a mapping of a ring names the
 		// ring itself there.
 		fields := strings.Fields(scanner.Text())
 		if len(fields) >= 6 && strings.Join(fields[5:], " ") == ioUringAnonInode {
-			return "a live io_uring mapping", nil
+			return true, nil
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return "", fmt.Errorf("inspect memory mappings of process %d: %w", pid, err)
+		return false, err
 	}
-	return "", nil
+	return false, nil
 }
 
 // processTreePIDs walks the process tree rooted at rootPID under procRoot,
