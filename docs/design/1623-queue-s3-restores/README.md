@@ -120,14 +120,17 @@ successful copy the transaction stays `STAGED` and keeps its transaction
 slot and configured staging reservation until `Commit`, `Abort`, or
 expiry cleans up the staging directory; only the separate filesystem
 reservation is released after copying. Queue capacity and wait-time
-expectations must assume that hold: a queued restore behind a
-disconnected caller's active copy waits until `Commit`, `Abort`, or
-expiry cleans up the staging directory, exactly as it waits behind a
-connected caller, and the queue-wait timeout is what bounds that wait.
+expectations must assume that hold: while all transaction slots remain
+occupied, a queued restore behind a disconnected caller's active copy
+waits until `Commit`, `Abort`, or expiry cleans up the staging
+directory, exactly as it waits behind a connected caller. If another
+transaction is finalized and frees a slot first, the queued restore can
+start before the disconnected caller's transaction is cleaned up. The
+queue-wait timeout is what bounds that wait.
 So a caller that disconnects while queued never starts a copy, and a
 caller that disconnects after the copy-start check leaves a copy that
-finishes or is aborted or expires, with no slot freed at copy
-completion.
+finishes or is aborted or expires, with no slot freed when the copy
+completes successfully.
 
 `Commit` and `Abort` never enter the queue. A named finalization reserve of
 at least one handler protects capacity for them against all non-finalization
@@ -203,8 +206,11 @@ starts.
   running. After a successful copy the transaction stays `STAGED` and
   keeps its slot and configured staging reservation until `Commit`,
   `Abort`, or expiry cleans up the staging directory; only the separate
-  filesystem reservation is released after copying, so queued restores
-  behind it wait that long. Mitigation: the queue-wait timeout bounds
+  filesystem reservation is released after copying, so while all
+  transaction slots remain occupied, queued restores behind it wait that
+  long. If another transaction is finalized and frees a slot, a queued
+  restore can start before this transaction is cleaned up. Mitigation:
+  the queue-wait timeout bounds
   the wait, and callers that abandon a restore send `Abort`. A disconnect
   watcher for active staged restores would release the slot sooner, but
   it is
