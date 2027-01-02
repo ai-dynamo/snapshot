@@ -281,6 +281,9 @@ func TestCaptureRootfsDiff(t *testing.T) {
 		if info.Size() == 0 {
 			t.Fatal("rootfs diff should not be empty")
 		}
+		if got.SizeBytes != info.Size() {
+			t.Fatalf("got SizeBytes %d, want the archive size %d", got.SizeBytes, info.Size())
+		}
 		matches, err := filepath.Glob(filepath.Join(checkpointDir, rootfsDiffFilename+".*.tmp"))
 		if err != nil {
 			t.Fatalf("glob temp files: %v", err)
@@ -290,7 +293,8 @@ func TestCaptureRootfsDiff(t *testing.T) {
 		}
 
 		targetRoot := t.TempDir()
-		if err := ApplyRootfsDiff(checkpointDir, targetRoot, testBundle(t), nil, testr.New(t)); err != nil {
+		recorded := &types.RootfsDiffManifest{Captured: true, SizeBytes: got.SizeBytes}
+		if err := ApplyRootfsDiff(checkpointDir, targetRoot, testBundle(t), recorded, testr.New(t)); err != nil {
 			t.Fatalf("ApplyRootfsDiff: %v", err)
 		}
 		data, err := os.ReadFile(filepath.Join(targetRoot, "generated.txt"))

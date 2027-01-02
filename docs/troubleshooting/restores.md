@@ -640,16 +640,31 @@ Compare the restore pod's volumes with the source pod's.
 
 nsrestore extracts the rootfs diff saved at checkpoint over the
 placeholder's root filesystem, so files the workload wrote or changed are back
-before CRIU recreates the process. The cause carries tar's first message.
+before CRIU recreates the process. It then removes the files listed in
+`deleted-files.json`. The cause carries tar's first message, or the reason a
+checkpoint file could not be used.
+
+A message that the manifest records a captured rootfs diff, but
+`rootfs-diff.tar` is missing, empty, or a different size, means the snapshot
+artifact is incomplete or changed after the checkpoint. The restore stops
+instead of starting the workload without files it wrote. A `deleted files
+failed` message means `deleted-files.json` could not be read or parsed, so
+the restore stops instead of bringing back files the workload deleted.
 
 **Likely causes:**
 
 - The placeholder image differs from the source image, so a path in the diff cannot be created
 - A read-only root filesystem on the restore pod
 - A diff entry the placeholder lacks permission to write
+- A snapshot artifact that lost `rootfs-diff.tar`, or holds a truncated or
+  replaced copy of it
+- A `deleted-files.json` that is unreadable or is not valid JSON
 
 Check that the restore pod uses the same image as the checkpointed pod and
-that its root filesystem is writable.
+that its root filesystem is writable. For a missing, empty, or wrong-size
+diff, or a broken `deleted-files.json`, restore from another `PodSnapshot`
+or take the checkpoint again. The files in this artifact do not match what
+the checkpoint recorded, so a retry reads the same broken artifact.
 
 ### preparing GPU restore
 
