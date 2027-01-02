@@ -62,7 +62,9 @@ instead of a dropped connection.
   error. A connection that arrives past the handler cap is closed without
   that error, and callers treat the close as the same retryable overload.
 - Cancellation, copy failure, and daemon shutdown release queued entries,
-  transaction slots, and staging reservations without leaks.
+  transaction slots, and staging reservations without leaks. A caller that
+  disconnects while queued is removed; a caller that disconnects after its
+  copy has started does not stop that copy (see Proposal).
 
 ### Non-Goals
 
@@ -70,6 +72,9 @@ instead of a dropped connection.
   not fit staging space is rejected.
 - Queueing captures or uploads. Only `StagedRestore` enters the queue.
 - Cross-node scheduling. The queue is per PageBroker daemon.
+- Promptly cancelling an active staged restore when its caller disconnects.
+  Only GPU connections have a disconnect watcher today; a staged restore has
+  none, and adding one is separate work with its own acceptance criteria.
 - Priority or fairness classes between tenants. Arrival order only.
 
 ## Proposal
@@ -106,18 +111,29 @@ check is the linearization point: the handler checks the connection once
 more immediately before taking the staging reservation and starting the
 copy, and a disconnect observed at or before that check aborts the
 handoff with no copy started and no reservation held. A disconnect after
-that check is an active-restore cancellation, handled by the existing
-cancellation path, which stops the copy and releases the slot and
-reservation. So a caller that disconnects while queued never starts a
-copy, and the only race left is the ordinary one between a disconnect and
-a copy that has already begun.
+that check does not stop the copy. That matches the daemon today: only
+GPU connections have a hangup watcher, while a staged restore runs inside
+`HandleRequest` on its connection thread with nothing cancelling the copy
+when the caller goes away. The copy runs to completion, or until an
+`Abort` for the transaction arrives or the transaction expires, and the
+transaction slot and staging reservation stay held for that whole time.
+Queue capacity and wait-time expectations must assume that hold: a queued
+restore behind a disconnected caller's active copy waits for the copy,
+the `Abort`, or expiry, exactly as it waits behind a connected caller,
+and the queue-wait timeout is what bounds that wait. So a caller that
+disconnects while queued never starts a copy, and a caller that
+disconnects after the copy-start check leaves a copy that finishes or is
+aborted or expires, with no slot freed early.
 
 `Commit` and `Abort` never enter the queue. A named finalization reserve of
 at least one handler protects capacity for them against all non-finalization
 work, not restores alone. Captures, uploads, active restores, and queued
 restores are admitted only up to `maxConcurrentRequests` minus the
-finalization reserve non-finalization handlers in use, so they can
-never take the reserved handlers.
+finalization reserve non-finalization handlers in use, so classified
+non-finalization work is never admitted on a reserved handler. The one
+exception is classification itself, below: a connection whose request has
+not been read yet may borrow a reserved handler briefly to say what it
+is, and that borrowing can delay a real `Commit` or `Abort`.
 
 A connection is unclassified until the daemon has read its request, and the
 daemon starts a handler before that read today. Unclassified connections
@@ -134,9 +150,21 @@ connection that arrives when every handler up to `maxConcurrentRequests`
 is in use is past the handler cap and is closed without
 `RESOURCE_EXHAUSTED`; callers treat that close and `RESOURCE_EXHAUSTED`
 as the same retryable overload and retry after backoff, subject to the
-capture rule in the API section. Queued restores occupy a handler while
-they wait, which is why queue capacity must also be bounded with that cap
-in mind (see Configuration).
+capture rule in the API section. That includes a `Commit` or `Abort`
+that arrives while classifying connections hold every reserved handler:
+it is closed at the cap, and its retry is what carries it past the
+classification deadline. The retry budgets must therefore exceed that
+deadline. `Commit` already retries transport errors for 30 seconds,
+well past 5 seconds. `Abort` retries for only 2 seconds today, so this
+proposal raises the `Abort` retry budget to exceed the classification
+deadline with margin; without that raise, silent connections could hold
+the reserve longer than an `Abort` is willing to retry and the `Abort`
+would fail instead of being delayed. Retrying either request is safe
+without assuming the closed attempt did not run: repeating `Commit`
+returns the retained result, and repeating `Abort` for a retained
+aborted transaction returns `AbortComplete`.
+Queued restores occupy a handler while they wait, which is why queue
+capacity must also be bounded with that cap in mind (see Configuration).
 
 ### User Stories (*Optional*)
 
@@ -167,6 +195,13 @@ starts.
 - Head-of-line blocking: a queued restore whose staging allocation then fails
   must not stall the queue. Mitigation: on dequeue, if admission fails, fail
   that request and immediately offer the slot to the next in line.
+- A caller that disconnects after its copy starts leaves the copy running
+  and its slot and staging reservation held until the copy finishes, an
+  `Abort` arrives, or the transaction expires, so queued restores behind
+  it wait that long. Mitigation: the queue-wait timeout bounds the wait,
+  and callers that abandon a restore send `Abort`. A disconnect watcher
+  for active staged restores would release the slot sooner, but it is
+  separate work, not part of this proposal.
 
 ## Design Details
 
@@ -193,8 +228,13 @@ starts.
   other transport errors. Only that pre-response close is retryable
   overload: no dump or restore work has started on the caller side, and a
   transaction the broker created before the close expires uncommitted.
-  A transport error after admission, or during `Commit`, keeps today's
-  handling and is never retried on the assumption that work did not start.
+  A transport error after admission keeps today's handling and is never
+  retried on the assumption that work did not start. `Commit` and
+  `Abort` are the exception that proves the rule: both already retry
+  transport errors today, and a handler-cap close before any response
+  joins that retry, with the budgets above. The retry repeats the same
+  request and takes the retained result if the first attempt did run, so
+  it never assumes the work did not start.
 - A lost admission response is not proof that no work started:
   `StageRestore` copies before PageBroker sends its response, so a caller
   that retries blindly can hit `TRANSACTION_CONFLICT` with the same
@@ -204,9 +244,22 @@ starts.
   transaction ID and the same request; PageBroker records the admission
   outcome for that ID and returns it for the duplicate (queued, copying,
   or admitted) instead of `TRANSACTION_CONFLICT`, without starting a
-  second copy. The same ID with a different request is still
-  `TRANSACTION_CONFLICT`. A caller that wants to abandon the attempt
-  sends `Abort` for that ID, or waits for the uncommitted transaction to
+  second copy. A recorded `queued` outcome lives only as long as its
+  queue entry. Removing a queued entry, whether for disconnect, queue-wait
+  timeout, or shutdown, clears or updates the recorded outcome under the
+  same queue lock that removes the entry, before the removal is visible
+  to a duplicate, so no duplicate is ever told `queued` for an entry
+  that no longer exists. A duplicate that arrives while the entry is
+  still live attaches to that entry and shares its fate: it starts no
+  second copy, and if the entry is then removed, the duplicate is
+  released with the same retryable `RESOURCE_EXHAUSTED` as a timed-out
+  wait instead of waiting on a dead entry. A duplicate that arrives
+  after removal finds no recorded `queued` outcome and is treated as a
+  fresh admission attempt under the same transaction ID and request,
+  subject to the queue capacity at that moment, so it can queue again
+  rather than being handed a stale outcome. The same ID with a different
+  request is still `TRANSACTION_CONFLICT`. A caller that wants to abandon
+  the attempt sends `Abort` for that ID, or waits for the uncommitted transaction to
   expire, before retrying under a new ID. The pre-response handler-cap
   close above is retryable only under this rule: the retry reuses the
   transaction ID, so it recovers the original outcome if the broker had
@@ -308,6 +361,10 @@ Broker tests that:
   past the classification deadline, that a non-finalization request
   classifying on a reserved handler receives `RESOURCE_EXHAUSTED`, and that
   `Commit` still proceeds once the deadline frees the handler.
+- Verify a `Commit` and an `Abort` that arrive while silent connections
+  hold every reserved handler are closed at the handler cap and then
+  succeed on retry once the classification deadline frees a handler,
+  including that the `Abort` retry budget outlasts the deadline.
 - Verify a caller that disconnects while queued is removed from the queue
   and never starts, including when the disconnect is still unobserved as
   dequeue takes the queue lock and when it lands between dequeue and the
@@ -317,6 +374,17 @@ Broker tests that:
   without a second copy or a `TRANSACTION_CONFLICT`, the same ID with a
   different request still conflicts, and a retry under a new ID happens
   only after `Abort` or expiry of the first transaction.
+- Verify disconnect-then-duplicate: a queued caller disconnects and its
+  entry is removed, then a duplicate with the same transaction ID and
+  request is admitted as a fresh attempt or fails with retryable
+  `RESOURCE_EXHAUSTED` at queue capacity, never with a stale `queued`
+  outcome; and a duplicate that attached to the live entry before removal
+  is released with retryable `RESOURCE_EXHAUSTED` when the entry is
+  removed, without a second copy starting.
+- Verify a caller that disconnects after the copy-start check does not
+  stop the copy: the slot and staging reservation stay held, a queued
+  restore behind it does not start early, and the slot frees when the
+  copy finishes or an `Abort` or expiry ends the transaction.
 - Verify the Go client delivers `RESOURCE_EXHAUSTED` to callers with that
   code, capture classification marks it retryable, and a pre-response
   handler-cap close on an admission request is retryable while a transport
