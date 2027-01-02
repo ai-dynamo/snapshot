@@ -97,6 +97,21 @@ of the queued state, so exactly one of them wins: a cancelled entry never
 starts, and an entry already dequeued is no longer cancellable from the
 queue. When removal wins, the place in line passes to the next entry.
 
+Dequeue must not win over a disconnect the handler has not yet observed.
+Before moving an entry out of the queued state, the dequeuing handler
+polls the connection without blocking for a hangup, an error, or readable
+data; any of those means the caller has gone, so the entry is removed
+instead of started and the slot passes to the next entry. The copy-start
+check is the linearization point: the handler checks the connection once
+more immediately before taking the staging reservation and starting the
+copy, and a disconnect observed at or before that check aborts the
+handoff with no copy started and no reservation held. A disconnect after
+that check is an active-restore cancellation, handled by the existing
+cancellation path, which stops the copy and releases the slot and
+reservation. So a caller that disconnects while queued never starts a
+copy, and the only race left is the ordinary one between a disconnect and
+a copy that has already begun.
+
 `Commit` and `Abort` never enter the queue. A named finalization reserve of
 at least one handler protects capacity for them against all non-finalization
 work, not restores alone. Captures, uploads, active restores, and queued
@@ -180,6 +195,22 @@ starts.
   transaction the broker created before the close expires uncommitted.
   A transport error after admission, or during `Commit`, keeps today's
   handling and is never retried on the assumption that work did not start.
+- A lost admission response is not proof that no work started:
+  `StageRestore` copies before PageBroker sends its response, so a caller
+  that retries blindly can hit `TRANSACTION_CONFLICT` with the same
+  transaction ID or repeat the copy under a new ID while the first
+  transaction still holds its slot and staging reservation. Admission is
+  therefore idempotent by transaction ID. A retry must reuse the same
+  transaction ID and the same request; PageBroker records the admission
+  outcome for that ID and returns it for the duplicate (queued, copying,
+  or admitted) instead of `TRANSACTION_CONFLICT`, without starting a
+  second copy. The same ID with a different request is still
+  `TRANSACTION_CONFLICT`. A caller that wants to abandon the attempt
+  sends `Abort` for that ID, or waits for the uncommitted transaction to
+  expire, before retrying under a new ID. The pre-response handler-cap
+  close above is retryable only under this rule: the retry reuses the
+  transaction ID, so it recovers the original outcome if the broker had
+  in fact started work before the close.
 - A queued transaction state so status and logs can distinguish waiting from
   copying, and so cancellation can find and remove a waiting entry.
 - No wire change to `Commit`, `Abort`, capture, or upload requests. Capture
@@ -278,8 +309,14 @@ Broker tests that:
   classifying on a reserved handler receives `RESOURCE_EXHAUSTED`, and that
   `Commit` still proceeds once the deadline frees the handler.
 - Verify a caller that disconnects while queued is removed from the queue
-  and never starts, including when the disconnect races a dequeue, and that
-  the next queued restore takes its place.
+  and never starts, including when the disconnect is still unobserved as
+  dequeue takes the queue lock and when it lands between dequeue and the
+  copy-start check, and that the next queued restore takes its place.
+- Verify a lost admission response recovers idempotently: a retry with the
+  same transaction ID and request returns the original admission outcome
+  without a second copy or a `TRANSACTION_CONFLICT`, the same ID with a
+  different request still conflicts, and a retry under a new ID happens
+  only after `Abort` or expiry of the first transaction.
 - Verify the Go client delivers `RESOURCE_EXHAUSTED` to callers with that
   code, capture classification marks it retryable, and a pre-response
   handler-cap close on an admission request is retryable while a transport
